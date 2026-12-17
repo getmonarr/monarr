@@ -4,9 +4,10 @@ use crate::api::{
     item_poster_url, s_field, spawn_req_cb, url_encode, window,
 };
 use crate::components::dom::*;
+use crate::components::verification;
 use crate::json_lite::{json, Value};
 use crate::state::{
-    AppState, DangerConfirmReq, DeleteTarget, DetailTarget, LibraryTab, OpsTab, Route,
+    AppState, DangerConfirmReq, DeleteTarget, DetailTarget, LibraryTab, Route, SettingsTab,
 };
 use leptos::prelude::*;
 use std::cell::Cell;
@@ -77,38 +78,33 @@ fn file_upload_row(
     target_text: RwSignal<String>,
     loaded_label: RwSignal<String>,
 ) -> AnyView {
-    view! {
-        <div class="file-drop-row subbox">
-            <div class="row g-8">
-                <input
-                    type="file"
-                    accept=accept
-                    on:change=move |ev| {
-                        if let Some(input) = ev
-                            .target()
-                            .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-                        {
-                            if let Some(file) = input.files().and_then(|fl| fl.get(0)) {
-                                read_text_file_bounded(app, file, target_text, loaded_label);
-                            }
-                            input.set_value("");
-                        }
-                    }
-                />
-                <span class="field-hint">
-                    {move || {
+    el(
+        "file-drop-row subbox",
+        vec![el(
+            "row g-8",
+            vec![
+                file_input(
+                    accept,
+                    Box::new(|| false),
+                    Box::new(move |input, file| {
+                        read_text_file_bounded(app, file, target_text, loaded_label);
+                        input.set_value("");
+                    }),
+                ),
+                span_dyn(
+                    "field-hint",
+                    Box::new(move || {
                         let lbl = loaded_label.get();
                         if lbl.is_empty() {
                             hint.to_string()
                         } else {
                             crate::api::fmt_pre("Loaded: ", &(lbl))
                         }
-                    }}
-                </span>
-            </div>
-        </div>
-    }
-    .into_any()
+                    }),
+                ),
+            ],
+        )],
+    )
 }
 
 async fn sleep_ms(ms: i32) {
@@ -143,7 +139,7 @@ fn time_cell_view(raw: &str) -> AnyView {
 
 fn redact_preview_json(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
-        for key in ["jpeg_base64", "image_base64", "bytes_base64"] {
+        for key in ["jpeg_base64", "image_base64", "bytes_base64", "clean_image_base64"] {
             if obj.get(key).is_some_and(Value::is_string) {
                 obj.insert(key.to_string(), json!("[base64 image omitted]"));
             }
@@ -163,6 +159,7 @@ fn subnav_tab_btn(
         <button
             class=move || if tab.get() == target { "subnav-tab active" } else { "subnav-tab" }
             type="button"
+            aria-current=move || (tab.get() == target).then_some("page")
             on:click=move |_| app.navigate(Route::Library(target))
         >
             {icon(ico, 15)}
@@ -202,23 +199,133 @@ fn item_is_youtube(it: &Value) -> bool {
     explicit || (k.eq_ignore_ascii_case("channel_feed") && !item_is_podcast(it))
 }
 
-fn kind_badge_spec(it: &Value) -> (&'static str, &'static str) {
-    if item_is_youtube(it) {
-        ("badge danger", "YouTube")
-    } else if item_is_podcast(it) {
-        ("badge violet", "Podcast")
-    } else {
-        match s_field(it, &["kind", "media_kind"])
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "tv" | "series" => ("badge info", "TV"),
-            "movie" | "movies" => ("badge ok", "Movie"),
-            "channel_feed" | "feed" => ("badge accent", "Feed"),
-            "music" => ("badge", "Music"),
-            "book" | "audiobook" => ("badge", "Book"),
-            _ => ("badge", "Media"),
+fn canonical_media_kind(raw: &str) -> String {
+    let k = raw.trim().to_ascii_lowercase();
+    match k.as_str() {
+        "tv" | "series" | "show" | "shows" => "tv".to_string(),
+        "movie" | "movies" | "film" | "films" => "movie".to_string(),
+        "music" | "album" | "artist" | "audio" => "music".to_string(),
+        "book" | "books" | "ebook" | "ebooks" => "book".to_string(),
+        "audiobook" | "audiobooks" => "audiobook".to_string(),
+        "comic" | "comics" => "comic".to_string(),
+        "manga" => "manga".to_string(),
+        "subtitle" | "subtitles" | "sub" => "subtitle".to_string(),
+        "channel_feed" | "channel-feed" | "feed" | "feeds" => "channel_feed".to_string(),
+        "live_channel" | "live-channel" | "live_tv" | "live-tv" | "iptv" => {
+            "live_channel".to_string()
         }
+        "adult" | "xxx" => "adult".to_string(),
+        _ => k,
+    }
+}
+
+fn canonical_item_kind(it: &Value) -> String {
+    if item_is_youtube(it) {
+        return "youtube".to_string();
+    }
+    if item_is_podcast(it) {
+        return "podcast".to_string();
+    }
+    canonical_media_kind(s_field(it, &["kind", "media_kind"]))
+}
+
+fn filter_kind_label(kind: &str) -> String {
+    match kind {
+        "all" => "All".to_string(),
+        "tv" => "TV".to_string(),
+        "movie" => "Movies".to_string(),
+        "music" => "Music".to_string(),
+        "book" => "Books".to_string(),
+        "audiobook" => "Audiobooks".to_string(),
+        "comic" => "Comics".to_string(),
+        "manga" => "Manga".to_string(),
+        "youtube" => "YouTube".to_string(),
+        "podcast" => "Podcasts".to_string(),
+        "channel_feed" => "Feeds".to_string(),
+        "live_channel" => "Live TV".to_string(),
+        "subtitle" => "Subtitles".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn resolve_available_kinds(is_compiled: impl Fn(&str) -> bool, items: &[Value]) -> Vec<String> {
+    let mut kinds = vec!["all".to_string()];
+    if is_compiled("media-tv") {
+        kinds.push("tv".to_string());
+    }
+    if is_compiled("media-movies") {
+        kinds.push("movie".to_string());
+    }
+    if is_compiled("media-music") {
+        kinds.push("music".to_string());
+    }
+    if is_compiled("media-books") {
+        kinds.push("book".to_string());
+        kinds.push("audiobook".to_string());
+    }
+    if is_compiled("media-illustrated") {
+        kinds.push("comic".to_string());
+        kinds.push("manga".to_string());
+    }
+    if is_compiled("media-feeds") {
+        kinds.push("youtube".to_string());
+        kinds.push("podcast".to_string());
+    }
+    if kinds.len() == 1 {
+        for k in [
+            "tv",
+            "movie",
+            "music",
+            "book",
+            "audiobook",
+            "comic",
+            "manga",
+            "youtube",
+            "podcast",
+        ] {
+            kinds.push(k.to_string());
+        }
+    }
+    let mut extra = BTreeSet::new();
+    for it in items {
+        let k = canonical_item_kind(it);
+        if !k.is_empty() && !kinds.iter().any(|existing| existing == &k) {
+            extra.insert(k);
+        }
+    }
+    kinds.extend(extra);
+    kinds
+}
+
+fn item_matches_kind_filter(it: &Value, tab_kind: &str, kind_filter: &str) -> bool {
+    let raw_kind = s_field(it, &["kind", "media_kind"]);
+    if tab_kind == "tv" && !raw_kind.is_empty() && canonical_media_kind(raw_kind) != "tv" {
+        return false;
+    }
+    if tab_kind == "movie" && !raw_kind.is_empty() && canonical_media_kind(raw_kind) != "movie" {
+        return false;
+    }
+    if tab_kind == "all" && kind_filter != "all" {
+        return canonical_item_kind(it) == kind_filter;
+    }
+    true
+}
+
+fn kind_badge_spec(it: &Value) -> (&'static str, &'static str) {
+    match canonical_item_kind(it).as_str() {
+        "youtube" => ("badge danger", "YouTube"),
+        "podcast" => ("badge violet", "Podcast"),
+        "tv" => ("badge info", "TV"),
+        "movie" => ("badge ok", "Movie"),
+        "channel_feed" => ("badge accent", "Feed"),
+        "music" => ("badge accent", "Music"),
+        "book" => ("badge warn", "Book"),
+        "audiobook" => ("badge violet", "Audiobook"),
+        "comic" => ("badge info", "Comic"),
+        "manga" => ("badge danger", "Manga"),
+        "live_channel" => ("badge accent", "Live TV"),
+        "subtitle" => ("badge", "Subtitle"),
+        _ => ("badge", "Media"),
     }
 }
 
@@ -254,26 +361,33 @@ fn bucket_badge_view(app: AppState, bucket_id: &str) -> Option<AnyView> {
 #[inline(never)]
 fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String) -> AnyView {
     let cur = RwSignal::new(current_bucket);
-    select_ex(
+    let saving = sig_bool(false);
+    let selector = select_ex(
         "",
         "input-sm bucket-inline-sel",
         "Assign bucket",
         Box::new(move || cur.get()),
         Box::new(move |next| {
+            if saving.get_untracked() { return; }
+            let previous = cur.get_untracked();
+            saving.set(true);
             cur.set(next.clone());
             let b_val = if next.trim().is_empty() {
                 Value::Null
             } else {
                 json!(next)
             };
-            spawn_req_cb(
-                app,
+            crate::api::spawn_req_res(
                 "PATCH",
                 patch_ep.clone(),
                 Some(json!({ "bucket_id": b_val })),
-                None,
-                "Failed to update bucket",
-                Box::new(move |_| {
+                Box::new(move |result| {
+                    let _ = saving.try_set(false);
+                    if let Err(e) = result {
+                        let _ = cur.try_set(previous);
+                        app.toast("danger", format!("Could not update the bucket. {e}"));
+                        return;
+                    }
                     app.toast("ok", "Bucket updated");
                     app.refresh_buckets();
                     app.trigger_refresh();
@@ -291,7 +405,10 @@ fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String)
             }
             opts
         }),
-    )
+    );
+    view! {
+        <fieldset class="inline-bucket-field" disabled=move || saving.get()>{selector}</fieldset>
+    }.into_any()
 }
 
 #[inline(never)]
@@ -462,12 +579,98 @@ fn bucket_bar(app: AppState) -> AnyView {
     )
 }
 
+fn downloaded_media_file_id<'a>(item: &'a Value) -> Option<&'a str> {
+    if s_field(item, &["status"]) != "downloaded" {
+        return None;
+    }
+    let file = s_field(item, &["media_file_id"]).trim();
+    (!file.is_empty()).then_some(file)
+}
+
+fn rss_downloaded_episodes<'a>(items: &'a [Value], feed_id: &str) -> Vec<&'a Value> {
+    if feed_id.is_empty() {
+        return Vec::new();
+    }
+    items
+        .iter()
+        .filter(|it| s_field(it, &["feed_id"]) == feed_id && downloaded_media_file_id(it).is_some())
+        .collect()
+}
+
+fn item_play_action(media_server_active: bool, item: &Value) -> Option<&'static str> {
+    let file = s_field(item, &["media_file_id"]);
+    if !media_server_active
+        || (file.is_empty()
+            && !matches!(
+                s_field(item, &["status"]),
+                "available" | "partial" | "partially_available"
+            ))
+    {
+        return None;
+    }
+    if matches!(canonical_item_kind(item).as_str(), "comic" | "manga") {
+        Some("read")
+    } else {
+        Some("play")
+    }
+}
+
+pub(crate) fn play_button(app: AppState, item: &Value) -> AnyView {
+    let Some(action) = item_play_action(app.module_active("media-server"), item) else {
+        return empty();
+    };
+    let id = s_field(item, &["id", "video_id"]).to_owned();
+    let file = s_field(item, &["media_file_id"]).to_owned();
+    if action == "read" {
+        view! {
+            <button type="button" class="btn xs primary" data-read=id data-file=file>"Read"</button>
+        }
+        .into_any()
+    } else {
+        view! {
+            <button type="button" class="btn xs primary" data-play=id data-file=file>"Play"</button>
+        }
+        .into_any()
+    }
+}
+
+fn catalog_initial(title: &str) -> char {
+    match title.trim_start().chars().next().and_then(|ch| ch.to_uppercase().next()) {
+        Some(letter @ 'A'..='Z') => letter,
+        Some('À'|'Á'|'Â'|'Ã'|'Ä'|'Å'|'Æ') => 'A',
+        Some('Ç'|'Č'|'Ć') => 'C',
+        Some('É'|'È'|'Ê'|'Ë'|'Ė'|'Ę') => 'E',
+        Some('Í'|'Ì'|'Î'|'Ï') => 'I',
+        Some('Ñ'|'Ń') => 'N',
+        Some('Ó'|'Ò'|'Ô'|'Õ'|'Ö'|'Ø'|'Œ') => 'O',
+        Some('Š'|'Ś') => 'S',
+        Some('Ú'|'Ù'|'Ü'|'Û') => 'U',
+        Some('Ý'|'Ÿ') => 'Y',
+        Some('Ž'|'Ź'|'Ż') => 'Z',
+        _ => '#',
+    }
+}
+
+fn library_title(cls: &'static str, title: String) -> AnyView {
+    let initial = catalog_initial(&title).to_string();
+    view!{<button type="button" class=cls data-title-initial=initial>{title}</button>}.into_any()
+}
+
+fn library_bucket(app:AppState,item:&Value)->AnyView{
+    let id=s_field(item,&["id"]);
+    let bucket=s_field(item,&["bucket_id"]).to_string();
+    div_stop_prop("library-bucket",vec![bucket_select_inline(app,bucket,format!("/api/v1/library/{}",url_encode(id)))])
+}
+
+#[inline(never)]
 fn poster_card_view(
     it: Value,
     app: AppState,
     mass_edit: RwSignal<bool>,
     selected: RwSignal<BTreeSet<String>>,
     show_kind_badge: bool,
+    tag_index: crate::components::show_tags::TagIndexes,
+    batch_busy: RwSignal<bool>,
 ) -> AnyView {
     let id = s_field(&it, &["id"]).to_string();
     let title = s_field(&it, &["title"]).to_string();
@@ -476,7 +679,7 @@ fn poster_card_view(
     let mon = b_field(&it, &["monitored"]);
     let pct = item_completion_pct(&it);
     let (k_cls, k_lbl) = kind_badge_spec(&it);
-    let is_sel = selected.get().contains(&id);
+    let is_sel = selected.with(|s| s.contains(&id));
     let id_open = id.clone();
     let id_chk = id.clone();
     let card_cls = if is_sel {
@@ -487,12 +690,11 @@ fn poster_card_view(
     let art = if poster.is_empty() {
         div_t("poster-fallback sensitive-text", title.clone())
     } else {
-        let alt = title.clone();
-        view! { <img src=poster alt=alt loading="lazy" /> }.into_any()
+        img("", poster, title.clone(), true)
     };
     let mut corner = vec![span_t(
         if mon { "badge ok" } else { "badge" },
-        if mon { "Mon" } else { "Off" }.to_string(),
+        if mon { "Monitored" } else { "Off" }.to_string(),
     )];
     let mut right_corner: Vec<AnyView> = Vec::new();
     if show_kind_badge {
@@ -500,9 +702,11 @@ fn poster_card_view(
     }
     if mass_edit.get() {
         right_corner.push(
-            view! { <input type="checkbox" prop:checked=is_sel on:click=move |ev| ev.stop_propagation() /> }
+            view! { <input type="checkbox" prop:checked=is_sel aria-label=crate::api::fmt_pre("Select ", &title) /> }
                 .into_any(),
         );
+    } else {
+        right_corner.push(play_button(app, &it));
     }
     if !right_corner.is_empty() {
         corner.push(el("flex g-4 ai-c", right_corner));
@@ -513,42 +717,57 @@ fn poster_card_view(
     } else {
         crate::api::fmt_suf(&(pct_str), "%")
     };
-    let bucket_badge = bucket_badge_view(app, s_field(&it, &["bucket_id"]));
-    view! {
-        <div
-            class=card_cls
-            on:click=move |_| {
-                if mass_edit.get_untracked() {
-                    selected.update(|s| {
-                        if s.contains(&id_chk) {
-                            s.remove(&id_chk);
-                        } else {
-                            s.insert(id_chk.clone());
-                        }
-                    });
-                } else {
-                    app.detail_target.set(Some(DetailTarget {
-                        item_id: id_open.clone(),
-                        initial_tab: "overview".to_string(),
-                    }));
-                }
-            }
-        >
-            <div class="poster-art">
-                {art}
-                <div class="poster-corner">{corner}</div>
-                <div class="poster-progress">
-                    <div class="poster-progress-bar" style:width=cat2(&pct_str, "%")></div>
-                </div>
-            </div>
-            <div class="poster-meta">
-                <div class="poster-title sensitive-text">{title}</div>
-                <div class="poster-sub">{sub_txt}</div>
-                {bucket_badge}
-            </div>
-        </div>
+    let is_show = canonical_item_kind(&it) == "tv";
+    let mut meta = vec![
+        library_title("poster-title sensitive-text", title),
+        div_t("poster-sub", sub_txt),
+    ];
+    if !mass_edit.get() {
+        meta.push(tag_index.row_editor(app, &it));
     }
-    .into_any()
+    if is_show && !mass_edit.get() {
+        meta.push(library_bucket(app,&it));
+    } else {
+        meta.extend(bucket_badge_view(app, s_field(&it, &["bucket_id"])));
+    }
+    meta.extend(verification::item_badge(verification::flag(&it), false));
+    el_click(
+        card_cls,
+        Box::new(move || {
+            if batch_busy.get_untracked() { return; }
+            if mass_edit.get_untracked() {
+                selected.update(|s| {
+                    if s.contains(&id_chk) {
+                        s.remove(&id_chk);
+                    } else {
+                        s.insert(id_chk.clone());
+                    }
+                });
+            } else {
+                app.detail_target.set(Some(DetailTarget {
+                    item_id: id_open.clone(),
+                    initial_tab: "overview".to_string(),
+                }));
+            }
+        }),
+        vec![
+            el(
+                "poster-art",
+                vec![
+                    art,
+                    el("poster-corner", corner),
+                    progress_bar(
+                        pct,
+                        "poster-progress",
+                        "poster-progress-bar",
+                        pct.round() as i64,
+                        100,
+                    ),
+                ],
+            ),
+            el("poster-meta", meta),
+        ],
+    )
 }
 
 fn overlay_thumb(label: &'static str, url: String, alt: &'static str) -> AnyView {
@@ -573,7 +792,6 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
             "Collections & Overlays",
             IconKind::Sliders,
         ),
-        (LibraryTab::Schedule, "Schedule", IconKind::Schedule),
     ]
     .into_iter()
     .map(|(t, lbl, ico)| subnav_tab_btn(app, tab, t, lbl, ico))
@@ -582,14 +800,9 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
     el(
         "",
         vec![
-            el("subnav-bar", vec![el("subnav-tabs", tabs)]),
+            view! { <div class="subnav-bar" class:hidden=move || tab.get()==LibraryTab::Schedule>{el("subnav-tabs", tabs)}</div> }.into_any(),
             show_if(
-                move || {
-                    matches!(
-                        tab.get(),
-                        LibraryTab::Tv | LibraryTab::Movies | LibraryTab::Youtube | LibraryTab::All
-                    )
-                },
+                move || tab.get() == LibraryTab::Youtube,
                 move || bucket_bar(app),
             ),
             dyn_v(move || match tab.get() {
@@ -605,135 +818,138 @@ pub fn library_view(tab: Signal<LibraryTab>) -> AnyView {
 }
 
 fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
-    let items = RwSignal::new(Vec::<Value>::new());
-    let loading = RwSignal::new(true);
-    let search = RwSignal::new(String::new());
-    let mon_filter = RwSignal::new("all".to_string());
-    let kind_filter = RwSignal::new("all".to_string());
-    let view_mode = RwSignal::new("posters".to_string());
-    let active_letter = RwSignal::new(String::new());
-    let mass_edit = RwSignal::new(false);
+    let items = sig_vals();
+    let loading = sig_bool(true);
+    let error = sig_str("");
+    let search = sig_str("");
+    let mon_filter = sig_str("all");
+    let kind_filter = sig_str("all");
+    let view_mode = sig_str("posters");
+    let active_letter = sig_str("");
+    let mass_edit = sig_bool(false);
+    let batch_busy = sig_bool(false);
+    let batch_message = sig_str("");
+    let tag_index = crate::components::show_tags::TagIndexes::new();
+    let tag_filter = sig_str("");
+    let importing = sig_bool(false);
     let selected = RwSignal::new(BTreeSet::<String>::new());
+    let epoch = RwSignal::new(0u64);
+    let total = RwSignal::new(0usize);
+    let title = match kind {
+        "tv" => "Series",
+        "movie" => "Movies",
+        _ => "All media",
+    };
+    let disabled = move || {
+        !app.modules.with(Vec::is_empty)
+            && match kind {
+                "tv" => !app.module_active("media-tv"),
+                "movie" => !app.module_active("media-movies"),
+                _ => ![
+                    "media-tv",
+                    "media-movies",
+                    "media-music",
+                    "media-books",
+                    "media-illustrated",
+                    "media-feeds",
+                ]
+                .iter()
+                .any(|id| app.module_active(id)),
+            }
+    };
+    let can_scan = move || app.module_active("media-tv") || app.module_active("media-movies");
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        let id = epoch.get_untracked().wrapping_add(1);
+        epoch.set(id);
         loading.set(true);
-        spawn_local(async move {
-            let res = api_get("/api/v1/library").await;
-            loading.set(false);
-            if let Ok(v) = res {
-                let list = if let Some(a) = v.as_array() {
-                    a.clone()
-                } else {
-                    arr_field(&v, &["items", "series", "movies"]).to_vec()
-                };
-                items.set(list);
-            }
-        });
+        error.set(String::new());
+        crate::api::spawn_req_res(
+            "GET",
+            "/api/v1/library".into(),
+            None,
+            Box::new(move |res| {
+                if epoch.try_get_untracked() != Some(id) {
+                    return;
+                }
+                match res {
+                    Ok(v) => {
+                        tag_index.load(&v);
+                        let list = arr_field(&v, &["items", "series", "movies"]);
+                        total.set(
+                            list.iter()
+                                .filter(|it| item_matches_kind_filter(it, kind, "all"))
+                                .count(),
+                        );
+                        items.set(list.to_vec());
+                    }
+                    Err(e) => error.set(e.to_string()),
+                }
+                loading.set(false);
+            }),
+        );
     });
 
-    let filtered = move || -> Vec<Value> {
+    let filters_active = move || {
+        !search.get().trim().is_empty()
+            || !tag_filter.get().is_empty()
+            || mon_filter.get() != "all"
+            || kind_filter.get() != "all"
+            || !app.active_bucket.get().is_empty()
+            || !active_letter.get().is_empty()
+    };
+    let clear_filters = move || {
+        search.set(String::new());
+        tag_filter.set(String::new());
+        mon_filter.set("all".into());
+        kind_filter.set("all".into());
+        app.active_bucket.set(String::new());
+        active_letter.set(String::new());
+    };
+
+    let filtered = move |letter_filter: bool| -> Vec<Value> {
         let q = search.get().trim().to_ascii_lowercase();
+        let tag = tag_filter.get();
         let mf = mon_filter.get();
         let kf = kind_filter.get();
         let bf = app.active_bucket.get();
-        let let_f = active_letter.get();
-        items
-            .get()
-            .into_iter()
-            .filter(|it| {
-                let title = s_field(it, &["title"]);
-                let it_kind = s_field(it, &["kind", "media_kind"]);
-                if !bf.is_empty() && s_field(it, &["bucket_id"]) != bf {
-                    return false;
-                }
-                if kind == "tv" && !it_kind.is_empty() && it_kind != "tv" && it_kind != "series" {
-                    return false;
-                }
-                if kind == "movie"
-                    && !it_kind.is_empty()
-                    && it_kind != "movie"
-                    && it_kind != "movies"
-                {
-                    return false;
-                }
-                if kind == "all" && kf != "all" {
-                    let ok = match kf.as_str() {
-                        "youtube" => item_is_youtube(it),
-                        "podcast" => item_is_podcast(it),
-                        _ => it_kind.eq_ignore_ascii_case(&kf),
-                    };
-                    if !ok {
+        let let_f = if letter_filter {active_letter.get()} else {String::new()};
+        items.with(|list| {
+            list.iter()
+                .filter(|it| {
+                    let title = s_field(it, &["title"]);
+                    if !bf.is_empty() && s_field(it, &["bucket_id"]) != bf {
                         return false;
                     }
-                }
-                if !q.is_empty() && !title.to_ascii_lowercase().contains(&q) {
-                    return false;
-                }
-                let mon = b_field(it, &["monitored"]);
-                if mf == "monitored" && !mon {
-                    return false;
-                }
-                if mf == "unmonitored" && mon {
-                    return false;
-                }
-                if !let_f.is_empty() {
-                    let first = title.chars().next().unwrap_or('#').to_ascii_uppercase();
-                    if let_f == "#" {
-                        if first.is_ascii_alphabetic() {
-                            return false;
-                        }
-                    } else if !let_f.starts_with(first) {
+                    if !item_matches_kind_filter(it, kind, &kf) {
                         return false;
                     }
-                }
-                true
-            })
-            .collect()
+                    if !tag_index.matches(it, &tag) {
+                        return false;
+                    }
+                    if !q.is_empty() && !title.to_ascii_lowercase().contains(&q) {
+                        return false;
+                    }
+                    let mon = b_field(it, &["monitored"]);
+                    if mf == "monitored" && !mon {
+                        return false;
+                    }
+                    if mf == "unmonitored" && mon {
+                        return false;
+                    }
+                    if !let_f.is_empty() && !let_f.starts_with(catalog_initial(title)) {
+                        return false;
+                    }
+                    true
+                })
+                .cloned()
+                .collect()
+        })
     };
 
     let available_kinds = move || -> Vec<String> {
-        let mut kinds = vec!["all".to_string()];
-        if app.is_module_compiled("media-tv") {
-            kinds.push("tv".to_string());
-        }
-        if app.is_module_compiled("media-movies") {
-            kinds.push("movie".to_string());
-        }
-        if app.is_module_compiled("media-feeds") {
-            kinds.push("youtube".to_string());
-            kinds.push("podcast".to_string());
-        }
-        if kinds.len() == 1 {
-            for k in ["tv", "movie", "youtube", "podcast"] {
-                kinds.push(k.to_string());
-            }
-        }
-        let mut extra = BTreeSet::new();
-        for it in items.get() {
-            let k = s_field(&it, &["kind", "media_kind"])
-                .trim()
-                .to_ascii_lowercase();
-            if k == "channel_feed" && (item_is_youtube(&it) || item_is_podcast(&it)) {
-                continue;
-            }
-            if !k.is_empty() && !kinds.iter().any(|existing| existing == &k) {
-                extra.insert(k);
-            }
-        }
-        kinds.extend(extra);
-        kinds
-    };
-
-    let available_letters = move || -> BTreeSet<char> {
-        let mut set = BTreeSet::new();
-        for it in items.get() {
-            if let Some(ch) = s_field(&it, &["title"]).chars().next() {
-                let up = ch.to_ascii_uppercase();
-                set.insert(if up.is_ascii_alphabetic() { up } else { '#' });
-            }
-        }
-        set
+        items.with(|list| resolve_available_kinds(|id| app.is_module_compiled(id), list))
     };
 
     let rss_ep = if kind == "movie" {
@@ -747,89 +963,202 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         "/api/v1/tv/refresh-metadata"
     };
 
-    let toolbar = el(
-        "toolbar",
+    let import = move |sync_arr: bool| {
+        spawn_req_cb(
+            app,
+            "POST",
+            "/api/v1/library/discover".into(),
+            Some(json!({ "sync_arr": sync_arr })),
+            Some(importing),
+            "Folder import failed",
+            Box::new(move |report| {
+                let added = i_field(&report, &["fs_added"]);
+                let errors = report
+                    .get("errors")
+                    .and_then(Value::as_object)
+                    .map_or(0, |e| e.len());
+                if errors > 0 {
+                    app.toast(
+                        "warn",
+                        crate::api::sbuf!(
+                            "Added ",
+                            added,
+                            " from folders · ",
+                            errors,
+                            " import errors"
+                        ),
+                    );
+                } else {
+                    app.toast(
+                        "ok",
+                        crate::api::sbuf!("Added ", added, " from configured media folders"),
+                    );
+                }
+                app.trigger_refresh();
+            }),
+        );
+    };
+
+    let actions = move || {
+        el(
+            "toolbar library-actions",
+            vec![
+                btn_icon("btn primary", IconKind::Plus, 16, "Find & Add", move || {
+                    app.open_find_add("")
+                }),
+                show_if(can_scan, move || {
+                    btn_busy_lbl(
+                        "btn",
+                        "Import folders",
+                        "Importing…",
+                        Box::new(move || importing.get()),
+                        Box::new(move || import(false)),
+                    )
+                }),
+            ],
+        )
+    };
+    let heading = el(
+        "workspace-heading",
         vec![
             el(
-                "toolbar-group",
+                "",
                 vec![
-                    btn_icon(
-                        "btn primary sm",
-                        IconKind::Plus,
-                        14,
-                        "Find & Add",
-                        move || {
-                            app.open_find_add("");
-                        },
-                    ),
-                    btn("btn sm", "RSS Sync", move || {
-                        fire_post(
-                            app,
-                            rss_ep.to_string(),
-                            json!({}),
-                            "RSS sync triggered",
-                            false,
-                        );
+                    h2_cls("workspace-title", vec![text(title)]),
+                    dyn_v(move || {
+                        if loading.get()
+                            || !error.get().is_empty()
+                            || disabled() && total.get() == 0
+                        {
+                            return empty();
+                        }
+                        let count = total.get();
+                        p_t(
+                            "workspace-description",
+                            crate::api::fmt_suf(
+                                &count,
+                                if count == 1 { " title" } else { " titles" },
+                            ),
+                        )
                     }),
-                    btn("btn sm", "Discover Disk", move || {
-                        fire_post(
-                            app,
-                            "/api/v1/library/discover".to_string(),
-                            json!({}),
-                            "Filesystem discovery complete",
-                            true,
-                        );
-                    }),
-                    btn("btn sm", "Refresh Artwork", move || {
-                        fire_post(
-                            app,
-                            meta_ep.to_string(),
-                            json!({}),
-                            "Artwork & metadata refreshed",
-                            true,
-                        );
-                    }),
-                    btn_dyn(
-                        move || {
-                            if mass_edit.get() {
-                                "btn sm primary"
-                            } else {
-                                "btn sm"
-                            }
-                        },
-                        || false,
-                        || "Mass Edit".to_string(),
-                        move || {
-                            mass_edit.update(|m| *m = !*m);
-                            if !mass_edit.get_untracked() {
-                                selected.set(BTreeSet::new());
-                            }
-                        },
-                    ),
                 ],
             ),
-            el(
-                "toolbar-group",
-                vec![
-                    input_sig("search", "input-sm w-200", "Filter title...", search),
-                    select_sig(
-                        "input-sm",
-                        vec![
-                            ("all".to_string(), "All Monitoring".to_string()),
-                            ("monitored".to_string(), "Monitored".to_string()),
-                            ("unmonitored".to_string(), "Unmonitored".to_string()),
-                        ],
-                        mon_filter,
-                    ),
-                    segmented(vec![("posters", "Posters"), ("table", "Table")], view_mode),
-                ],
-            ),
+            show_if(move || total.get() != 0 && !disabled(), actions),
         ],
     );
 
-    let mut page_kids = vec![toolbar];
+    let tools = details_box(
+        "library-tools",
+        "",
+        text("Library tools"),
+        vec![
+            show_if(
+                move || !disabled() && can_scan(),
+                move || {
+                    el(
+                        "toolbar-group",
+                        vec![
+                            btn("btn sm", "RSS Sync", move || {
+                                fire_post(
+                                    app,
+                                    rss_ep.into(),
+                                    json!({}),
+                                    "RSS sync triggered",
+                                    false,
+                                );
+                            }),
+                            btn("btn sm", "Refresh Artwork", move || {
+                                fire_post(
+                                    app,
+                                    meta_ep.into(),
+                                    json!({}),
+                                    "Artwork & metadata refreshed",
+                                    true,
+                                );
+                            }),
+                            btn_busy("btn sm", "Discover Disk", importing, move || import(true)),
+                            span_t(
+                                "field-hint",
+                                "Discover Disk also syncs configured external catalogs.".into(),
+                            ),
+                        ],
+                    )
+                },
+            ),
+            bucket_bar(app),
+        ],
+    );
+    let mut filters = vec![el(
+        "library-filters",
+        vec![
+            input_aria(
+                "search",
+                "",
+                "Filter by title",
+                "Filter by title",
+                search,
+                None,
+            ),
+            select_static(
+                "",
+                "Monitoring",
+                mon_filter,
+                &[
+                    ("all", "All monitoring"),
+                    ("monitored", "Monitored"),
+                    ("unmonitored", "Unmonitored"),
+                ],
+            ),
+            select_ex("", "input-sm", "Filter by tag",
+                Box::new(move || tag_filter.get()),
+                Box::new(move |name| tag_filter.set(name)),
+                Box::new(move || tag_index.options(kind, &tag_filter.get())),
+            ),
+            select_ex("", "input-sm", "Filter by first letter",
+                Box::new(move ||active_letter.get()),
+                Box::new(move|letter|active_letter.set(letter)),
+                Box::new(move||{
+                    let mut options=vec![(String::new(),"All initials".to_owned())];
+                    let initials=filtered(false).iter().map(|i|catalog_initial(s_field(i,&["title"]))).collect::<BTreeSet<_>>();
+                    options.extend(initials.into_iter().map(|c|(c.to_string(),format!("Only {c}"))));
+                    options
+                })
+            ),
+            show_if(
+                move || !mass_edit.get(),
+                move || segmented(vec![("posters", "Posters"), ("table", "Table")], view_mode),
+            ),
+            btn_dyn(
+                move || {
+                    if mass_edit.get() {
+                        "btn primary"
+                    } else {
+                        "btn"
+                    }
+                },
+                move || batch_busy.get(),
+                move || {
+                    if mass_edit.get() {
+                        "Done editing"
+                    } else {
+                        "Mass Edit"
+                    }
+                    .to_string()
+                },
+                move || {
+                    batch_message.set(String::new());
+                    mass_edit.update(|m| *m = !*m);
+                    if mass_edit.get_untracked() {
+                        view_mode.set("posters".into());
+                    } else {
+                        selected.set(BTreeSet::new());
+                    }
+                },
+            ),
+        ],
+    )];
     if kind == "all" {
-        page_kids.push(el(
+        filters.push(el(
             "chip-bar",
             vec![dyn_v(move || {
                 let chips: Vec<AnyView> = available_kinds()
@@ -837,7 +1166,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     .map(|k| {
                         let ks = k.clone();
                         let kcmp = k.clone();
-                        let klbl = k.clone();
+                        let klbl = filter_kind_label(&k);
                         btn_dyn(
                             move || {
                                 if kind_filter.get() == kcmp {
@@ -857,188 +1186,281 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         ));
     }
 
-    let main_section =
-        dyn_v(move || {
-            let catalog_body =
-                dyn_v(move || {
-                    if loading.get() {
-                        return el("skeleton h-220", vec![]);
+    let filters = el_cls_dyn(
+        move || if total.get() == 0 { "hidden" } else { "stack" },
+        filters,
+    );
+    let notice = show_if(disabled, move || {
+        el(
+            "card library-notice",
+            vec![
+                strong_t(
+                    match kind {
+                        "tv" => "Series management is off",
+                        "movie" => "Movie management is off",
+                        _ => "Media modules are off",
                     }
-                    let list = filtered();
-                    if list.is_empty() {
-                        return el(
-                            "empty-state stack ai-c g-8",
-                            vec![
-                        strong_t("No matching media items".to_string()),
-                        div_t(
-                            "field-hint",
-                            "Clear filters or search across TV, Movies, YouTube & Podcasts."
-                                .to_string(),
-                        ),
-                        btn_icon("btn sm primary", IconKind::Plus, 14, "Find & Add", move || {
-                            app.open_find_add("");
-                        }),
+                    .into(),
+                ),
+                p_t(
+                    "workspace-description",
+                    "Enable the relevant media module to add and monitor titles.".into(),
+                ),
+                btn("btn primary", "Setup & modules", move || {
+                    app.navigate(Route::Settings(SettingsTab::Setup))
+                }),
+            ],
+        )
+    });
+    let mut page_kids = vec![heading, notice, filters, tools];
+    let main_section = dyn_v(move || {
+        let catalog_body = dyn_v(move || {
+            if loading.get() {
+                return el_role(
+                    "card",
+                    "status",
+                    String::new(),
+                    false,
+                    vec![text("Loading library…")],
+                );
+            }
+            let err = error.get();
+            if !err.is_empty() {
+                return el_role(
+                    "card library-notice",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        strong_t("Couldn’t load the library".into()),
+                        p_t("workspace-description", err),
+                        btn("btn", "Retry", move || app.trigger_refresh()),
                     ],
-                        );
-                    }
-                    let letters = available_letters();
-                    let main_view = if view_mode.get() == "table" {
-                        let rows: Vec<AnyView> = list
-                            .into_iter()
-                            .map(|it| {
-                                let id = s_field(&it, &["id"]).to_string();
-                                let title = s_field(&it, &["title"]).to_string();
-                                let (k_cls, k_lbl) = kind_badge_spec(&it);
-                                let yr = i_field(&it, &["year"]);
-                                let mon = b_field(&it, &["monitored"]);
-                                let qp = s_field(&it, &["quality_profile"]).to_string();
-                                let pct = item_completion_pct(&it);
-                                let b_cell = bucket_badge_view(app, s_field(&it, &["bucket_id"]))
-                                    .unwrap_or_else(|| span_t("field-hint", "—".to_string()));
-                                tr_clickable(
-                                    vec![
-                                        td_v("", sensitive(title)),
-                                        td_v("", span_t(k_cls, k_lbl.to_string())),
-                                        td_v("", b_cell),
-                                        td_t(
-                                            "mono",
-                                            if yr > 0 {
-                                                yr.to_string()
-                                            } else {
-                                                "-".to_string()
-                                            },
-                                        ),
-                                        td_v(
-                                            "",
-                                            status_badge(
-                                                if mon { "ok" } else { "info" },
-                                                if mon { "Yes" } else { "No" }.to_string(),
-                                            ),
-                                        ),
-                                        td_t("mono", crate::api::fmt_suf(&(fmt_fixed0(pct)), "%")),
-                                        td_t("", qp),
-                                    ],
-                                    move || {
-                                        app.detail_target.set(Some(DetailTarget {
-                                            item_id: id.clone(),
-                                            initial_tab: "overview".to_string(),
-                                        }))
-                                    },
-                                )
-                            })
-                            .collect();
-                        table_view(
-                            &[
-                                "Title",
-                                "Kind",
-                                "Bucket",
-                                "Year",
-                                "Monitored",
-                                "Progress",
-                                "Profile",
-                            ],
-                            rows,
-                        )
-                    } else {
-                        let show_kb = kind == "all";
-                        let cards: Vec<AnyView> = list
-                            .into_iter()
-                            .map(|it| poster_card_view(it, app, mass_edit, selected, show_kb))
-                            .collect();
-                        el("poster-grid", cards)
-                    };
-
-                    let mut alpha_btns = vec![btn_dyn(
-                        move || {
-                            if active_letter.get().is_empty() {
-                                "alpha-btn active"
-                            } else {
-                                "alpha-btn"
-                            }
-                        },
-                        || false,
-                        || "*".to_string(),
-                        move || active_letter.set(String::new()),
-                    )];
-                    for ch in "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".chars() {
-                        let has = letters.contains(&ch);
-                        let ch_s = ch.to_string();
-                        let ch_cmp = ch_s.clone();
-                        let ch_lbl = ch_s.clone();
-                        alpha_btns.push(btn_dyn(
-                            move || {
-                                if active_letter.get() == ch_cmp {
-                                    "alpha-btn active"
-                                } else {
-                                    "alpha-btn"
-                                }
+                );
+            }
+            let mut list = filtered(true);
+            list.sort_by_cached_key(|it| {
+                let title=s_field(it,&["title"]).trim();
+                (catalog_initial(title), title.to_lowercase())
+            });
+            let clear = move || btn("btn", "Clear filters", clear_filters);
+            if list.is_empty() {
+                if filters_active() {
+                    return el_role(
+                        "card library-notice",
+                        "status",
+                        String::new(),
+                        false,
+                        vec![strong_t("No titles match these filters".into()), clear()],
+                    );
+                }
+                if disabled() {
+                    return empty();
+                }
+                return el(
+                    "card library-notice library-welcome",
+                    vec![
+                        icon(
+                            match kind {
+                                "tv" => IconKind::Tv,
+                                "movie" => IconKind::Movie,
+                                _ => IconKind::Library,
                             },
-                            move || !has,
-                            move || ch_lbl.clone(),
-                            move || active_letter.set(ch_s.clone()),
-                        ));
-                    }
+                            28,
+                        ),
+                        h3_t(
+                            "",
+                            match kind {
+                                "tv" => "Add your first series",
+                                "movie" => "Add your first movie",
+                                _ => "Add your first title",
+                            }
+                            .into(),
+                        ),
+                        p_t(
+                            "workspace-description",
+                            if can_scan() {
+                                "Search for a title or import media from your configured folders."
+                            } else {
+                                "Search for a title or enter the details manually."
+                            }
+                            .into(),
+                        ),
+                        actions(),
+                    ],
+                );
+            }
+            let count = list.len();
+            let letters = list.iter().map(|it|catalog_initial(s_field(it,&["title"]))).collect::<BTreeSet<_>>();
+            let main_view = if view_mode.get() == "table" {
+                let rows: Vec<AnyView> = list
+                    .into_iter()
+                    .map(|it| {
+                        let id = s_field(&it, &["id"]).to_string();
+                        let title = s_field(&it, &["title"]).to_string();
+                        let (k_cls, k_lbl) = kind_badge_spec(&it);
+                        let yr = i_field(&it, &["year"]);
+                        let mon = b_field(&it, &["monitored"]);
+                        let qp = s_field(&it, &["quality_profile"]).to_string();
+                        let pct = item_completion_pct(&it);
+                        let show = canonical_item_kind(&it)=="tv";
+                        let b_cell = if show { library_bucket(app,&it) } else {
+                            bucket_badge_view(app, s_field(&it, &["bucket_id"]))
+                                .unwrap_or_else(|| span_t("field-hint", "—".to_string()))
+                        };
+                        let tag_cell = tag_index.row_editor(app, &it);
+                        tr_clickable(
+                            vec![
+                                td_v(
+                                    "",
+                                    el(
+                                        "flex wrap",
+                                        vec![
+                                            library_title("library-table-title sensitive-text",title),
+                                            tag_cell,
+                                            play_button(app, &it),
+                                            verification::item_badge(
+                                                verification::flag(&it),
+                                                false,
+                                            )
+                                            .unwrap_or_else(empty),
+                                        ],
+                                    ),
+                                ),
+                                td_v("", span_t(k_cls, k_lbl.to_string())),
+                                td_v("", b_cell),
+                                td_t(
+                                    "mono",
+                                    if yr > 0 {
+                                        yr.to_string()
+                                    } else {
+                                        "-".to_string()
+                                    },
+                                ),
+                                td_v(
+                                    "",
+                                    status_badge(
+                                        if mon { "ok" } else { "info" },
+                                        if mon { "Yes" } else { "No" }.to_string(),
+                                    ),
+                                ),
+                                td_t("mono", crate::api::fmt_suf(&(fmt_fixed0(pct)), "%")),
+                                td_t("", qp),
+                            ],
+                            move || {
+                                app.detail_target.set(Some(DetailTarget {
+                                    item_id: id.clone(),
+                                    initial_tab: "overview".to_string(),
+                                }))
+                            },
+                        )
+                    })
+                    .collect();
+                table_view(
+                    &[
+                        "Title",
+                        "Kind",
+                        "Bucket",
+                        "Year",
+                        "Monitored",
+                        "Progress",
+                        "Profile",
+                    ],
+                    rows,
+                )
+            } else {
+                let show_kb = kind == "all";
+                let cards: Vec<AnyView> = list
+                    .into_iter()
+                    .map(|it| poster_card_view(it, app, mass_edit, selected, show_kb, tag_index, batch_busy))
+                    .collect();
+                el("poster-grid", cards)
+            };
 
-                    el(
-                        "alpha-wall",
-                        vec![
-                    el("", vec![main_view]),
-                    view! { <div class="alpha-rail" aria-label="A to Z index">{alpha_btns}</div> }
-                        .into_any(),
-                ],
-                    )
-                });
-
-            let mass_bar = show_if(
-                move || mass_edit.get() && !selected.get().is_empty(),
-                move || {
-                    el(
-                        "mass-bar",
-                        vec![
-                            span_kids(
-                                "",
-                                vec![dyn_v(move || {
-                                    strong_t(crate::api::fmt_suf(
-                                        &(selected.get().len()),
-                                        " item(s) selected",
-                                    ))
-                                })],
-                            ),
-                            el(
-                                "flex wrap",
-                                vec![
-                                    btn("btn sm", "Monitor Selected", move || {
-                                        let ids: Vec<String> =
-                                            selected.get_untracked().into_iter().collect();
-                                        fire_post_silent(
-                                            app,
-                                            "/api/v1/tv/bulk-edit".to_string(),
-                                            json!({ "ids": ids, "monitored": true }),
-                                            "Set monitored = true",
-                                            true,
-                                        );
-                                    }),
-                                    btn("btn sm danger", "Delete Selected", move || {
-                                        let ids: Vec<String> =
-                                            selected.get_untracked().into_iter().collect();
-                                        let cnt = ids.len();
-                                        app.delete_target.set(Some(DeleteTarget {
-                                            ids,
-                                            label: crate::api::fmt_suf(&(cnt), " selected items"),
-                                        }));
-                                    }),
-                                ],
-                            ),
-                        ],
-                    )
-                },
-            );
-
-            vec![catalog_body, mass_bar].into_any()
+            let mut alpha_btns=vec![view!{
+                <button type="button" class="alpha-btn active" data-jump="" aria-current="location" aria-label="All titles, return to start"
+                    on:click=move |_|if !active_letter.get_untracked().is_empty(){active_letter.set(String::new());}>"All"</button>
+            }.into_any()];
+            for ch in letters {
+                let label=ch.to_string();
+                alpha_btns.push(view!{<button type="button" class="alpha-btn" data-jump=label.clone()
+                    aria-label=format!("Jump to {label}")>{label.clone()}</button>}.into_any());
+            }
+            let index = alpha_btns.len() > 2 || !active_letter.get().is_empty();
+            let mut body = vec![el("", vec![main_view])];
+            if index {
+                body.push(el_role(
+                    "alpha-rail",
+                    "group",
+                    "A to Z index".into(),
+                    false,
+                    alpha_btns,
+                ));
+            }
+            let wall = el(if index { "alpha-wall" } else { "" }, body);
+            if filters_active() {
+                el(
+                    "stack",
+                    vec![
+                        el(
+                            "toolbar-group",
+                            vec![
+                                span_t(
+                                    "workspace-description",
+                                    crate::api::sbuf!(count, " of ", total.get(), " titles"),
+                                ),
+                                clear(),
+                            ],
+                        ),
+                        wall,
+                    ],
+                )
+            } else {
+                wall
+            }
         });
+
+        let mass_bar = show_if(
+            move || mass_edit.get() && !selected.get().is_empty(),
+            move || {
+                el(
+                    "mass-bar",
+                    vec![
+                        span_kids(
+                            "",
+                            vec![dyn_v(move || {
+                                strong_t(crate::api::fmt_suf(
+                                    &(selected.get().len()),
+                                    " item(s) selected",
+                                ))
+                            })],
+                        ),
+                        el(
+                            "flex wrap",
+                            vec![
+                                crate::components::show_tags::batch(app,selected,items,tag_index,batch_busy,batch_message),
+                                btn("btn sm danger", "Delete Selected", move || {
+                                    if batch_busy.get_untracked() {return;}
+                                    let ids: Vec<String> =
+                                        selected.get_untracked().into_iter().collect();
+                                    let cnt = ids.len();
+                                    app.delete_target.set(Some(DeleteTarget {
+                                        ids,
+                                        label: crate::api::fmt_suf(&(cnt), " selected items"),
+                                    }));
+                                }),
+                            ],
+                        ),
+                    ],
+                )
+            },
+        );
+
+        vec![catalog_body, mass_bar].into_any()
+    });
     page_kids.push(main_section);
 
-    el("page-wrap", page_kids)
+    el("page-wrap library-catalog", page_kids)
 }
 
 struct OAuthPopupHandles {
@@ -1259,6 +1681,17 @@ fn render_qr_svg(qr_val: &Value) -> Option<AnyView> {
     )
 }
 
+fn channel_image(class: &'static str, url: &str) -> AnyView {
+    if !url.starts_with("https://") {
+        return empty();
+    }
+    view! {
+        <img class=class src=url.to_string() alt="" loading="lazy" referrerpolicy="no-referrer"
+            on:error=move |ev| { event_target::<web_sys::HtmlElement>(&ev).set_hidden(true) } />
+    }
+    .into_any()
+}
+
 fn youtube_workspace(app: AppState) -> AnyView {
     let yt_status = RwSignal::new(Value::Null);
     let channels = RwSignal::new(Vec::<Value>::new());
@@ -1266,6 +1699,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
     let playlists = RwSignal::new(Vec::<Value>::new());
     let presets = RwSignal::new(Vec::<Value>::new());
     let rss_feeds = RwSignal::new(Vec::<Value>::new());
+    let rss_items = RwSignal::new(Vec::<Value>::new());
     let subtab = RwSignal::new("channels".to_string());
     let show_connect = RwSignal::new(false);
     let custom_oauth_open = RwSignal::new(false);
@@ -1346,8 +1780,19 @@ fn youtube_workspace(app: AppState) -> AnyView {
                 }
                 let _ = yt_status.try_set(v);
             }
-            if let Ok(v) = api_get("/api/v1/youtube/channels").await {
-                let _ = channels.try_set(arr_field(&v, &["channels", "items"]).to_vec());
+            let mut all = Vec::new();
+            while let Ok(v) = api_get(&crate::api::sbuf!(
+                "/api/v1/youtube/channels?limit=500&offset=",
+                all.len()
+            ))
+            .await
+            {
+                let page = arr_field(&v, &["channels", "items"]);
+                all.extend_from_slice(page);
+                if page.is_empty() || all.len() as i64 >= i_field(&v, &["total"]) {
+                    let _ = channels.try_set(all);
+                    break;
+                }
             }
             if let Ok(v) = api_get("/api/v1/youtube/videos").await {
                 let _ = videos.try_set(arr_field(&v, &["videos", "items"]).to_vec());
@@ -1360,6 +1805,18 @@ fn youtube_workspace(app: AppState) -> AnyView {
             }
             if let Ok(v) = api_get("/api/v1/feeds/rss").await {
                 let _ = rss_feeds.try_set(arr_field(&v, &["feeds", "items"]).to_vec());
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        if subtab.get() != "rss" {
+            return;
+        }
+        let _tick = app.refresh_tick.get();
+        spawn_local(async move {
+            if let Ok(v) = api_get("/api/v1/feeds/rss/items?status=downloaded").await {
+                let _ = rss_items.try_set(arr_field(&v, &["items"]).to_vec());
             }
         });
     });
@@ -2190,39 +2647,43 @@ fn youtube_workspace(app: AppState) -> AnyView {
 
         let busy_now = move || device_start_busy.get() || web_oauth_busy.get();
 
-        view! {
-            <div class="card yt-hero">
-                <div class="yt-hero-copy">
-                    <div class="card-title">"Connect YouTube Account"</div>
-                    <div class="field-hint">
-                        "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions."
-                    </div>
-                </div>
-                <div class="flex wrap ai-c g-8">
-                    <button
-                        type="button"
-                        class="btn primary yt-hero-cta"
-                        disabled=busy_now
-                        on:click=move |_| trigger_one_click_signin()
-                    >
-                        {icon(IconKind::Youtube, 16)}
-                        <span>
-                            {move || {
+        el(
+            "card yt-hero",
+            vec![
+                el(
+                    "yt-hero-copy",
+                    vec![
+                        div_t("card-title", "Connect YouTube Account".to_string()),
+                        div_t(
+                            "field-hint",
+                            "1-click Google sign-in — opens Google's approval screen with your code pre-filled and auto-syncs your subscriptions.".to_string(),
+                        ),
+                    ],
+                ),
+                el(
+                    "flex wrap ai-c g-8",
+                    vec![
+                        btn_icon_dis(
+                            "btn primary yt-hero-cta",
+                            IconKind::Youtube,
+                            16,
+                            Box::new(move || {
                                 if device_start_busy.get() || web_oauth_busy.get() {
-                                    "Opening Google Sign-In..."
+                                    "Opening Google Sign-In...".to_string()
                                 } else {
-                                    "Sign in with Google / YouTube"
+                                    "Sign in with Google / YouTube".to_string()
                                 }
-                            }}
-                        </span>
-                    </button>
-                    {btn("btn sm ghost", "More options", move || {
-                        show_connect.update(|v| *v = !*v);
-                    })}
-                </div>
-            </div>
-        }
-        .into_any()
+                            }),
+                            Box::new(busy_now),
+                            Box::new(trigger_one_click_signin),
+                        ),
+                        btn("btn sm ghost", "More options", move || {
+                            show_connect.update(|v| *v = !*v);
+                        }),
+                    ],
+                ),
+            ],
+        )
     });
 
     let active_approval_card = dyn_v(move || {
@@ -2239,107 +2700,142 @@ fn youtube_workspace(app: AppState) -> AnyView {
             let st_msg = device_poll_status.get();
             let err_opt = device_poll_err.get();
 
-            return view! {
-                <div class="card stack">
-                    <div class="row g-12">
-                        {qr_view}
-                        <div class="mw-0 f-1 stack">
-                            <div class="card-title">"Approve in Google"</div>
-                            <div class="field-hint">
-                                "Click below (code is already pre-filled) or scan the QR code on your phone, then click Allow."
-                            </div>
-                            <div class="flex wrap ai-c g-8">
-                                <span class="yt-code-pill">{code}</span>
-                                {btn("btn sm", "Copy Code", move || {
-                                    copy_to_clipboard(app, code_copy.clone(), "Device code copied");
-                                })}
-                            </div>
-                            <div class="field-hint" role="status">
-                                {if rem > 0 && err_opt.is_none() {
-                                    crate::api::sbuf!(st_msg, " · Expires in ", fmt_duration(rem))
-                                } else {
-                                    st_msg
-                                }}
-                            </div>
-                            {err_opt.map(|(kind, msg)| {
-                                let show_test_users = kind == "denied";
-                                let show_retry = kind == "expired" || kind == "denied" || kind == "error";
-                                view! {
-                                    <div class="banner warn row" role="alert">
-                                        <span class="mw-0 f-1">{msg}</span>
-                                        <div class="flex wrap g-8">
-                                            {show_test_users.then(|| view! {
-                                                <a
-                                                    class="btn xs"
-                                                    href=test_users_url.clone()
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                >
-                                                    "Add Test User ↗"
-                                                </a>
-                                            })}
-                                            {show_retry.then(|| btn("btn xs primary", "Start New Code", move || {
+            let status_txt = if rem > 0 && err_opt.is_none() {
+                crate::api::sbuf!(st_msg, " · Expires in ", fmt_duration(rem))
+            } else {
+                st_msg
+            };
+            let err_view = err_opt
+                .map(|(kind, msg)| {
+                    let show_test_users = kind == "denied";
+                    let show_retry = kind == "expired" || kind == "denied" || kind == "error";
+                    el_role(
+                        "banner warn row",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            span_t("mw-0 f-1", msg),
+                            el(
+                                "flex wrap g-8",
+                                vec![
+                                    show_test_users
+                                        .then(|| {
+                                            ext_link(
+                                                "btn xs",
+                                                test_users_url.clone(),
+                                                "Add Test User ↗",
+                                            )
+                                        })
+                                        .unwrap_or_else(empty),
+                                    show_retry
+                                        .then(|| {
+                                            btn("btn xs primary", "Start New Code", move || {
                                                 let popup = open_google_popup_sync();
                                                 launch_device_flow(popup);
-                                            }))}
-                                        </div>
-                                    </div>
-                                }
-                            })}
-                            <div class="flex wrap g-8">
-                                {approval_url.map(|u| view! {
-                                    <a
-                                        class="btn primary yt-hero-cta"
-                                        href=u
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                    >
-                                        "Open Google Approval →"
-                                    </a>
-                                })}
-                                {btn("btn sm ghost", "Cancel", move || {
-                                    device_poll_gen.update(|g| *g += 1);
-                                    close_oauth_popup(device_popup);
-                                    device_box.set(Value::Null);
-                                    device_poll_status.set(String::new());
-                                    device_poll_err.set(None);
-                                })}
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            }
-            .into_any();
+                                            })
+                                        })
+                                        .unwrap_or_else(empty),
+                                ],
+                            ),
+                        ],
+                    )
+                })
+                .unwrap_or_else(empty);
+
+            return el(
+                "card stack",
+                vec![el(
+                    "row g-12",
+                    vec![
+                        qr_view.unwrap_or_else(empty),
+                        el(
+                            "mw-0 f-1 stack",
+                            vec![
+                                div_t("card-title", "Approve in Google".to_string()),
+                                div_t(
+                                    "field-hint",
+                                    "Click below (code is already pre-filled) or scan the QR code on your phone, then click Allow.".to_string(),
+                                ),
+                                el(
+                                    "flex wrap ai-c g-8",
+                                    vec![
+                                        span_t("yt-code-pill", code),
+                                        btn("btn sm", "Copy Code", move || {
+                                            copy_to_clipboard(
+                                                app,
+                                                code_copy.clone(),
+                                                "Device code copied",
+                                            );
+                                        }),
+                                    ],
+                                ),
+                                el_role(
+                                    "field-hint",
+                                    "status",
+                                    String::new(),
+                                    false,
+                                    vec![text_s(status_txt)],
+                                ),
+                                err_view,
+                                el(
+                                    "flex wrap g-8",
+                                    vec![
+                                        approval_url
+                                            .map(|u| {
+                                                ext_link(
+                                                    "btn primary yt-hero-cta",
+                                                    u,
+                                                    "Open Google Approval →",
+                                                )
+                                            })
+                                            .unwrap_or_else(empty),
+                                        btn("btn sm ghost", "Cancel", move || {
+                                            device_poll_gen.update(|g| *g += 1);
+                                            close_oauth_popup(device_popup);
+                                            device_box.set(Value::Null);
+                                            device_poll_status.set(String::new());
+                                            device_poll_err.set(None);
+                                        }),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ],
+                )],
+            );
         }
 
         if web_oauth_waiting.get() {
             let url_opt = web_oauth_url
                 .get()
                 .filter(|u| is_safe_google_approval_url(u));
-            return view! {
-                <div class="banner info row" role="status">
-                    <span>"Waiting for Google Sign-In in popup window..."</span>
-                    <div class="flex wrap g-8">
-                        {url_opt.map(|u| view! {
-                            <a
-                                class="btn sm primary"
-                                href=u
-                                target="_blank"
-                                rel="noopener noreferrer"
-                            >
-                                "Open Google Sign-In →"
-                            </a>
-                        })}
-                        {btn("btn sm ghost", "Cancel", move || {
-                            web_oauth_gen.update(|g| *g += 1);
-                            web_oauth_waiting.set(false);
-                            web_oauth_url.set(None);
-                            teardown_oauth_listeners(oauth_handles);
-                        })}
-                    </div>
-                </div>
-            }
-            .into_any();
+            return el_role(
+                "banner info row",
+                "status",
+                String::new(),
+                false,
+                vec![
+                    span_t(
+                        "",
+                        "Waiting for Google Sign-In in popup window...".to_string(),
+                    ),
+                    el(
+                        "flex wrap g-8",
+                        vec![
+                            url_opt
+                                .map(|u| ext_link("btn sm primary", u, "Open Google Sign-In →"))
+                                .unwrap_or_else(empty),
+                            btn("btn sm ghost", "Cancel", move || {
+                                web_oauth_gen.update(|g| *g += 1);
+                                web_oauth_waiting.set(false);
+                                web_oauth_url.set(None);
+                                teardown_oauth_listeners(oauth_handles);
+                            }),
+                        ],
+                    ),
+                ],
+            );
         }
 
         empty()
@@ -2387,6 +2883,181 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     _ => None,
                 };
 
+                let custom_oauth_summary_badges = span_kids(
+                    "flex wrap g-6",
+                    vec![
+                        status_badge("ok", mode_badge.to_string()),
+                        client_type_badge
+                            .map(|t| status_badge("info", t.to_string()))
+                            .unwrap_or_else(empty),
+                        sec_configured
+                            .then(|| {
+                                status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint)))
+                            })
+                            .unwrap_or_else(empty),
+                    ],
+                );
+                let custom_oauth_body = el(
+                    "stack mt-10",
+                    vec![
+                        div_t(
+                            "field-hint",
+                            "Not needed for normal use — Monarr's built-in 1-click sign-in works out of the box. Use this only if you want to supply your own Google Cloud OAuth credentials.".to_string(),
+                        ),
+                        el(
+                            "flex wrap g-6",
+                            vec![
+                                ext_link("btn xs ghost", enable_api_url, "Enable YouTube API ↗"),
+                                ext_link("btn xs ghost", create_client_url, "Create OAuth Client ↗"),
+                                ext_link("btn xs ghost", test_users_url, "Test Users ↗"),
+                            ],
+                        ),
+                        browser_oauth_ok
+                            .then(|| {
+                                el(
+                                    "subbox row",
+                                    vec![
+                                        el(
+                                            "mw-0 f-1",
+                                            vec![
+                                                div_t(
+                                                    "field-label",
+                                                    "Authorized Redirect URI (Web Application client only)".to_string(),
+                                                ),
+                                                div_t("mono trunc fs-12", redir_disp),
+                                            ],
+                                        ),
+                                        btn("btn xs", "Copy URI", move || {
+                                            copy_to_clipboard(
+                                                app,
+                                                redir_copy.clone(),
+                                                "Redirect URI copied",
+                                            );
+                                        }),
+                                    ],
+                                )
+                            })
+                            .unwrap_or_else(empty),
+                        el(
+                            "file-drop-row subbox",
+                            vec![el(
+                                "row g-8",
+                                vec![
+                                    file_input(
+                                        ".json,application/json",
+                                        Box::new(|| false),
+                                        Box::new(move |input, file| {
+                                            let fname = file.name();
+                                            if file.size() > 262_144.0 {
+                                                app.toast("warn", "OAuth JSON file is too large (max 256 KiB).");
+                                            } else {
+                                                oauth_save_busy.set(true);
+                                                spawn_local(async move {
+                                                    let text_res = JsFuture::from(file.text()).await;
+                                                    let Ok(js_txt) = text_res else {
+                                                        let _ = oauth_save_busy.try_set(false);
+                                                        app.toast("danger", "Failed to read OAuth JSON file.");
+                                                        return;
+                                                    };
+                                                    let raw = js_txt.as_string().unwrap_or_default();
+                                                    let res = api_post(
+                                                        "/api/v1/youtube/oauth/config",
+                                                        json!({ "client_json": raw }),
+                                                    )
+                                                    .await;
+                                                    let _ = oauth_save_busy.try_set(false);
+                                                    match res {
+                                                        Ok(_) => {
+                                                            let _ = oauth_json_lbl.try_set(fname);
+                                                            let _ = oauth_sec.try_set(String::new());
+                                                            app.toast("ok", "Saved custom OAuth app in Vault");
+                                                            app.trigger_refresh();
+                                                        }
+                                                        Err(e) => app.toast("danger", e.to_string()),
+                                                    }
+                                                });
+                                            }
+                                            input.set_value("");
+                                        }),
+                                    ),
+                                    span_dyn(
+                                        "field-hint",
+                                        Box::new(move || {
+                                            let lbl = oauth_json_lbl.get();
+                                            if lbl.is_empty() {
+                                                "Upload Google Cloud client_secret_*.json".to_string()
+                                            } else {
+                                                crate::api::fmt_pre("Imported: ", &(lbl))
+                                            }
+                                        }),
+                                    ),
+                                ],
+                            )],
+                        ),
+                        el(
+                            "two-col",
+                            vec![
+                                input_sig("text", "", "Google OAuth Client ID", oauth_cid),
+                                input_sig(
+                                    "password",
+                                    "",
+                                    if sec_configured {
+                                        "Client Secret (leave blank to keep existing)"
+                                    } else {
+                                        "Google OAuth Client Secret"
+                                    },
+                                    oauth_sec,
+                                ),
+                            ],
+                        ),
+                        el(
+                            "flex wrap g-8",
+                            vec![btn_dyn(
+                                || "btn sm primary",
+                                move || oauth_save_busy.get(),
+                                move || {
+                                    if oauth_save_busy.get() {
+                                        "Saving...".to_string()
+                                    } else {
+                                        "Save Custom Credentials".to_string()
+                                    }
+                                },
+                                move || {
+                                    if oauth_save_busy.get_untracked() {
+                                        return;
+                                    }
+                                    let cid = oauth_cid.get_untracked().trim().to_string();
+                                    let sec = oauth_sec.get_untracked().trim().to_string();
+                                    if cid.is_empty() {
+                                        app.toast("warn", "Enter your Google OAuth Client ID.");
+                                        return;
+                                    }
+                                    oauth_save_busy.set(true);
+                                    spawn_local(async move {
+                                        let mut payload = json!({ "client_id": cid });
+                                        if !sec.is_empty() {
+                                            payload["client_secret"] = json!(sec);
+                                        }
+                                        let res = api_post(
+                                            "/api/v1/youtube/oauth/config",
+                                            payload,
+                                        )
+                                        .await;
+                                        let _ = oauth_save_busy.try_set(false);
+                                        match res {
+                                            Ok(_) => {
+                                                let _ = oauth_sec.try_set(String::new());
+                                                app.toast("ok", "Custom OAuth credentials sealed in Vault");
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                    });
+                                },
+                            )],
+                        ),
+                    ],
+                );
                 let custom_oauth_details = view! {
                     <details
                         class="subbox stack"
@@ -2400,152 +3071,232 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             }
                         >
                             <span>"Custom Google Cloud OAuth App (Optional Override)"</span>
-                            <span class="flex wrap g-6">
-                                {status_badge("ok", mode_badge.to_string())}
-                                {client_type_badge.map(|t| status_badge("info", t.to_string()))}
-                                {sec_configured.then(|| status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint))))}
-                            </span>
+                            {custom_oauth_summary_badges}
                         </summary>
-                        <div class="stack mt-10">
-                            <div class="field-hint">
-                                "Not needed for normal use — Monarr's built-in 1-click sign-in works out of the box. Use this only if you want to supply your own Google Cloud OAuth credentials."
-                            </div>
-                            <div class="flex wrap g-6">
-                                <a class="btn xs ghost" href=enable_api_url target="_blank" rel="noopener noreferrer">"Enable YouTube API ↗"</a>
-                                <a class="btn xs ghost" href=create_client_url target="_blank" rel="noopener noreferrer">"Create OAuth Client ↗"</a>
-                                <a class="btn xs ghost" href=test_users_url target="_blank" rel="noopener noreferrer">"Test Users ↗"</a>
-                            </div>
-                            {browser_oauth_ok.then(|| view! {
-                                <div class="subbox row">
-                                    <div class="mw-0 f-1">
-                                        <div class="field-label">"Authorized Redirect URI (Web Application client only)"</div>
-                                        <div class="mono trunc fs-12">{redir_disp}</div>
-                                    </div>
-                                    {btn("btn xs", "Copy URI", move || {
-                                        copy_to_clipboard(app, redir_copy.clone(), "Redirect URI copied");
-                                    })}
-                                </div>
-                            })}
-                            <div class="file-drop-row subbox">
-                                <div class="row g-8">
-                                    <input
-                                        type="file"
-                                        accept=".json,application/json"
-                                        on:change=move |ev| {
-                                            if let Some(input) = ev
-                                                .target()
-                                                .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
-                                            {
-                                                if let Some(file) = input.files().and_then(|fl| fl.get(0)) {
-                                                    let fname = file.name();
-                                                    if file.size() > 262_144.0 {
-                                                        app.toast("warn", "OAuth JSON file is too large (max 256 KiB).");
-                                                    } else {
-                                                        oauth_save_busy.set(true);
-                                                        spawn_local(async move {
-                                                            let text_res = JsFuture::from(file.text()).await;
-                                                            let Ok(js_txt) = text_res else {
-                                                                let _ = oauth_save_busy.try_set(false);
-                                                                app.toast("danger", "Failed to read OAuth JSON file.");
-                                                                return;
-                                                            };
-                                                            let raw = js_txt.as_string().unwrap_or_default();
-                                                            let res = api_post(
-                                                                "/api/v1/youtube/oauth/config",
-                                                                json!({ "client_json": raw }),
-                                                            )
-                                                            .await;
-                                                            let _ = oauth_save_busy.try_set(false);
-                                                            match res {
-                                                                Ok(_) => {
-                                                                    let _ = oauth_json_lbl.try_set(fname);
-                                                                    let _ = oauth_sec.try_set(String::new());
-                                                                    app.toast("ok", "Saved custom OAuth app in Vault");
-                                                                    app.trigger_refresh();
-                                                                }
-                                                                Err(e) => app.toast("danger", e.to_string()),
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                                input.set_value("");
-                                            }
-                                        }
-                                    />
-                                    <span class="field-hint">
-                                        {move || {
-                                            let lbl = oauth_json_lbl.get();
-                                            if lbl.is_empty() {
-                                                "Upload Google Cloud client_secret_*.json".to_string()
-                                            } else {
-                                                crate::api::fmt_pre("Imported: ", &(lbl))
-                                            }
-                                        }}
-                                    </span>
-                                </div>
-                            </div>
-                            <div class="two-col">
-                                {input_sig("text", "", "Google OAuth Client ID", oauth_cid)}
-                                {input_sig(
-                                    "password",
+                        {custom_oauth_body}
+                    </details>
+                }
+                .into_any();
+
+                let takeout_box = el(
+                    "subbox stack",
+                    vec![
+                        el(
+                            "row",
+                            vec![
+                                el(
                                     "",
-                                    if sec_configured {
-                                        "Client Secret (leave blank to keep existing)"
+                                    vec![
+                                        strong_t("Import via Google Takeout".to_string()),
+                                        div_t(
+                                            "field-hint",
+                                            "Export your YouTube subscriptions CSV/OPML from Google Takeout and drop it here.".to_string(),
+                                        ),
+                                    ],
+                                ),
+                                ext_link("btn sm", takeout_url, "Open Google Takeout ↗"),
+                            ],
+                        ),
+                        file_upload_row(
+                            app,
+                            ".csv,.opml,.xml",
+                            "Upload subscriptions.csv / .opml (<= 2 MiB) or paste below",
+                            takeout_text,
+                            takeout_file_lbl,
+                        ),
+                        textarea_sig(
+                            "3",
+                            "mono",
+                            "Paste Google Takeout subscriptions.csv or OPML...",
+                            takeout_text,
+                        ),
+                        el(
+                            "flex wrap",
+                            vec![btn_dyn(
+                                || "btn primary sm",
+                                move || takeout_busy.get(),
+                                move || {
+                                    if takeout_busy.get() {
+                                        "Importing...".to_string()
                                     } else {
-                                        "Google OAuth Client Secret"
-                                    },
-                                    oauth_sec,
-                                )}
-                            </div>
-                            <div class="flex wrap g-8">
-                                {btn_dyn(
-                                    || "btn sm primary",
-                                    move || oauth_save_busy.get(),
+                                        "Import Subscriptions".to_string()
+                                    }
+                                },
+                                move || {
+                                    if takeout_busy.get_untracked() {
+                                        return;
+                                    }
+                                    let csv = takeout_text.get_untracked();
+                                    if csv.trim().is_empty() {
+                                        app.toast("warn", "Paste or upload Takeout CSV/OPML content first.");
+                                        return;
+                                    }
+                                    takeout_busy.set(true);
+                                    spawn_local(async move {
+                                        let res = api_post(
+                                            "/api/v1/youtube/subscriptions/import-takeout",
+                                            json!({ "content": csv }),
+                                        )
+                                        .await;
+                                        let _ = takeout_busy.try_set(false);
+                                        match res {
+                                            Ok(v) => {
+                                                let sum = v.get("summary").unwrap_or(&v);
+                                                let fetched = i_field(sum, &["total_fetched"]);
+                                                let added = i_field(sum, &["added"]);
+                                                let updated = i_field(sum, &["updated"]);
+                                                app.toast(
+                                                    "ok",
+                                                    crate::api::sbuf!("Takeout import: ", fetched, " parsed (", added, " added, ", updated, " updated)"),
+                                                );
+                                                app.trigger_refresh();
+                                            }
+                                            Err(e) => app.toast("danger", e.to_string()),
+                                        }
+                                    });
+                                },
+                            )],
+                        ),
+                    ],
+                );
+
+                let cookies_box = el(
+                    "subbox stack",
+                    vec![
+                        strong_t("Cookies.txt (age-restricted & members-only videos)".to_string()),
+                        div_t(
+                            "field-hint",
+                            "Optional. Standard public channels and RSS feeds work without cookies.".to_string(),
+                        ),
+                        file_upload_row(
+                            app,
+                            ".txt",
+                            "Upload Netscape cookies.txt (<= 2 MiB) or paste below",
+                            cookies_text,
+                            cookies_file_lbl,
+                        ),
+                        textarea_sig(
+                            "3",
+                            "mono",
+                            "# Netscape HTTP Cookie File...",
+                            cookies_text,
+                        ),
+                        el(
+                            "flex wrap g-8",
+                            vec![
+                                btn_dyn(
+                                    || "btn sm",
+                                    move || cookies_busy.get(),
                                     move || {
-                                        if oauth_save_busy.get() {
+                                        if cookies_busy.get() {
                                             "Saving...".to_string()
                                         } else {
-                                            "Save Custom Credentials".to_string()
+                                            "Seal Cookies in Vault".to_string()
                                         }
                                     },
                                     move || {
-                                        if oauth_save_busy.get_untracked() {
+                                        if cookies_busy.get_untracked() {
                                             return;
                                         }
-                                        let cid = oauth_cid.get_untracked().trim().to_string();
-                                        let sec = oauth_sec.get_untracked().trim().to_string();
-                                        if cid.is_empty() {
-                                            app.toast("warn", "Enter your Google OAuth Client ID.");
+                                        let c = cookies_text.get_untracked();
+                                        if c.trim().is_empty() {
+                                            app.toast("warn", "Paste or upload cookies.txt content first.");
                                             return;
                                         }
-                                        oauth_save_busy.set(true);
+                                        cookies_busy.set(true);
                                         spawn_local(async move {
-                                            let mut payload = json!({ "client_id": cid });
-                                            if !sec.is_empty() {
-                                                payload["client_secret"] = json!(sec);
-                                            }
                                             let res = api_post(
-                                                "/api/v1/youtube/oauth/config",
-                                                payload,
+                                                "/api/v1/youtube/cookies",
+                                                json!({ "cookies_txt": c }),
                                             )
                                             .await;
-                                            let _ = oauth_save_busy.try_set(false);
+                                            let _ = cookies_busy.try_set(false);
                                             match res {
                                                 Ok(_) => {
-                                                    let _ = oauth_sec.try_set(String::new());
-                                                    app.toast("ok", "Custom OAuth credentials sealed in Vault");
+                                                    app.toast("ok", "Sealed cookies.txt in AES-256-GCM Vault");
                                                     app.trigger_refresh();
                                                 }
                                                 Err(e) => app.toast("danger", e.to_string()),
                                             }
                                         });
                                     },
-                                )}
-                            </div>
-                        </div>
-                    </details>
-                }
-                .into_any();
+                                ),
+                                btn_dyn(
+                                    || "btn primary sm",
+                                    move || cookies_busy.get(),
+                                    move || {
+                                        if cookies_busy.get() {
+                                            "Syncing...".to_string()
+                                        } else {
+                                            "Sync Subscriptions from Cookies".to_string()
+                                        }
+                                    },
+                                    move || {
+                                        if cookies_busy.get_untracked() {
+                                            return;
+                                        }
+                                        let c = cookies_text.get_untracked();
+                                        cookies_busy.set(true);
+                                        spawn_local(async move {
+                                            let payload = if c.trim().is_empty() {
+                                                json!({})
+                                            } else {
+                                                json!({ "cookies_txt": c })
+                                            };
+                                            let res = api_post(
+                                                "/api/v1/youtube/subscriptions/sync-cookies",
+                                                payload,
+                                            )
+                                            .await;
+                                            let _ = cookies_busy.try_set(false);
+                                            match res {
+                                                Ok(v) => {
+                                                    let sum = v.get("summary").unwrap_or(&v);
+                                                    let fetched = i_field(sum, &["total_fetched"]);
+                                                    let added = i_field(sum, &["added"]);
+                                                    app.toast(
+                                                        "ok",
+                                                        crate::api::sbuf!("Cookies sync: ", fetched, " found (", added, " new)"),
+                                                    );
+                                                    app.trigger_refresh();
+                                                }
+                                                Err(e) => app.toast("danger", e.to_string()),
+                                            }
+                                        });
+                                    },
+                                ),
+                                cookies_configured
+                                    .then(|| {
+                                        btn_dyn(
+                                            || "btn sm danger",
+                                            move || cookies_busy.get(),
+                                            || "Clear Vault Cookies".to_string(),
+                                            move || {
+                                                if cookies_busy.get_untracked() {
+                                                    return;
+                                                }
+                                                cookies_busy.set(true);
+                                                spawn_local(async move {
+                                                    let res = api_delete("/api/v1/youtube/cookies").await;
+                                                    let _ = cookies_busy.try_set(false);
+                                                    match res {
+                                                        Ok(_) => {
+                                                            let _ = cookies_text.try_set(String::new());
+                                                            let _ = cookies_file_lbl.try_set(String::new());
+                                                            app.toast("info", "Cleared sealed YouTube cookies");
+                                                            app.trigger_refresh();
+                                                        }
+                                                        Err(e) => app.toast("danger", e.to_string()),
+                                                    }
+                                                });
+                                            },
+                                        )
+                                    })
+                                    .unwrap_or_else(empty),
+                            ],
+                        ),
+                    ],
+                );
 
                 el(
                     "card stack",
@@ -2555,215 +3306,8 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             "Alternative import via Google Takeout, optional Cookies.txt for members-only videos, or custom OAuth credentials.",
                             vec![btn("btn sm", "Hide", move || show_connect.set(false))],
                         ),
-                        view! {
-                            <div class="subbox stack">
-                                <div class="row">
-                                    <div>
-                                        <strong>"Import via Google Takeout"</strong>
-                                        <div class="field-hint">
-                                            "Export your YouTube subscriptions CSV/OPML from Google Takeout and drop it here."
-                                        </div>
-                                    </div>
-                                    <a
-                                        class="btn sm"
-                                        href=takeout_url
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                    >
-                                        "Open Google Takeout ↗"
-                                    </a>
-                                </div>
-                                {file_upload_row(
-                                    app,
-                                    ".csv,.opml,.xml",
-                                    "Upload subscriptions.csv / .opml (<= 2 MiB) or paste below",
-                                    takeout_text,
-                                    takeout_file_lbl,
-                                )}
-                                {textarea_sig(
-                                    "3",
-                                    "mono",
-                                    "Paste Google Takeout subscriptions.csv or OPML...",
-                                    takeout_text,
-                                )}
-                                <div class="flex wrap">
-                                    {btn_dyn(
-                                        || "btn primary sm",
-                                        move || takeout_busy.get(),
-                                        move || {
-                                            if takeout_busy.get() {
-                                                "Importing...".to_string()
-                                            } else {
-                                                "Import Subscriptions".to_string()
-                                            }
-                                        },
-                                        move || {
-                                            if takeout_busy.get_untracked() {
-                                                return;
-                                            }
-                                            let csv = takeout_text.get_untracked();
-                                            if csv.trim().is_empty() {
-                                                app.toast("warn", "Paste or upload Takeout CSV/OPML content first.");
-                                                return;
-                                            }
-                                            takeout_busy.set(true);
-                                            spawn_local(async move {
-                                                let res = api_post(
-                                                    "/api/v1/youtube/subscriptions/import-takeout",
-                                                    json!({ "content": csv }),
-                                                )
-                                                .await;
-                                                let _ = takeout_busy.try_set(false);
-                                                match res {
-                                                    Ok(v) => {
-                                                        let sum = v.get("summary").unwrap_or(&v);
-                                                        let fetched = i_field(sum, &["total_fetched"]);
-                                                        let added = i_field(sum, &["added"]);
-                                                        let updated = i_field(sum, &["updated"]);
-                                                        app.toast(
-                                                            "ok",
-                                                            crate::api::sbuf!("Takeout import: ", fetched, " parsed (", added, " added, ", updated, " updated)"),
-                                                        );
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
-                                        },
-                                    )}
-                                </div>
-                            </div>
-                        }
-                        .into_any(),
-                        view! {
-                            <div class="subbox stack">
-                                <strong>"Cookies.txt (age-restricted & members-only videos)"</strong>
-                                <div class="field-hint">
-                                    "Optional. Standard public channels and RSS feeds work without cookies."
-                                </div>
-                                {file_upload_row(
-                                    app,
-                                    ".txt",
-                                    "Upload Netscape cookies.txt (<= 2 MiB) or paste below",
-                                    cookies_text,
-                                    cookies_file_lbl,
-                                )}
-                                {textarea_sig(
-                                    "3",
-                                    "mono",
-                                    "# Netscape HTTP Cookie File...",
-                                    cookies_text,
-                                )}
-                                <div class="flex wrap g-8">
-                                    {btn_dyn(
-                                        || "btn sm",
-                                        move || cookies_busy.get(),
-                                        move || {
-                                            if cookies_busy.get() {
-                                                "Saving...".to_string()
-                                            } else {
-                                                "Seal Cookies in Vault".to_string()
-                                            }
-                                        },
-                                        move || {
-                                            if cookies_busy.get_untracked() {
-                                                return;
-                                            }
-                                            let c = cookies_text.get_untracked();
-                                            if c.trim().is_empty() {
-                                                app.toast("warn", "Paste or upload cookies.txt content first.");
-                                                return;
-                                            }
-                                            cookies_busy.set(true);
-                                            spawn_local(async move {
-                                                let res = api_post(
-                                                    "/api/v1/youtube/cookies",
-                                                    json!({ "cookies_txt": c }),
-                                                )
-                                                .await;
-                                                let _ = cookies_busy.try_set(false);
-                                                match res {
-                                                    Ok(_) => {
-                                                        app.toast("ok", "Sealed cookies.txt in AES-256-GCM Vault");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
-                                        },
-                                    )}
-                                    {btn_dyn(
-                                        || "btn primary sm",
-                                        move || cookies_busy.get(),
-                                        move || {
-                                            if cookies_busy.get() {
-                                                "Syncing...".to_string()
-                                            } else {
-                                                "Sync Subscriptions from Cookies".to_string()
-                                            }
-                                        },
-                                        move || {
-                                            if cookies_busy.get_untracked() {
-                                                return;
-                                            }
-                                            let c = cookies_text.get_untracked();
-                                            cookies_busy.set(true);
-                                            spawn_local(async move {
-                                                let payload = if c.trim().is_empty() {
-                                                    json!({})
-                                                } else {
-                                                    json!({ "cookies_txt": c })
-                                                };
-                                                let res = api_post(
-                                                    "/api/v1/youtube/subscriptions/sync-cookies",
-                                                    payload,
-                                                )
-                                                .await;
-                                                let _ = cookies_busy.try_set(false);
-                                                match res {
-                                                    Ok(v) => {
-                                                        let sum = v.get("summary").unwrap_or(&v);
-                                                        let fetched = i_field(sum, &["total_fetched"]);
-                                                        let added = i_field(sum, &["added"]);
-                                                        app.toast(
-                                                            "ok",
-                                                            crate::api::sbuf!("Cookies sync: ", fetched, " found (", added, " new)"),
-                                                        );
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
-                                        },
-                                    )}
-                                    {cookies_configured.then(|| btn_dyn(
-                                        || "btn sm danger",
-                                        move || cookies_busy.get(),
-                                        || "Clear Vault Cookies".to_string(),
-                                        move || {
-                                            if cookies_busy.get_untracked() {
-                                                return;
-                                            }
-                                            cookies_busy.set(true);
-                                            spawn_local(async move {
-                                                let res = api_delete("/api/v1/youtube/cookies").await;
-                                                let _ = cookies_busy.try_set(false);
-                                                match res {
-                                                    Ok(_) => {
-                                                        let _ = cookies_text.try_set(String::new());
-                                                        let _ = cookies_file_lbl.try_set(String::new());
-                                                        app.toast("info", "Cleared sealed YouTube cookies");
-                                                        app.trigger_refresh();
-                                                    }
-                                                    Err(e) => app.toast("danger", e.to_string()),
-                                                }
-                                            });
-                                        },
-                                    ))}
-                                </div>
-                            </div>
-                        }
-                        .into_any(),
+                        takeout_box,
+                        cookies_box,
                         custom_oauth_details,
                     ],
                 )
@@ -2883,25 +3427,44 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     let tone = youtube_video_status_tone(&st);
                     let busy_dis = st == "downloading" || st == "downloaded";
                     let act_lbl = if st == "failed" { "Retry" } else { "Download" };
+                    let play_btn = if downloaded_media_file_id(&v).is_some() {
+                        el(
+                            "flex wrap g-4",
+                            vec![verification::file_badge(&v), play_button(app, &v)],
+                        )
+                    } else {
+                        empty()
+                    };
                     tr_cells(vec![
                         td_v("", sensitive(title)),
                         td_v("", sensitive(ch)),
                         td_v("", status_badge(tone, st)),
                         td_v(
                             "",
-                            btn_dis("btn xs primary", act_lbl.to_string(), busy_dis, move || {
-                                fire_post_silent(
-                                    app,
-                                    crate::api::fmt_wrap(
-                                        "/api/v1/youtube/videos/",
-                                        &(url_encode(&id)),
-                                        "/action",
+                            el(
+                                "flex wrap g-6 ai-c",
+                                vec![
+                                    play_btn,
+                                    btn_dis(
+                                        "btn xs primary",
+                                        act_lbl.to_string(),
+                                        busy_dis,
+                                        move || {
+                                            fire_post_silent(
+                                                app,
+                                                crate::api::fmt_wrap(
+                                                    "/api/v1/youtube/videos/",
+                                                    &(url_encode(&id)),
+                                                    "/action",
+                                                ),
+                                                json!({ "action": "download" }),
+                                                "Video queued for download",
+                                                true,
+                                            );
+                                        },
                                     ),
-                                    json!({ "action": "download" }),
-                                    "Video queued for download",
-                                    true,
-                                );
-                            }),
+                                ],
+                            ),
                         ),
                     ])
                 })
@@ -3023,6 +3586,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     ],
                 );
             }
+            let all_rss_items = rss_items.get();
             let cards: Vec<AnyView> = list
                 .into_iter()
                 .map(|f| {
@@ -3051,6 +3615,28 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             bid,
                             crate::api::fmt_pre("/api/v1/feeds/rss/", &(url_encode(&fid))),
                         ));
+                    }
+                    let eps = rss_downloaded_episodes(&all_rss_items, &fid);
+                    if !eps.is_empty() {
+                        let ep_rows: Vec<AnyView> = eps
+                            .into_iter()
+                            .map(|ep| {
+                                let raw_t = s_field(ep, &["title"]);
+                                let title = if raw_t.is_empty() { "Episode" } else { raw_t };
+                                el(
+                                    "row g-6",
+                                    vec![
+                                        span_t(
+                                            "trunc sensitive-text fs-12 mw-0 f-1",
+                                            title.to_string(),
+                                        ),
+                                        verification::file_badge(ep),
+                                        play_button(app, ep),
+                                    ],
+                                )
+                            })
+                            .collect();
+                        card_kids.push(el("subbox stack g-4", ep_rows));
                     }
                     el("card", card_kids)
                 })
@@ -3085,7 +3671,6 @@ fn youtube_workspace(app: AppState) -> AnyView {
                 .map(|ch| {
                     let id = s_field(&ch, &["channel_id", "id"]).to_string();
                     let title = s_field(&ch, &["title", "name"]).to_string();
-                    let handle = s_field(&ch, &["handle", "channel_url", "url"]).to_string();
                     let source = s_field(&ch, &["source"]).to_string();
                     let last_err = s_field(&ch, &["last_error"]).to_string();
                     let ch_bucket = s_field(&ch, &["bucket_id"]).to_string();
@@ -3097,25 +3682,50 @@ fn youtube_workspace(app: AppState) -> AnyView {
                     let id_p = id.clone();
                     let id_p_cmp = id.clone();
                     let b_badge = bucket_badge_view(app, &ch_bucket);
+                    let grab_all = crate::components::modals::grab_channel_button(
+                        app, &id, &title, "Grab All",
+                    );
 
                     let mut card_kids = vec![
-                        el(
-                            "row",
+                        el_title(
+                            "yt-channel-art",
+                            s_field(&ch, &["handle", "channel_url", "url"]).to_string(),
                             vec![
+                                channel_image("yt-channel-banner", s_field(&ch, &["fanart_url"])),
                                 el(
-                                    "mw-0 f-1",
+                                    "flex ai-c g-10",
                                     vec![
-                                        div_t("trunc sensitive-text fw-600", title),
-                                        div_t("field-hint trunc", handle),
-                                    ],
-                                ),
-                                el(
-                                    "flex g-4 ai-c",
-                                    vec![
-                                        b_badge.unwrap_or_else(empty),
-                                        status_badge(
-                                            if enabled { "ok" } else { "info" },
-                                            if enabled { "Active" } else { "Paused" }.to_string(),
+                                        el(
+                                            "yt-channel-icon",
+                                            vec![
+                                                icon(IconKind::Youtube, 24),
+                                                channel_image(
+                                                    "yt-channel-avatar",
+                                                    s_field(&ch, &["thumbnail_url"]),
+                                                ),
+                                            ],
+                                        ),
+                                        el(
+                                            "stack g-4 mw-0",
+                                            vec![
+                                                div_t("sensitive-text fw-600", title),
+                                                el(
+                                                    "flex wrap g-4 ai-c",
+                                                    vec![
+                                                        b_badge.unwrap_or_else(empty),
+                                                        status_badge(
+                                                            if enabled { "ok" } else { "info" },
+                                                            if enabled {
+                                                                "Active"
+                                                            } else {
+                                                                "Paused"
+                                                            }
+                                                            .to_string(),
+                                                        ),
+                                                        grab_all,
+                                                    ],
+                                                ),
+                                            ],
                                         ),
                                     ],
                                 ),
@@ -3356,7 +3966,8 @@ Plex TV Show by Date:
         vec![
             div_t(
                 "field-hint",
-                "Migrate existing ytdl-sub channel subscriptions & presets into Monarr.".to_string(),
+                "Migrate existing ytdl-sub channel subscriptions & presets into Monarr."
+                    .to_string(),
             ),
             file_upload_row(
                 app,
@@ -3389,17 +4000,20 @@ Plex TV Show by Date:
                 "Paste ytdl-sub subscriptions.yaml...",
                 ytdl_yaml_txt,
             ),
-            view! {
-                <details class="subbox">
-                    <summary class="ptr fs-125 fw-600">
-                        "Optional: config.yaml (custom presets)"
-                    </summary>
-                    <div class="mt-8">
-                        {textarea_sig("4", "mono", "Optional ytdl-sub config.yaml (presets: ...)", ytdl_cfg_txt)}
-                    </div>
-                </details>
-            }
-            .into_any(),
+            details_box(
+                "subbox",
+                "ptr fs-125 fw-600",
+                text("Optional: config.yaml (custom presets)"),
+                vec![el(
+                    "mt-8",
+                    vec![textarea_sig(
+                        "4",
+                        "mono",
+                        "Optional ytdl-sub config.yaml (presets: ...)",
+                        ytdl_cfg_txt,
+                    )],
+                )],
+            ),
             dyn_v(move || {
                 let mut kids = Vec::new();
                 if let Some(err) = ytdl_err.get() {
@@ -3417,11 +4031,21 @@ Plex TV Show by Date:
                         .collect();
                     kids.push(div_t(
                         "banner info",
-                        crate::api::sbuf!("Preview: ", chans.len(), " channel(s) (", if names.is_empty() {
+                        crate::api::sbuf!(
+                            "Preview: ",
+                            chans.len(),
+                            " channel(s) (",
+                            if names.is_empty() {
                                 "none".to_string()
                             } else {
                                 names.join(", ")
-                            }, "), ", prs.len(), " preset(s), ", warns.len(), " warning(s)"),
+                            },
+                            "), ",
+                            prs.len(),
+                            " preset(s), ",
+                            warns.len(),
+                            " warning(s)"
+                        ),
                     ));
                 }
                 el("stack", kids)
@@ -3485,133 +4109,11 @@ fn format_item_label(it: &Value) -> String {
     }
 }
 
-fn render_kometa_rule_row(app: AppState, r: Value, rule_busy: RwSignal<Option<String>>) -> AnyView {
-    let id = s_field(&r, &["id", "name"]).to_string();
-    let name = s_field(&r, &["name", "title"]).to_string();
-    let rkind = s_field(&r, &["rule_kind"]).to_string();
-    let mkind = s_field(&r, &["media_kind"]).to_string();
-    let btype = s_field(&r, &["builder_type"]).to_string();
-    let sched = s_field(&r, &["schedule_cron"]).to_string();
-    let enabled = b_field(&r, &["enabled"]);
-
-    let (rk_cls, rk_lbl) = if rkind.eq_ignore_ascii_case("overlay") {
-        ("badge violet", "Overlay")
-    } else {
-        ("badge info", "Collection")
-    };
-    let mk_lbl = match mkind.to_ascii_lowercase().as_str() {
-        "tv" | "series" => "TV",
-        "channel_feed" => "Feeds",
-        _ => "Movies",
-    };
-    let mut sub_parts = Vec::new();
-    if !btype.is_empty() {
-        sub_parts.push(btype.replace('_', " "));
-    }
-    if !sched.is_empty() {
-        sub_parts.push(crate::api::fmt_pre("Schedule: ", &(sched)));
-    }
-    sub_parts.push(if enabled { "Active" } else { "Disabled" }.to_string());
-
-    let id_tog = id.clone();
-    let id_tog_cmp = id.clone();
-    let id_del = id.clone();
-    let id_del_cmp = id.clone();
-
-    el(
-        "subbox row",
-        vec![
-            el(
-                "stack mw-0 f-1 g-4",
-                vec![
-                    el(
-                        "flex wrap",
-                        vec![
-                            strong_t(name),
-                            status_badge(rk_cls, rk_lbl.to_string()),
-                            span_t("badge", mk_lbl.to_string()),
-                        ],
-                    ),
-                    div_t("field-hint trunc", sub_parts.join(" · ")),
-                ],
-            ),
-            el(
-                "flex wrap",
-                vec![
-                    btn_dyn(
-                        move || if enabled { "btn xs primary" } else { "btn xs" },
-                        move || rule_busy.get().as_deref() == Some(id_tog_cmp.as_str()),
-                        move || if enabled { "Enabled" } else { "Disabled" }.to_string(),
-                        move || {
-                            if rule_busy.get_untracked().is_some() {
-                                return;
-                            }
-                            let rid = id_tog.clone();
-                            rule_busy.set(Some(rid.clone()));
-                            spawn_local(async move {
-                                let res = api_put(
-                                    &crate::api::fmt_pre(
-                                        "/api/v1/collections/rules/",
-                                        &(url_encode(&rid)),
-                                    ),
-                                    json!({ "enabled": !enabled }),
-                                )
-                                .await;
-                                let _ = rule_busy.try_set(None);
-                                match res {
-                                    Ok(_) => {
-                                        app.toast(
-                                            "ok",
-                                            if enabled {
-                                                "Rule disabled"
-                                            } else {
-                                                "Rule enabled"
-                                            },
-                                        );
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
-                        },
-                    ),
-                    btn_dyn(
-                        || "btn xs danger",
-                        move || rule_busy.get().as_deref() == Some(id_del_cmp.as_str()),
-                        || "Delete".to_string(),
-                        move || {
-                            if rule_busy.get_untracked().is_some() {
-                                return;
-                            }
-                            let rid = id_del.clone();
-                            rule_busy.set(Some(rid.clone()));
-                            spawn_local(async move {
-                                let res = api_delete(&crate::api::fmt_pre(
-                                    "/api/v1/collections/rules/",
-                                    &(url_encode(&rid)),
-                                ))
-                                .await;
-                                let _ = rule_busy.try_set(None);
-                                match res {
-                                    Ok(_) => {
-                                        app.toast("ok", "Collection rule deleted");
-                                        app.trigger_refresh();
-                                    }
-                                    Err(e) => app.toast("danger", e.to_string()),
-                                }
-                            });
-                        },
-                    ),
-                ],
-            ),
-        ],
-    )
-}
+mod collections;
 
 fn render_overlay_studio_body(
     prev: Value,
     diff: Value,
-    ov: Value,
     lib_items: Vec<Value>,
 ) -> AnyView {
     if !prev.is_null() {
@@ -3628,14 +4130,7 @@ fn render_overlay_studio_body(
             };
             crate::api::sbuf!("data:", ct, ";base64,", clean_b64)
         } else {
-            let direct = s_field(&prev, &["clean_url", "original_url", "poster_url"]).to_string();
-            if !direct.is_empty() {
-                direct
-            } else if !item_id.is_empty() {
-                crate::api::fmt_wrap("/api/v1/posters/", &(url_encode(&item_id)), "?original=1")
-            } else {
-                String::new()
-            }
+            String::new()
         };
 
         let ov_b64 = s_field(&prev, &["jpeg_base64"]).to_string();
@@ -3655,7 +4150,7 @@ fn render_overlay_studio_body(
             .iter()
             .find(|it| s_field(it, &["id"]) == item_id)
             .map(format_item_label)
-            .unwrap_or_else(|| item_id.clone());
+            .unwrap_or_else(|| s_field(&prev,&["title","item_id"]).into());
 
         let mut kids = vec![el(
             "row",
@@ -3687,14 +4182,14 @@ fn render_overlay_studio_body(
             let mut thumbs = Vec::new();
             if !clean_url.is_empty() {
                 thumbs.push(overlay_thumb(
-                    "Clean Original",
+                    "Current Plex poster",
                     clean_url,
-                    "Clean original poster",
+                    "Current Plex poster",
                 ));
             }
             if !overlaid_url.is_empty() {
                 thumbs.push(overlay_thumb(
-                    "Rendered Overlay",
+                    "After applying badges",
                     overlaid_url,
                     "Rendered overlay poster",
                 ));
@@ -3759,8 +4254,10 @@ fn render_overlay_studio_body(
                     let n_rem = arr_field(d, &["to_remove"]).len();
                     let n_keep = arr_field(d, &["unchanged"]).len();
                     let n_unm = arr_field(d, &["unmatched_in_plex"]).len();
-                    let st_badge = if b_field(d, &["created"]) {
-                        status_badge("ok", "Created".to_string())
+                    let st_badge = if b_field(d, &["deleted"]) {
+                        status_badge("warn", "Will delete".to_string())
+                    } else if b_field(d, &["created"]) {
+                        status_badge("info", "Will create".to_string())
                     } else if b_field(d, &["dry_run"]) {
                         status_badge("info", "Dry-Run".to_string())
                     } else {
@@ -3806,102 +4303,28 @@ fn render_overlay_studio_body(
                 ),
             ));
         }
+        let labels=diff.get("title_labels").unwrap_or(&Value::Null);
+        for d in diffs {
+            for (key,action) in [("to_add","Add"),("to_remove","Remove"),("unchanged","Keep"),("unmatched_in_plex","Unmatched")] {
+                if local_only && key=="unmatched_in_plex"{continue;}
+                let titles=arr_field(d,&[key]).iter().filter_map(Value::as_str).map(|id|{
+                    let label=labels.get(id).and_then(Value::as_str).unwrap_or("Title unavailable");
+                    div_t("sensitive-text",format!("{label} · {id}"))
+                }).collect::<Vec<_>>();
+                if !titles.is_empty(){
+                    let label=if local_only {"Local matches"}else{action};
+                    kids.push(details_box("work-disclosure","",span_t("sensitive-text",format!("{} · {label} ({})",s_field(d,&["collection_name"]),titles.len())),titles));
+                }
+            }
+        }
         kids.push(raw_json(diff, "Inspect raw JSON"));
         return el("stack", kids);
     }
 
-    if ov.is_null() {
-        return empty_state(
-            "Loading overlay status...",
-            "Select a library title above to preview poster overlays.",
-        );
-    }
-
-    let applied_cnt = i_field(&ov, &["applied_count"]).max(0);
-    let total_cnt = i_field(&ov, &["total"]).max(0);
-    let orig_bytes = i_field(&ov, &["originals_bytes"]).max(0) as u64;
-    let states = arr_field(&ov, &["states"]);
-
-    let mut kids = vec![
-        div_t(
-            "field-hint",
-            "Clean original posters are backed up before applying badges so every overlay can be cleanly reverted.".to_string(),
-        ),
-        kv_grid(vec![
-            ("Active Overlays", applied_cnt.to_string(), "kv-val"),
-            ("Tracked Posters", total_cnt.to_string(), "kv-val"),
-            ("Backed-Up Originals", fmt_bytes(orig_bytes), "kv-val"),
-        ]),
-    ];
-
-    if states.is_empty() {
-        kids.push(empty_state(
-            "No poster overlays applied yet",
-            "Pick a library item above to preview badges, or run Preview Overlays (Dry-Run).",
-        ));
-    } else {
-        let rows: Vec<AnyView> = states
-            .iter()
-            .take(50)
-            .map(|st| {
-                let rk = s_field(st, &["plex_item_rating_key"]).to_string();
-                let cid = s_field(st, &["catalog_item_id"]).to_string();
-                let title = if cid.is_empty() {
-                    crate::api::fmt_pre("Plex #", &(rk))
-                } else {
-                    lib_items
-                        .iter()
-                        .find(|it| s_field(it, &["id"]) == cid)
-                        .map(format_item_label)
-                        .unwrap_or_else(|| cid.clone())
-                };
-                let applied = !s_field(st, &["applied_hash"]).is_empty();
-                let err = s_field(st, &["last_error"]).to_string();
-                let badges_list: Vec<AnyView> = arr_field(st, &["applied_badges"])
-                    .iter()
-                    .filter_map(|b| b.as_str())
-                    .map(|s| span_t("badge", s.to_string()))
-                    .collect();
-                let badges_cell = if badges_list.is_empty() {
-                    span_t("field-hint", "None".to_string())
-                } else {
-                    el("flex wrap", badges_list)
-                };
-                let st_badge = if !err.is_empty() {
-                    status_badge("danger", "Error".to_string())
-                } else if applied {
-                    status_badge("ok", "Applied".to_string())
-                } else {
-                    status_badge("info", "Clean".to_string())
-                };
-                let ts = s_field(st, &["applied_at", "updated_at"]);
-                tr_cells(vec![
-                    td_v("", sensitive(title)),
-                    td_t("mono", rk),
-                    td_v("", badges_cell),
-                    td_v("", st_badge),
-                    td_v("", time_cell_view(ts)),
-                ])
-            })
-            .collect();
-        kids.push(table_view(
-            &["Media Item", "Rating Key", "Badges", "Status", "Updated"],
-            rows,
-        ));
-    }
-    kids.push(raw_json(ov, "Inspect raw JSON"));
-    el("stack", kids)
+    empty()
 }
 
 fn collections_workspace(app: AppState) -> AnyView {
-    let rules = RwSignal::new(Vec::<Value>::new());
-    let overlays = RwSignal::new(Value::Null);
-    let diff_out = RwSignal::new(Value::Null);
-    let plex_configured = RwSignal::new(Option::<bool>::None);
-    let lib_items = RwSignal::new(Vec::<Value>::new());
-    let lib_loading = RwSignal::new(false);
-    let lib_loaded = RwSignal::new(false);
-
     let yaml_open = RwSignal::new(false);
     let yaml_txt = RwSignal::new(String::new());
     let yaml_file_lbl = RwSignal::new(String::new());
@@ -3909,775 +4332,7 @@ fn collections_workspace(app: AppState) -> AnyView {
     let yaml_preview = RwSignal::new(Value::Null);
     let yaml_err = RwSignal::new(Option::<String>::None);
 
-    let picker_query = RwSignal::new(String::new());
-    let picker_open = RwSignal::new(false);
-    let preview_id = RwSignal::new(String::new());
-    let preview_label = RwSignal::new(String::new());
-    let preview_out = RwSignal::new(Value::Null);
-    let preview_busy = RwSignal::new(false);
-    let preview_err = RwSignal::new(Option::<String>::None);
-
-    let diff_busy = RwSignal::new(false);
-    let sync_busy = RwSignal::new(false);
-    let overlay_apply_busy = RwSignal::new(false);
-    let overlay_run_out = RwSignal::new(Value::Null);
-    let rule_busy = RwSignal::new(Option::<String>::None);
-
-    let fetch_library_picker = move || {
-        if lib_loading.get_untracked() {
-            return;
-        }
-        lib_loading.set(true);
-        spawn_local(async move {
-            let res = api_get("/api/v1/library?limit=200").await;
-            let _ = lib_loading.try_set(false);
-            if let Ok(v) = res {
-                let list = if let Some(a) = v.as_array() {
-                    a.clone()
-                } else {
-                    arr_field(&v, &["items", "series", "movies"]).to_vec()
-                };
-                let _ = lib_items.try_set(list);
-                let _ = lib_loaded.try_set(true);
-            }
-        });
-    };
-
-    Effect::new(move |_| {
-        let _tick = app.refresh_tick.get();
-        let mods = app.modules.get();
-        let plex_running = !mods.is_empty() && app.is_module_running("plex");
-        if !mods.is_empty() && !plex_running {
-            plex_configured.set(Some(false));
-        }
-        if !lib_loaded.get_untracked() {
-            fetch_library_picker();
-        }
-        spawn_local(async move {
-            if let Ok(v) = api_get("/api/v1/collections/rules").await {
-                let _ = rules.try_set(arr_field(&v, &["rules", "collections", "items"]).to_vec());
-            }
-            if let Ok(v) = api_get("/api/v1/collections/overlays").await {
-                let _ = overlays.try_set(v);
-            }
-            if plex_running {
-                if let Ok(v) = api_get("/api/v1/plex/status").await {
-                    let _ = plex_configured.try_set(Some(b_field(&v, &["configured"])));
-                }
-            }
-        });
-    });
-
-    let explainer = view! {
-        <div class="explainer-banner">
-            <div class="stack g-4">
-                <div>
-                    <strong>"Collections"</strong>
-                    " — Auto-synced Plex collections built from Monarr rules or imported Kometa YAML."
-                </div>
-                <div class="field-hint">
-                    <strong>"Poster Overlays"</strong>
-                    " — Non-destructive 4K/HDR/Atmos & rating badges composited onto Plex posters. Clean originals are always backed up locally so you can revert anytime."
-                </div>
-            </div>
-        </div>
-    }
-    .into_any();
-
-    let kpis = dyn_v(move || {
-        let rlist = rules.get();
-        let total_rules = rlist.len();
-        let enabled_rules = rlist.iter().filter(|r| b_field(r, &["enabled"])).count();
-        let col_rules = rlist
-            .iter()
-            .filter(|r| !s_field(r, &["rule_kind"]).eq_ignore_ascii_case("overlay"))
-            .count();
-        let ov_rules = total_rules.saturating_sub(col_rules);
-
-        let ov = overlays.get();
-        let applied_cnt = i_field(&ov, &["applied_count"]).max(0);
-        let total_states = i_field(&ov, &["total"]).max(0);
-        let originals_bytes = i_field(&ov, &["originals_bytes"]).max(0) as u64;
-
-        let (plex_val, plex_detail, plex_tone) = match plex_configured.get() {
-            Some(true) => (
-                "Connected".to_string(),
-                "Ready for live collection & overlay sync".to_string(),
-                "ok",
-            ),
-            Some(false) => (
-                "Not Configured".to_string(),
-                "Dry-run preview only until Plex is linked".to_string(),
-                "warn",
-            ),
-            None => (
-                "Checking...".to_string(),
-                "Inspecting Plex module status".to_string(),
-                "",
-            ),
-        };
-
-        let kpi_children = vec![
-            kpi_card(
-                "Rules",
-                total_rules.to_string(),
-                crate::api::sbuf!(
-                    enabled_rules,
-                    " enabled · ",
-                    col_rules,
-                    " collection / ",
-                    ov_rules,
-                    " overlay"
-                ),
-            ),
-            crate::components::dom::kpi_tone(
-                "Applied Overlays",
-                applied_cnt.to_string(),
-                if applied_cnt == 0 {
-                    "No active badges applied".to_string()
-                } else {
-                    "Active in Plex (originals preserved)".to_string()
-                },
-                if applied_cnt > 0 { "ok" } else { "" },
-            ),
-            kpi_card(
-                "Backed-Up Originals",
-                fmt_bytes(originals_bytes),
-                if total_states == 0 {
-                    "Backups created on first overlay".to_string()
-                } else {
-                    crate::api::fmt_suf(&(total_states), " poster backup(s) tracked")
-                },
-            ),
-            crate::components::dom::kpi_tone("Plex Status", plex_val, plex_detail, plex_tone),
-        ];
-        el("kpi-grid", kpi_children)
-    });
-
-    let run_overlay_apply = move |dry_run: bool| {
-        if overlay_apply_busy.get_untracked() {
-            return;
-        }
-        overlay_apply_busy.set(true);
-        spawn_local(async move {
-            let res = api_post(
-                "/api/v1/collections/overlays/apply",
-                json!({ "dry_run": dry_run }),
-            )
-            .await;
-            let _ = overlay_apply_busy.try_set(false);
-            match res {
-                Ok(v) => {
-                    let applied = i_field(&v, &["applied"]);
-                    let skipped = i_field(&v, &["skipped"]);
-                    let eligible = i_field(&v, &["eligible_plex_items"]);
-                    let count = i_field(&v, &["count"]);
-                    let plex_ok = v
-                        .get("plex_configured")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(true);
-                    let reason = s_field(&v, &["reason"]).to_string();
-                    let _ = overlay_run_out.try_set(v.clone());
-
-                    if dry_run {
-                        let msg = if !reason.is_empty() {
-                            crate::api::sbuf!("Overlay dry-run: ", eligible, " eligible · ", reason)
-                        } else {
-                            crate::api::sbuf!(
-                                "Overlay dry-run: ",
-                                count,
-                                " evaluated, ",
-                                skipped,
-                                " unchanged (",
-                                eligible,
-                                " eligible Plex items)"
-                            )
-                        };
-                        app.toast("info", msg);
-                    } else if applied > 0 {
-                        app.toast(
-                            "ok",
-                            crate::api::sbuf!(
-                                "Applied overlays to ",
-                                applied,
-                                " poster(s) (",
-                                skipped,
-                                " unchanged)"
-                            ),
-                        );
-                        app.trigger_refresh();
-                    } else {
-                        let tone = if !plex_ok || eligible == 0 {
-                            "warn"
-                        } else {
-                            "info"
-                        };
-                        let msg = if !reason.is_empty() {
-                            crate::api::fmt_pre("0 overlays applied — ", &(reason))
-                        } else if !plex_ok {
-                            "0 overlays applied — configure Plex server URL & token first."
-                                .to_string()
-                        } else if eligible == 0 {
-                            "0 overlays applied — no Plex items linked to your catalog (sync Plex first).".to_string()
-                        } else {
-                            crate::api::fmt_wrap(
-                                "0 overlays applied — all ",
-                                &(skipped),
-                                " eligible item(s) are already up-to-date.",
-                            )
-                        };
-                        app.toast(tone, msg);
-                        app.trigger_refresh();
-                    }
-                }
-                Err(e) => app.toast("danger", e.to_string()),
-            }
-        });
-    };
-
-    let toolbar = el(
-        "toolbar",
-        vec![el(
-            "toolbar-group",
-            vec![
-                btn_dyn(
-                    || "btn sm",
-                    move || diff_busy.get(),
-                    move || {
-                        if diff_busy.get() {
-                            "Diffing...".to_string()
-                        } else {
-                            "Dry-Run Diff".to_string()
-                        }
-                    },
-                    move || {
-                        if diff_busy.get_untracked() {
-                            return;
-                        }
-                        diff_busy.set(true);
-                        spawn_local(async move {
-                            let res = api_post("/api/v1/collections/dry-run", json!({})).await;
-                            let _ = diff_busy.try_set(false);
-                            match res {
-                                Ok(v) => {
-                                    let local_only =
-                                        v.get("plex_configured").and_then(Value::as_bool)
-                                            == Some(false);
-                                    if local_only {
-                                        let _ = plex_configured.try_set(Some(false));
-                                    }
-                                    let _ = preview_out.try_set(Value::Null);
-                                    let _ = diff_out.try_set(v);
-                                    if local_only {
-                                        app.toast(
-                                            "info",
-                                            "Local collection rule preview ready (Plex not configured)",
-                                        );
-                                    } else {
-                                        app.toast("ok", "Dry-run diff ready");
-                                    }
-                                }
-                                Err(e) => {
-                                    if e.status == 400
-                                        && plex_configured.try_get_untracked() != Some(Some(true))
-                                    {
-                                        app.toast(
-                                            "warn",
-                                            "Configure Plex server URL & token before syncing with Plex",
-                                        );
-                                    } else {
-                                        app.toast("danger", e.to_string());
-                                    }
-                                }
-                            }
-                        });
-                    },
-                ),
-                btn_dyn(
-                    || "btn sm primary",
-                    move || sync_busy.get(),
-                    move || {
-                        if sync_busy.get() {
-                            "Syncing...".to_string()
-                        } else {
-                            "Sync to Plex".to_string()
-                        }
-                    },
-                    move || {
-                        if sync_busy.get_untracked() {
-                            return;
-                        }
-                        if plex_configured.get_untracked() == Some(false) {
-                            app.toast(
-                                "warn",
-                                "Configure Plex URL & token in Operations → Plex Server before syncing to Plex",
-                            );
-                            return;
-                        }
-                        sync_busy.set(true);
-                        spawn_local(async move {
-                            let res = api_post("/api/v1/collections/sync", json!({})).await;
-                            let _ = sync_busy.try_set(false);
-                            match res {
-                                Ok(v) => {
-                                    let synced = i_field(&v, &["collections_synced"]);
-                                    let added = i_field(&v, &["items_added"]);
-                                    let removed = i_field(&v, &["items_removed"]);
-                                    let dry = b_field(&v, &["dry_run"]);
-                                    let _ = preview_out.try_set(Value::Null);
-                                    let _ = diff_out.try_set(v);
-                                    let msg = if dry {
-                                        crate::api::sbuf!("Sync preview (dry-run): ", synced, " collection(s), +", added, " / -", removed)
-                                    } else {
-                                        crate::api::sbuf!("Synced ", synced, " collection(s) to Plex (+", added, " / -", removed, ")")
-                                    };
-                                    app.toast("ok", msg);
-                                    app.trigger_refresh();
-                                }
-                                Err(e) => app.toast("danger", e.to_string()),
-                            }
-                        });
-                    },
-                ),
-                btn("btn sm", "Import Collections YAML", move || {
-                    yaml_err.set(None);
-                    yaml_preview.set(Value::Null);
-                    yaml_open.set(true);
-                }),
-                btn_dyn(
-                    || "btn sm",
-                    move || overlay_apply_busy.get(),
-                    move || {
-                        if overlay_apply_busy.get() {
-                            "Working...".to_string()
-                        } else {
-                            "Preview Overlays (Dry-Run)".to_string()
-                        }
-                    },
-                    move || run_overlay_apply(true),
-                ),
-                btn_dyn(
-                    || "btn sm",
-                    move || overlay_apply_busy.get(),
-                    move || {
-                        if overlay_apply_busy.get() {
-                            "Applying...".to_string()
-                        } else {
-                            "Apply Overlays".to_string()
-                        }
-                    },
-                    move || run_overlay_apply(false),
-                ),
-                view! {
-                    <button
-                        class="btn sm danger"
-                        type="button"
-                        disabled=move || {
-                            let cnt = i_field(&overlays.get(), &["applied_count"]).max(0);
-                            cnt == 0 || overlay_apply_busy.get()
-                        }
-                        title=move || {
-                            let cnt = i_field(&overlays.get(), &["applied_count"]).max(0);
-                            if cnt == 0 {
-                                "No active poster overlays to revert".to_string()
-                            } else {
-                                crate::api::fmt_wrap("Revert ", &(cnt), " overlaid Plex poster(s) back to clean originals")
-                            }
-                        }
-                        on:click=move |_| {
-                            let cnt = i_field(&overlays.get_untracked(), &["applied_count"]).max(0);
-                            if cnt == 0 {
-                                return;
-                            }
-                            app.danger_confirm.set(Some(DangerConfirmReq {
-                                title: "Revert All Poster Overlays".to_string(),
-                                subtitle: crate::api::fmt_wrap("Restores ", &(cnt), " clean original poster(s) in Plex"),
-                                blast_summary: crate::api::fmt_wrap("Reverts ", &(cnt), " overlaid Plex poster(s) back to backed-up clean original artwork."),
-                                confirm_label: crate::api::fmt_wrap("Revert ", &(cnt), " Overlay(s)"),
-                                ack_label: Some(
-                                    "I want to remove rendered overlay badges and restore backed-up clean original posters in Plex."
-                                        .to_string(),
-                                ),
-                                endpoint: "/api/v1/collections/overlays/reset".to_string(),
-                                method: "POST".to_string(),
-                                payload: json!({}),
-                                on_done_msg: crate::api::fmt_wrap("Reverted ", &(cnt), " overlay(s) to clean originals"),
-                            }));
-                        }
-                    >
-                        "Revert Overlays"
-                    </button>
-                }
-                .into_any(),
-            ],
-        )],
-    );
-
-    let overlay_status_banner = dyn_v(move || {
-        let v = overlay_run_out.get();
-        if v.is_null() {
-            return empty();
-        }
-        let dry = b_field(&v, &["dry_run"]);
-        let plex_ok = v
-            .get("plex_configured")
-            .and_then(Value::as_bool)
-            .unwrap_or(true);
-        let eligible = i_field(&v, &["eligible_plex_items"]);
-        let applied = i_field(&v, &["applied"]);
-        let skipped = i_field(&v, &["skipped"]);
-        let count = i_field(&v, &["count"]);
-        let reason = s_field(&v, &["reason"]).to_string();
-
-        let (cls, msg) = if dry {
-            let extra = if reason.is_empty() {
-                String::new()
-            } else {
-                crate::api::fmt_pre(" — ", &(reason))
-            };
-            (
-                "banner info",
-                crate::api::sbuf!(
-                    "Overlay Dry-Run: ",
-                    eligible,
-                    " eligible Plex item(s), ",
-                    count,
-                    " evaluated, ",
-                    skipped,
-                    " already up-to-date",
-                    extra
-                ),
-            )
-        } else if applied > 0 {
-            (
-                "banner ok",
-                crate::api::sbuf!(
-                    "Applied overlays to ",
-                    applied,
-                    " item(s) (",
-                    skipped,
-                    " unchanged, ",
-                    eligible,
-                    " eligible)."
-                ),
-            )
-        } else {
-            let tone = if !plex_ok || eligible == 0 {
-                "banner warn"
-            } else {
-                "banner info"
-            };
-            let why = if !reason.is_empty() {
-                reason
-            } else if !plex_ok {
-                "Plex is not configured yet.".to_string()
-            } else if eligible == 0 {
-                "No synced Plex items matched your library catalog yet.".to_string()
-            } else {
-                crate::api::fmt_wrap(
-                    "All ",
-                    &(skipped),
-                    " eligible item(s) already have matching overlays.",
-                )
-            };
-            (
-                tone,
-                crate::api::sbuf!(
-                    "Applied 0 overlays (",
-                    eligible,
-                    " eligible, ",
-                    skipped,
-                    " skipped) — ",
-                    why
-                ),
-            )
-        };
-
-        view! {
-            <div class=cls role="status">
-                <span>{msg}</span>
-                <div class="flex wrap">
-                    {(!plex_ok).then(|| view! {
-                        <button
-                            class="btn xs primary"
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Ops(OpsTab::Plex))
-                        >
-                            "Configure Plex"
-                        </button>
-                    })}
-                    {btn("btn xs ghost", "Dismiss", move || overlay_run_out.set(Value::Null))}
-                </div>
-            </div>
-        }
-        .into_any()
-    });
-
-    let rules_card = el(
-        "card",
-        vec![
-            div_t("card-title", "Collection & Overlay Rules".to_string()),
-            dyn_v(move || {
-                let list = rules.get();
-                if list.is_empty() {
-                    return empty_state(
-                        "No collection rules configured",
-                        "Import Kometa YAML or add declarative rules.",
-                    );
-                }
-                let rows: Vec<AnyView> = list
-                    .into_iter()
-                    .map(|r| render_kometa_rule_row(app, r, rule_busy))
-                    .collect();
-                el("stack", rows)
-            }),
-        ],
-    );
-
-    let trigger_preview = move || {
-        if preview_busy.get_untracked() {
-            return;
-        }
-        let q = picker_query.get_untracked().trim().to_string();
-        let sel_id = preview_id.get_untracked().trim().to_string();
-        let sel_lbl = preview_label.get_untracked();
-        let target_id = if !sel_id.is_empty() && q == sel_lbl {
-            sel_id
-        } else if let Some(found) = lib_items.get_untracked().into_iter().find(|it| {
-            let tid = s_field(it, &["id"]);
-            let title = s_field(it, &["title"]);
-            let lbl = format_item_label(it);
-            tid == q || title.eq_ignore_ascii_case(&q) || lbl.eq_ignore_ascii_case(&q)
-        }) {
-            s_field(&found, &["id"]).to_string()
-        } else {
-            q
-        };
-
-        if target_id.is_empty() {
-            app.toast(
-                "warn",
-                "Pick a library title or paste a Catalog Item ID first.",
-            );
-            return;
-        }
-        let fallback_clean = lib_items
-            .get_untracked()
-            .into_iter()
-            .find(|it| s_field(it, &["id"]) == target_id)
-            .map(|it| item_poster_url(&it))
-            .unwrap_or_default();
-
-        preview_busy.set(true);
-        preview_err.set(None);
-        picker_open.set(false);
-        spawn_local(async move {
-            let ep = crate::api::fmt_pre(
-                "/api/v1/collections/overlays/preview/",
-                &(url_encode(&target_id)),
-            );
-            let res = api_post(&ep, json!({})).await;
-            let orig_res = if res.is_ok() {
-                api_post(&ep, json!({ "__fetch_original": true }))
-                    .await
-                    .ok()
-            } else {
-                None
-            };
-            let _ = preview_busy.try_set(false);
-            match res {
-                Ok(mut v) => {
-                    if let Some(orig) = orig_res {
-                        let b64 = s_field(&orig, &["image_base64", "jpeg_base64"]);
-                        let ct = s_field(&orig, &["content_type"]);
-                        if !b64.is_empty() {
-                            if let Some(obj) = v.as_object_mut() {
-                                obj.insert("clean_image_base64".to_string(), json!(b64));
-                                if !ct.is_empty() {
-                                    obj.insert("clean_content_type".to_string(), json!(ct));
-                                }
-                            }
-                        }
-                    } else if !fallback_clean.is_empty() {
-                        if let Some(obj) = v.as_object_mut() {
-                            obj.entry("clean_url".to_string())
-                                .or_insert_with(|| json!(fallback_clean));
-                        }
-                    }
-                    let _ = preview_out.try_set(v);
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let _ = preview_out.try_set(Value::Null);
-                    let _ = preview_err.try_set(Some(msg.clone()));
-                    app.toast("warn", msg);
-                }
-            }
-        });
-    };
-
-    let media_picker = view! {
-        <div class="pos-rel f-220">
-            <input
-                type="text"
-                class="w-full"
-                placeholder="Search library title (or paste Catalog ID)..."
-                prop:value=move || picker_query.get()
-                on:focus=move |_| {
-                    if !lib_loaded.get_untracked() {
-                        fetch_library_picker();
-                    }
-                    picker_open.set(true);
-                }
-                on:input=move |ev| {
-                    let val = event_target_value(&ev);
-                    picker_query.set(val.clone());
-                    if val.trim().is_empty() || val != preview_label.get_untracked() {
-                        preview_id.set(String::new());
-                    }
-                    picker_open.set(true);
-                }
-                on:keydown=move |ev| {
-                    if ev.key() == "Escape" {
-                        picker_open.set(false);
-                    } else if ev.key() == "Enter" {
-                        trigger_preview();
-                    }
-                }
-            />
-            {dyn_v(move || {
-                if !picker_open.get() {
-                    return empty();
-                }
-                let q = picker_query.get().trim().to_ascii_lowercase();
-                let mut matches: Vec<Value> = lib_items
-                    .get()
-                    .into_iter()
-                    .filter(|it| !item_is_youtube(it) && !item_is_podcast(it))
-                    .filter(|it| {
-                        if q.is_empty() {
-                            return true;
-                        }
-                        let title = s_field(it, &["title"]).to_ascii_lowercase();
-                        let id = s_field(it, &["id"]).to_ascii_lowercase();
-                        let yr = i_field(it, &["year"]);
-                        title.contains(&q)
-                            || id.contains(&q)
-                            || (yr > 0 && yr.to_string().contains(&q))
-                    })
-                    .take(20)
-                    .collect();
-                if matches.is_empty() {
-                    matches = lib_items
-                        .get()
-                        .into_iter()
-                        .filter(|it| {
-                            q.is_empty()
-                                || s_field(it, &["title"]).to_ascii_lowercase().contains(&q)
-                                || s_field(it, &["id"]).to_ascii_lowercase().contains(&q)
-                        })
-                        .take(15)
-                        .collect();
-                }
-                let rows: Vec<AnyView> = if lib_loading.get() && matches.is_empty() {
-                    vec![div_t("field-hint", "Loading library items...".to_string())]
-                } else if matches.is_empty() {
-                    vec![div_t(
-                        "field-hint",
-                        "No matching library titles — paste an ID directly or clear search.".to_string(),
-                    )]
-                } else {
-                    matches
-                        .into_iter()
-                        .map(|it| {
-                            let id = s_field(&it, &["id"]).to_string();
-                            let lbl = format_item_label(&it);
-                            let (k_cls, k_lbl) = kind_badge_spec(&it);
-                            let lbl_set = lbl.clone();
-                            view! {
-                                <button
-                                    type="button"
-                                    class="btn ghost sm row w-full jc-sb ta-l"
-                                    on:mousedown=move |ev| {
-                                        ev.prevent_default();
-                                        preview_id.set(id.clone());
-                                        preview_label.set(lbl_set.clone());
-                                        picker_query.set(lbl_set.clone());
-                                        picker_open.set(false);
-                                    }
-                                >
-                                    <span class="trunc sensitive-text">{lbl}</span>
-                                    <span class=k_cls>{k_lbl}</span>
-                                </button>
-                            }
-                            .into_any()
-                        })
-                        .collect()
-                };
-                view! {
-                    <div class="picker-dropdown">
-                        <div class="row p-2-4">
-                            <span class="field-hint">"Select Library Title"</span>
-                            {btn("btn xs ghost", "Close", move || picker_open.set(false))}
-                        </div>
-                        <div class="stack g-2">{rows}</div>
-                    </div>
-                }
-                .into_any()
-            })}
-        </div>
-    }
-    .into_any();
-
-    let overlay_card = el(
-        "card",
-        vec![
-            div_t("card-title", "Dry-Run Diff & Overlay Studio".to_string()),
-            el(
-                "flex wrap",
-                vec![
-                    media_picker,
-                    btn_dyn(
-                        || "btn sm primary",
-                        move || preview_busy.get(),
-                        move || {
-                            if preview_busy.get() {
-                                "Rendering...".to_string()
-                            } else {
-                                "Preview Overlay".to_string()
-                            }
-                        },
-                        trigger_preview,
-                    ),
-                    dyn_v(move || {
-                        if preview_out.get().is_null() && diff_out.get().is_null() {
-                            return empty();
-                        }
-                        btn("btn sm", "Show Status", move || {
-                            preview_out.set(Value::Null);
-                            diff_out.set(Value::Null);
-                            preview_err.set(None);
-                        })
-                    }),
-                ],
-            ),
-            dyn_v(move || {
-                let Some(err) = preview_err.get() else {
-                    return empty();
-                };
-                div_t("banner warn", err)
-            }),
-            dyn_v(move || {
-                render_overlay_studio_body(
-                    preview_out.get(),
-                    diff_out.get(),
-                    overlays.get(),
-                    lib_items.get(),
-                )
-            }),
-        ],
-    );
-
+    let validated = sig_str("");
     let run_kometa_yaml = move |dry_run: bool| {
         if yaml_busy.get_untracked() {
             return;
@@ -4687,6 +4342,7 @@ fn collections_workspace(app: AppState) -> AnyView {
             app.toast("warn", "Paste or upload Kometa YAML first.");
             return;
         }
+        if !dry_run && validated.get_untracked()!=y {return app.toast("warn","Validate the current text before importing.");}
         yaml_busy.set(true);
         yaml_err.set(None);
         spawn_local(async move {
@@ -4709,6 +4365,7 @@ fn collections_workspace(app: AppState) -> AnyView {
                         .and_then(Value::as_array)
                         .map_or(0, Vec::len);
                     if dry_run {
+                        let _ = validated.try_set(y.clone());
                         let _ = yaml_preview.try_set(v);
                         app.toast(
                             "info",
@@ -4768,18 +4425,20 @@ dynamic_collections:
 overlays:
   4K & Audio Badges:
     media_kind: movie
+    show_resolution: true
+    show_audio: true
     smart_filter:
       resolution: \"4k\"";
 
         vec![
             div_t(
                 "field-hint",
-                "Import Kometa-compatible YAML defining collections, dynamic_collections, or poster overlays. Validate with Dry-Run before saving rules.".to_string(),
+                "Import Kometa-compatible YAML defining collections, dynamic_collections, or poster overlays. Validate before importing. All rules start disabled. Duplicate names are rejected.".to_string(),
             ),
             file_upload_row(
                 app,
                 ".yml,.yaml",
-                "Upload collections.yml (<= 2 MiB) or paste below",
+                "Upload collections.yml (up to 256 KiB) or paste below",
                 yaml_txt,
                 yaml_file_lbl,
             ),
@@ -4858,12 +4517,12 @@ overlays:
                     ),
                     btn_dyn(
                         || "btn sm primary",
-                        move || yaml_busy.get(),
+                        move || yaml_busy.get() || validated.get()!=yaml_txt.get() || validated.get().is_empty(),
                         move || {
                             if yaml_busy.get() {
                                 "Importing...".to_string()
                             } else {
-                                "Import Rules".to_string()
+                                "Save disabled rules".to_string()
                             }
                         },
                         move || run_kometa_yaml(false),
@@ -4874,37 +4533,221 @@ overlays:
         .into_any()
     });
 
-    let plex_banner = dyn_v(move || {
-        if plex_configured.get() != Some(false) {
-            return empty();
-        }
-        view! {
-            <div class="banner info" role="status">
-                <span>
-                    "Plex server is not configured — Dry-Run Diff runs a local catalog rule preview; configure Plex to diff, sync collections, and apply poster overlays."
-                </span>
-                <button
-                    class="btn xs primary"
-                    type="button"
-                    on:click=move |_| app.navigate(Route::Ops(OpsTab::Plex))
-                >
-                    "Configure Plex"
-                </button>
-            </div>
-        }
-        .into_any()
-    });
+    collections::workspace(app,yaml_open,yaml_modal)
+}
 
-    el(
-        "page-wrap",
-        vec![
-            explainer,
-            kpis,
-            toolbar,
-            plex_banner,
-            overlay_status_banner,
-            el("two-col", vec![rules_card, overlay_card]),
-            yaml_modal,
-        ],
-    )
+#[cfg(test)]
+mod tests {
+    use super::{
+        canonical_item_kind, canonical_media_kind, downloaded_media_file_id, filter_kind_label,
+        item_matches_kind_filter, item_play_action, kind_badge_spec, resolve_available_kinds,
+        rss_downloaded_episodes,
+    };
+    use crate::json_lite::json;
+
+    #[test]
+    fn catalog_letters_group_numbers_accents_and_whitespace() {
+        assert_eq!(super::catalog_initial(" 1883"), '#');
+        assert_eq!(super::catalog_initial(" École"), 'E');
+        assert_eq!(super::catalog_initial("billions"), 'B');
+        assert_eq!(super::catalog_initial(""), '#');
+    }
+
+    #[test]
+    fn available_kinds_exposes_native_modules_without_duplicates() {
+        let items = vec![
+            json!({ "kind": "series", "title": "Show" }),
+            json!({ "kind": "books", "title": "Novel" }),
+            json!({ "kind": "audiobooks", "title": "Audio Book" }),
+            json!({ "kind": "comics", "title": "Issue 1" }),
+            json!({ "kind": "album", "title": "LP" }),
+            json!({ "kind": "channel_feed", "metadata_json": { "feed_type": "podcast" } }),
+        ];
+        let kinds = resolve_available_kinds(
+            |id| {
+                matches!(
+                    id,
+                    "media-tv"
+                        | "media-movies"
+                        | "media-music"
+                        | "media-books"
+                        | "media-illustrated"
+                        | "media-feeds"
+                )
+            },
+            &items,
+        );
+        assert_eq!(
+            kinds,
+            vec![
+                "all",
+                "tv",
+                "movie",
+                "music",
+                "book",
+                "audiobook",
+                "comic",
+                "manga",
+                "youtube",
+                "podcast",
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_manifest_fallback_includes_native_kinds_and_dedups_aliases() {
+        let items = vec![
+            json!({ "kind": "ebook", "title": "EPUB" }),
+            json!({ "kind": "manga", "title": "Vol 1" }),
+            json!({ "kind": "custom_doc", "title": "Zine" }),
+        ];
+        let kinds = resolve_available_kinds(|_| false, &items);
+        assert_eq!(
+            kinds,
+            vec![
+                "all",
+                "tv",
+                "movie",
+                "music",
+                "book",
+                "audiobook",
+                "comic",
+                "manga",
+                "youtube",
+                "podcast",
+                "custom_doc",
+            ]
+        );
+    }
+
+    #[test]
+    fn badges_labels_and_filters_distinguish_native_domains_and_aliases() {
+        assert_eq!(canonical_media_kind("books"), "book");
+        assert_eq!(canonical_media_kind("audiobooks"), "audiobook");
+        assert_eq!(canonical_media_kind("comics"), "comic");
+        assert_eq!(canonical_media_kind("album"), "music");
+
+        assert_eq!(filter_kind_label("music"), "Music");
+        assert_eq!(filter_kind_label("book"), "Books");
+        assert_eq!(filter_kind_label("audiobook"), "Audiobooks");
+        assert_eq!(filter_kind_label("comic"), "Comics");
+        assert_eq!(filter_kind_label("manga"), "Manga");
+
+        let music = json!({ "kind": "album" });
+        let book = json!({ "kind": "ebook" });
+        let audiobook = json!({ "kind": "audiobook" });
+        let comic = json!({ "kind": "comics" });
+        let manga = json!({ "kind": "manga" });
+
+        assert_eq!(kind_badge_spec(&music), ("badge accent", "Music"));
+        assert_eq!(kind_badge_spec(&book), ("badge warn", "Book"));
+        assert_eq!(kind_badge_spec(&audiobook), ("badge violet", "Audiobook"));
+        assert_eq!(kind_badge_spec(&comic), ("badge info", "Comic"));
+        assert_eq!(kind_badge_spec(&manga), ("badge danger", "Manga"));
+
+        assert_eq!(canonical_item_kind(&audiobook), "audiobook");
+        assert!(item_matches_kind_filter(&book, "all", "book"));
+        assert!(!item_matches_kind_filter(&audiobook, "all", "book"));
+        assert!(item_matches_kind_filter(&audiobook, "all", "audiobook"));
+        assert!(item_matches_kind_filter(&comic, "all", "comic"));
+        assert!(item_matches_kind_filter(&manga, "all", "manga"));
+        assert!(item_matches_kind_filter(&music, "all", "music"));
+    }
+
+    #[test]
+    fn downloaded_feed_video_playback_requires_downloaded_status_and_media_file_id() {
+        assert_eq!(
+            downloaded_media_file_id(&json!({
+                "video_id": "vid-1",
+                "status": "downloaded",
+                "media_file_id": "mf-42"
+            })),
+            Some("mf-42")
+        );
+        assert_eq!(
+            downloaded_media_file_id(&json!({
+                "video_id": "vid-2",
+                "status": "downloaded",
+                "media_file_id": ""
+            })),
+            None
+        );
+        assert_eq!(
+            downloaded_media_file_id(&json!({
+                "video_id": "vid-3",
+                "status": "downloaded",
+                "media_file_id": null
+            })),
+            None
+        );
+        assert_eq!(
+            downloaded_media_file_id(&json!({
+                "video_id": "vid-4",
+                "status": "queued",
+                "media_file_id": "mf-42"
+            })),
+            None
+        );
+        assert_eq!(
+            downloaded_media_file_id(&json!({
+                "video_id": "vid-5",
+                "status": "downloading",
+                "media_file_id": "mf-42"
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn rss_downloaded_episodes_links_by_feed_id_and_requires_downloaded_media_file() {
+        let items = vec![
+            json!({
+                "id": "ep-1",
+                "feed_id": "feed-a",
+                "title": "Valid Episode",
+                "status": "downloaded",
+                "media_file_id": "mf-101"
+            }),
+            json!({
+                "id": "ep-2",
+                "feed_id": "feed-b",
+                "title": "Other Feed",
+                "status": "downloaded",
+                "media_file_id": "mf-102"
+            }),
+            json!({
+                "id": "ep-3",
+                "feed_id": "feed-a",
+                "title": "Missing File",
+                "status": "downloaded",
+                "media_file_id": "   "
+            }),
+            json!({
+                "id": "ep-4",
+                "feed_id": "feed-a",
+                "title": "Still Queued",
+                "status": "queued",
+                "media_file_id": "mf-104"
+            }),
+        ];
+        let matched = rss_downloaded_episodes(&items, "feed-a");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].get("id").and_then(|v| v.as_str()), Some("ep-1"));
+        assert!(rss_downloaded_episodes(&items, "").is_empty());
+    }
+
+    #[test]
+    fn play_button_uses_read_for_comics_and_manga_when_media_server_active() {
+        let comic = json!({ "id": "c-1", "kind": "comics", "status": "available" });
+        let manga = json!({ "id": "m-1", "kind": "manga", "media_file_id": "mf-9" });
+        let movie = json!({ "id": "v-1", "kind": "movie", "status": "available" });
+        let unavailable_comic = json!({ "id": "c-2", "kind": "comic", "status": "missing" });
+
+        assert_eq!(item_play_action(true, &comic), Some("read"));
+        assert_eq!(item_play_action(true, &manga), Some("read"));
+        assert_eq!(item_play_action(true, &movie), Some("play"));
+        assert_eq!(item_play_action(true, &unavailable_comic), None);
+        assert_eq!(item_play_action(false, &comic), None);
+        assert_eq!(item_play_action(false, &manga), None);
+    }
 }

@@ -1,0 +1,468 @@
+use super::is_dvr_job_active;
+use super::tests::test_engine;
+use crate::proxy::{ClientConnectMeta, SubscribeOutcome};
+use chrono::Utc;
+use monarr_core::LiveTvModuleConfig;
+use monarr_db::livetv::{
+    encrypt_livetv_stream_url, LiveTvChannelRow, LiveTvChannelStreamRow, LiveTvSourceRow,
+    LiveTvStreamProfileRow, LiveTvStreamRow,
+};
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+fn valid_ts_chunk(packets: usize) -> Vec<u8> {
+    let mut buf = vec![0u8; packets * 188];
+    for i in 0..packets {
+        let base = i * 188;
+        buf[base] = 0x47;
+        buf[base + 1] = 0x1F;
+        buf[base + 2] = 0xFF;
+        buf[base + 3] = 0x10;
+    }
+    buf
+}
+
+fn viewer_meta(name: &str) -> ClientConnectMeta {
+    ClientConnectMeta {
+        client_name: name.to_string(),
+        client_ip: "127.0.0.1".into(),
+        protocol: "hdhr".into(),
+        max_concurrent_streams: 4,
+        priority: 0,
+        ..Default::default()
+    }
+}
+
+async fn spawn_loopback_ts_server(
+    cancel: CancellationToken,
+    upstream_conns: Arc<AtomicUsize>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let chunk = Arc::new(valid_ts_chunk(16));
+
+    let handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut sock, _)) = accepted else {
+                        break;
+                    };
+                    upstream_conns.fetch_add(1, Ordering::SeqCst);
+                    let conn_cancel = cancel.child_token();
+                    let chunk_c = Arc::clone(&chunk);
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 2048];
+                        let mut read_total = 0usize;
+                        while read_total < req_buf.len() {
+                            let Ok(Ok(n)) = tokio::time::timeout(
+                                Duration::from_secs(2),
+                                sock.read(&mut req_buf[read_total..]),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            read_total += n;
+                            if req_buf[..read_total].windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        if sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        loop {
+                            if sock.write_all(&chunk_c).await.is_err() {
+                                break;
+                            }
+                            if sock.flush().await.is_err() {
+                                break;
+                            }
+                            tokio::select! {
+                                _ = conn_cancel.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    (port, handle)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dvr_shares_active_channel_session_with_concurrent_viewers_and_releases_tuner_permits_on_stop(
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let remux_tool = dir.path().join("remux.sh");
+    std::fs::write(
+        &remux_tool,
+        "#!/bin/sh\nin=\"\"\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then in=\"$a\"; fi\n  prev=\"$a\"\n  out=\"$a\"\ndone\ncp \"$in\" \"$out\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&remux_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin: remux_tool.to_string_lossy().to_string(),
+        max_total_clients: 8,
+        max_active_channels: 8,
+        drain_grace_secs: 1,
+        dvr_preempt_live_viewers: true,
+        ..Default::default()
+    };
+    let engine = test_engine(cfg, dir.path()).with_media_roots(
+        dir.path().join("movies"),
+        dir.path().join("tv"),
+        dir.path().join("staging"),
+    );
+
+    let server_cancel = CancellationToken::new();
+    let upstream_conns = Arc::new(AtomicUsize::new(0));
+    let (port, server_task) =
+        spawn_loopback_ts_server(server_cancel.child_token(), Arc::clone(&upstream_conns)).await;
+
+    let now_dt = Utc::now();
+    let now_str = now_dt.to_rfc3339();
+    let now = now_dt.timestamp();
+
+    let profile = LiveTvStreamProfileRow {
+        id: "prof-p15d".into(),
+        name: "P15D Direct TS".into(),
+        kind: "direct_ts".into(),
+        output_format: "mpegts".into(),
+        audio_codec: "copy".into(),
+        hw_accel_override: None,
+        ffmpeg_args_json: "[]".into(),
+        user_agent_override: None,
+        startup_timeout_secs: 5,
+        read_timeout_secs: 5,
+        allow_redirect_expose: false,
+        is_default: true,
+        created_at: now_str.clone(),
+        updated_at: now_str.clone(),
+    };
+    engine
+        .db()
+        .upsert_livetv_stream_profile(&profile)
+        .await
+        .unwrap();
+
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "src-p15d".into(),
+            name: "P15D Loopback Source".into(),
+            kind: "custom".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: Some("127.0.0.1".into()),
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 1,
+            allow_private_ip: true,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: Some("active".into()),
+            account_expires_at: None,
+            upstream_max_conns: Some(1),
+            last_sync_at: Some(now_str.clone()),
+            last_sync_streams: 2,
+            last_error: None,
+            sync_vod: false,
+            sync_series: false,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: true,
+            default_stream_format: "ts".into(),
+            created_at: now_str.clone(),
+            updated_at: now_str.clone(),
+        })
+        .await
+        .unwrap();
+
+    let mut channels = Vec::new();
+    for (idx, (cid, name)) in [("ch-p15d-1", "Shared One"), ("ch-p15d-2", "Capped Two")]
+        .into_iter()
+        .enumerate()
+    {
+        let ch = LiveTvChannelRow {
+            id: cid.into(),
+            xc_stream_id: None,
+            channel_number: Some((idx + 1) as f64),
+            name: name.into(),
+            slug: cid.into(),
+            group_id: None,
+            logo_url_hint: None,
+            logo_cache_key: None,
+            epg_channel_id: None,
+            epg_match_mode: "none".into(),
+            dummy_epg_block_mins: 60,
+            timeshift_mins: 0,
+            stream_profile_id: Some(profile.id.clone()),
+            is_hd: true,
+            is_favorite: false,
+            catchup_mode: None,
+            catchup_days: 0,
+            catchup_source_template: None,
+            enabled: true,
+            created_at: now_str.clone(),
+            updated_at: now_str.clone(),
+        };
+        engine.db().upsert_livetv_channel(&ch).await.unwrap();
+
+        let stream_id = format!("stream-p15d-{}", idx + 1);
+        let url = format!("http://127.0.0.1:{port}/ch{}.ts", idx + 1);
+        let (ct, nonce, hint) =
+            encrypt_livetv_stream_url(engine.vault(), &stream_id, &url).unwrap();
+        engine
+            .db()
+            .upsert_livetv_stream(&LiveTvStreamRow {
+                id: stream_id.clone(),
+                source_id: "src-p15d".into(),
+                external_id: stream_id.clone(),
+                stream_kind: "live".into(),
+                name: name.into(),
+                tvg_id: None,
+                tvg_name: None,
+                tvg_logo_hint: None,
+                group_title: None,
+                tvg_chno: Some((idx + 1) as f64),
+                container_ext: Some("ts".into()),
+                url_ciphertext: Some(ct),
+                url_nonce: Some(nonce),
+                url_display_hint: Some(hint),
+                codec_hint_json: None,
+                catchup_meta_json: None,
+                last_seen_at: now_str.clone(),
+                stale: false,
+                consecutive_failures: 0,
+                cooldown_until: None,
+                last_error: None,
+            })
+            .await
+            .unwrap();
+        engine
+            .db()
+            .set_livetv_channel_streams(
+                cid,
+                &[LiveTvChannelStreamRow {
+                    channel_id: cid.into(),
+                    stream_id,
+                    priority: 0,
+                    enabled: true,
+                    profile_override_id: None,
+                }],
+            )
+            .await
+            .unwrap();
+        channels.push(ch);
+    }
+    let ch1 = &channels[0];
+    let ch2 = &channels[1];
+
+    // 1. Two real concurrent StreamHub viewers on the same matching channel/profile share 1 tuner.
+    let (res_v1, res_v2) = tokio::join!(
+        engine
+            .hub()
+            .subscribe_channel(ch1, &profile, viewer_meta("viewer-1")),
+        engine
+            .hub()
+            .subscribe_channel(ch1, &profile, viewer_meta("viewer-2")),
+    );
+    let mut h_v1 = match res_v1.unwrap() {
+        SubscribeOutcome::Stream(h) => *h,
+        SubscribeOutcome::Redirect(_) => panic!("unexpected redirect for viewer-1"),
+    };
+    let mut h_v2 = match res_v2.unwrap() {
+        SubscribeOutcome::Stream(h) => *h,
+        SubscribeOutcome::Redirect(_) => panic!("unexpected redirect for viewer-2"),
+    };
+
+    let c1 = tokio::time::timeout(Duration::from_secs(5), h_v1.next_chunk())
+        .await
+        .unwrap()
+        .expect("viewer-1 should receive TS chunk");
+    let c2 = tokio::time::timeout(Duration::from_secs(5), h_v2.next_chunk())
+        .await
+        .unwrap()
+        .expect("viewer-2 should receive TS chunk");
+    assert!(!c1.is_empty());
+    assert!(!c2.is_empty());
+    assert_eq!(upstream_conns.load(Ordering::SeqCst), 1);
+    assert!(engine.hub().has_active_session(&ch1.id, &profile.id).await);
+    assert!(!engine.hub().has_available_provider_slot("src-p15d", 1));
+
+    // 2. Active scheduled DVR on the same channel/profile reuses the active session without preemption.
+    let scheduled = engine
+        .livetv_dvr_schedule_recording(json!({
+            "channel_id": ch1.id,
+            "title": "P15D Shared Capture",
+            "start_utc": now - 30,
+            "stop_utc": now + 300,
+            "pre_pad_mins": 0,
+            "post_pad_mins": 0
+        }))
+        .await
+        .unwrap();
+    let rec_id = scheduled["id"].as_str().unwrap().to_string();
+
+    let temp_ts_path = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rec = engine
+                .db()
+                .get_livetv_dvr_recording(&rec_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let snap = engine.hub().telemetry_snapshot().await;
+            if rec.status == "recording" && snap.active_clients == 3 {
+                if let Some(p) = rec.temp_ts_path.as_deref() {
+                    let path = PathBuf::from(p);
+                    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+                        return path;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("scheduled DVR should join active session and capture TS bytes");
+    assert!(temp_ts_path.exists());
+    assert_eq!(upstream_conns.load(Ordering::SeqCst), 1);
+
+    let snap_shared = engine.hub().telemetry_snapshot().await;
+    assert_eq!(snap_shared.active_channels, 1);
+    assert_eq!(snap_shared.active_clients, 3);
+    let slot_shared = snap_shared
+        .provider_slots
+        .iter()
+        .find(|s| s.source_id == "src-p15d")
+        .unwrap();
+    assert_eq!(slot_shared.in_use, 1);
+    assert_eq!(slot_shared.available, 0);
+
+    // Neither live viewer was preempted.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), h_v1.next_chunk())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), h_v2.next_chunk())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Different channel beyond finite tuner cap fails without dialing upstream or disrupting ch1.
+    let mut h_ch2 = match engine
+        .hub()
+        .subscribe_channel(ch2, &profile, viewer_meta("viewer-ch2"))
+        .await
+        .unwrap()
+    {
+        SubscribeOutcome::Stream(h) => *h,
+        SubscribeOutcome::Redirect(_) => panic!("unexpected redirect for viewer-ch2"),
+    };
+    let ch2_res = tokio::time::timeout(Duration::from_secs(5), h_ch2.next_chunk())
+        .await
+        .unwrap();
+    assert!(
+        ch2_res.is_none(),
+        "different channel beyond source tuner cap must fail closed"
+    );
+    drop(h_ch2);
+    assert_eq!(upstream_conns.load(Ordering::SeqCst), 1);
+
+    // 4. Stop DVR and viewers; verify remux completes and tuner permits are released cleanly.
+    let stopped = engine.livetv_dvr_stop_recording(&rec_id).await.unwrap();
+    assert_eq!(stopped["stopped"], true);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rec = engine
+                .db()
+                .get_livetv_dvr_recording(&rec_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if rec.status == "completed" && !is_dvr_job_active(&rec_id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DVR recording should complete remux after stop");
+
+    // Viewers remain active after DVR stops.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), h_v1.next_chunk())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), h_v2.next_chunk())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    drop(h_v1);
+    drop(h_v2);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let snap = engine.hub().telemetry_snapshot().await;
+            if engine.hub().has_available_provider_slot("src-p15d", 1)
+                && snap.active_channels == 0
+                && snap.active_clients == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("tuner permit and session should be released after viewers stop");
+
+    let snap_after = engine.hub().telemetry_snapshot().await;
+    let slot_after = snap_after
+        .provider_slots
+        .iter()
+        .find(|s| s.source_id == "src-p15d")
+        .unwrap();
+    assert_eq!(slot_after.in_use, 0);
+    assert_eq!(slot_after.available, 1);
+
+    engine.shutdown_dvr_tasks().await;
+    engine.hub().shutdown_all().await;
+    server_cancel.cancel();
+    let _ = server_task.await;
+}

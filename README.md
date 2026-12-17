@@ -4,7 +4,7 @@
 
 # Monarr
 
-**Single-binary modular Rust control plane for the `*arr` media stack, deep qBittorrent 4.x/5.x fleet orchestration, media serving, and agentic MCP operations.**
+**Monarr brings media search, download management, library automation, playback and MCP into one modular Rust application.**
 
 <p>
   <a href="https://github.com/getmonarr/monarr/actions/workflows/ci.yml"><img src="https://github.com/getmonarr/monarr/actions/workflows/ci.yml/badge.svg" alt="Workspace CI" /></a>
@@ -32,7 +32,7 @@ Self-hosted media automation typically spreads across a dozen `.NET`, Python, an
 ```mermaid
 flowchart LR
   Monarr["monarr (0.1.0)<br/>Unified *arr + Web UI + MCP"] --> Sub["Shared Rust Substrate<br/>SQLite WAL (EXCLUSIVE) · AES-256-GCM Vault<br/>EventBus · StorageEngine (dev, ino, nlink)"]
-  Sub --> Caps["24 Feature Modules<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet<br/>media-tv / media-movies · crossseed / guardian / racer / maker<br/>arr-ecosystem · horizon / mediaserver / plex"]
+  Sub --> Caps["26 Runtime Modules (6 Archetypes)<br/>indexers · bt-external (qBit 4.x/5.x, Transmission) · usenet<br/>media-tv / media-movies / media-music / media-books / media-illustrated<br/>media-feeds · crossseed · guardian · racer · horizon · web · mcp"]
   Sub --> Qbit["Deep qBittorrent Fleet Engine<br/>sync/maindata (rid) · 4.x/5.x Capabilities<br/>VPN Kill-Switch · RemotePathMapping · SafeHardlink"]
   Sub --> UI["Embedded Leptos/WASM UI<br/>(<= 1 MiB gz · WebGL2 Globe · /requests PWA)"]
 ```
@@ -49,6 +49,8 @@ flowchart LR
 ---
 
 ## 60-Second Quick Start
+
+For TV with an existing qBittorrent client, [check the connection and try a single series](docs/TV_WITH_QBITTORRENT.md). The native TV module can run with all compatibility services disabled. For movies, [check a separate movie profile](docs/TV_WITH_QBITTORRENT.md#check-an-independent-movie-profile). Both commands support read-only category and provider checks with `--check-sources`.
 
 ### Path A: Unified `monarr` via Docker Compose & Unraid
 
@@ -94,13 +96,17 @@ cargo run --locked -p monarr -- make-torrent /path/to/release \
   --source MYTAG
 ```
 
+Read the [implementation plan and acceptance checks](./docs/IMPLEMENTATION_PLAN.md) for transfer recovery, request provisioning, playback and service operation. On Unix, the same user can run `status`, `modules`, `transfers`, `guardian-audit` and `mcp` against a running daemon using its configuration. The CLI connects to a private socket next to the database, with a per-user directory under `/tmp` for long paths. Keep offline database maintenance separate from the running service.
+
+Use `GET /livez` to check that the listener responds and `GET /readyz` for the database-backed health check. Configure `[mcp].http_path` to change the default `/mcp` endpoint. HTTP requires both `[web].enable_mcp_http` and `[mcp].enable_http`.
+
 > **Lean builds:** Compile a smaller profile with `cargo build --release --locked -p monarr --no-default-features --features nas-mediacenter`. Additional CLI workflows include `status`, `transfers`, `guardian-audit`, `modules`, `import-arr`, `bt-route`, `bt-migrate`, `secrets`, `db`, `transition`, `horizon`, `plex`, `metadata`, `feeds`, `collections`, `policy`, `cross-seed`, and `guardian`.
 
 ---
 
 ## Workspace Crates & Cargo Feature Matrix
 
-The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **24 workspace members** (23 library crates under `crates/` plus `bin/monarr`), with `crates/monarr-ui` built separately to WASM via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh):
+The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **27 workspace members** (25 library crates under `crates/`, plus `bin/monarr` and `bin/xtask`), with `crates/monarr-ui` built separately to WASM via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh):
 
 | Layer | Crates / Binaries | Responsibility |
 |---|---|---|
@@ -115,38 +121,44 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **24 workspace mem
 
 | Target / Profile | Manifest | Included Capabilities | Purpose |
 |---|---|---|---|
-| `monarr` (`default = ["full"]`, `0.1.0`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | All 24 capability flags below | Full unified control plane |
-| `monarr` (`--features nas-mediacenter`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `indexers`, `bt-external`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `crossseed`, `guardian`, `racer`, `collections`, `policy-sync`, `requests`, `retention`, `plex`, `horizon`, `web`, `mcp` | Lean NAS / Plex MediaCenter footprint |
+| `monarr` (`default = ["full"]`, `0.1.0`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | All 26 runtime modules + 3 build/CLI helpers (`maker`, `reader-check`, `media-library`) | Full unified control plane |
+| `monarr` (`--features nas-mediacenter`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `indexers`, `bt-external`, `media-tv`, `media-movies`, `media-subtitles`, `media-feeds`, `media-music`, `media-books`, `media-illustrated`, `crossseed`, `guardian`, `racer`, `collections`, `policy-sync`, `requests`, `retention`, `live-tv`, `plex`, `horizon`, `web`, `mcp`, `reader-check` | Lean NAS / Plex MediaCenter footprint |
 | `monarr` (`--features arr-ecosystem`) | [`bin/monarr/Cargo.toml`](./bin/monarr/Cargo.toml) | `media-feeds`, `transcode`, `integrity`, `collections`, `policy-sync`, `requests`, `retention`, `notifications`, `live-tv` | Extended `*arr` lifecycle bundle |
 
 ### Individual Cargo Features (`bin/monarr/Cargo.toml`)
 
-| Domain | Feature Flag | Backing Crate(s) | Scope |
+Monarr separates compile-time Cargo features (`compiled`) from runtime activation (`enabled`), live health (`healthy`), qualification (`operationally_qualified`), and restart state (`restart_required`). `media-library` compiles shared catalog types without activating `bt-external` or `indexers`.
+
+| Domain | Feature Flag | Backing Crate(s) | Scope & Runtime Qualification |
 |---|---|---|---|
-| **Discovery & Feeds** | `indexers` | `monarr-indexers` | Multi-indexer hub, token buckets, hourly quota budgets, Torznab/Newznab & native tracker APIs |
-| | `racer` | `monarr-racer` | Sub-second IRC / RSS release racing and filter evaluation |
-| | `media-feeds` | `monarr-arr/feeds`, `monarr-postprocess` | YouTube / `ytdl-sub` preset import and non-tracker RSS ingestion |
-| | `horizon` | `monarr-horizon` | Multi-source TV & movie release schedule radar and bounded LLM curator |
-| **Transport & Seeding** | `bt-external` | `monarr-clients` | Deep qBittorrent 4.x/5.x fleet engine (`sync/maindata`, VPN watchdog, path mappings), Transmission adapter, and per-tracker routing |
-| | `usenet` | `monarr-usenet`, `monarr-clients` | Usenet / NZB client integration (`SABnzbd`, `NZBGet`) |
-| | `crossseed` | `monarr-crossseed`, `monarr-clients` | In-process cross-seed search and v1/v2 Merkle hash matching |
-| | `guardian` | `monarr-guardian`, `monarr-clients` | HnR, share-limit, orphan staging, and Cleanuperr safety audits |
-| | `maker` | `monarr-maker` | Deterministic BEP-27 `.torrent` creation (`make-torrent`) |
-| **Media & Post-Ops** | `media-tv` | `monarr-media/tv`, `monarr-arr/sonarr`, `indexers`, `bt-external` | TV series tracking, quality scoring, and Sonarr v3 compat |
-| | `media-movies` | `monarr-media/movies`, `monarr-arr/radarr`, `indexers`, `bt-external` | Movie tracking, quality scoring, and Radarr v3 compat |
-| | `media-subtitles` | `monarr-postprocess/subtitles` | Sidecar subtitle language detection and post-processing |
-| | `transcode` | `monarr-arr/tdarr` | Hardlink-safe copy-on-write media transcode planning |
-| | `integrity` | `monarr-arr/checkrr` | Media container magic-byte and integrity scanning |
-| | `collections` | `monarr-arr/kometa`, `monarr-postprocess` | Smart collections, YAML import, Plex sync, and poster overlays |
-| | `policy-sync` | `monarr-arr/recyclarr` | Quality profile and custom-format YAML policy synchronization |
-| **Requests & Serving** | `requests` | `monarr-arr/seerr` | Media request workflows, `/requests` portal, and `/seerr` compat |
-| | `retention` | `monarr-arr/maintainerr` | Hardlink- and HnR-guarded retention evaluation and eviction |
-| | `notifications` | `monarr-arr/notifiarr` | Deduplicated notification routing and alerts |
-| | `live-tv` | `monarr-livetv` | Live TV channels, M3U/XMLTV EPG, and streaming routes |
-| | `mediaserver` | `monarr-mediaserver`, `monarr-postprocess` | Built-in self-hosted `/media` streaming server |
-| | `plex` | `monarr-plex` | Plex status, 3-way drift audit, and path-scoped library scans |
-| **Interfaces** | `web` | `monarr-web` | Axum REST API (`/api/v1/*`), WebSockets, `*arr` compat shims, and embedded WASM UI |
-| | `mcp` | `monarr-mcp` | Native Model Context Protocol server (`stdio` and `POST /mcp`) |
+| **Discovery & Signal** | `indexers` | `monarr-indexers` | Multi-indexer hub, token buckets, hourly quota budgets, Torznab/Newznab & native tracker APIs (`qualified`) |
+| | `racer` | `monarr-racer` | Sub-second IRC / RSS release racing and filter evaluation (`qualified`) |
+| | `horizon` | `monarr-horizon` | Multi-source TV & movie release schedule radar and bounded LLM curator (`qualified`) |
+| **Transport & Seeding** | `bt-external` | `monarr-clients` | Deep qBittorrent 4.x/5.x fleet engine (`sync/maindata`, VPN watchdog, path mappings), Transmission adapter, and per-tracker routing (`qualified`; required by `crossseed` and `guardian`) |
+| | `usenet` | `monarr-archive`, `monarr-usenet`, `monarr-clients` | NNTP/yEnc with opt-in PAR2 repair and archive extraction; accepts SABnzbd and NZBGet API requests when enabled (`experimental`, `modules.usenet = false` default). See [setup, tested formats and limits](docs/USENET_AND_RUNTIME_PLAN.md#implementation-and-validation). |
+| | `crossseed` | `monarr-crossseed`, `monarr-clients` | In-process cross-seed search and v1/v2 Merkle hash matching (`qualified`; depends on `bt-external`) |
+| | `guardian` | `monarr-guardian`, `monarr-clients` | HnR, share-limit, orphan staging, and Cleanuperr safety audits (`qualified`; depends on `bt-external`) |
+| | `maker` *(CLI helper)* | `monarr-maker` | Deterministic BEP-27 `.torrent` creation (`make-torrent`, Cargo feature only) |
+| **Catalog Acquisition** | `media-tv` | `monarr-media/tv`, `monarr-arr/sonarr` | TV series tracking, quality scoring, and Sonarr v3 compat (`qualified`; uses `media-library`) |
+| | `media-movies` | `monarr-media/movies`, `monarr-arr/radarr` | Movie tracking, quality scoring, and Radarr v3 compat (`qualified`; uses `media-library`) |
+| | `media-feeds` | `monarr-arr/feeds`, `monarr-postprocess` | YouTube / `ytdl-sub` preset import and non-tracker RSS ingestion (`preview_timers`) |
+| | `media-music` | `monarr-arr/media-music` | Music catalog indexing and read-only shadow coverage (`shadow_preview`) |
+| | `media-books` | `monarr-arr/media-books`, `reader-check` | Native book/audiobook catalog indexing and validation (`preview_only`) |
+| | `media-illustrated` | `monarr-arr/media-illustrated`, `reader-check` | Native comic/manga catalog indexing and validation (`preview_only`) |
+| | `reader-check` *(helper)* | `monarr-arr`, `monarr-archive` | Archive preflight validation shared by `media-books` and `media-illustrated` (Cargo feature only) |
+| **Post-Import Ops & Policy** | `media-subtitles` | `monarr-postprocess/subtitles` | Sidecar subtitle language detection and post-processing (`qualified`) |
+| | `transcode` | `monarr-arr/tdarr`, `monarr-postprocess` | Hardlink-safe copy-on-write media transcode planning (`qualified`) |
+| | `integrity` | `monarr-arr/checkrr`, `monarr-postprocess` | Media container magic-byte and integrity scanning (`qualified`) |
+| | `collections` | `monarr-arr/kometa`, `monarr-postprocess` | Smart collections, YAML import, Plex sync, and poster overlays (`qualified`) |
+| | `policy-sync` | `monarr-arr/recyclarr` | Quality profile and custom-format YAML policy synchronization (`qualified`) |
+| **Requests & Serving** | `requests` | `monarr-arr/seerr`, `monarr-plex` | Media request workflows, `/requests` portal, and `/seerr` compat (`qualified`) |
+| | `retention` | `monarr-arr/maintainerr` | Hardlink- and HnR-guarded retention evaluation and reversible staging (`guarded_preview`) |
+| | `notifications` | `monarr-arr/notifiarr` | Deduplicated notification routing and alerts (`qualified`) |
+| | `live-tv` | `monarr-livetv` | Live TV channels, M3U/XMLTV EPG, and streaming routes (`qualified`) |
+| | `mediaserver` | `monarr-mediaserver`, `monarr-postprocess` | Built-in self-hosted `/media` streaming server (`qualified`) |
+| | `plex` | `monarr-plex` | Plex status, 3-way drift audit, and path-scoped library scans (`qualified`) |
+| **Interfaces** | `web` | `monarr-web` | Axum REST API (`/api/v1/*`), WebSockets, `*arr` compat shims, and embedded WASM UI (disabling requires daemon shutdown) |
+| | `mcp` | `monarr-mcp` | Native Model Context Protocol server (`stdio` and `POST /mcp`; route/token/security-weakening changes require restart) |
 
 ---
 
@@ -167,7 +179,7 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **24 workspace mem
 
 ### Zero-Node.js Leptos CSR WebAssembly UI (`monarr`)
 
-- **Single-binary asset bundle:** Built with pure Rust (`Leptos CSR`, `wasm-bindgen`, `wasm-opt -Oz`) via [`scripts/build_ui_wasm.sh`](./scripts/build_ui_wasm.sh) under a hard **`<= 1 MiB` gzipped** budget (WASM + JS + CSS + WebGL2 `globe.js`).
+- **Single-binary asset bundle:** The [UI build](./scripts/build_ui_wasm.sh) packages Leptos, WebAssembly and browser bindings. `xtask bundle` checks the versioned startup assets against **1 MiB gzipped** and the on-demand Rust globe module and bindings against **64 KiB gzipped**.
 - **Power-console workspaces:** 7-landmark navigation (`Overview`, `Library` [incl. `Schedule`], `Requests`, `Pipeline`, `Globe`, `Ops`, `Settings`), global command palette (`Cmd/Ctrl+K`), keyboard chord navigation (`g` + view key), live qBittorrent fleet & VPN status strip, slide-over Torrent Inspector, Incognito mask (`Shift+I`), and an isolated requester PWA at `/requests`.
 
 ### Headless MCP & Compatibility APIs
@@ -184,6 +196,10 @@ The Cargo workspace in [`Cargo.toml`](./Cargo.toml) organizes **24 workspace mem
 | [`docs/QBITTORRENT_INTEGRATION.md`](./docs/QBITTORRENT_INTEGRATION.md) | Unmodified qBittorrent v5.3.1 Modes A/B/C, pinned release manifest, `MigrationVersion=12`, Bearer/Cookie sync split, BTN/PTP compliance, single-`SIGTERM` shutdown, and `torrents.db` backups |
 | [`docs/MCP_AND_API_AGENT_GUIDE.md`](./docs/MCP_AND_API_AGENT_GUIDE.md) | MCP toolsets, qBittorrent fleet tools, resources, prompts, REST security guards, and agent constitution |
 | [`docs/arr-ecosystem-architecture.md`](./docs/arr-ecosystem-architecture.md) | 6-archetype decomposition, SQLite schema graph, quota lanes, and inode safety |
+| [Architecture gap implementation plan](./docs/ARCHITECTURE_GAP_PLAN.md) | Risk priorities, dependencies, implementation steps, acceptance checks and rollback for the December 14 review |
+| [Monarr finish plan](./docs/ROADMAP.md) | [Current audit](./docs/arr-rebuild/evidence/status-2026-12-13.md), [next TV and movie checks](./docs/arr-rebuild/07-tv-and-movies.md#remaining-work) and [delivery order](./docs/ROADMAP.md#replacement-order) |
+| [Rust consolidation and compatibility](./docs/RUST_CONSOLIDATION.md) | Retained engines, native replacements, parity checks, performance targets and remaining work |
+| [Rebuild status by phase](./docs/arr-rebuild/README.md#delivery-sequence) | Results for 92 tasks across 19 phases, [dependencies](./docs/arr-rebuild/delivery.csv), [delivery plan](./docs/arr-rebuild/DELIVERY.md) and [verification history](./docs/arr-rebuild/EXECUTION.md) |
 | [`monarr.example.toml`](./monarr.example.toml) | Full `monarr` configuration reference (including multi-instance qBittorrent & `path_mappings`) |
 | [`CHANGELOG.md`](./CHANGELOG.md) | Release history for `monarr` |
 | [`CONTRIBUTING.md`](./CONTRIBUTING.md) | Toolchain setup, verification gates, privacy hygiene, and contribution guide |

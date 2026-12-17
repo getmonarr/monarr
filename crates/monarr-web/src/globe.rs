@@ -56,6 +56,8 @@ pub(crate) struct GlobeSetHomeReq {
     label: String,
     #[serde(default)]
     auto: bool,
+    #[serde(default)]
+    lookup_once: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,19 +121,55 @@ pub(crate) async fn asset_globe_js(
     headers: HeaderMap,
     Query(q): Query<AssetVersionQuery>,
 ) -> Response {
-    let expected_v = crate::assets::GLOBE_JS_ETAG.trim_matches('"');
+    globe_asset(
+        headers,
+        q,
+        crate::assets::GLOBE_JS_GZ,
+        "application/javascript; charset=utf-8",
+        crate::assets::GLOBE_JS_ETAG,
+    )
+}
+
+pub(crate) async fn asset_geometry_js(
+    headers: HeaderMap,
+    Query(q): Query<AssetVersionQuery>,
+) -> Response {
+    globe_asset(
+        headers,
+        q,
+        crate::assets::GEOMETRY_JS_GZ,
+        "application/javascript; charset=utf-8",
+        crate::assets::GEOMETRY_JS_ETAG,
+    )
+}
+
+pub(crate) async fn asset_geometry_wasm(
+    headers: HeaderMap,
+    Query(q): Query<AssetVersionQuery>,
+) -> Response {
+    globe_asset(
+        headers,
+        q,
+        crate::assets::GEOMETRY_WASM_GZ,
+        "application/wasm",
+        crate::assets::GEOMETRY_WASM_ETAG,
+    )
+}
+
+fn globe_asset(
+    headers: HeaderMap,
+    q: AssetVersionQuery,
+    bytes: &'static [u8],
+    mime: &'static str,
+    etag: &'static str,
+) -> Response {
+    let expected_v = etag.trim_matches('"');
     let cache_control = if q.v.as_deref().map(str::trim) == Some(expected_v) {
         "public, max-age=31536000, immutable"
     } else {
         "public, max-age=300, must-revalidate"
     };
-    crate::assets::serve_precompressed_asset(
-        &headers,
-        crate::assets::GLOBE_JS_GZ,
-        "application/javascript; charset=utf-8",
-        crate::assets::GLOBE_JS_ETAG,
-        cache_control,
-    )
+    crate::assets::serve_precompressed_asset(&headers, bytes, mime, etag, cache_control)
 }
 
 pub(crate) async fn api_globe_status(
@@ -211,7 +249,15 @@ pub(crate) async fn api_globe_set_home(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let res = if body.auto {
+    let res = if body.lookup_once {
+        if body.auto || body.lat.is_some() || body.lon.is_some() {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "A WAN preview cannot also set home",
+            );
+        }
+        st.control.globe_lookup_wan().await
+    } else if body.auto {
         st.control.globe_reset_home().await
     } else {
         let (Some(lat), Some(lon)) = (body.lat, body.lon) else {
@@ -828,6 +874,10 @@ mod tests {
                 "buckets": [],
             }))
         }
+        async fn globe_lookup_wan(&self) -> Result<Value> {
+            Ok(json!({ "label": "Test city", "lat": 1.23, "lon": 4.56 }))
+        }
+
         async fn globe_geocode(&self, query: &str) -> Result<Value> {
             Ok(json!({
                 "results": [{
@@ -1078,6 +1128,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fiber_resp.status(), StatusCode::OK);
+
+        // An explicit WAN lookup only previews a location. Reject ambiguous
+        // payloads instead of silently choosing between preview and mutation.
+        for (auth, body, expected) in [
+            (
+                false,
+                json!({"lookup_once": true}),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                true,
+                json!({"lookup_once": true, "auto": true}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                true,
+                json!({"lookup_once": true, "lat": 1, "lon": 2}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (true, json!({"lookup_once": true}), StatusCode::OK),
+        ] {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/api/v1/globe/home")
+                .header("Content-Type", "application/json");
+            if auth {
+                req = req.header("Authorization", "Bearer secret-globe-tok");
+            }
+            let resp = app
+                .clone()
+                .oneshot(req.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected);
+            if expected.is_success() {
+                let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+                let home: Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(home["label"], "Test city");
+            }
+        }
 
         // Geocode endpoint fails closed without auth and works with auth
         let geo_unauth = app

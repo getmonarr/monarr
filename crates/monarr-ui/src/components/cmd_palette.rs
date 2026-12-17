@@ -205,7 +205,7 @@ pub fn cmd_palette() -> AnyView {
                     Route::Library(LibraryTab::Collections),
                 ),
                 (
-                    "Library · Schedule & Horizon",
+                    "Calendar",
                     "g c · Month, Week, Agenda, Radar",
                     Route::Library(LibraryTab::Schedule),
                 ),
@@ -374,7 +374,7 @@ pub fn cmd_palette() -> AnyView {
             });
             all.push(CmdEntry {
                 group: "BT Action",
-                title: "Toggle Alt-Speed (Turtle)".to_string(),
+                title: "Toggle speed limits".to_string(),
                 subtitle: "Switch qBittorrent alternative speed limits".to_string(),
                 action: CmdAction::ToggleAltSpeed,
             });
@@ -560,9 +560,9 @@ pub fn cmd_palette() -> AnyView {
                                 app.toast(
                                     "ok",
                                     if next {
-                                        "Alt-Speed (Turtle) enabled"
+                                        "Speed limits enabled"
                                     } else {
-                                        "Alt-Speed (Turtle) disabled"
+                                        "Speed limits disabled"
                                     },
                                 );
                                 app.trigger_refresh();
@@ -604,7 +604,11 @@ pub fn cmd_palette() -> AnyView {
                                 <input
                                     type="text"
                                     class="cmd-input"
-                                    autofocus=true
+                                    role="combobox"
+                                    aria-expanded="true"
+                                    aria-controls="command-list"
+                                    aria-label="Search commands"
+                                    aria-activedescendant=move || (!entries().is_empty()).then(|| crate::api::fmt_pre("command-", &selected.get()))
                                     placeholder="Jump to workspace, library item, transfer, or action..."
                                     prop:value=move || query.get()
                                     on:input=move |ev| {
@@ -642,7 +646,7 @@ pub fn cmd_palette() -> AnyView {
                                 />
                                 <kbd>"ESC"</kbd>
                             </div>
-                            <div class="modal-body cmd-palette-body">
+                            <div id="command-list" role="listbox" aria-label="Commands" class="modal-body cmd-palette-body">
                                 {move || {
                                     let list = entries();
                                     let sel = selected.get() as usize;
@@ -658,7 +662,7 @@ pub fn cmd_palette() -> AnyView {
                                             let sub_cls = if is_sensitive { "trunc field-hint sensitive-text" } else { "trunc field-hint" };
                                             let act = item.action.clone();
                                             view! {
-                                                <button class=cls type="button" on:click=move |_| run_action(act.clone())>
+                                                <button id=crate::api::fmt_pre("command-", &idx) role="option" aria-selected=(idx == sel).to_string() tabindex="-1" class=cls type="button" on:click=move |_| run_action(act.clone())>
                                                     <div class="mw-0 ta-l">
                                                         <div class=title_cls>{item.title}</div>
                                                         <div class=sub_cls>{item.subtitle}</div>
@@ -696,7 +700,7 @@ pub fn cmd_palette() -> AnyView {
                                             <tr><td><kbd>"⌘K / Ctrl+K"</kbd></td><td>"Open Command Palette"</td></tr>
                                             <tr><td><kbd>"g o"</kbd></td><td>"System Overview"</td></tr>
                                             <tr><td><kbd>"g l"</kbd></td><td>"Library (TV Series)"</td></tr>
-                                            <tr><td><kbd>"g c"</kbd></td><td>"Release Schedule"</td></tr>
+                                            <tr><td><kbd>"g c"</kbd></td><td>"Calendar"</td></tr>
                                             <tr><td><kbd>"g r"</kbd></td><td>"Discover & Requests"</td></tr>
                                             <tr><td><kbd>"g p"</kbd></td><td>"Pipeline (Transfers)"</td></tr>
                                             <tr><td><kbd>"g g"</kbd></td><td>"Swarm Globe"</td></tr>

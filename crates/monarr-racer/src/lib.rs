@@ -1,4 +1,6 @@
 pub mod actions;
+#[cfg(test)]
+mod admission_tests;
 pub mod definitions;
 pub mod filters;
 pub mod irc;
@@ -6,9 +8,11 @@ pub mod irc_resolve;
 pub mod store;
 
 pub use actions::{
-    is_strict_whitelist_tracker_key, render_allowlisted_template, ActionExecutionDeps,
-    ActionExecutor, ActionJob, ActionPipeline, RacerActionSpec, RacerCrossSeedRequest,
-    RacerCrossSeedSink, RacerFreeSpaceProvider, RacerNotificationSink, RacerWebhookDispatch,
+    is_strict_whitelist_tracker_key, redact_racer_preview_text, render_allowlisted_template,
+    ActionExecutionDeps, ActionExecutor, ActionJob, ActionPipeline, RacerActionSpec,
+    RacerCrossSeedRequest, RacerCrossSeedSink, RacerFreeSpaceProvider, RacerNotificationSink,
+    RacerPolicyCheckRequest, RacerReservationDecision, RacerReservationGate,
+    RacerReservationRequest, RacerRuntimePolicy, RacerWebhookDispatch, StoreReservationGate,
     ACTION_CONCURRENCY_MAX, ACTION_QUEUE_CAP, MAX_WEBHOOK_PAYLOAD_BYTES,
 };
 pub use definitions::{
@@ -41,10 +45,13 @@ pub use irc_resolve::{
     ANNOUNCE_SECRET_CACHE_CAP, ANNOUNCE_SECRET_TTL,
 };
 pub use store::{
-    generate_announce_id, validate_action_upsert, validate_network_upsert, ActionExecutionSummary,
+    generate_announce_id, is_owned_generated_network_secret_key, validate_action_upsert,
+    validate_network_upsert, ActionDedupReceipt, ActionExecutionSummary, ActionRateHit,
     RacerActionRow, RacerActionUpsert, RacerAnnounceQuery, RacerAnnounceRow, RacerAnnounceStats,
-    RacerNetworkRow, RacerNetworkUpsert, RacerStore, KV_RACER_LISTEN_ONLY,
-    MAX_RACER_ANNOUNCES_QUERY_LIMIT, MAX_RACER_ANNOUNCES_ROWS,
+    RacerNetworkRow, RacerNetworkUpsert, RacerStore, SharedReleaseReservation,
+    DEFAULT_ACTION_DEDUP_WINDOW_SECS, KV_RACER_ACTION_DEDUP_PREFIX, KV_RACER_ACTION_HOURLY_PREFIX,
+    KV_RACER_LISTEN_ONLY, KV_RACER_SHARED_RESERVATIONS, MAX_ACTION_DEDUP_RECEIPTS,
+    MAX_RACER_ANNOUNCES_QUERY_LIMIT, MAX_RACER_ANNOUNCES_ROWS, MAX_SHARED_RESERVATIONS,
 };
 
 use async_trait::async_trait;
@@ -103,6 +110,7 @@ pub struct RacerEngine {
     events: EventBus,
     rate_limiter: Arc<Mutex<FilterRateLimiter>>,
     dup_cache: Arc<Mutex<DuplicateAnnounceCache>>,
+    dedup_restored: Arc<tokio::sync::Mutex<bool>>,
     invite_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
     mention_history: Arc<Mutex<HashMap<String, VecDeque<DateTime<Utc>>>>>,
     outbound_txs: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<AuthorizedIrcOutbound>>>>,
@@ -159,6 +167,7 @@ impl RacerEngine {
             events,
             rate_limiter: Arc::new(Mutex::new(FilterRateLimiter::new())),
             dup_cache: Arc::new(Mutex::new(DuplicateAnnounceCache::new())),
+            dedup_restored: Arc::new(tokio::sync::Mutex::new(false)),
             invite_history: Arc::new(Mutex::new(HashMap::new())),
             mention_history: Arc::new(Mutex::new(HashMap::new())),
             outbound_txs: Arc::new(Mutex::new(HashMap::new())),
@@ -357,7 +366,95 @@ impl RacerEngine {
             grouped.entry(act.filter_id.clone()).or_default().push(act);
         }
         self.set_filter_actions(grouped);
+
+        self.restore_dedup_history().await?;
         Ok(())
+    }
+
+    /// Restore bounded duplicate-detection history from stored accepted matched
+    /// announcements using their actual recorded `created_at` timestamps without
+    /// clearing the live in-memory duplicate cache or overwriting newer live entries.
+    pub async fn restore_dedup_history(&self) -> Result<usize> {
+        let mut restored_flag = self.dedup_restored.lock().await;
+        if *restored_flag {
+            return Ok(0);
+        }
+
+        let store = self
+            .store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| MonarrError::Config("RacerStore not attached".into()))?;
+
+        let (max_dedup_hours, max_rate_hours) = {
+            let guard = self
+                .compiled_filters
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let dedup_h = guard.iter().filter_map(|f| f.cfg.dedup_window_hours).max();
+            let rate_h = guard
+                .iter()
+                .filter_map(|f| {
+                    if f.cfg.max_downloads_per_week.is_some() {
+                        Some(7 * 24u32)
+                    } else if f.cfg.max_downloads_per_day.is_some() {
+                        Some(24u32)
+                    } else if f.effective_hourly_limit().is_some() {
+                        Some(1u32)
+                    } else {
+                        None
+                    }
+                })
+                .max();
+            (dedup_h, rate_h)
+        };
+        let Some(query_hours) = max_dedup_hours.into_iter().chain(max_rate_hours).max() else {
+            *restored_flag = true;
+            return Ok(0);
+        };
+
+        let cache_limit = self
+            .dup_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity();
+        let now = Utc::now();
+        let since = filters::dedup_cutoff(now, query_hours);
+        let dedup_since = max_dedup_hours.map(|h| filters::dedup_cutoff(now, h));
+        let rate_since = max_rate_hours.map(|h| filters::dedup_cutoff(now, h));
+        let rows = store
+            .list_matched_announces_since(since, cache_limit)
+            .await?;
+
+        let mut restored_count = 0usize;
+        {
+            let mut cache = self.dup_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut rl = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
+            // Store returns newest-first; insert oldest-first so bounded LRU eviction
+            // retains the most recent accepted announces.
+            for row in rows.iter().rev() {
+                if !is_accepted_matched_announce(row) || row.created_at < since {
+                    continue;
+                }
+                if dedup_since.is_some_and(|ds| row.created_at >= ds) {
+                    let keys = filters::AnnounceKeys::new(
+                        &row.tracker_key,
+                        &row.title,
+                        row.info_hash.as_deref(),
+                    );
+                    cache.record_at(keys, row.created_at);
+                    restored_count += 1;
+                }
+                if rate_since.is_some_and(|rs| row.created_at >= rs) {
+                    if let Some(ref fid) = row.matched_filter_id {
+                        rl.record_at(fid, row.created_at);
+                    }
+                }
+            }
+        }
+        *restored_flag = true;
+        Ok(restored_count)
     }
 
     pub fn current_filters(&self) -> Vec<RacerFilterConfig> {
@@ -375,8 +472,18 @@ impl RacerEngine {
         evaluate_compiled_filters(announce, &guard)
     }
 
+    /// Share dispatch, policy and connection state with callbacks owned by
+    /// this engine. They must not retain their own supervisor or task list.
+    pub fn callback_handle(&self) -> Self {
+        Self {
+            supervisor: Default::default(),
+            extra_tasks: Default::default(),
+            ..self.clone()
+        }
+    }
+
     pub fn build_supervisor(&self, cancel: CancellationToken) -> RacerNetworkSupervisor {
-        RacerNetworkSupervisor::new(Arc::new(self.clone()), cancel)
+        RacerNetworkSupervisor::new(Arc::new(self.callback_handle()), cancel)
     }
 
     /// Immediately trips the emergency IRC kill-switch and notifies all active IRC connections to disconnect.
@@ -761,10 +868,15 @@ impl RacerEngine {
             while rec.len() >= RECENT_ANNOUNCE_CAP {
                 rec.pop_front();
             }
+            let safe_download_url = if IrcAnnounceLocator::is_irc_locator(&ann.download_url) {
+                ann.download_url.clone()
+            } else {
+                redact_url_secrets(&ann.download_url)
+            };
             rec.push_back(ObservedAnnounce {
                 tracker: ann.tracker.clone(),
-                title: ann.title.clone(),
-                download_url: ann.download_url.clone(),
+                title: redact_racer_preview_text(&ann.title),
+                download_url: safe_download_url,
                 size_bytes: ann.size_bytes,
                 is_freeleech: ann.is_freeleech,
                 at: now,
@@ -791,12 +903,119 @@ impl RacerEngine {
             return;
         }
         if !IrcAnnounceLocator::is_irc_locator(&announce.download_url)
-            && url_contains_sensitive_params(&announce.download_url)
+            && (url_contains_sensitive_params(&announce.download_url)
+                || redact_url_secrets(&announce.download_url) != announce.download_url)
         {
             let secret = SecretString::new(announce.download_url.clone());
             announce.download_url =
                 self.secret_cache
                     .stage_url(announce_id, tracker_key, secret, true);
+        }
+    }
+
+    fn can_dispatch_live(&self) -> bool {
+        !self.is_kill_switched() && !self.is_listen_only()
+    }
+
+    fn suppressed_dispatch_reason(&self) -> String {
+        if self.is_kill_switched() {
+            return "dispatch suppressed by kill-switch".to_string();
+        }
+        if self.is_listen_only() {
+            return "dispatch suppressed by listen-only mode".to_string();
+        }
+        "dispatch suppressed".to_string()
+    }
+
+    fn persist_and_publish_implicit_catalog(
+        &self,
+        row: RacerAnnounceRow,
+        delay: Duration,
+        build_event: impl FnOnce() -> MonarrEvent + Send + 'static,
+    ) {
+        if let Some(store) = self.store.read().unwrap_or_else(|e| e.into_inner()).clone() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let eng = self.clone();
+                handle.spawn(async move {
+                    if let Err(e) = store
+                        .insert_announce_and_prune(&row, MAX_RACER_ANNOUNCES_ROWS)
+                        .await
+                    {
+                        warn!(
+                            announce_id = %row.id,
+                            error = %e,
+                            "failed persisting racer_announces row; dropping implicit release announce"
+                        );
+                        return;
+                    }
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let blocked_reason = if !eng.can_dispatch_live() {
+                        Some(eng.suppressed_dispatch_reason())
+                    } else {
+                        let (canonical_key, locator_key, norm_ih) =
+                            monarr_db::Database::canonical_release_identity(
+                                row.info_hash.as_deref(),
+                                None,
+                                Some(row.tracker_key.as_str()),
+                                Some(row.download_locator.as_str()),
+                                Some(row.title.as_str()),
+                            );
+                        match store
+                            .is_release_blocklisted(
+                                norm_ih.as_deref(),
+                                Some(&canonical_key),
+                                locator_key.as_deref(),
+                                &row.title,
+                            )
+                            .await
+                        {
+                            Ok(true) => Some("release blocklisted".to_string()),
+                            Err(e) => Some(format!("blocklist check failed: {e}")),
+                            Ok(false) => None,
+                        }
+                    };
+                    if let Some(reason) = blocked_reason {
+                        let rejected_summary = vec![ActionExecutionSummary {
+                            action_id: "implicit_internal_catalog".to_string(),
+                            action_type: "internal_catalog".to_string(),
+                            status: "rejected".to_string(),
+                            latency_ms: 0,
+                            detail: Some(reason),
+                        }];
+                        if let Err(e) = store
+                            .update_announce_actions(&row.id, &rejected_summary)
+                            .await
+                        {
+                            warn!(
+                                announce_id = %row.id,
+                                error = %e,
+                                "failed updating implicit InternalCatalog rejected summary after dispatch suppression"
+                            );
+                        }
+                    } else {
+                        eng.events.publish(build_event());
+                    }
+                });
+            } else {
+                warn!(
+                    announce_id = %row.id,
+                    "no tokio runtime available to persist racer_announces row; dropping implicit release announce"
+                );
+            }
+        } else if !delay.is_zero() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let eng = self.clone();
+                handle.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if eng.can_dispatch_live() {
+                        eng.events.publish(build_event());
+                    }
+                });
+            }
+        } else if self.can_dispatch_live() {
+            self.events.publish(build_event());
         }
     }
 
@@ -904,26 +1123,22 @@ impl RacerEngine {
             .clone();
 
         if compiled_filters.is_empty() {
-            self.persist_announce_async(Self::build_announce_row(
-                &announce_id,
-                origin,
-                &announce,
-                None,
-                "matched",
-                None,
-            ));
-            self.events.publish(MonarrEvent::ReleaseAnnounced {
-                source: "racer:catalog".to_string(),
-                tracker: announce.tracker,
-                title: announce.title,
-                download_url: announce.download_url,
-                size_bytes: announce.size_bytes,
-                is_freeleech: announce.is_freeleech,
-                announce_id: Some(announce_id),
-                filter_id: None,
-                target_catalog: Some("auto".to_string()),
-                category_override: None,
-                at: Utc::now(),
+            let row =
+                Self::build_announce_row(&announce_id, origin, &announce, None, "matched", None);
+            self.persist_and_publish_implicit_catalog(row, Duration::ZERO, move || {
+                MonarrEvent::ReleaseAnnounced {
+                    source: "racer:catalog".to_string(),
+                    tracker: announce.tracker,
+                    title: announce.title,
+                    download_url: announce.download_url,
+                    size_bytes: announce.size_bytes,
+                    is_freeleech: announce.is_freeleech,
+                    announce_id: Some(announce_id),
+                    filter_id: None,
+                    target_catalog: Some("auto".to_string()),
+                    category_override: None,
+                    at: Utc::now(),
+                }
             });
             return Some(FilterMatch {
                 filter_name: "catalog".to_string(),
@@ -958,13 +1173,53 @@ impl RacerEngine {
 
         let matched_filter_cfg = compiled_filters.iter().find(|f| f.id == matched.filter_id);
 
-        if let Some(window_hours) = matched.dedup_window_hours {
+        let configured_actions: Vec<RacerActionRow> = self
+            .actions_by_filter
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&matched.filter_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let has_explicit_actions = configured_actions.iter().any(|a| a.enabled);
+        let pipeline = self
+            .action_pipeline
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+
+        if has_explicit_actions && pipeline.is_none() {
+            warn!(
+                announce_id = %announce_id,
+                filter = %matched.filter_name,
+                "explicit actions configured without attached ActionPipeline; failing closed"
+            );
+            self.persist_announce_async(Self::build_announce_row(
+                &announce_id,
+                origin,
+                &announce,
+                Some((&matched.filter_id, &matched.filter_name)),
+                "pipeline_unavailable",
+                Some("explicit actions configured without attached ActionPipeline".to_string()),
+            ));
+            return None;
+        }
+
+        // Hold the duplicate check through the nonblocking admission decision.
+        // No code waits on the action worker while holding either lock.
+        let mut dedup = matched.dedup_window_hours.map(|hours| {
+            (
+                self.dup_cache.lock().unwrap_or_else(|e| e.into_inner()),
+                hours,
+            )
+        });
+        let keys = if let Some((cache, hours)) = &dedup {
             let ih = announce
                 .metadata
                 .as_ref()
                 .and_then(|m| m.info_hash.as_deref());
-            let mut dup = self.dup_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if dup.check_and_record(&tracker_key, &announce.title, ih, window_hours) {
+            let Some(keys) = cache.unseen(&tracker_key, &announce.title, ih, *hours) else {
+                drop(dedup);
                 self.persist_announce_async(Self::build_announce_row(
                     &announce_id,
                     origin,
@@ -974,9 +1229,34 @@ impl RacerEngine {
                     Some("duplicate release within dedup_window_hours".to_string()),
                 ));
                 return None;
-            }
-        }
+            };
+            Some(keys)
+        } else {
+            None
+        };
 
+        // Dropping the permit on rate-limit rejection releases the slot.
+        let slot = match pipeline
+            .as_ref()
+            .filter(|_| has_explicit_actions)
+            .map(ActionPipeline::try_reserve_owned)
+            .transpose()
+        {
+            Ok(slot) => slot,
+            Err(e) => {
+                drop(dedup);
+                warn!(error = %e, "racer action queue saturated; dropping job");
+                self.persist_announce_async(Self::build_announce_row(
+                    &announce_id,
+                    origin,
+                    &announce,
+                    Some((&matched.filter_id, &matched.filter_name)),
+                    "queue_saturated",
+                    Some(e.to_string()),
+                ));
+                return None;
+            }
+        };
         if let Some(f) = matched_filter_cfg {
             let hourly = f.effective_hourly_limit();
             let daily = f.cfg.max_downloads_per_day;
@@ -986,6 +1266,9 @@ impl RacerEngine {
                 if let Err(limit_reason) =
                     rl.check_and_record(&matched.filter_id, hourly, daily, weekly)
                 {
+                    drop(rl);
+                    drop(dedup);
+                    drop(slot);
                     debug!(
                         filter = %matched.filter_name,
                         reason = %limit_reason,
@@ -1005,97 +1288,127 @@ impl RacerEngine {
             }
         }
 
-        let configured_actions: Vec<RacerActionRow> = self
-            .actions_by_filter
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&matched.filter_id)
-            .cloned()
-            .unwrap_or_default();
+        if let (Some((cache, _)), Some(keys)) = (&mut dedup, keys) {
+            cache.record(keys);
+        }
+        drop(dedup);
 
-        let has_explicit_actions = configured_actions.iter().any(|a| a.enabled);
-        let pipeline = self
-            .action_pipeline
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        if let Some(slot) = slot {
+            let mut enabled_actions: Vec<&RacerActionRow> =
+                configured_actions.iter().filter(|a| a.enabled).collect();
+            enabled_actions
+                .sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
+            let pending_summaries: Vec<ActionExecutionSummary> = enabled_actions
+                .into_iter()
+                .map(|a| ActionExecutionSummary {
+                    action_id: a.id.clone(),
+                    action_type: a.action_type.clone(),
+                    status: "pending".to_string(),
+                    latency_ms: 0,
+                    detail: None,
+                })
+                .collect();
 
-        if has_explicit_actions {
-            if let Some(pipe) = pipeline {
-                let job = ActionJob {
-                    announce_id: announce_id.clone(),
-                    tracker_key: tracker_key.clone(),
-                    filter_id: matched.filter_id.clone(),
-                    filter_name: matched.filter_name.clone(),
-                    announce: announce.clone(),
-                    actions: configured_actions,
-                    dry_run: false,
-                };
-                if let Err(e) = pipe.try_enqueue(job) {
-                    warn!(error = %e, "racer action queue saturated; dropping job");
-                    self.persist_announce_async(Self::build_announce_row(
-                        &announce_id,
-                        origin,
-                        &announce,
-                        Some((&matched.filter_id, &matched.filter_name)),
-                        "queue_saturated",
-                        Some(e.to_string()),
-                    ));
-                    return None;
+            let mut row = Self::build_announce_row(
+                &announce_id,
+                origin,
+                &announce,
+                Some((&matched.filter_id, &matched.filter_name)),
+                "matched",
+                None,
+            );
+            row.action_summary = pending_summaries;
+
+            let job = ActionJob {
+                announce_id: announce_id.clone(),
+                tracker_key: tracker_key.clone(),
+                filter_id: matched.filter_id.clone(),
+                filter_name: matched.filter_name.clone(),
+                announce: announce.clone(),
+                actions: configured_actions,
+                dry_run: false,
+            };
+
+            if let Some(store) = self.store.read().unwrap_or_else(|e| e.into_inner()).clone() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let eng = self.clone();
+                    handle.spawn(async move {
+                        match store
+                            .insert_announce_and_prune(&row, MAX_RACER_ANNOUNCES_ROWS)
+                            .await
+                        {
+                            Ok(()) => {
+                                if eng.can_dispatch_live() {
+                                    slot.send(job);
+                                } else {
+                                    let reason = eng.suppressed_dispatch_reason();
+                                    let rejected_summaries: Vec<ActionExecutionSummary> = row
+                                        .action_summary
+                                        .into_iter()
+                                        .map(|mut s| {
+                                            s.status = "rejected".to_string();
+                                            s.detail = Some(reason.clone());
+                                            s
+                                        })
+                                        .collect();
+                                    if let Err(e) = store
+                                        .update_announce_actions(
+                                            &job.announce_id,
+                                            &rejected_summaries,
+                                        )
+                                        .await
+                                    {
+                                        warn!(
+                                            announce_id = %job.announce_id,
+                                            error = %e,
+                                            "failed updating explicit action rejected summaries after dispatch suppression"
+                                        );
+                                    }
+                                    warn!(
+                                        announce_id = %job.announce_id,
+                                        "kill-switch or listen-only activated before explicit action dispatch; dropping job"
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                warn!(
+                                    announce_id = %job.announce_id,
+                                    error = %e,
+                                    "failed persisting racer_announces row; dropping explicit action job"
+                                );
+                            }
+                        }
+                    });
+                } else {
+                    warn!(
+                        announce_id = %job.announce_id,
+                        "no tokio runtime available to persist racer_announces row; dropping explicit action job"
+                    );
                 }
-                self.persist_announce_async(Self::build_announce_row(
-                    &announce_id,
-                    origin,
-                    &announce,
-                    Some((&matched.filter_id, &matched.filter_name)),
-                    "matched",
-                    None,
-                ));
-                return Some(matched.into());
+            } else if self.can_dispatch_live() {
+                slot.send(job);
             }
+            return Some(matched.into());
         }
 
         // Legacy / default implicit InternalCatalog action path:
-        self.persist_announce_async(Self::build_announce_row(
+        let row = Self::build_announce_row(
             &announce_id,
             origin,
             &announce,
             Some((&matched.filter_id, &matched.filter_name)),
             "matched",
             None,
-        ));
+        );
 
         let source = format!("racer:{}", matched.filter_name);
         let filter_id = Some(matched.filter_id.clone());
         let category_override = matched.category.clone();
         let target_catalog = matched.target_catalog.clone();
         let legacy_match: FilterMatch = matched.into();
-
-        if legacy_match.delay_secs > 0 {
-            let eng = self.clone();
-            let delay = Duration::from_secs(legacy_match.delay_secs);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    if !eng.is_kill_switched() {
-                        eng.events.publish(MonarrEvent::ReleaseAnnounced {
-                            source,
-                            tracker: announce.tracker,
-                            title: announce.title,
-                            download_url: announce.download_url,
-                            size_bytes: announce.size_bytes,
-                            is_freeleech: announce.is_freeleech,
-                            announce_id: Some(announce_id),
-                            filter_id,
-                            target_catalog,
-                            category_override,
-                            at: Utc::now(),
-                        });
-                    }
-                });
-            }
-        } else {
-            self.events.publish(MonarrEvent::ReleaseAnnounced {
+        let delay = Duration::from_secs(legacy_match.delay_secs);
+        self.persist_and_publish_implicit_catalog(row, delay, move || {
+            MonarrEvent::ReleaseAnnounced {
                 source,
                 tracker: announce.tracker,
                 title: announce.title,
@@ -1107,8 +1420,8 @@ impl RacerEngine {
                 target_catalog,
                 category_override,
                 at: Utc::now(),
-            });
-        }
+            }
+        });
         Some(legacy_match)
     }
 
@@ -1124,6 +1437,15 @@ impl RacerEngine {
             },
         )
     }
+}
+
+fn is_accepted_matched_announce(row: &RacerAnnounceRow) -> bool {
+    row.decision == "matched"
+        && (row.action_summary.is_empty()
+            || row
+                .action_summary
+                .iter()
+                .any(|s| matches!(s.status.as_str(), "succeeded" | "pending")))
 }
 
 impl IrcHost for RacerEngine {
@@ -1290,7 +1612,14 @@ impl Module for RacerEngine {
             false
         };
 
-        // 2. Activate dynamic supervisor & reconcile DB networks if attached.
+        // 2. Activate dynamic supervisor & reconcile DB networks if attached,
+        // and restore dedup history on fresh boot if not already restored.
+        let startup_store = self.store.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if startup_store.is_some() {
+            if let Err(err) = self.restore_dedup_history().await {
+                warn!(error = %err, "failed to restore racer dedup history on startup");
+            }
+        }
         let supervisor = self
             .supervisor
             .read()
@@ -1298,8 +1627,7 @@ impl Module for RacerEngine {
             .clone();
         if let Some(ref sup) = supervisor {
             sup.activate(run_cancel.child_token());
-            let store = self.store.read().unwrap_or_else(|e| e.into_inner()).clone();
-            if let Some(store) = store {
+            if let Some(store) = startup_store {
                 match store.load_enabled_network_specs().await {
                     Ok(specs) => sup.reconcile(specs).await,
                     Err(err) => {
@@ -1964,17 +2292,27 @@ mod tests {
             Ok(None)
         }
         async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+            let computed_hash = match &req.source {
+                monarr_core::TransferSource::TorrentBytes(bytes) => {
+                    monarr_metainfo::metainfo::TorrentMetainfo::from_bytes(bytes)
+                        .map(|m| m.info_hash_v1_hex)
+                        .unwrap_or_else(|_| "deadbeef01".into())
+                }
+                _ => "deadbeef01".into(),
+            };
+            let tags = req.tags.clone();
             self.added.lock().unwrap().push(req);
             Ok(TransferInfo {
-                id: "deadbeef01".into(),
-                info_hash: "deadbeef01".into(),
+                id: computed_hash.clone(),
+                info_hash: computed_hash,
                 name: "Test.Release".into(),
                 backend: TransferBackendKind::Qbittorrent,
+                instance_id: "mock-qbit".into(),
                 state: TransferState::Downloading,
                 is_private: true,
                 tracker_domain: Some("broadcasthe.net".into()),
                 category: Some("tv-race".into()),
-                tags: vec!["fast".into()],
+                tags,
                 save_path: "/downloads".into(),
                 total_bytes: 1024,
                 added_at: Utc::now(),
@@ -2019,13 +2357,15 @@ mod tests {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf).await;
-                let body = b"d8:announce4:test4:infod4:name1:xe";
+                let mut body = b"d8:announce4:test4:infod6:lengthi1024e4:name1:x12:piece lengthi16384e6:pieces20:".to_vec();
+                body.extend_from_slice(&[0x11u8; 20]);
+                body.extend_from_slice(b"ee");
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
-                let _ = sock.write_all(body).await;
+                let _ = sock.write_all(&body).await;
             }
         });
         let staged = cache.stage_url(
@@ -2056,11 +2396,18 @@ mod tests {
             metadata: None,
         };
 
+        let db = Arc::new(monarr_db::Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(db));
+        let gate: Arc<dyn RacerReservationGate> =
+            Arc::new(StoreReservationGate::new(Arc::clone(&store)));
+
         // 1) Insufficient free_space_on_disk fails closed before hitting the transfer backend
         let low_space_exec = ActionExecutor::new(ActionExecutionDeps {
             resolver: Some(Arc::clone(&resolver) as Arc<dyn monarr_core::AnnounceDownloadResolver>),
             transfer_backend: Some(Arc::clone(&backend)),
             free_space_provider: Some(Arc::new(FixedFreeSpace(512))),
+            store: Some(Arc::clone(&store)),
+            reservation_gate: Some(Arc::clone(&gate)),
             events: events.clone(),
             ..Default::default()
         });
@@ -2097,6 +2444,8 @@ mod tests {
             resolver: Some(resolver),
             transfer_backend: Some(backend),
             free_space_provider: Some(Arc::new(FixedFreeSpace(10 * 1024 * 1024))),
+            store: Some(store),
+            reservation_gate: Some(gate),
             events: events.clone(),
             ..Default::default()
         });
@@ -3897,6 +4246,7 @@ mod tests {
             store: Some(Arc::clone(&store)),
             http: HttpClientPool::new().unwrap(),
             events: events.clone(),
+            ..Default::default()
         });
 
         let actions = vec![
@@ -4596,5 +4946,731 @@ mod tests {
 
         cancel.cancel();
         let _ = io_task.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_action_fast_failure_persists_after_announce_durability() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+        let filter_cfg = AutobrrFilterConfig {
+            id: Some("f-fast-fail".into()),
+            name: "Fast-Fail".into(),
+            enabled: true,
+            trackers: vec!["ptp".into()],
+            dedup_window_hours: Some(12),
+            ..Default::default()
+        };
+        store
+            .upsert_filter(&monarr_db::RacerFilterRow {
+                id: "f-fast-fail".into(),
+                name: "Fast-Fail".into(),
+                enabled: true,
+                priority: 0,
+                filter_json: serde_json::to_value(&filter_cfg).unwrap(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+
+        let action = RacerActionRow {
+            id: "act-fast-fail".into(),
+            filter_id: "f-fast-fail".into(),
+            name: "Unconfigured Webhook".into(),
+            action_type: "webhook".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({}),
+            updated_at: Utc::now(),
+        };
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let eng = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events.clone(),
+        );
+        eng.attach_store(Arc::clone(&store));
+        eng.set_autobrr_filters(vec![filter_cfg]).unwrap();
+        eng.set_filter_actions(HashMap::from([("f-fast-fail".into(), vec![action])]));
+
+        let cancel = CancellationToken::new();
+        let (pipe, worker) = ActionPipeline::spawn_supervised(
+            ActionExecutionDeps {
+                store: Some(Arc::clone(&store)),
+                events,
+                ..Default::default()
+            },
+            cancel.child_token(),
+        );
+        eng.attach_action_pipeline(pipe);
+
+        let ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Fast.Failure.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/42".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann.clone()).is_some());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let persisted = loop {
+            let rows = store
+                .query_announces(&RacerAnnounceQuery::default())
+                .await
+                .unwrap();
+            if let Some(row) = rows
+                .into_iter()
+                .find(|r| r.action_summary.iter().any(|s| s.status == "failed"))
+            {
+                break row;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for fast failed action summary to persist"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(persisted.decision, "matched");
+        assert_eq!(persisted.action_summary.len(), 1);
+        assert_eq!(persisted.action_summary[0].action_id, "act-fast-fail");
+        assert_eq!(persisted.action_summary[0].status, "failed");
+
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev,
+            MonarrEvent::RacerActionExecuted { ref status, .. } if status == "failed"
+        ));
+
+        // Verify restore treats pending matched rows as a conservative dedup hold while failed rows are not.
+        store
+            .insert_announce_and_prune(
+                &RacerAnnounceRow {
+                    id: "ann-pending-hold".into(),
+                    network_id: Some("ptp".into()),
+                    tracker_key: "ptp".into(),
+                    channel: "#announce".into(),
+                    sender: "bot".into(),
+                    title: "Pending.Hold.2025.1080p.BluRay".into(),
+                    category: None,
+                    size_bytes: 1_000_000,
+                    is_freeleech: true,
+                    is_fasttorrent: false,
+                    uploader: None,
+                    info_hash: None,
+                    download_locator: "irc://ptp/torrent/43".into(),
+                    matched_filter_id: Some("f-fast-fail".into()),
+                    matched_filter_name: Some("Fast-Fail".into()),
+                    decision: "matched".into(),
+                    rejection_reason: None,
+                    action_summary: vec![ActionExecutionSummary {
+                        action_id: "act-fast-fail".into(),
+                        action_type: "webhook".into(),
+                        status: "pending".into(),
+                        latency_ms: 0,
+                        detail: None,
+                    }],
+                    created_at: Utc::now(),
+                },
+                MAX_RACER_ANNOUNCES_ROWS,
+            )
+            .await
+            .unwrap();
+
+        let rebooted = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        rebooted.attach_store(Arc::clone(&store));
+        rebooted.reload_from_store().await.unwrap();
+        assert!(rebooted.process_announce(ann).is_some());
+        assert!(rebooted
+            .process_announce(IrcAnnounce {
+                tracker: "ptp".into(),
+                title: "Pending.Hold.2025.1080p.BluRay".into(),
+                download_url: "irc://ptp/torrent/43".into(),
+                size_bytes: 1_000_000,
+                is_freeleech: true,
+                metadata: None,
+            })
+            .is_none());
+
+        cancel.cancel();
+        let _ = worker.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_action_not_dispatched_when_announce_insert_fails() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_racer_announce_insert
+                 BEFORE INSERT ON racer_announces
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated insert failure');
+                 END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+
+        let filter_cfg = AutobrrFilterConfig {
+            id: Some("f-insert-fail".into()),
+            name: "Insert-Fail".into(),
+            enabled: true,
+            trackers: vec!["ptp".into()],
+            ..Default::default()
+        };
+        let action = RacerActionRow {
+            id: "act-catalog".into(),
+            filter_id: "f-insert-fail".into(),
+            name: "Catalog".into(),
+            action_type: "internal_catalog".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({}),
+            updated_at: Utc::now(),
+        };
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let eng = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events.clone(),
+        );
+        eng.attach_store(Arc::clone(&store));
+        eng.set_autobrr_filters(vec![filter_cfg]).unwrap();
+        eng.set_filter_actions(HashMap::from([("f-insert-fail".into(), vec![action])]));
+
+        let cancel = CancellationToken::new();
+        let (pipe, worker) = ActionPipeline::spawn_supervised(
+            ActionExecutionDeps {
+                store: Some(Arc::clone(&store)),
+                events,
+                ..Default::default()
+            },
+            cancel.child_token(),
+        );
+        eng.attach_action_pipeline(pipe.clone());
+
+        let ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Trigger.Blocked.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/99".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann).is_some());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "insert failure must prevent any action or event dispatch"
+        );
+        assert!(store
+            .query_announces(&RacerAnnounceQuery::default())
+            .await
+            .unwrap()
+            .is_empty());
+
+        let reserved = (0..ACTION_QUEUE_CAP)
+            .map(|_| pipe.try_reserve())
+            .collect::<Result<Vec<_>>>();
+        assert!(
+            reserved.is_ok(),
+            "failed persistence must drop the owned permit without leaking queue capacity"
+        );
+        drop(reserved);
+
+        cancel.cancel();
+        let _ = worker.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn implicit_catalog_not_dispatched_when_announce_insert_fails() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_racer_announce_insert
+                 BEFORE INSERT ON racer_announces
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated insert failure');
+                 END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+
+        let filter_cfg = AutobrrFilterConfig {
+            id: Some("f-implicit-insert-fail".into()),
+            name: "Implicit-Insert-Fail".into(),
+            enabled: true,
+            trackers: vec!["ptp".into()],
+            ..Default::default()
+        };
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let eng = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events,
+        );
+        eng.attach_store(Arc::clone(&store));
+        eng.set_autobrr_filters(vec![filter_cfg]).unwrap();
+
+        let ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Implicit.Blocked.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/101".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann.clone()).is_some());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "insert failure must prevent implicit ReleaseAnnounced dispatch"
+        );
+
+        // No-filters implicit racer:catalog path must also fail closed on insert failure.
+        eng.set_autobrr_filters(vec![]).unwrap();
+        assert!(eng.process_announce(ann).is_some());
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "insert failure must prevent no-filter implicit racer:catalog dispatch"
+        );
+        assert!(store
+            .query_announces(&RacerAnnounceQuery::default())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn implicit_catalog_publishes_event_only_after_announce_row_is_durable() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+
+        let filter_cfg = AutobrrFilterConfig {
+            id: Some("f-implicit-ok".into()),
+            name: "Implicit-Ok".into(),
+            enabled: true,
+            trackers: vec!["ptp".into()],
+            ..Default::default()
+        };
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let eng = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events,
+        );
+        eng.attach_store(Arc::clone(&store));
+        eng.set_autobrr_filters(vec![filter_cfg]).unwrap();
+
+        let ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Implicit.Durable.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/102".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann).is_some());
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ann_id = match ev {
+            MonarrEvent::ReleaseAnnounced {
+                announce_id: Some(id),
+                ..
+            } => id,
+            other => panic!("expected ReleaseAnnounced with announce_id, got {other:?}"),
+        };
+
+        let rows = store
+            .query_announces(&RacerAnnounceQuery::default())
+            .await
+            .unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.id == ann_id)
+            .expect("matched announce row must already be durable at event consumption");
+        assert_eq!(row.decision, "matched");
+
+        // No-filters implicit racer:catalog path must also persist row before publishing event.
+        eng.set_autobrr_filters(vec![]).unwrap();
+        let no_filter_ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Implicit.NoFilter.Durable.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/1020".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(no_filter_ann).is_some());
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let ann_id2 = match ev2 {
+            MonarrEvent::ReleaseAnnounced {
+                ref source,
+                announce_id: Some(ref id),
+                ..
+            } => {
+                assert_eq!(source, "racer:catalog");
+                id.clone()
+            }
+            other => {
+                panic!("expected racer:catalog ReleaseAnnounced with announce_id, got {other:?}")
+            }
+        };
+
+        let rows2 = store
+            .query_announces(&RacerAnnounceQuery::default())
+            .await
+            .unwrap();
+        let row2 = rows2
+            .iter()
+            .find(|r| r.id == ann_id2)
+            .expect("no-filter catalog announce row must already be durable at event consumption");
+        assert_eq!(row2.decision, "matched");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_dispatch_honors_kill_switch_and_listen_only_before_publish_and_slot_send() {
+        async fn wait_for_rejected_row(store: &RacerStore, title: &str) -> RacerAnnounceRow {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let rows = store
+                    .query_announces(&RacerAnnounceQuery::default())
+                    .await
+                    .unwrap();
+                if let Some(row) = rows.into_iter().find(|r| {
+                    r.title == title
+                        && !r.action_summary.is_empty()
+                        && r.action_summary.iter().all(|s| s.status == "rejected")
+                }) {
+                    return row;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for stored rejected state for '{title}'"
+                );
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let eng = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events.clone(),
+        );
+        eng.attach_store(Arc::clone(&store));
+
+        // 1) No-filters implicit catalog suppressed if listen-only is enabled before async publish.
+        let ann1 = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Hold.Before.Publish.1080p".into(),
+            download_url: "irc://ptp/torrent/201".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann1.clone()).is_some());
+        eng.set_listen_only(true);
+        let row1 = wait_for_rejected_row(&store, &ann1.title).await;
+        assert_eq!(row1.decision, "matched");
+        assert_eq!(row1.action_summary.len(), 1);
+        assert_eq!(row1.action_summary[0].action_type, "internal_catalog");
+        assert_eq!(row1.action_summary[0].status, "rejected");
+        assert!(row1.action_summary[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("listen-only")));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        // 2) Explicit action slot.send suppressed if listen-only is enabled while waiting for insert.
+        eng.set_listen_only(false);
+        let filter_cfg = AutobrrFilterConfig {
+            id: Some("f-hold-slot".into()),
+            name: "Hold-Slot".into(),
+            enabled: true,
+            trackers: vec!["ptp".into()],
+            dedup_window_hours: Some(12),
+            ..Default::default()
+        };
+        let action = RacerActionRow {
+            id: "act-hold-slot".into(),
+            filter_id: "f-hold-slot".into(),
+            name: "Webhook".into(),
+            action_type: "webhook".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({}),
+            updated_at: Utc::now(),
+        };
+        eng.set_autobrr_filters(vec![filter_cfg.clone()]).unwrap();
+        eng.set_filter_actions(HashMap::from([("f-hold-slot".into(), vec![action])]));
+
+        let cancel = CancellationToken::new();
+        let (pipe, worker) = ActionPipeline::spawn_supervised(
+            ActionExecutionDeps {
+                store: Some(Arc::clone(&store)),
+                events,
+                ..Default::default()
+            },
+            cancel.child_token(),
+        );
+        eng.attach_action_pipeline(pipe.clone());
+
+        let ann2 = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "Hold.Before.Slot.Send.1080p".into(),
+            download_url: "irc://ptp/torrent/202".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann2.clone()).is_some());
+        eng.set_listen_only(true);
+        let row2 = wait_for_rejected_row(&store, &ann2.title).await;
+        assert_eq!(row2.decision, "matched");
+        assert_eq!(row2.action_summary.len(), 1);
+        assert_eq!(row2.action_summary[0].action_id, "act-hold-slot");
+        assert_eq!(row2.action_summary[0].status, "rejected");
+        assert!(row2.action_summary[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("listen-only")));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        let reserved = (0..ACTION_QUEUE_CAP)
+            .map(|_| pipe.try_reserve())
+            .collect::<Result<Vec<_>>>();
+        assert!(
+            reserved.is_ok(),
+            "suppressed slot.send must drop owned permit without leaking queue capacity"
+        );
+        drop(reserved);
+
+        // 3) Filtered implicit catalog suppressed if kill switch trips before async publish.
+        eng.set_listen_only(false);
+        eng.set_filter_actions(HashMap::new());
+        let ann3 = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "KillSwitch.Before.Publish.1080p".into(),
+            download_url: "irc://ptp/torrent/203".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann3.clone()).is_some());
+        eng.trigger_emergency_disconnect("ptp", "test kill switch SENSITIVE_TRACKER_MARKER");
+        let row3 = wait_for_rejected_row(&store, &ann3.title).await;
+        assert_eq!(row3.decision, "matched");
+        assert_eq!(row3.action_summary.len(), 1);
+        assert_eq!(row3.action_summary[0].action_type, "internal_catalog");
+        assert_eq!(row3.action_summary[0].status, "rejected");
+        assert!(row3.action_summary[0]
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("kill-switch") && !d.contains("SENSITIVE_TRACKER_MARKER")));
+        assert!(!row3
+            .rejection_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("SENSITIVE_TRACKER_MARKER"));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+
+        // Definitively canceled rows must not suppress future announces after fresh dedup restore.
+        store
+            .upsert_filter(&monarr_db::RacerFilterRow {
+                id: "f-hold-slot".into(),
+                name: "Hold-Slot".into(),
+                enabled: true,
+                priority: 0,
+                filter_json: serde_json::to_value(&filter_cfg).unwrap(),
+                updated_at: Utc::now(),
+            })
+            .await
+            .unwrap();
+        let rebooted = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            EventBus::default(),
+        );
+        rebooted.attach_store(Arc::clone(&store));
+        rebooted.reload_from_store().await.unwrap();
+        assert!(
+            rebooted.process_announce(ann1).is_some(),
+            "canceled implicit no-filter row must not suppress on fresh dedup restore"
+        );
+        assert!(
+            rebooted.process_announce(ann2).is_some(),
+            "canceled explicit action row must not suppress on fresh dedup restore"
+        );
+        assert!(
+            rebooted.process_announce(ann3).is_some(),
+            "canceled implicit filtered row must not suppress on fresh dedup restore"
+        );
+
+        cancel.cancel();
+        let _ = worker.await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_actions_without_pipeline_fail_closed_before_dedup_and_rate_limit() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let store = Arc::new(RacerStore::new(Arc::clone(&db)));
+
+        let filter_cfg = AutobrrFilterConfig {
+            id: Some("f-no-pipe".into()),
+            name: "No-Pipe".into(),
+            enabled: true,
+            trackers: vec!["ptp".into()],
+            dedup_window_hours: Some(12),
+            max_downloads_per_hour: Some(1),
+            ..Default::default()
+        };
+        let action = RacerActionRow {
+            id: "act-no-pipe".into(),
+            filter_id: "f-no-pipe".into(),
+            name: "Webhook".into(),
+            action_type: "webhook".into(),
+            enabled: true,
+            priority: 0,
+            continue_on_error: false,
+            delay_secs: 0,
+            max_grabs_per_hour: None,
+            retry_max: 0,
+            retry_backoff_secs: 1,
+            config_json: json!({}),
+            updated_at: Utc::now(),
+        };
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let eng = RacerEngine::new(
+            RacerConfig {
+                listen_only: false,
+                ..Default::default()
+            },
+            events.clone(),
+        );
+        eng.attach_store(Arc::clone(&store));
+        eng.set_autobrr_filters(vec![filter_cfg]).unwrap();
+        eng.set_filter_actions(HashMap::from([("f-no-pipe".into(), vec![action])]));
+
+        let ann = IrcAnnounce {
+            tracker: "ptp".into(),
+            title: "No.Pipeline.2025.1080p.BluRay".into(),
+            download_url: "irc://ptp/torrent/103".into(),
+            size_bytes: 1_000_000,
+            is_freeleech: true,
+            metadata: None,
+        };
+        assert!(eng.process_announce(ann.clone()).is_none());
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "missing ActionPipeline must fail closed without falling back to implicit dispatch"
+        );
+
+        let cancel = CancellationToken::new();
+        let (pipe, worker) = ActionPipeline::spawn_supervised(
+            ActionExecutionDeps {
+                store: Some(Arc::clone(&store)),
+                events,
+                ..Default::default()
+            },
+            cancel.child_token(),
+        );
+        eng.attach_action_pipeline(pipe);
+
+        assert!(
+            eng.process_announce(ann).is_some(),
+            "fail-closed rejection must not consume dedup or rate-limit budget"
+        );
+
+        cancel.cancel();
+        let _ = worker.await;
     }
 }

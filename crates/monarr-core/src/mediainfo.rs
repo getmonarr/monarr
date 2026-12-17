@@ -35,7 +35,7 @@ pub struct MediaInfoSummary {
     pub audio_tracks: Vec<MediaAudioTrack>,
     pub subtitle_languages: Vec<String>,
     pub subtitle_tracks: Vec<MediaSubtitleTrack>,
-    /// `"ffprobe" | "yt_dlp" | "container_header"`
+    /// `"ffprobe" | "native_pcm" | "native_flac" | "native_opus" | "native_vorbis" | "native_m4a" | "native_mp3" | "yt_dlp" | "container_header"`
     pub probe_source: String,
 }
 

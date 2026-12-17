@@ -1,0 +1,1016 @@
+Upstream,Operation,Versioned API path,Comparison,Monarr router,Upstream specification
+Sonarr,POST,/api/v3/autotagging,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/autotagging,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/autotagging/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/autotagging/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/autotagging/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/autotagging/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/system/backup,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:106,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/system/backup/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/system/backup/restore/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/system/backup/restore/upload,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/blocklist,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:255,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/blocklist/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:257,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/blocklist/bulk,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:256,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/calendar,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:301,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/calendar/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/command,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:245,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/command,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:245,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/command/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/command/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:246,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/customfilter,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/customfilter,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/customfilter/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/customfilter/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/customfilter/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/customformat,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:150 | crates/monarr-web/src/sonarr_compat.rs:154,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/customformat,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:150 | crates/monarr-web/src/sonarr_compat.rs:154,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/customformat/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:158 | crates/monarr-web/src/sonarr_compat.rs:164,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/customformat/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:158 | crates/monarr-web/src/sonarr_compat.rs:164,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/customformat/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:158 | crates/monarr-web/src/sonarr_compat.rs:164,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/customformat/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/customformat/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/customformat/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/wanted/cutoff,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:300,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/wanted/cutoff/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/delayprofile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:170 | crates/monarr-web/src/sonarr_compat.rs:174,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/delayprofile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:170 | crates/monarr-web/src/sonarr_compat.rs:174,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/delayprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:178 | crates/monarr-web/src/sonarr_compat.rs:184,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/delayprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:178 | crates/monarr-web/src/sonarr_compat.rs:184,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/delayprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:178 | crates/monarr-web/src/sonarr_compat.rs:184,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/delayprofile/reorder/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/diskspace,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:107 | crates/monarr-web/src/sonarr_compat.rs:108,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/downloadclient,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:122 | crates/monarr-web/src/sonarr_compat.rs:123,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/downloadclient,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/downloadclient/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/downloadclient/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/downloadclient/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/downloadclient/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/downloadclient/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/downloadclient/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/downloadclient/test,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/downloadclient/testall,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/downloadclient/action/{name},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/downloadclient,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/config/downloadclient/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/downloadclient/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/episode,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:231 | crates/monarr-web/src/sonarr_compat.rs:232,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/episode/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:234,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/episode/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:234,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/episode/monitor,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:233,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/episodefile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:235 | crates/monarr-web/src/sonarr_compat.rs:236,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/episodefile/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/episodefile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:237 | crates/monarr-web/src/sonarr_compat.rs:241,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/episodefile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:237 | crates/monarr-web/src/sonarr_compat.rs:241,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/episodefile/editor,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/episodefile/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/episodefile/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/filesystem,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/filesystem/type,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/filesystem/mediafiles,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/health,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:306,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/history,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:298,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/history/since,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/history/series,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/history/failed/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/host,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:113,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/config/host/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/host/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/importlist,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:258 | crates/monarr-web/src/sonarr_compat.rs:262,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/importlist,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:258 | crates/monarr-web/src/sonarr_compat.rs:262,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/importlist/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:266 | crates/monarr-web/src/sonarr_compat.rs:272,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/importlist/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:266 | crates/monarr-web/src/sonarr_compat.rs:272,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/importlist/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:266 | crates/monarr-web/src/sonarr_compat.rs:272,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/importlist/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/importlist/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/importlist/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/importlist/test,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/importlist/testall,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/importlist/action/{name},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/importlist,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/config/importlist/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/importlist/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/importlistexclusion,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:282 | crates/monarr-web/src/sonarr_compat.rs:286,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/importlistexclusion,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:282 | crates/monarr-web/src/sonarr_compat.rs:286,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/importlistexclusion/paged,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/importlistexclusion/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/importlistexclusion/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:294,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/importlistexclusion/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/importlistexclusion/bulk,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:290,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/indexer,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/indexer,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/indexer/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/indexer/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/indexer/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/indexer/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/indexer/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/indexer/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/indexer/test,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/indexer/testall,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/indexer/action/{name},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/indexer,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/config/indexer/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/indexer/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/indexerflag,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/language,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/language/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/languageprofile,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/languageprofile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:210 | crates/monarr-web/src/sonarr_compat.rs:211,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/languageprofile/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/languageprofile/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/languageprofile/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/languageprofile/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/localization,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/localization/language,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/localization/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/log,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/log/file,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/log/file/{filename},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/manualimport,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:302,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/manualimport,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:302,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/mediacover/{seriesId}/{filename},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/mediamanagement,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:114 | crates/monarr-web/src/sonarr_compat.rs:118,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/config/mediamanagement/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/mediamanagement/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/metadata,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/metadata,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/metadata/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/metadata/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/metadata/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/metadata/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/metadata/test,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/metadata/testall,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/metadata/action/{name},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/wanted/missing,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:299,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/wanted/missing/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/naming,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:109,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/config/naming/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/naming/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/naming/examples,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/notification,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:124,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/notification,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/notification/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/notification/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/notification/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/notification/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/notification/test,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/notification/testall,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/notification/action/{name},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/parse,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/qualitydefinition/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/qualitydefinition/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/qualitydefinition,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:148 | crates/monarr-web/src/sonarr_compat.rs:149,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/qualitydefinition/update,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/qualitydefinition/limits,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/qualityprofile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:127 | crates/monarr-web/src/sonarr_compat.rs:131,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/qualityprofile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:127 | crates/monarr-web/src/sonarr_compat.rs:131,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/qualityprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:135 | crates/monarr-web/src/sonarr_compat.rs:141,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/qualityprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:135 | crates/monarr-web/src/sonarr_compat.rs:141,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/qualityprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:135 | crates/monarr-web/src/sonarr_compat.rs:141,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/qualityprofile/schema,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/queue/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:254,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/queue/bulk,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:253,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/queue,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:249,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/queue/grab/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:251,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/queue/grab/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/queue/details,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:250,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/queue/status,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:252,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/release,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:247,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/release,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:247,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/releaseprofile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:190 | crates/monarr-web/src/sonarr_compat.rs:194,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/releaseprofile,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:190 | crates/monarr-web/src/sonarr_compat.rs:194,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/releaseprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:198 | crates/monarr-web/src/sonarr_compat.rs:204,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/releaseprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:198 | crates/monarr-web/src/sonarr_compat.rs:204,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/releaseprofile/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:198 | crates/monarr-web/src/sonarr_compat.rs:204,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/release/push,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:248,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/remotepathmapping,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/remotepathmapping,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/remotepathmapping/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/remotepathmapping/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/remotepathmapping/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/rename,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/rename/bulk,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/rootfolder,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/rootfolder,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:125 | crates/monarr-web/src/sonarr_compat.rs:126,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/rootfolder/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/rootfolder/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/seasonpass,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/series,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:214 | crates/monarr-web/src/sonarr_compat.rs:218,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/series,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:214 | crates/monarr-web/src/sonarr_compat.rs:218,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/series/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:227,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/series/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:227,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/series/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:227,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/series/editor,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:222,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/series/editor,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:222,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/series/{id}/folder,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/series/import,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/series/lookup,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:226,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/system/status,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:105,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/system/routes,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/system/routes/duplicate,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/system/shutdown,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/system/restart,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/tag,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:212,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,POST,/api/v3/tag,Same method and path template,crates/monarr-web/src/sonarr_compat.rs:212,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/tag/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:213,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,DELETE,/api/v3/tag/{id},Same method and path template,crates/monarr-web/src/sonarr_compat.rs:213,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/tag/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/tag/detail,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/tag/detail/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/system/task,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/system/task/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,PUT,/api/v3/config/ui/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/ui/{id},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/config/ui,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/update,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/log/file/update,No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Sonarr,GET,/api/v3/log/file/update/{filename},No matching route,,https://github.com/Sonarr/Sonarr/blob/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/alttitle,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/alttitle/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/autotagging,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/autotagging,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/autotagging/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/autotagging/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/autotagging/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/autotagging/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/system/backup,Same method and path template,crates/monarr-web/src/radarr_compat.rs:89,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/system/backup/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/system/backup/restore/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/system/backup/restore/upload,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/blocklist,Same method and path template,crates/monarr-web/src/radarr_compat.rs:234,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/blocklist/movie,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/blocklist/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:236,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/blocklist/bulk,Same method and path template,crates/monarr-web/src/radarr_compat.rs:235,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/calendar,Same method and path template,crates/monarr-web/src/radarr_compat.rs:240,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/collection,Same method and path template,crates/monarr-web/src/radarr_compat.rs:192,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/collection,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/collection/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:193,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/collection/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:193,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/command,Same method and path template,crates/monarr-web/src/radarr_compat.rs:223,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/command,Same method and path template,crates/monarr-web/src/radarr_compat.rs:223,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/command/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/command/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:224,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/credit,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/credit/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/customfilter,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/customfilter,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/customfilter/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/customfilter/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/customfilter/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/customformat,Same method and path template,crates/monarr-web/src/radarr_compat.rs:141 | crates/monarr-web/src/radarr_compat.rs:145,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/customformat,Same method and path template,crates/monarr-web/src/radarr_compat.rs:141 | crates/monarr-web/src/radarr_compat.rs:145,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/customformat/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:149 | crates/monarr-web/src/radarr_compat.rs:155,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/customformat/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:149 | crates/monarr-web/src/radarr_compat.rs:155,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/customformat/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:149 | crates/monarr-web/src/radarr_compat.rs:155,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/customformat/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/customformat/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/customformat/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/wanted/cutoff,Same method and path template,crates/monarr-web/src/radarr_compat.rs:239,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/delayprofile,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/delayprofile,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/delayprofile/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/delayprofile/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/delayprofile/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/delayprofile/reorder/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/diskspace,Same method and path template,crates/monarr-web/src/radarr_compat.rs:108 | crates/monarr-web/src/radarr_compat.rs:109,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/downloadclient,Same method and path template,crates/monarr-web/src/radarr_compat.rs:103 | crates/monarr-web/src/radarr_compat.rs:104,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/downloadclient,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/downloadclient/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/downloadclient/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/downloadclient/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/downloadclient/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/downloadclient/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/downloadclient/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/downloadclient/test,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/downloadclient/testall,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/downloadclient/action/{name},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/downloadclient,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/downloadclient/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/downloadclient/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/extrafile,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/filesystem,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/filesystem/type,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/filesystem/mediafiles,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/health,Same method and path template,crates/monarr-web/src/radarr_compat.rs:245,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/history,Same method and path template,crates/monarr-web/src/radarr_compat.rs:237,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/history/since,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/history/movie,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/history/failed/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/host,Same method and path template,crates/monarr-web/src/radarr_compat.rs:94,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/host/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/host/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/importlist,Same method and path template,crates/monarr-web/src/radarr_compat.rs:202 | crates/monarr-web/src/radarr_compat.rs:206,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/importlist,Same method and path template,crates/monarr-web/src/radarr_compat.rs:202 | crates/monarr-web/src/radarr_compat.rs:206,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/importlist/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:210 | crates/monarr-web/src/radarr_compat.rs:216,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/importlist/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:210 | crates/monarr-web/src/radarr_compat.rs:216,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/importlist/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:210 | crates/monarr-web/src/radarr_compat.rs:216,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/importlist/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/importlist/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/importlist/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/importlist/test,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/importlist/testall,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/importlist/action/{name},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/importlist,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/importlist/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/importlist/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/exclusions,Same method and path template,crates/monarr-web/src/radarr_compat.rs:197,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/exclusions,Same method and path template,crates/monarr-web/src/radarr_compat.rs:197,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/exclusions/paged,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/exclusions/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/exclusions/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:201,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/exclusions/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/exclusions/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/exclusions/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/importlist/movie,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/importlist/movie,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/indexer,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/indexer,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/indexer/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/indexer/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/indexer/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/indexer/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/indexer/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/indexer/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/indexer/test,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/indexer/testall,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/indexer/action/{name},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/indexer,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/indexer/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/indexer/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/indexerflag,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/language,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/language/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/localization,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/localization/language,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/log,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/log/file,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/log/file/{filename},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/manualimport,Same method and path template,crates/monarr-web/src/radarr_compat.rs:241,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/manualimport,Same method and path template,crates/monarr-web/src/radarr_compat.rs:241,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/mediacover/{movieId}/{filename},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/mediamanagement,Same method and path template,crates/monarr-web/src/radarr_compat.rs:95 | crates/monarr-web/src/radarr_compat.rs:99,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/mediamanagement/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/mediamanagement/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/metadata,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/metadata,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/metadata/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/metadata/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/metadata/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/metadata/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/metadata/test,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/metadata/testall,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/metadata/action/{name},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/metadata,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/metadata/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/metadata/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/wanted/missing,Same method and path template,crates/monarr-web/src/radarr_compat.rs:238,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/movie,Same method and path template,crates/monarr-web/src/radarr_compat.rs:163 | crates/monarr-web/src/radarr_compat.rs:167,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/movie,Same method and path template,crates/monarr-web/src/radarr_compat.rs:163 | crates/monarr-web/src/radarr_compat.rs:167,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/movie/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:178,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/movie/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:178,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/movie/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:178,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/movie/editor,Same method and path template,crates/monarr-web/src/radarr_compat.rs:171,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/movie/editor,Same method and path template,crates/monarr-web/src/radarr_compat.rs:171,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/moviefile,Same method and path template,crates/monarr-web/src/radarr_compat.rs:182 | crates/monarr-web/src/radarr_compat.rs:183,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/moviefile/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/moviefile/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:184 | crates/monarr-web/src/radarr_compat.rs:188,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/moviefile/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:184 | crates/monarr-web/src/radarr_compat.rs:188,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/moviefile/editor,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/moviefile/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/moviefile/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/movie/{id}/folder,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/movie/import,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/movie/lookup/tmdb,Same method and path template,crates/monarr-web/src/radarr_compat.rs:176,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/movie/lookup/imdb,Same method and path template,crates/monarr-web/src/radarr_compat.rs:177,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/movie/lookup,Same method and path template,crates/monarr-web/src/radarr_compat.rs:175,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/naming,Same method and path template,crates/monarr-web/src/radarr_compat.rs:90,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/naming/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/naming/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/naming/examples,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/notification,Same method and path template,crates/monarr-web/src/radarr_compat.rs:105,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/notification,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/notification/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/notification/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/notification/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/notification/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/notification/test,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/notification/testall,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/notification/action/{name},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/parse,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/qualitydefinition/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:133 | crates/monarr-web/src/radarr_compat.rs:137,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/qualitydefinition/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/qualitydefinition,Same method and path template,crates/monarr-web/src/radarr_compat.rs:131 | crates/monarr-web/src/radarr_compat.rs:132,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/qualitydefinition/update,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/qualitydefinition/limits,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/qualityprofile,Same method and path template,crates/monarr-web/src/radarr_compat.rs:110 | crates/monarr-web/src/radarr_compat.rs:114,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/qualityprofile,Same method and path template,crates/monarr-web/src/radarr_compat.rs:110 | crates/monarr-web/src/radarr_compat.rs:114,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/qualityprofile/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:119 | crates/monarr-web/src/radarr_compat.rs:125,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/qualityprofile/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:119 | crates/monarr-web/src/radarr_compat.rs:125,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/qualityprofile/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:119 | crates/monarr-web/src/radarr_compat.rs:125,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/qualityprofile/schema,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/queue/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:233,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/queue/bulk,Same method and path template,crates/monarr-web/src/radarr_compat.rs:232,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/queue,Same method and path template,crates/monarr-web/src/radarr_compat.rs:228,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/queue/grab/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:230,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/queue/grab/bulk,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/queue/details,Same method and path template,crates/monarr-web/src/radarr_compat.rs:229,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/queue/status,Same method and path template,crates/monarr-web/src/radarr_compat.rs:231,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/release,Same method and path template,crates/monarr-web/src/radarr_compat.rs:225,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/release,Same method and path template,crates/monarr-web/src/radarr_compat.rs:225,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/releaseprofile,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/releaseprofile,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/releaseprofile/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/releaseprofile/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/releaseprofile/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/release/push,Same method and path template,crates/monarr-web/src/radarr_compat.rs:226,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/remotepathmapping,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/remotepathmapping,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/remotepathmapping/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/remotepathmapping/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/remotepathmapping/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/rename,Same method and path template,crates/monarr-web/src/radarr_compat.rs:227,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/rootfolder,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/rootfolder,Same method and path template,crates/monarr-web/src/radarr_compat.rs:106 | crates/monarr-web/src/radarr_compat.rs:107,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/rootfolder/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/rootfolder/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/system/status,Same method and path template,crates/monarr-web/src/radarr_compat.rs:88,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/system/routes,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/system/routes/duplicate,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/system/shutdown,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/system/restart,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/tag,Same method and path template,crates/monarr-web/src/radarr_compat.rs:161,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,POST,/api/v3/tag,Same method and path template,crates/monarr-web/src/radarr_compat.rs:161,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/tag/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:162,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,DELETE,/api/v3/tag/{id},Same method and path template,crates/monarr-web/src/radarr_compat.rs:162,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/tag/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/tag/detail,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/tag/detail/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/system/task,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/system/task/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,PUT,/api/v3/config/ui/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/ui/{id},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/config/ui,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/update,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/log/file/update,No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Radarr,GET,/api/v3/log/file/update/{filename},No matching route,,https://github.com/Radarr/Radarr/blob/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json
+Prowlarr,GET,/api/v1/applications/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/applications/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:98,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/applications/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:98,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/applications,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:94,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/applications,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:94,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/applications/bulk,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/applications/bulk,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/applications/schema,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/applications/test,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/applications/testall,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/applications/action/{name},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/appprofile,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/appprofile,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/appprofile/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/appprofile/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/appprofile/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/appprofile/schema,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/system/backup,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/system/backup/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/system/backup/restore/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/system/backup/restore/upload,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/command/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/command/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/command,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/command,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/customfilter/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/customfilter/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/customfilter/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/customfilter,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/customfilter,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/config/development/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/development/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/development,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/downloadclient/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/downloadclient/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/downloadclient/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/downloadclient,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/downloadclient,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/downloadclient/bulk,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/downloadclient/bulk,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/downloadclient/schema,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/downloadclient/test,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/downloadclient/testall,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/downloadclient/action/{name},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/downloadclient/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/config/downloadclient/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/downloadclient,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/filesystem,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/filesystem/type,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/health,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:64,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/history,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/history/since,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/history/indexer,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/host/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/config/host/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/host,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexer/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:69,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/indexer/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:69,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/indexer/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:69,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexer,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:65,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexer,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:65,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/indexer/bulk,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/indexer/bulk,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexer/schema,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexer/test,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:75,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexer/testall,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexer/action/{name},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexer/categories,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexerproxy/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/indexerproxy/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:106,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/indexerproxy/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:106,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexerproxy,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:102,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexerproxy,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:102,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexerproxy/schema,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexerproxy/test,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexerproxy/testall,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/indexerproxy/action/{name},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexerstats,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:87,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexerstatus,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:83,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/localization,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/localization/options,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/log,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/log/file,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/log/file/{filename},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexer/{id}/newznab,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/indexer/{id}/download,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/notification/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/notification/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:114,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/notification/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:114,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/notification,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:110,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/notification,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:110,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/notification/schema,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/notification/test,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/notification/testall,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/notification/action/{name},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/search,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/search,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:88,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/search/bulk,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/system/status,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:60,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/system/routes,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/system/routes/duplicate,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/system/shutdown,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/system/restart,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/tag/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/tag/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,DELETE,/api/v1/tag/{id},Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:93,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/tag,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:89,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,POST,/api/v1/tag,Same method and path template,crates/monarr-web/src/prowlarr_routes.rs:89,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/tag/detail/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/tag/detail,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/system/task,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/system/task/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,PUT,/api/v1/config/ui/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/ui/{id},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/config/ui,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/update,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/log/file/update,No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Prowlarr,GET,/api/v1/log/file/update/{filename},No matching route,,https://github.com/Prowlarr/Prowlarr/blob/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json
+Seerr,GET,/api/v1/status,Same method and path template,crates/monarr-web/src/seerr_compat.rs:91,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/status/appdata,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/main,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/main,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/network,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/network,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/main/regenerate,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/jellyfin,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/jellyfin,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/jellyfin/library,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/settings/jellyfin/library/{libraryId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/jellyfin/library/sync,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/jellyfin/users,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/jellyfin/sync,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/jellyfin/sync,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/plex,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/plex,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/plex/library,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/settings/plex/library/{libraryId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/plex/library/sync,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/plex/sync,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/plex/sync,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/plex/devices/servers,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/plex/users,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/metadatas,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/settings/metadatas,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/metadatas/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/tautulli,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/tautulli,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/radarr,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/radarr,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/radarr/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/settings/radarr/{radarrId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/settings/radarr/{radarrId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/radarr/{radarrId}/profiles,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/sonarr,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/sonarr,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/sonarr/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/settings/sonarr/{sonarrId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/settings/sonarr/{sonarrId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/public,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/initialize,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/jobs,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/jobs/{jobId}/run,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/jobs/{jobId}/cancel,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/jobs/{jobId}/schedule,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/cache,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/cache/{cacheId}/flush,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/cache/dns/{dnsEntry}/flush,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/logs,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/email,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/email,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/email/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/discord,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/discord,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/discord/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/pushbullet,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/pushbullet,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/pushbullet/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/pushover,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/pushover,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/pushover/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/pushover/sounds,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/gotify,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/gotify,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/gotify/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/ntfy,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/ntfy,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/ntfy/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/slack,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/slack,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/slack/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/telegram,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/telegram,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/telegram/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/webpush,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/webpush,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/webpush/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/notifications/webhook,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/webhook,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/notifications/webhook/test,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/discover,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/discover,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/settings/discover/{sliderId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/settings/discover/{sliderId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/settings/discover/add,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/discover/reset,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/settings/about,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/auth/me,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/plex,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/jellyfin,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/jellyfin/quickconnect/initiate,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/auth/jellyfin/quickconnect/check,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/jellyfin/quickconnect/authenticate,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/local,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/logout,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/reset-password,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/auth/reset-password/{guid},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/user,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/import-from-plex,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/import-from-jellyfin,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/registerPushSubscription,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/pushSubscriptions,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/pushSubscription/{endpoint},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/user/{userId}/pushSubscription/{endpoint},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/user/{userId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/user/{userId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/jellyfin/{jellyfinUserId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/requests,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/quota,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/blocklist,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/blocklist,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/blocklist/{tmdbId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/blocklist/{tmdbId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/blacklist,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/blacklist,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/blacklist/{tmdbId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/blacklist/{tmdbId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/blocklist/collection/{collectionId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/blocklist/collection/{collectionId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/watchlist,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/watchlist/{tmdbId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/watchlist,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/settings/main,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/{userId}/settings/main,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/settings/password,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/{userId}/settings/password,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/{userId}/settings/linked-accounts/plex,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/user/{userId}/settings/linked-accounts/plex,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/{userId}/settings/linked-accounts/jellyfin,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/user/{userId}/settings/linked-accounts/jellyfin,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/{userId}/settings/linked-accounts/jellyfin/quickconnect,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/settings/notifications,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/{userId}/settings/notifications,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/settings/permissions,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/user/{userId}/settings/permissions,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/user/{userId}/watch_data,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/search,Same method and path template,crates/monarr-web/src/seerr_compat.rs:92,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/search/keyword,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/search/company,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/movies,Same method and path template,crates/monarr-web/src/seerr_compat.rs:94,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/movies/genre/{genreId},Same method and path template,crates/monarr-web/src/seerr_compat.rs:99,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/movies/language/{language},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/movies/studio/{studioId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/movies/upcoming,Same method and path template,crates/monarr-web/src/seerr_compat.rs:95,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/tv,Same method and path template,crates/monarr-web/src/seerr_compat.rs:103,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/tv/language/{language},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/tv/genre/{genreId},Same method and path template,crates/monarr-web/src/seerr_compat.rs:108,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/tv/network/{networkId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/tv/upcoming,Same method and path template,crates/monarr-web/src/seerr_compat.rs:104,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/trending,Same method and path template,crates/monarr-web/src/seerr_compat.rs:93,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/keyword/{keywordId}/movies,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/genreslider/movie,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/genreslider/tv,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/discover/watchlist,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/request,Same method and path template,crates/monarr-web/src/seerr_compat.rs:125,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/request,Same method and path template,crates/monarr-web/src/seerr_compat.rs:125,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/request/count,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/request/{requestId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/request/{requestId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/request/{requestId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/request/{requestId}/retry,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/request/{requestId}/{status},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/movie/{movieId},Same method and path template,crates/monarr-web/src/seerr_compat.rs:113,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/movie/{movieId}/recommendations,Same method and path template,crates/monarr-web/src/seerr_compat.rs:114,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/movie/{movieId}/similar,Same method and path template,crates/monarr-web/src/seerr_compat.rs:118,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/movie/{movieId}/ratings,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/movie/{movieId}/ratingscombined,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/tv/{tvId},Same method and path template,crates/monarr-web/src/seerr_compat.rs:119,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/tv/{tvId}/season/{seasonNumber},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/tv/{tvId}/recommendations,Same method and path template,crates/monarr-web/src/seerr_compat.rs:120,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/tv/{tvId}/similar,Same method and path template,crates/monarr-web/src/seerr_compat.rs:124,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/tv/{tvId}/ratings,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/person/{personId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/person/{personId}/combined_credits,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/media,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/media/{mediaId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/media/{mediaId}/file,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/media/{mediaId}/{status},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/media/{mediaId}/watch_data,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/collection/{collectionId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/service/radarr,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/service/radarr/{radarrId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/service/sonarr,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/service/sonarr/{sonarrId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/service/sonarr/lookup/{tmdbId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/regions,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/languages,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/studio/{studioId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/network/{networkId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/genres/movie,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/genres/tv,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/backdrops,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/issue,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/issue,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/issue/count,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/issue/{issueId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/issue/{issueId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/issue/{issueId}/comment,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/issueComment/{commentId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/issueComment/{commentId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/issueComment/{commentId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/issue/{issueId}/{status},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/keyword/{keywordId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/watchproviders/regions,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/watchproviders/movies,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/watchproviders/tv,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/certifications/movie,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/certifications/tv,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,GET,/api/v1/overrideRule,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/overrideRule,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,PUT,/api/v1/overrideRule/{ruleId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,DELETE,/api/v1/overrideRule/{ruleId},No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Seerr,POST,/api/v1/overrideRule/advancedRequest,No matching route,,https://github.com/seerr-team/seerr/blob/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml
+Lidarr,GET,/api/v1/album,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/album,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/album/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/album/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/album/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/album/monitor,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/album/lookup,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/albumstudio,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/artist/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/artist/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/artist/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/artist,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/artist,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/artist/editor,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/artist/editor,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/artist/lookup,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/autotagging/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/autotagging/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/autotagging/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/autotagging,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/autotagging,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/autotagging/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/system/backup,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/system/backup/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/system/backup/restore/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/system/backup/restore/upload,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/blocklist,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/blocklist/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/blocklist/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/calendar,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/calendar/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/command/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/command/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/command,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/command,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/customfilter/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/customfilter/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/customfilter/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/customfilter,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/customfilter,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/customformat/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/customformat/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/customformat/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/customformat,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/customformat,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/customformat/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/customformat/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/customformat/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/wanted/cutoff,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/wanted/cutoff/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/delayprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/delayprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/delayprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/delayprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/delayprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/delayprofile/reorder/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/diskspace,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/downloadclient/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/downloadclient/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/downloadclient/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/downloadclient,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/downloadclient,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/downloadclient/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/downloadclient/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/downloadclient/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/downloadclient/test,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/downloadclient/testall,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/downloadclient/action/{name},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/downloadclient/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/config/downloadclient/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/downloadclient,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/filesystem,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/filesystem/type,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/filesystem/mediafiles,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/health,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/history,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/history/since,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/history/artist,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/history/failed/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/host/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/config/host/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/host,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/importlist/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/importlist/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/importlist/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/importlist,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/importlist,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/importlist/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/importlist/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/importlist/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/importlist/test,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/importlist/testall,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/importlist/action/{name},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/importlistexclusion/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/importlistexclusion/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/importlistexclusion/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/importlistexclusion,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/importlistexclusion,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/indexer/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/indexer/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/indexer/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/indexer,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/indexer,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/indexer/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/indexer/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/indexer/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/indexer/test,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/indexer/testall,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/indexer/action/{name},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/indexer/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/config/indexer/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/indexer,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/indexerflag,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/language/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/language,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/localization,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/log,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/log/file,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/log/file/{filename},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/manualimport,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/manualimport,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/mediacover/artist/{artistId}/{filename},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/mediacover/album/{albumId}/{filename},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/mediamanagement/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/config/mediamanagement/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/mediamanagement,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/metadata/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/metadata/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/metadata/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/metadata,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/metadata,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/metadata/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/metadata/test,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/metadata/testall,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/metadata/action/{name},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/metadataprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/metadataprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/metadataprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/metadataprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/metadataprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/metadataprofile/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/metadataprovider/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/config/metadataprovider/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/metadataprovider,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/wanted/missing,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/wanted/missing/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/naming/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/config/naming/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/naming,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/naming/examples,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/notification/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/notification/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/notification/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/notification,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/notification,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/notification/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/notification/test,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/notification/testall,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/notification/action/{name},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/parse,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/qualitydefinition/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/qualitydefinition/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/qualitydefinition,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/qualitydefinition/update,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/qualityprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/qualityprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/qualityprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/qualityprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/qualityprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/qualityprofile/schema,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/queue/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/queue/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/queue,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/queue/grab/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/queue/grab/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/queue/details,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/queue/status,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/release,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/release,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/releaseprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/releaseprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/releaseprofile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/releaseprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/releaseprofile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/release/push,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/remotepathmapping/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/remotepathmapping/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/remotepathmapping/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/remotepathmapping,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/remotepathmapping,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/rename,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/retag,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/rootfolder/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/rootfolder/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/rootfolder/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/rootfolder,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/rootfolder,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/search,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/system/status,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/system/routes,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/system/routes/duplicate,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/system/shutdown,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/system/restart,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/tag/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/tag/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/tag/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/tag,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,POST,/api/v1/tag,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/tag/detail/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/tag/detail,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/system/task,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/system/task/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/track,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/track/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/trackfile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/trackfile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/trackfile/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/trackfile,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/trackfile/editor,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,DELETE,/api/v1/trackfile/bulk,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,PUT,/api/v1/config/ui/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/ui/{id},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/config/ui,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/update,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/log/file/update,No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json
+Lidarr,GET,/api/v1/log/file/update/{filename},No matching route,,https://github.com/Lidarr/Lidarr/blob/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json

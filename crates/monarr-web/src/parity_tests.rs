@@ -23,6 +23,46 @@ struct ParityMockControl;
 
 #[async_trait]
 impl ControlPlane for ParityMockControl {
+    async fn usenet_job(
+        &self,
+        instance: &str,
+        hash: &str,
+        edit: Option<monarr_core::UsenetJobEdit>,
+    ) -> Result<Value> {
+        Ok(json!({"instance_id":instance,"info_hash":hash,"edit":edit}))
+    }
+    async fn indexer_resource(
+        &self,
+        kind: monarr_core::IndexerResource,
+        action: monarr_core::IndexerResourceAction,
+    ) -> Result<Value> {
+        match (kind, action) {
+            (
+                monarr_core::IndexerResource::Tag,
+                monarr_core::IndexerResourceAction::Create(row),
+            ) if row["label"] == "hd" => Ok(json!({"id": 1, "label":"hd"})),
+            (monarr_core::IndexerResource::Tag, monarr_core::IndexerResourceAction::Read(8)) => {
+                Ok(json!({"id":8,"label":"hd","revision":3}))
+            }
+            (
+                monarr_core::IndexerResource::Tag,
+                monarr_core::IndexerResourceAction::Replace(8, row),
+            ) if row["revision"] == 3 => Ok(json!({"id":8,"label":row["label"],"revision":4})),
+            (
+                monarr_core::IndexerResource::Tag,
+                monarr_core::IndexerResourceAction::Delete(8, 3),
+            ) => Ok(json!({"deleted":true})),
+            (
+                monarr_core::IndexerResource::Tag,
+                monarr_core::IndexerResourceAction::Replace(8, _)
+                | monarr_core::IndexerResourceAction::Delete(8, _),
+            ) => Err(MonarrError::Policy(
+                "indexer resource revision conflict".into(),
+            )),
+            _ => Err(MonarrError::NotFound("missing resource".into())),
+        }
+    }
+
     async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
         Ok(())
     }
@@ -73,6 +113,59 @@ impl ControlPlane for ParityMockControl {
         Ok(format!("ok:{id}"))
     }
 
+    async fn prowlarr_search(
+        &self,
+        query: monarr_core::SearchQuery,
+        principal: &str,
+        _application: Option<i64>,
+        page: std::ops::Range<usize>,
+        walk_id: Option<&str>,
+    ) -> Result<Value> {
+        if query.text.as_deref() == Some("pinned") {
+            assert_eq!(page, 2..4);
+            match walk_id {
+                Some("stale") => {
+                    return Err(MonarrError::Policy("search walk expired or changed".into()))
+                }
+                Some("pair-1") => return Ok(json!({"results": [], "total": 2})),
+                _ => return Err(MonarrError::Parse("invalid search walk ID".into())),
+            }
+        }
+        if query.text.as_deref() != Some("grouped") {
+            return self.search_indexers(query).await;
+        }
+        assert_eq!(query.indexer_ids, vec!["idx1"]);
+        assert_eq!(query.categories, vec![5000, 5040]);
+        assert_ne!(principal, "adm-tok");
+        assert!(!principal.is_empty());
+        let rows = [
+            json!({"id":"a".repeat(32),"indexer_id":"idx1","title":"Test.Show","size_bytes":500,"protocol":"usenet","download_url":"https://provider.invalid/?secret"}),
+            json!({"id":"b".repeat(32),"indexer_id":"idx1","title":"Test Show","size_bytes":500,"protocol":"usenet"}),
+            json!({"id":"c".repeat(32),"indexer_id":"idx1","title":"Test Show","size_bytes":500,"protocol":"torrent"}),
+        ];
+        let results: Vec<_> = rows.into_iter().skip(page.start).take(page.len()).collect();
+        Ok(
+            json!({"queried_indexers":["idx1","down"],"errors":{"down":"confidential provider detail"},"total":3,"results":results}),
+        )
+    }
+    async fn prowlarr_grab(
+        &self,
+        _principal: &str,
+        indexer: &str,
+        reference: &str,
+        request: Value,
+    ) -> Result<Value> {
+        assert_eq!(indexer, "idx1");
+        assert!(request.get("candidate").is_none());
+        assert!(request.get("force").is_none());
+        assert_eq!(request["downloadClientId"], "nzb-east");
+        if reference == "a".repeat(32) {
+            Ok(json!({"jobId":"fixture-job"}))
+        } else {
+            Err(MonarrError::NotFound("expired".into()))
+        }
+    }
+
     async fn search_indexers(&self, _q: monarr_core::SearchQuery) -> Result<Value> {
         Ok(json!({
             "results": [{
@@ -100,6 +193,10 @@ impl ControlPlane for ParityMockControl {
 
     async fn delete_catalog_item(&self, id: &str, opts: Value) -> Result<Value> {
         Ok(json!({ "deleted": id, "opts": opts }))
+    }
+
+    async fn bulk_catalog_delete_preview(&self, req: Value) -> Result<Value> {
+        Ok(json!({ "preview": req, "review_digest": "example" }))
     }
 
     async fn bulk_delete_catalog_items(&self, req: Value) -> Result<Value> {
@@ -211,8 +308,20 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "synced": id.unwrap_or("all"), "force": force }))
     }
 
+    async fn retention_queue_restore(
+        &self,
+        operation: &str,
+        dry_run: Option<bool>,
+    ) -> Result<Value> {
+        Ok(json!({ "operation": operation, "dry_run": dry_run }))
+    }
+
     async fn retention_queue_execute(&self, dry_run: Option<bool>) -> Result<Value> {
         Ok(json!({ "executed": true, "dry_run": dry_run.unwrap_or(true) }))
+    }
+
+    async fn prowlarr_stats(&self, _: monarr_core::IndexerStatsQuery) -> Result<Value> {
+        Ok(json!({"indexers":[],"userAgents":[],"hosts":[]}))
     }
 
     // Wave 03: Indexers / Prowlarr / Torznab
@@ -228,11 +337,22 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "id": id, "circuit": "closed" }))
     }
 
-    async fn torznab_proxy_request(
+    async fn torznab_proxy_request_scoped(
         &self,
         indexer_id: Option<&str>,
         query_params: BTreeMap<String, String>,
+        principal: Option<&str>,
     ) -> Result<Value> {
+        if query_params.contains_key("walkId") {
+            use sha2::{Digest, Sha256};
+            assert_eq!(query_params["walkId"], "pair-1");
+            let expected = format!("{:x}", Sha256::digest(b"rotated"));
+            assert_eq!(principal, Some(expected.as_str()));
+            assert_eq!(
+                query_params.contains_key("apikey"),
+                query_params.contains_key("link")
+            );
+        }
         let t = query_params
             .get("t")
             .map(String::as_str)
@@ -296,12 +416,34 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "deleted": id }))
     }
 
+    async fn import_policy_profiles(&self, request: Value, dry_run: bool) -> Result<Value> {
+        assert!(request.get("dry_run").is_none());
+        Ok(json!({"dry_run":dry_run,"source":request["source"]}))
+    }
+
     async fn import_recyclarr_yaml(&self, yaml: &str, dry_run: bool) -> Result<Value> {
         Ok(json!({ "imported_bytes": yaml.len(), "dry_run": dry_run }))
     }
 
     async fn sync_policy_bundle(&self, bundle_id: &str, dry_run: Option<bool>) -> Result<Value> {
         Ok(json!({ "synced": bundle_id, "dry_run": dry_run.unwrap_or(false) }))
+    }
+
+    async fn sync_policy_bundle_reviewed(
+        &self,
+        bundle_id: &str,
+        dry_run: Option<bool>,
+        expected_review_id: Option<&str>,
+        expected_preview_revision: Option<&str>,
+        expected_content_digest: Option<&str>,
+    ) -> Result<Value> {
+        Ok(json!({
+            "synced": bundle_id,
+            "dry_run": dry_run.unwrap_or(false),
+            "review_id": expected_review_id,
+            "local_preview_revision": expected_preview_revision,
+            "content_digest": expected_content_digest,
+        }))
     }
 
     // Wave 05: Racer / Autobrr
@@ -450,6 +592,14 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "id": id, "action": action }))
     }
 
+    async fn rss_export_opml(&self) -> Result<Value> {
+        Ok(json!({ "xml": "<opml version=\"2.0\"><body/></opml>", "count": 0, "omitted": 0 }))
+    }
+
+    async fn rss_import_opml(&self, _xml: &str, apply: bool) -> Result<Value> {
+        Ok(json!({ "dry_run": !apply, "count": 0, "omitted": 0, "inserted": 0 }))
+    }
+
     // Wave 07: Cross-Seed
     async fn crossseed_status(&self) -> Result<Value> {
         Ok(json!({ "enabled": true, "matches": 4 }))
@@ -496,6 +646,21 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "kind": kind, "deleted": id }))
     }
 
+    async fn guardian_review_replacement(&self, source: &str, alternate: &str) -> Result<Value> {
+        Ok(json!({"source":source,"alternate":alternate,"review_only":true,"can_switch":false}))
+    }
+
+    async fn guardian_review_duplicates(
+        &self,
+        catalog_item_id: Option<&str>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Value> {
+        Ok(
+            json!({"catalog_item_id":catalog_item_id,"after":after,"limit":limit,"review_only":true}),
+        )
+    }
+
     async fn guardian_run_automation(&self, dry_run: Option<bool>) -> Result<Value> {
         Ok(json!({ "dry_run": dry_run.unwrap_or(true), "tags_added": 2 }))
     }
@@ -527,12 +692,24 @@ impl ControlPlane for ParityMockControl {
         Ok(json!({ "found": 1, "orphans": [{ "id": "orp-1", "path": "/data/orphans/foo.mkv" }] }))
     }
 
-    async fn guardian_stage_orphans(
+    async fn guardian_stage_orphans_reviewed(
         &self,
-        ids: Option<Vec<String>>,
-        dry_run: Option<bool>,
+        ids: Vec<String>,
+        dry_run: bool,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
     ) -> Result<Value> {
-        Ok(json!({ "staged": ids, "dry_run": dry_run.unwrap_or(true) }))
+        assert_eq!(
+            principal,
+            monarr_core::principal_from_secret("bearer", "adm-tok")
+        );
+        if !dry_run && (review_digest != Some("review") || policy_digest != Some("policy")) {
+            return Err(monarr_core::MonarrError::Policy(
+                "stale review_digest".into(),
+            ));
+        }
+        Ok(json!({ "staged": ids, "dry_run": dry_run }))
     }
 
     async fn guardian_restore_orphan(&self, id: &str) -> Result<Value> {
@@ -943,6 +1120,40 @@ async fn send(
 }
 
 #[tokio::test]
+async fn retention_restore_requires_operator_and_server_owned_paths() {
+    let (st, _) = parity_state(Some("adm-tok"));
+    let app = build_router(st, None);
+    let path = "/api/v1/retention/queue/rq:fixture/restore";
+    let (code, _) = send(
+        &app,
+        "POST",
+        path,
+        None,
+        None,
+        Some(json!({"dry_run":false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    for body in [
+        json!([false]),
+        json!({"dry_run":"false"}),
+        json!({"dry_run":false,"destination":"/tmp/other"}),
+    ] {
+        let (code, _) = send(&app, "POST", path, Some("adm-tok"), None, Some(body)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+    }
+    for (body, preview) in [
+        (None, true),
+        (Some(json!({})), true),
+        (Some(json!({"dry_run":false})), false),
+    ] {
+        let (code, result) = send(&app, "POST", path, Some("adm-tok"), None, body).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(result, json!({"operation":"rq:fixture", "dry_run":preview}));
+    }
+}
+
+#[tokio::test]
 async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
     let (st, _) = parity_state(Some("adm-tok"));
     let app = build_router(st, None);
@@ -1003,13 +1214,35 @@ async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
     .await;
     assert_eq!(s, StatusCode::OK);
 
+    let ids = json!({"ids": ["tv-1", "mv-1"]});
     let (s, _) = send(
         &app,
         "POST",
         "/api/v1/library/bulk-delete",
         Some("adm-tok"),
         None,
-        Some(json!({"ids": ["tv-1", "mv-1"]})),
+        Some(ids.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, preview) = send(
+        &app,
+        "POST",
+        "/api/v1/library/bulk-delete/preview",
+        Some("adm-tok"),
+        None,
+        Some(ids.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(preview["preview"], ids);
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/library/bulk-delete",
+        Some("adm-tok"),
+        None,
+        Some(json!({"ids": ids["ids"], "review_digest": preview["review_digest"]})),
     )
     .await;
     assert_eq!(s, StatusCode::OK);
@@ -1172,6 +1405,414 @@ async fn parity_01_02_library_tv_movies_import_profiles_and_retention() {
 }
 
 #[tokio::test]
+async fn prowlarr_checked_resource_edits_and_legacy_clients() {
+    let (st, _) = parity_state(Some("boot-key"));
+    let live = Arc::new(tokio::sync::RwLock::new(st.cfg.clone()));
+    let app = crate::build_router_with_live_config(st, None, live.clone());
+    live.write().await.auth_token = Some(SecretString::new("current"));
+    let url = "/prowlarr/api/v1/tag/8";
+    let request = |method: &str| {
+        Request::builder()
+            .uri(url)
+            .method(method)
+            .header(header::AUTHORIZATION, "Bearer current")
+    };
+    let get = app
+        .clone()
+        .oneshot(request("GET").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(get.status(), StatusCode::OK);
+    assert_eq!(get.headers()[header::ETAG], r#""3""#);
+    for (tag, status) in [
+        (r#""3""#, StatusCode::OK),
+        (r#""1""#, StatusCode::PRECONDITION_FAILED),
+        (r#"W/"3""#, StatusCode::BAD_REQUEST),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                request("DELETE")
+                    .header(header::IF_MATCH, tag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status);
+    }
+    assert_eq!(
+        send(&app, "DELETE", url, Some("boot-key"), None, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            &app,
+            "DELETE",
+            &format!("{url}?requireRevision=true"),
+            Some("current"),
+            None,
+            None
+        )
+        .await
+        .0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        send(&app, "DELETE", url, Some("current"), None, None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    for (body, status) in [
+        (json!({"label":"updated"}), StatusCode::OK),
+        (
+            json!({"label":"stale","revision":2}),
+            StatusCode::PRECONDITION_FAILED,
+        ),
+    ] {
+        assert_eq!(
+            send(&app, "PUT", url, Some("current"), None, Some(body))
+                .await
+                .0,
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn queue_edit_retry_processing_requires_current_operator_and_scoped_body() {
+    let (st, _) = parity_state(Some("boot"));
+    let live = Arc::new(tokio::sync::RwLock::new(st.cfg.clone()));
+    let app = crate::build_router_with_live_config(st, None, live.clone());
+    live.write().await.auth_token = Some(SecretString::new("new"));
+    let hash = "1".repeat(40);
+    let path = format!("/api/v1/transfers/{hash}/usenet/nzbget-east");
+    let edit = json!({"generation":"2026-12-12T00:00:00Z","remote_id":"7","operation":{"action":"retry_processing"}});
+    for (method, body) in [("GET", None), ("POST", Some(edit.clone()))] {
+        assert_eq!(
+            send(&app, method, &path, Some("boot"), None, body.clone())
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (code, v) = send(&app, method, &path, Some("new"), None, body.clone()).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(v["edit"], body.unwrap_or(Value::Null));
+        assert_eq!(v["instance_id"], "nzbget-east");
+        assert_eq!(v["info_hash"], hash);
+    }
+    let mut incomplete = edit;
+    incomplete.as_object_mut().unwrap().remove("generation");
+    assert!(
+        send(&app, "POST", &path, Some("new"), None, Some(incomplete))
+            .await
+            .0
+            .is_client_error()
+    );
+}
+
+#[tokio::test]
+async fn swaparr_queue_review_rejects_writes_and_stale_credentials() {
+    let (st, _) = parity_state(Some("boot"));
+    let live = Arc::new(tokio::sync::RwLock::new(st.cfg.clone()));
+    let app = crate::build_router_with_live_config(st, None, live.clone());
+    live.write().await.auth_token = Some(SecretString::new("new"));
+    let source = "a".repeat(40);
+    let alternate = "b".repeat(40);
+    let path = format!("/api/v1/guardian/replacement?source={source}&alternate={alternate}");
+    let request = |method, address: String, key| {
+        let app = app.clone();
+        async move { send(&app, method, &address, Some(key), None, None).await }
+    };
+    assert_eq!(
+        request("GET", path.clone(), "boot").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request("POST", path.clone(), "new").await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        request("GET", format!("{path}&switch=true"), "new").await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (code, review) = request("GET", path, "new").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        review,
+        json!({"source":source,"alternate":alternate,"review_only":true,"can_switch":false})
+    );
+}
+
+#[tokio::test]
+async fn decluttarr_duplicates_review_is_read_only_and_uses_live_auth() {
+    let (st, _) = parity_state(Some("boot"));
+    let live = Arc::new(tokio::sync::RwLock::new(st.cfg.clone()));
+    let app = crate::build_router_with_live_config(st, None, live.clone());
+    live.write().await.auth_token = Some(SecretString::new("new"));
+    let path = "/api/v1/guardian/duplicates";
+    for auth in [None, Some("boot")] {
+        assert_eq!(
+            send(&app, "GET", path, auth, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    for invalid in [
+        "limit=0",
+        "after=%20",
+        "catalog_item_id=x&after=y",
+        "delete=true",
+    ] {
+        assert_eq!(
+            send(
+                &app,
+                "GET",
+                &format!("{path}?{invalid}"),
+                Some("new"),
+                None,
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        send(&app, "POST", path, Some("new"), None, None).await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let (code, body) = send(
+        &app,
+        "GET",
+        &format!("{path}?limit=2&after=abc"),
+        Some("new"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({"after":"abc","catalog_item_id":null,"limit":2,"review_only":true})
+    );
+}
+
+#[tokio::test]
+async fn policy_bundle_defaults_to_preview_and_requires_live_operator_and_plan() {
+    let (st, _) = parity_state(Some("boot"));
+    let live = Arc::new(tokio::sync::RwLock::new(st.cfg.clone()));
+    let app = crate::build_router_with_live_config(st, None, live.clone());
+    live.write().await.auth_token = Some(SecretString::new("new"));
+    let path = "/api/v1/policy/import";
+    let body = json!({"source":"configarr"});
+    assert_eq!(
+        send(&app, "POST", path, Some("boot"), None, Some(body.clone()))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (code, preview) = send(&app, "POST", path, Some("new"), None, Some(body)).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(preview["dry_run"], true);
+    for invalid in [
+        json!({"dry_run":false}),
+        json!({"dry_run":"false"}),
+        json!({"dry_run":null}),
+    ] {
+        assert_eq!(
+            send(&app, "POST", path, Some("new"), None, Some(invalid))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (code, applied) = send(
+        &app,
+        "POST",
+        path,
+        Some("new"),
+        None,
+        Some(json!({"source":"profilarr","plan_id":"abc","dry_run":false})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(applied["dry_run"], false);
+
+    let tok_a = "a".repeat(64);
+    let tok_b = "b".repeat(64);
+    let tok_c = "c".repeat(64);
+    for bad_import in [
+        json!({"source":"profilarr","plan_id":"abc","dry_run":false,"expected_review_id":"not-hex"}),
+        json!({"source":"profilarr","plan_id":"abc","dry_run":false,"expected_review_id":tok_a,"review_id":tok_b}),
+    ] {
+        assert_eq!(
+            send(&app, "POST", path, Some("new"), None, Some(bad_import))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (code, reviewed_import) = send(
+        &app,
+        "POST",
+        path,
+        Some("new"),
+        None,
+        Some(json!({
+            "source": "profilarr",
+            "plan_id": "abc",
+            "dry_run": false,
+            "expected_review_id": tok_a,
+            "expected_preview_revision": tok_b,
+            "expected_content_digest": tok_c,
+        })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(reviewed_import["dry_run"], false);
+}
+
+#[tokio::test]
+async fn prowlarr_reloaded_key_controls_references_and_sync() {
+    let (st, _) = parity_state(Some("boot-key"));
+    let live = Arc::new(tokio::sync::RwLock::new(st.cfg.clone()));
+    let app = crate::build_router_with_live_config(st, None, live.clone());
+    let search = "/prowlarr/api/v1/search?query=grouped&indexerIds=idx1&categories=5000,5040";
+    live.write().await.auth_token = Some(SecretString::new("active-key"));
+    let (status, rows) = send(&app, "GET", search, Some("active-key"), None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!rows[0]["guid"].as_str().unwrap().is_empty());
+    assert_eq!(
+        send(&app, "GET", search, Some("boot-key"), None, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    live.write().await.auth_token = None;
+    for path in [
+        "/prowlarr/api/v1/search",
+        "/prowlarr/api/v1/applications/1/sync",
+    ] {
+        for revoked in ["boot-key", "active-key"] {
+            let (code, _) = send(&app, "POST", path, Some(revoked), None, Some(json!({}))).await;
+            assert_eq!(code, StatusCode::UNAUTHORIZED);
+        }
+    }
+}
+
+#[tokio::test]
+async fn prowlarr_and_torznab_walks_use_live_credentials_and_reject_ambiguous_keys() {
+    let (st, _) = parity_state(Some("adm-tok"));
+    let live = Arc::new(tokio::sync::RwLock::new(st.cfg.clone()));
+    let app = crate::build_router_with_live_config(st, None, live.clone());
+    for (id, status) in [
+        ("pair-1", StatusCode::OK),
+        ("stale", StatusCode::CONFLICT),
+        ("bad%2Fid", StatusCode::BAD_REQUEST),
+        ("pair-1&walkId=extra", StatusCode::BAD_REQUEST),
+    ] {
+        let url = format!("/prowlarr/api/v1/search?query=pinned&limit=2&offset=2&walkId={id}");
+        let (actual, body) = send(&app, "GET", &url, Some("adm-tok"), None, None).await;
+        assert_eq!(actual, status);
+        assert!(!body.to_string().contains("pair-1"));
+    }
+
+    live.write().await.torznab_api_key = Some(SecretString::new("rotated"));
+    for (header_key, args, status) in [
+        ("tz-secret-key", "", StatusCode::UNAUTHORIZED),
+        ("rotated", "", StatusCode::OK),
+        ("rotated", "&apikey=unverified", StatusCode::OK),
+        ("", "&apikey=rotated&link=1", StatusCode::OK),
+        (
+            "rotated",
+            "&apikey=rotated&apikey=unverified",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("rotated", "&walkId=other", StatusCode::BAD_REQUEST),
+    ] {
+        let req = Request::builder()
+            .uri(format!("/torznab/all/api?t=search&walkId=pair-1{args}"))
+            .header("X-Api-Key", header_key)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), status, "{args}");
+        let bytes = to_bytes(res.into_body(), 4096).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        for value in ["pair-1", "unverified", "rotated"] {
+            assert!(!body.contains(value));
+        }
+    }
+}
+
+#[tokio::test]
+async fn prowlarr_scoped_search_paging_and_bulk_grab() {
+    let (st, _) = parity_state(Some("adm-tok"));
+    let app = build_router(st, None);
+    let mut rows = Vec::new();
+    for offset in [0, 2] {
+        let url=format!("/prowlarr/api/v1/search?query=grouped&indexerIds=idx1&indexerIds=idx1&categories=5000&categories=5040&offset={offset}&limit=2");
+        let (code, body) = send(&app, "GET", &url, Some("adm-tok"), None, None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert!(!body.to_string().contains("secret"));
+        assert!(!body.to_string().contains("confidential"));
+        rows.extend(body.as_array().unwrap().clone());
+    }
+    assert_eq!(rows.len(), 3);
+    let find = |key: &str| {
+        rows.iter()
+            .find(|row| row["guid"] == key.repeat(32))
+            .unwrap()
+    };
+    assert_eq!(find("a")["groupId"], find("b")["groupId"]);
+    assert_ne!(find("a")["groupId"], find("c")["groupId"]);
+    let mut grab = find("a").clone();
+    grab["downloadClientId"] = json!("nzb-east");
+    grab["catalogItemId"] = json!("item");
+    grab["candidate"] = json!({"download_url":"https://example.invalid/forged"});
+    grab["force"] = json!(true);
+    let mut expired = grab.clone();
+    expired["guid"] = find("b")["guid"].clone();
+    let (code, body) = send(
+        &app,
+        "POST",
+        "/prowlarr/api/v1/search/bulk",
+        Some("adm-tok"),
+        None,
+        Some(json!([grab, expired])),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body[0]["outcome"]["receipt"]["jobId"], "fixture-job");
+    assert_eq!(body[1]["status"], 404);
+    for suffix in ["indexerIds=missing", "categories=abc"] {
+        let url = format!("/prowlarr/api/v1/search?{suffix}");
+        assert_eq!(
+            send(&app, "GET", &url, Some("adm-tok"), None, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let (open, _) = parity_state(None);
+    let app = build_router(open, None);
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/prowlarr/api/v1/search",
+            None,
+            None,
+            Some(grab)
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn parity_03_04_prowlarr_torznab_and_recyclarr_409_conflict() {
     let (st, _) = parity_state(Some("adm-tok"));
     let app = build_router(st, None);
@@ -1238,6 +1879,21 @@ async fn parity_03_04_prowlarr_torznab_and_recyclarr_409_conflict() {
     )
     .unwrap();
     assert!(xml.contains("Dune.2021.1080p.BluRay"));
+
+    for (key, status) in [
+        ("bad", StatusCode::UNAUTHORIZED),
+        ("tz-secret-key", StatusCode::OK),
+    ] {
+        let url = format!("/torznab/api/v2.0/indexers/tag:series+type:public/results/torznab/api?t=search&apikey={key}");
+        let (code, body) = send(&app, "GET", &url, None, None, None).await;
+        assert_eq!(code, status);
+        if code == StatusCode::OK {
+            assert!(body["raw"]
+                .as_str()
+                .unwrap()
+                .contains("tag:series+type:public"));
+        }
+    }
 
     let resp_dl = app
         .clone()
@@ -1355,6 +2011,131 @@ async fn parity_03_04_prowlarr_torznab_and_recyclarr_409_conflict() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+
+    // W08: policy endpoints resolve omitted dry_run to true cleanly and reject non-boolean dry_run.
+    let (s, sync_default) = send(
+        &app,
+        "POST",
+        "/api/v1/policy/sync",
+        Some("adm-tok"),
+        None,
+        Some(json!({"bundle_id": "trakt"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(sync_default["dry_run"], true);
+
+    let tok_a = "a".repeat(64);
+    let tok_b = "b".repeat(64);
+    let tok_c = "c".repeat(64);
+    for bad_path in [
+        "/api/v1/policy/sync",
+        "/api/v1/policy/bundles/trakt/sync",
+        "/api/v1/policy/configs/cfg-1/sync",
+    ] {
+        for bad_body in [
+            json!({"bundle_id": "trakt", "dry_run": "false"}),
+            json!({"bundle_id": "trakt", "dry_run": false}),
+            json!({"bundle_id": "trakt", "dry_run": false, "review_id": "short"}),
+            json!({
+                "bundle_id": "trakt",
+                "dry_run": false,
+                "review_id": tok_a,
+                "expected_review_id": tok_b
+            }),
+        ] {
+            let (bad_code, _) = send(
+                &app,
+                "POST",
+                bad_path,
+                Some("adm-tok"),
+                None,
+                Some(bad_body),
+            )
+            .await;
+            assert_eq!(bad_code, StatusCode::BAD_REQUEST, "{bad_path}");
+        }
+        let (ok_code, ok_body) = send(
+            &app,
+            "POST",
+            bad_path,
+            Some("adm-tok"),
+            None,
+            Some(json!({
+                "bundle_id": "trakt",
+                "dry_run": false,
+                "review_id": tok_a,
+                "local_preview_revision": tok_b,
+                "content_digest": tok_c,
+            })),
+        )
+        .await;
+        assert_eq!(ok_code, StatusCode::OK, "{bad_path}");
+        assert_eq!(ok_body["dry_run"], false);
+        assert_eq!(ok_body["review_id"], tok_a);
+        assert_eq!(ok_body["local_preview_revision"], tok_b);
+        assert_eq!(ok_body["content_digest"], tok_c);
+    }
+    let (bad_yaml_code, _) = send(
+        &app,
+        "POST",
+        "/api/v1/policy/import-yaml",
+        Some("adm-tok"),
+        None,
+        Some(json!({"yaml": "sonarr: {}", "dry_run": 123})),
+    )
+    .await;
+    assert_eq!(bad_yaml_code, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn orphan_stage_aliases_require_exact_selection_and_authenticated_review() {
+    let (st, _) = parity_state(Some("adm-tok"));
+    let app = build_router(st, None);
+    for route in [
+        "/api/v1/guardian/orphans/stage",
+        "/api/v1/guardian/orphans/clean",
+    ] {
+        for body in [
+            json!({}),
+            json!({"ids":[]}),
+            json!({"ids":["file",false]}),
+            json!({"ids":["file"], "principal":"spoofed"}),
+            json!({"ids":["file"], "dry_run":"no"}),
+        ] {
+            let (code, _) = send(&app, "POST", route, Some("adm-tok"), None, Some(body)).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+        let mut body = json!({"ids":["file"]});
+        let (code, preview) = send(
+            &app,
+            "POST",
+            route,
+            Some("adm-tok"),
+            None,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(preview["dry_run"], true);
+        body["dry_run"] = json!(false);
+        let (code, _) = send(
+            &app,
+            "POST",
+            route,
+            Some("adm-tok"),
+            None,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT);
+        body["review_digest"] = json!("review");
+        body["policy_digest"] = json!("policy");
+        let (code, staged) = send(&app, "POST", route, Some("adm-tok"), None, Some(body)).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(staged["dry_run"], false);
+        assert_eq!(staged["staged"], json!(["file"]));
+    }
 }
 
 #[tokio::test]
@@ -1748,6 +2529,71 @@ async fn parity_10_argon2id_rbac_sessions_requests_issues_and_notifications() {
     ] {
         let (s, _) = send(&app, m, u, Some("adm-tok"), None, b).await;
         assert!(s.is_success(), "admin {m} {u} returned {s}");
+    }
+
+    let approve_body = json!({
+        "quality_profile_id": 1,
+        "expected_revision": "2026-12-12T12:00:00Z",
+        "approved_by": "spoofed-actor",
+        "moderator_user_id": "u-spoof"
+    });
+    for approve_path in [
+        "/api/v1/requests/req-1/approve",
+        "/api/v1/request/req-1/approve",
+    ] {
+        let (s, _) = send(
+            &app,
+            "POST",
+            approve_path,
+            None,
+            Some(cookie),
+            Some(approve_body.clone()),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::FORBIDDEN,
+            "expected 403 for requester on {approve_path}"
+        );
+
+        let (s, v) = send(
+            &app,
+            "POST",
+            approve_path,
+            None,
+            Some("monarr_session=tok-admin-1"),
+            Some(approve_body.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "admin session on {approve_path}");
+        assert_eq!(v["opts"]["approved_by"], "u-admin", "{approve_path}");
+        assert_eq!(v["opts"]["moderator_user_id"], "u-admin", "{approve_path}");
+        assert_eq!(
+            v["opts"]["expected_revision"], "2026-12-12T12:00:00Z",
+            "{approve_path}"
+        );
+        assert_eq!(v["opts"]["quality_profile_id"], 1, "{approve_path}");
+
+        let (s, v) = send(
+            &app,
+            "POST",
+            approve_path,
+            Some("adm-tok"),
+            None,
+            Some(approve_body.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "service token on {approve_path}");
+        assert_eq!(v["opts"]["approved_by"], "admin", "{approve_path}");
+        assert!(
+            v["opts"].get("moderator_user_id").is_none(),
+            "service token should omit moderator_user_id on {approve_path}: {v}"
+        );
+        assert_eq!(
+            v["opts"]["expected_revision"], "2026-12-12T12:00:00Z",
+            "{approve_path}"
+        );
+        assert_eq!(v["opts"]["quality_profile_id"], 1, "{approve_path}");
     }
 }
 
@@ -2226,6 +3072,23 @@ impl ControlPlane for Fix01MockControl {
         Ok(json!({ "synced": bundle_id, "dry_run": dry_run }))
     }
 
+    async fn sync_policy_bundle_reviewed(
+        &self,
+        bundle_id: &str,
+        dry_run: Option<bool>,
+        expected_review_id: Option<&str>,
+        expected_preview_revision: Option<&str>,
+        expected_content_digest: Option<&str>,
+    ) -> Result<Value> {
+        Ok(json!({
+            "synced": bundle_id,
+            "dry_run": dry_run,
+            "review_id": expected_review_id,
+            "local_preview_revision": expected_preview_revision,
+            "content_digest": expected_content_digest,
+        }))
+    }
+
     async fn racer_list_actions(&self) -> Result<Value> {
         Ok(
             json!({ "actions": [{ "id": "act-live", "name": "qbit", "action_type": "qbittorrent" }] }),
@@ -2290,7 +3153,10 @@ impl ControlPlane for Fix01MockControl {
     }
 
     async fn secrets_list(&self) -> Result<Value> {
-        Ok(json!({ "secrets": [{ "key": "media.opensubtitles_api_key", "configured": true }] }))
+        Ok(json!({ "secrets": [
+            { "key": "media.opensubtitles_api_key", "configured": true, "api_plan":"paid", "consumer_vip":true },
+            { "key": "media.opensubtitles_username", "configured": true, "account_vip":false, "allowed_downloads":50 }
+        ] }))
     }
 
     async fn kometa_overlay_preview(&self, item_id: &str, req: Value) -> Result<Value> {
@@ -2410,9 +3276,9 @@ impl ControlPlane for Fix01MockControl {
 
     async fn list_requests(&self) -> Result<Value> {
         Ok(json!([
-            { "id": "req-own-pending", "user_id": "u-a", "requested_by": "alice", "status": "pending", "tmdb_id": 999, "title": "Arrival" },
-            { "id": "req-own-approved", "user_id": "u-a", "requested_by": "alice", "status": "approved", "tmdb_id": 157336, "title": "Interstellar" },
-            { "id": "req-other-pending", "user_id": "u-b", "requested_by": "bob", "status": "pending", "tmdb_id": 27205, "title": "Inception" },
+            { "id": "req-own-pending", "kind": "movie", "user_id": "u-a", "requested_by": "alice", "status": "pending", "tmdb_id": 999, "title": "Arrival" },
+            { "id": "req-own-approved", "kind": "movie", "user_id": "u-a", "requested_by": "alice", "status": "approved", "tmdb_id": 157336, "title": "Interstellar" },
+            { "id": "req-other-pending", "kind": "movie", "user_id": "u-b", "requested_by": "bob", "status": "pending", "tmdb_id": 27205, "title": "Inception" },
         ]))
     }
 
@@ -2434,6 +3300,8 @@ impl ControlPlane for Fix01MockControl {
                 { "id": 438631, "tmdb_id": 438631, "title": "Dune", "year": 2021, "genres": ["Science Fiction"] },
                 { "id": 157336, "tmdb_id": 157336, "title": "Interstellar", "year": 2014, "genres": ["Science Fiction"] },
                 { "id": 27205, "tmdb_id": 27205, "title": "Inception", "year": 2010, "genres": ["Action"] },
+                { "tmdb_id": 44, "title": "Fresh A", "year": 2004, "genres": ["Science Fiction"] },
+                { "tmdb_id": 45, "title": "Fresh B", "year": 2024, "genres": ["Science Fiction"] },
             ]
         }))
     }
@@ -2506,6 +3374,38 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["synced"], "cfg-1");
     assert_eq!(v["dry_run"], true);
+
+    let (bad_s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/policy/configs/cfg-1/sync",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "dry_run": false })),
+    )
+    .await;
+    assert_eq!(bad_s, StatusCode::BAD_REQUEST);
+
+    let tok_a = "a".repeat(64);
+    let tok_b = "b".repeat(64);
+    let (ok_s, ok_v) = send(
+        &app,
+        "POST",
+        "/api/v1/policy/configs/cfg-1/sync",
+        Some("adm-tok"),
+        None,
+        Some(json!({
+            "dry_run": false,
+            "expected_review_id": tok_a,
+            "expected_preview_revision": tok_b,
+        })),
+    )
+    .await;
+    assert_eq!(ok_s, StatusCode::OK);
+    assert_eq!(ok_v["synced"], "cfg-1");
+    assert_eq!(ok_v["dry_run"], false);
+    assert_eq!(ok_v["review_id"], tok_a);
+    assert_eq!(ok_v["local_preview_revision"], tok_b);
 
     // 3. Bazarr fixes: delete track, upload multipart, blacklist, sync, file search, item profile null/disabled, wanted, providers
     let (s, v) = send(
@@ -2632,6 +3532,16 @@ async fn fix01_web_api_parity_fixes_verified() {
     )
     .await;
     assert_eq!(s, StatusCode::OK);
+    let os = v["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider"] == "opensubtitles")
+        .unwrap();
+    assert_eq!(os["account_vip"], false);
+    assert_eq!(os["allowed_downloads"], 50);
+    assert_eq!(os["consumer_vip"], true);
+    assert_eq!(os["api_plan"], "paid");
     assert!(v["providers"]
         .as_array()
         .unwrap()
@@ -3012,12 +3922,23 @@ async fn fix01_web_api_parity_fixes_verified() {
     assert_eq!(s, StatusCode::OK);
     let disc = d["results"].as_array().unwrap();
     assert_eq!(disc.len(), 2);
-    assert_eq!(disc[0]["title"], "Dune");
-    assert_eq!(disc[0]["in_library"], true);
-    assert_eq!(disc[0]["availability_status"], "available");
-    assert_eq!(disc[1]["title"], "Interstellar");
-    assert_eq!(disc[1]["available_on_plex"], true);
-    assert_eq!(disc[1]["request_status"], "approved");
+    assert_eq!(disc[0]["title"], "Fresh B");
+    assert_eq!(disc[1]["title"], "Fresh A");
+    assert_eq!(disc[0]["availability_status"], "not_requested");
+    assert!(disc[1].get("request_id").is_none());
+
+    // Bob's pending title is also excluded from Alice's filtered feed.
+    let (s, d) = send(
+        &app,
+        "GET",
+        "/api/v1/discover/trending?genre=Action",
+        None,
+        Some(req_cookie),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(d["results"], json!([]));
 
     let (s, exp) = send(
         &app,
@@ -3341,7 +4262,7 @@ async fn guardian_orphans_get_uses_fast_db_list_and_supports_refresh_and_paginat
 }
 
 #[tokio::test]
-async fn kometa_rule_partial_update_preserves_existing_fields_and_falls_back_for_new_id() {
+async fn kometa_rule_partial_update_preserves_existing_fields_and_rejects_missing_id() {
     use std::sync::Mutex as StdMutex;
 
     struct KometaRuleMockControl {
@@ -3488,8 +4409,8 @@ async fn kometa_rule_partial_update_preserves_existing_fields_and_falls_back_for
         json!({ "chart": "top_250", "limit": 250 })
     );
 
-    // 3. Unknown ID falls back to normalized defaults cleanly.
-    let (s, body) = send(
+    // 3. Unknown ID must never create a catch-all rule.
+    let (s, _) = send(
         &app,
         "PUT",
         "/api/v1/collections/rules/rule-new",
@@ -3498,11 +4419,7 @@ async fn kometa_rule_partial_update_preserves_existing_fields_and_falls_back_for
         Some(json!({ "enabled": false })),
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(body["id"], "rule-new");
-    assert_eq!(body["enabled"], false);
-    assert_eq!(body["name"], "Collection Rule");
-    assert_eq!(body["builder_config_json"], json!({}));
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // 4. Non-object payload returns 400 Bad Request.
     let (s, _) = send(
@@ -3552,4 +4469,314 @@ async fn kometa_rule_partial_update_preserves_existing_fields_and_falls_back_for
     assert_eq!(body["name"], "4K HDR Showcase");
     assert_eq!(body["enabled"], false);
     assert_eq!(body["builder_config_json"], json!({ "resolution": "4k" }));
+}
+
+#[tokio::test]
+async fn rss_opml_operator_api_enforces_auth_bounds_dry_run_and_apply() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    struct RssOpmlMockControl {
+        export_calls: AtomicUsize,
+        import_calls: AtomicUsize,
+        apply_calls: AtomicUsize,
+        last_import: StdMutex<Option<(String, bool)>>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for RssOpmlMockControl {
+        async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+            Ok(())
+        }
+        async fn require_any_module_enabled(&self, _ids: &[ModuleId]) -> Result<()> {
+            Ok(())
+        }
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: "mock".to_string(),
+                description: "mock".to_string(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, patch: Value) -> Result<Value> {
+            Ok(patch)
+        }
+        async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+            match token {
+                "tok-requester-1" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-req", "username": "alice", "role": "requester" }
+                })),
+                "tok-manager-1" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-mgr", "username": "bob", "role": "manager" }
+                })),
+                "tok-admin-1" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-admin", "username": "root", "role": "admin" }
+                })),
+                _ => Ok(json!({ "valid": false })),
+            }
+        }
+        async fn rss_export_opml(&self) -> Result<Value> {
+            self.export_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "xml": "<opml version=\"2.0\"><body/></opml>",
+                "count": 1,
+                "omitted": 0
+            }))
+        }
+        async fn rss_import_opml(&self, xml: &str, apply: bool) -> Result<Value> {
+            self.import_calls.fetch_add(1, Ordering::SeqCst);
+            if apply {
+                self.apply_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            *self.last_import.lock().unwrap() = Some((xml.to_string(), apply));
+            Ok(json!({
+                "dry_run": !apply,
+                "count": 2,
+                "omitted": 0,
+                "inserted": if apply { 2 } else { 0 }
+            }))
+        }
+    }
+
+    let ctrl = Arc::new(RssOpmlMockControl {
+        export_calls: AtomicUsize::new(0),
+        import_calls: AtomicUsize::new(0),
+        apply_calls: AtomicUsize::new(0),
+        last_import: StdMutex::new(None),
+    });
+    let st = WebAppState {
+        cfg: WebConfig {
+            auth_token: Some(SecretString::new("adm-tok".to_string())),
+            auth_bypass_local_lan: false,
+            ..WebConfig::default()
+        },
+        control: ctrl.clone(),
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let app = build_router(st, None);
+
+    // 1. Unauthenticated requests are rejected with 401 and never reach ControlPlane.
+    let (s, _) = send(&app, "GET", "/api/v1/feeds/rss/opml", None, None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/feeds/rss/opml",
+        None,
+        None,
+        Some(json!({ "xml": "<opml version=\"2.0\"/>", "apply": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(ctrl.export_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Non-admin roles (requester, manager) are denied with 403 and never mutate.
+    for cookie in [
+        "monarr_session=tok-requester-1",
+        "monarr_session=tok-manager-1",
+    ] {
+        let (s, _) = send(
+            &app,
+            "GET",
+            "/api/v1/feeds/rss/opml",
+            None,
+            Some(cookie),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, _) = send(
+            &app,
+            "POST",
+            "/api/v1/feeds/rss/opml",
+            None,
+            Some(cookie),
+            Some(json!({ "xml": "<opml version=\"2.0\"/>", "apply": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(ctrl.export_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Cross-origin CSRF POST is blocked with 403 and never mutates.
+    let csrf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/feeds/rss/opml")
+                .header(header::AUTHORIZATION, "Bearer adm-tok")
+                .header(header::HOST, "localhost:7878")
+                .header(header::ORIGIN, "https://evil.example")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "xml": "<opml version=\"2.0\"/>", "apply": true }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Body bounds (> 1 MiB) are rejected with 413 and never mutate.
+    let oversized = vec![b'a'; 1024 * 1024 + 64];
+    let limit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/feeds/rss/opml")
+                .header(header::AUTHORIZATION, "Bearer adm-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(oversized))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(limit_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 0);
+
+    // 5. Unknown fields are denied with 400 without echoing input URLs/secrets, and empty XML is rejected.
+    let (s, err_body) = send(
+        &app,
+        "POST",
+        "/api/v1/feeds/rss/opml",
+        Some("adm-tok"),
+        None,
+        Some(json!({
+            "xml": "<opml><outline xmlUrl=\"https://user:secret@feed.example/rss?token=abc\"/></opml>",
+            "extra": true
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let err_str = err_body.to_string();
+    for sensitive in ["secret", "token=abc", "feed.example", "extra"] {
+        assert!(
+            !err_str.contains(sensitive),
+            "leaked {sensitive} in {err_str}"
+        );
+    }
+
+    let (s, _) = send(
+        &app,
+        "POST",
+        "/api/v1/feeds/rss/opml",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "xml": "   ", "apply": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 0);
+
+    // 6. Dry-run is default when apply is omitted, and also when apply=false.
+    let (s, body) = send(
+        &app,
+        "POST",
+        "/api/v1/feeds/rss/opml",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "xml": "<opml version=\"2.0\"/>" })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["inserted"], 0);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *ctrl.last_import.lock().unwrap(),
+        Some(("<opml version=\"2.0\"/>".to_string(), false))
+    );
+
+    let (s, body) = send(
+        &app,
+        "POST",
+        "/api/v1/feeds/rss/opml",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "xml": "<opml version=\"2.0\"/>", "apply": false })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["dry_run"], true);
+    assert_eq!(body["inserted"], 0);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 0);
+
+    // 7. Explicit apply=true invokes rss_import_opml with apply=true.
+    let (s, body) = send(
+        &app,
+        "POST",
+        "/api/v1/feeds/rss/opml",
+        Some("adm-tok"),
+        None,
+        Some(json!({ "xml": "<opml version=\"2.0\"/>", "apply": true })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["dry_run"], false);
+    assert_eq!(body["count"], 2);
+    assert_eq!(body["omitted"], 0);
+    assert_eq!(body["inserted"], 2);
+    assert_eq!(ctrl.import_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(ctrl.apply_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *ctrl.last_import.lock().unwrap(),
+        Some(("<opml version=\"2.0\"/>".to_string(), true))
+    );
+
+    // 8. Admin token and admin session can export OPML JSON.
+    let (s, body) = send(
+        &app,
+        "GET",
+        "/api/v1/feeds/rss/opml",
+        Some("adm-tok"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["omitted"], 0);
+    assert!(body["xml"].is_string());
+
+    let (s, _) = send(
+        &app,
+        "GET",
+        "/api/v1/feeds/rss/opml",
+        None,
+        Some("monarr_session=tok-admin-1"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ctrl.export_calls.load(Ordering::SeqCst), 2);
 }

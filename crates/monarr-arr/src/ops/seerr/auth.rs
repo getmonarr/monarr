@@ -5,6 +5,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_core::{MonarrError, Result, SecretString, SecretVault, UserRole as CoreUserRole};
 use monarr_db::rusqlite::{params, OptionalExtension, TransactionBehavior};
 use monarr_db::Database;
+use monarr_kernel::admission::{AdmissionKind, OperationLease, OperationResources};
+use monarr_kernel::{SharedAdmissionController, MIB};
 use rand::Rng;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -12,9 +14,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
-use std::sync::Arc;
-use tokio::sync::Semaphore;
+use std::sync::{Arc, RwLock};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
+
+pub mod external_identity;
+pub mod grants;
+
+pub use external_identity::{
+    ExternalAuthProvider, ExternalIdentityBinding, ExternalIdentityInput, IssuedPasswordReset,
+};
 
 const PBKDF2_ITERATIONS: u32 = 600_000;
 const SALT_LEN: usize = 16;
@@ -84,6 +93,7 @@ pub enum Permission {
     ManageUsers,
     ManageRequests,
     Admin,
+    Playback,
 }
 
 impl Permission {
@@ -97,6 +107,7 @@ impl Permission {
             Self::ManageRequests => 1 << 5,
             Self::ManageUsers => 1 << 6,
             Self::Admin => 1 << 7,
+            Self::Playback => 1 << 8,
         }
     }
 }
@@ -116,6 +127,7 @@ impl PermissionFlags {
     pub const MANAGE_REQUESTS: Self = Self(Permission::ManageRequests.bit());
     pub const MANAGE_USERS: Self = Self(Permission::ManageUsers.bit());
     pub const ADMIN: Self = Self(Permission::Admin.bit());
+    pub const PLAYBACK: Self = Self(Permission::Playback.bit());
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -155,7 +167,8 @@ impl PermissionFlags {
                     | Permission::Request.bit()
                     | Permission::Request4k.bit()
                     | Permission::AutoApprove.bit()
-                    | Permission::AutoApprove4k.bit(),
+                    | Permission::AutoApprove4k.bit()
+                    | Permission::Playback.bit(),
             ),
             UserRole::Manager => Self(
                 Permission::ManageRequests.bit()
@@ -163,7 +176,8 @@ impl PermissionFlags {
                     | Permission::Request.bit()
                     | Permission::Request4k.bit()
                     | Permission::AutoApprove.bit()
-                    | Permission::AutoApprove4k.bit(),
+                    | Permission::AutoApprove4k.bit()
+                    | Permission::Playback.bit(),
             ),
             UserRole::Requester => Self(Permission::Request.bit()),
             UserRole::Viewer => Self::NONE,
@@ -180,6 +194,7 @@ impl PermissionFlags {
             (Permission::Request4k, "request_4k"),
             (Permission::AutoApprove, "auto_approve"),
             (Permission::AutoApprove4k, "auto_approve_4k"),
+            (Permission::Playback, "playback"),
         ];
         all.into_iter()
             .filter(|(p, _)| self.has_raw_bit(*p))
@@ -193,19 +208,92 @@ impl PermissionFlags {
 #[async_trait]
 pub trait PasswordHasher: Send + Sync {
     fn algorithm_id(&self) -> &'static str;
+    fn set_admission(&self, _admission: SharedAdmissionController) {}
+    fn set_admission_if_unset(&self, _admission: SharedAdmissionController) {}
     async fn hash_password(&self, password: &str) -> Result<String>;
     async fn verify_password(&self, password: &str, encoded_hash: &str) -> Result<bool>;
 }
 
-/// Serialized Argon2id PHC password hasher backed by `argon2` and bounded by `Semaphore(1)`
-/// (19 MiB memory cost for 256 MiB container safety). Seamlessly verifies legacy `$pbkdf2-sha256$`
-/// PHC hashes on login so existing accounts upgrade transparently without lockout.
+#[derive(Clone, Default)]
+struct AdmissionSlot(Arc<RwLock<Option<SharedAdmissionController>>>);
+
+impl AdmissionSlot {
+    fn get(&self) -> SharedAdmissionController {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(SharedAdmissionController::shared)
+    }
+
+    fn set(&self, admission: SharedAdmissionController) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(admission);
+    }
+
+    fn set_if_unset(&self, admission: SharedAdmissionController) {
+        let mut guard = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(admission);
+        }
+    }
+}
+
+/// Single RAII permit owner for one KDF operation.
+/// Drops the local serializer semaphore first, then releases the shared admission & memory lease.
+struct KdfPermitGuard {
+    _local_permit: OwnedSemaphorePermit,
+    _operation_lease: OperationLease,
+}
+
+async fn acquire_kdf_guard(
+    admission: &SharedAdmissionController,
+    local_sem: &Arc<Semaphore>,
+    mem_bytes: u64,
+    busy_msg: &'static str,
+) -> Result<KdfPermitGuard> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(KDF_ACQUIRE_TIMEOUT_SECS),
+        async {
+            let _operation_lease = admission
+                .acquire_operation(
+                    OperationResources::new(AdmissionKind::Argon2Kdf).with_memory_bytes(mem_bytes),
+                )
+                .await?;
+            let _local_permit = Arc::clone(local_sem)
+                .acquire_owned()
+                .await
+                .map_err(|_| MonarrError::Internal("password semaphore closed".into()))?;
+            Ok::<KdfPermitGuard, MonarrError>(KdfPermitGuard {
+                _local_permit,
+                _operation_lease,
+            })
+        },
+    )
+    .await
+    .map_err(|_| MonarrError::Policy(busy_msg.into()))?
+}
+
+fn verify_kdf_memory_bytes(encoded_hash: &str, default_mem_kib: u32) -> u64 {
+    if encoded_hash.starts_with("$pbkdf2-sha256$") {
+        return MIB;
+    }
+    if let Ok(parsed) = PasswordHash::new(encoded_hash) {
+        if let Some(m) = parsed.params.get("m").and_then(|v| v.decimal().ok()) {
+            return u64::from(m).saturating_mul(1024).max(1024);
+        }
+    }
+    u64::from(default_mem_kib).saturating_mul(1024).max(MIB)
+}
+
+/// Serialized Argon2id PHC password hasher backed by `argon2`, governed by shared
+/// `SharedAdmissionController` (`AdmissionKind::Argon2Kdf`) plus local `Semaphore(1)` serialization.
 #[derive(Clone)]
 pub struct Argon2idPasswordHasher {
     mem_kib: u32,
     iterations: u32,
     parallelism: u32,
     sem: Arc<Semaphore>,
+    admission: AdmissionSlot,
     rng: SystemRandom,
 }
 
@@ -222,8 +310,14 @@ impl Argon2idPasswordHasher {
             iterations: 2,
             parallelism: 1,
             sem: Arc::new(Semaphore::new(1)),
+            admission: AdmissionSlot::default(),
             rng: SystemRandom::new(),
         }
+    }
+
+    pub fn with_admission(self, admission: SharedAdmissionController) -> Self {
+        self.admission.set(admission);
+        self
     }
 
     /// Lightweight Argon2id preset strictly for fast unit tests.
@@ -233,6 +327,7 @@ impl Argon2idPasswordHasher {
             iterations: 1,
             parallelism: 1,
             sem: Arc::new(Semaphore::new(1)),
+            admission: AdmissionSlot::default(),
             rng: SystemRandom::new(),
         }
     }
@@ -244,15 +339,25 @@ impl PasswordHasher for Argon2idPasswordHasher {
         "argon2id"
     }
 
+    fn set_admission(&self, admission: SharedAdmissionController) {
+        self.admission.set(admission);
+    }
+
+    fn set_admission_if_unset(&self, admission: SharedAdmissionController) {
+        self.admission.set_if_unset(admission);
+    }
+
     async fn hash_password(&self, password: &str) -> Result<String> {
         validate_password_bounds(password)?;
-        let permit = tokio::time::timeout(
-            std::time::Duration::from_secs(KDF_ACQUIRE_TIMEOUT_SECS),
-            Arc::clone(&self.sem).acquire_owned(),
+        let adm = self.admission.get();
+        let mem_bytes = u64::from(self.mem_kib).saturating_mul(1024);
+        let guard = acquire_kdf_guard(
+            &adm,
+            &self.sem,
+            mem_bytes,
+            "password hashing busy; retry shortly",
         )
-        .await
-        .map_err(|_| MonarrError::Policy("password hashing busy; retry shortly".into()))?
-        .map_err(|_| MonarrError::Internal("password semaphore closed".into()))?;
+        .await?;
 
         let pw = password.as_bytes().to_vec();
         let mem_kib = self.mem_kib;
@@ -260,7 +365,7 @@ impl PasswordHasher for Argon2idPasswordHasher {
         let parallelism = self.parallelism;
         let rng = self.rng.clone();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _guard = guard;
             let mut salt_bytes = [0u8; SALT_LEN];
             rng.fill(&mut salt_bytes)
                 .map_err(|_| MonarrError::Internal("CSPRNG failure generating salt".into()))?;
@@ -282,18 +387,20 @@ impl PasswordHasher for Argon2idPasswordHasher {
         if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
             return Ok(false);
         }
-        let permit = tokio::time::timeout(
-            std::time::Duration::from_secs(KDF_ACQUIRE_TIMEOUT_SECS),
-            Arc::clone(&self.sem).acquire_owned(),
+        let adm = self.admission.get();
+        let mem_bytes = verify_kdf_memory_bytes(encoded_hash, self.mem_kib);
+        let guard = acquire_kdf_guard(
+            &adm,
+            &self.sem,
+            mem_bytes,
+            "password verification busy; retry shortly",
         )
-        .await
-        .map_err(|_| MonarrError::Policy("password verification busy; retry shortly".into()))?
-        .map_err(|_| MonarrError::Internal("password semaphore closed".into()))?;
+        .await?;
 
         let pw = password.as_bytes().to_vec();
         let encoded = encoded_hash.to_string();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _guard = guard;
             if encoded.starts_with("$pbkdf2-sha256$") {
                 return verify_pbkdf2_phc(&pw, &encoded);
             }
@@ -307,11 +414,13 @@ impl PasswordHasher for Argon2idPasswordHasher {
     }
 }
 
-/// Serialized PBKDF2-HMAC-SHA256 PHC password hasher backed by `ring` and bounded by `Semaphore(1)`.
+/// Serialized PBKDF2-HMAC-SHA256 PHC password hasher backed by `ring`, governed by shared
+/// `SharedAdmissionController` (`AdmissionKind::Argon2Kdf`) plus local `Semaphore(1)` serialization.
 #[derive(Clone)]
 pub struct Pbkdf2PasswordHasher {
     iterations: u32,
     sem: Arc<Semaphore>,
+    admission: AdmissionSlot,
     rng: SystemRandom,
 }
 
@@ -326,8 +435,14 @@ impl Pbkdf2PasswordHasher {
         Self {
             iterations: iterations.max(10_000),
             sem: Arc::new(Semaphore::new(1)),
+            admission: AdmissionSlot::default(),
             rng: SystemRandom::new(),
         }
+    }
+
+    pub fn with_admission(self, admission: SharedAdmissionController) -> Self {
+        self.admission.set(admission);
+        self
     }
 
     /// Lightweight hasher preset strictly for fast unit tests.
@@ -335,6 +450,7 @@ impl Pbkdf2PasswordHasher {
         Self {
             iterations: 1_000,
             sem: Arc::new(Semaphore::new(1)),
+            admission: AdmissionSlot::default(),
             rng: SystemRandom::new(),
         }
     }
@@ -346,21 +462,25 @@ impl PasswordHasher for Pbkdf2PasswordHasher {
         "pbkdf2-sha256"
     }
 
+    fn set_admission(&self, admission: SharedAdmissionController) {
+        self.admission.set(admission);
+    }
+
+    fn set_admission_if_unset(&self, admission: SharedAdmissionController) {
+        self.admission.set_if_unset(admission);
+    }
+
     async fn hash_password(&self, password: &str) -> Result<String> {
         validate_password_bounds(password)?;
-        let permit = tokio::time::timeout(
-            std::time::Duration::from_secs(KDF_ACQUIRE_TIMEOUT_SECS),
-            Arc::clone(&self.sem).acquire_owned(),
-        )
-        .await
-        .map_err(|_| MonarrError::Policy("password hashing busy; retry shortly".into()))?
-        .map_err(|_| MonarrError::Internal("password semaphore closed".into()))?;
+        let adm = self.admission.get();
+        let guard =
+            acquire_kdf_guard(&adm, &self.sem, MIB, "password hashing busy; retry shortly").await?;
 
         let pw = password.as_bytes().to_vec();
         let iters = NonZeroU32::new(self.iterations.max(1)).expect("non-zero iterations");
         let rng = self.rng.clone();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _guard = guard;
             let mut salt = [0u8; SALT_LEN];
             rng.fill(&mut salt)
                 .map_err(|_| MonarrError::Internal("CSPRNG failure generating salt".into()))?;
@@ -383,18 +503,19 @@ impl PasswordHasher for Pbkdf2PasswordHasher {
         if password.is_empty() || password.len() > MAX_PASSWORD_LEN {
             return Ok(false);
         }
-        let permit = tokio::time::timeout(
-            std::time::Duration::from_secs(KDF_ACQUIRE_TIMEOUT_SECS),
-            Arc::clone(&self.sem).acquire_owned(),
+        let adm = self.admission.get();
+        let guard = acquire_kdf_guard(
+            &adm,
+            &self.sem,
+            MIB,
+            "password verification busy; retry shortly",
         )
-        .await
-        .map_err(|_| MonarrError::Policy("password verification busy; retry shortly".into()))?
-        .map_err(|_| MonarrError::Internal("password semaphore closed".into()))?;
+        .await?;
 
         let pw = password.as_bytes().to_vec();
         let encoded = encoded_hash.to_string();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _guard = guard;
             verify_pbkdf2_phc(&pw, &encoded)
         })
         .await
@@ -495,6 +616,10 @@ impl SeerrUserRecord {
 
     pub fn can_manage_users(&self) -> bool {
         self.is_admin() || self.permissions.contains(Permission::ManageUsers)
+    }
+
+    pub fn can_playback(&self) -> bool {
+        self.enabled && (self.is_admin() || self.permissions.contains(Permission::Playback))
     }
 
     pub fn can_request(&self, is_4k: bool) -> bool {
@@ -645,6 +770,8 @@ pub struct UserInviteRecord {
     pub expires_at: Option<DateTime<Utc>>,
     pub note: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<InviteScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -656,6 +783,7 @@ pub struct UserInviteRedemptionRecord {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateInviteInput {
     pub created_by_user_id: Option<String>,
     pub created_by_label: String,
@@ -682,6 +810,62 @@ pub struct RedeemInviteInput {
     pub ip_hint: Option<String>,
 }
 
+/// Optional server, provider, library, and playback constraints bound to an invite.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InviteScope {
+    #[serde(
+        default,
+        alias = "serverInstance",
+        alias = "serverId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub server_instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ExternalAuthProvider>,
+    #[serde(
+        default,
+        alias = "libraryScopes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub library_scopes: Vec<String>,
+    #[serde(default, alias = "allowPlayback")]
+    pub allow_playback: bool,
+}
+
+fn invite_scope_kv_key(invite_id: &str) -> String {
+    format!("seerr:invite_scope:{}", invite_id.trim())
+}
+
+fn normalize_invite_scope(scope: InviteScope) -> Result<InviteScope> {
+    let server_instance = match scope.server_instance {
+        Some(raw) => Some(external_identity::validate_scoped_component(
+            &raw,
+            "server_instance",
+            128,
+        )?),
+        None => None,
+    };
+    if scope.library_scopes.len() > 64 {
+        return Err(MonarrError::Parse(
+            "library_scopes exceeds maximum of 64 entries".into(),
+        ));
+    }
+    let mut library_scopes = Vec::with_capacity(scope.library_scopes.len());
+    for raw in scope.library_scopes {
+        let norm = external_identity::validate_scoped_component(&raw, "library_scope", 64)?;
+        if !library_scopes.contains(&norm) {
+            library_scopes.push(norm);
+        }
+    }
+    Ok(InviteScope {
+        server_instance,
+        provider: scope.provider,
+        library_scopes,
+        allow_playback: scope.allow_playback,
+    })
+}
+
 /// Multi-user authentication, RBAC permissions, session tokens, Plex OAuth linking,
 /// and transactional invite redemption backed by Migration `0022`.
 #[derive(Clone)]
@@ -689,22 +873,41 @@ pub struct AuthService {
     db: Database,
     vault: SecretVault,
     hasher: Arc<dyn PasswordHasher>,
+    admission: SharedAdmissionController,
     session_cfg: SessionConfig,
     rng: SystemRandom,
 }
 
 impl AuthService {
     pub fn new(db: Database, vault: SecretVault) -> Self {
+        let admission = SharedAdmissionController::shared();
         Self {
             db,
             vault,
-            hasher: Arc::new(Argon2idPasswordHasher::default()),
+            hasher: Arc::new(Argon2idPasswordHasher::new().with_admission(admission.clone())),
+            admission,
             session_cfg: SessionConfig::default(),
             rng: SystemRandom::new(),
         }
     }
 
+    pub fn with_admission(mut self, admission: SharedAdmissionController) -> Self {
+        self.hasher.set_admission(admission.clone());
+        self.admission = admission;
+        self
+    }
+
+    pub fn set_admission(&mut self, admission: SharedAdmissionController) {
+        self.hasher.set_admission(admission.clone());
+        self.admission = admission;
+    }
+
+    pub fn admission(&self) -> &SharedAdmissionController {
+        &self.admission
+    }
+
     pub fn with_password_hasher(mut self, hasher: Arc<dyn PasswordHasher>) -> Self {
+        hasher.set_admission_if_unset(self.admission.clone());
         self.hasher = hasher;
         self
     }
@@ -1009,8 +1212,14 @@ impl AuthService {
         let id = user_id.to_string();
         self.db
             .with_conn(move |conn| {
-                let n = conn
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                external_identity::cleanup_user_external_state_tx(&tx, &id)?;
+                let n = tx
                     .execute("DELETE FROM users WHERE id = ?1", params![id])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(n > 0)
             })
@@ -1033,17 +1242,26 @@ impl AuthService {
         let found: Option<(SeerrUserRecord, Option<String>)> = self
             .db
             .with_conn(move |conn| {
-                conn.query_row(
-                    &format!("{USER_SELECT_WITH_PW_SQL} WHERE username = ?1 OR email = ?1"),
-                    params![ident],
-                    |row| {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "{USER_SELECT_WITH_PW_SQL} WHERE username = ?1 OR email = ?1"
+                    ))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map(params![ident], |row| {
                         let user = map_user_row(row)?;
                         let pw_hash: Option<String> = row.get(22)?;
                         Ok((user, pw_hash))
-                    },
-                )
-                .optional()
-                .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut matches = Vec::new();
+                for row in rows {
+                    matches.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    if matches.len() > 1 {
+                        return Err(MonarrError::Policy("ambiguous login identifier".into()));
+                    }
+                }
+                Ok(matches.into_iter().next())
             })
             .await?;
 
@@ -1077,39 +1295,78 @@ impl AuthService {
             ));
         }
 
-        if let Some(ref token) = plex.plex_token {
-            if !token.expose_secret().trim().is_empty() {
-                self.seal_plex_token(user_id, token).await?;
+        let sealed_token = match plex.plex_token.as_ref() {
+            Some(token) if !token.expose_secret().trim().is_empty() => {
+                let key = monarr_core::validate_secret_key(&plex_token_vault_key(user_id))?;
+                let (ct, nonce) = self.vault.seal(&key, token.expose_secret())?;
+                let hint = monarr_core::mask_secret_hint(token.expose_secret());
+                Some((key, ct, nonce, hint))
             }
-        }
+            _ => None,
+        };
 
         let uid = user_id.to_string();
         let thumb = plex.thumb_url.clone();
         let now = Utc::now().to_rfc3339();
         self.db
             .with_conn(move |conn| {
-                let changed = conn
-                    .execute(
-                        "UPDATE users SET
-                            plex_user_id = ?2,
-                            plex_username = ?3,
-                            plex_thumb_url = COALESCE(?4, plex_thumb_url),
-                            auth_provider = CASE WHEN password_hash IS NOT NULL THEN 'both' ELSE 'plex' END,
-                            updated_at = ?5
-                         WHERE id = ?1",
-                        params![uid, pid, puname, thumb, now],
-                    )
-                    .map_err(map_user_write_error)?;
-                if changed == 0 {
-                    return Err(MonarrError::NotFound(format!("user '{uid}' not found")));
-                }
-                Ok(())
-            })
-            .await?;
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-        self.get_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| MonarrError::NotFound(format!("user '{user_id}' not found")))
+                let prev_plex_user_id: Option<String> = tx
+                    .query_row(
+                        "SELECT plex_user_id FROM users WHERE id = ?1",
+                        params![uid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .ok_or_else(|| MonarrError::NotFound(format!("user '{uid}' not found")))?;
+
+                tx.execute(
+                    "UPDATE users SET
+                        plex_user_id = ?2,
+                        plex_username = ?3,
+                        plex_thumb_url = COALESCE(?4, plex_thumb_url),
+                        auth_provider = CASE WHEN password_hash IS NOT NULL THEN 'both' ELSE 'plex' END,
+                        updated_at = ?5
+                     WHERE id = ?1",
+                    params![uid, pid, puname, thumb, now],
+                )
+                .map_err(map_user_write_error)?;
+
+                if let Some((key, ct, nonce, hint)) = sealed_token {
+                    Database::upsert_vault_secret_on_conn(
+                        &tx,
+                        &key,
+                        &ct,
+                        &nonce,
+                        "Seerr User Plex Token",
+                        &hint,
+                    )?;
+                } else if prev_plex_user_id.as_deref() != Some(pid.as_str()) {
+                    let vault_key = plex_token_vault_key(&uid);
+                    tx.execute(
+                        "DELETE FROM secrets_vault WHERE key = ?1",
+                        params![vault_key],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+
+                let updated = tx
+                    .query_row(
+                        &format!("{USER_SELECT_SQL} WHERE id = ?1"),
+                        params![uid],
+                        map_user_row,
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(updated)
+            })
+            .await
     }
 
     /// Sign in (or optionally auto-provision) a Plex user and seal their Plex OAuth token in Vault.
@@ -1253,6 +1510,21 @@ impl AuthService {
 
         self.db
             .with_conn(move |conn| {
+                let enabled: Option<i64> = conn
+                    .query_row(
+                        "SELECT enabled FROM users WHERE id = ?1",
+                        params![uid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                match enabled {
+                    None => return Err(MonarrError::NotFound(format!("user '{uid}' not found"))),
+                    Some(0) => {
+                        return Err(MonarrError::Policy("user account is disabled".into()));
+                    }
+                    Some(_) => {}
+                }
                 conn.execute(
                     "INSERT INTO user_sessions (
                         id, user_id, token_hash, user_agent, ip_hint,
@@ -1309,24 +1581,53 @@ impl AuthService {
                         |r| {
                             let user = map_user_row_at(r, 0)?;
                             let stored_hash: String = r.get(24)?;
-                            let sess = SessionRecord {
-                                id: r.get(22)?,
-                                user_id: r.get(23)?,
-                                user_agent: r.get(25)?,
-                                ip_hint: r.get(26)?,
-                                created_at: parse_dt_col(&r.get::<_, String>(27)?),
-                                last_seen_at: parse_dt_col(&r.get::<_, String>(28)?),
-                                expires_at: parse_dt_col(&r.get::<_, String>(29)?),
-                                revoked_at: r.get::<_, Option<String>>(30)?.map(|s| parse_dt_col(&s)),
-                            };
-                            Ok((user, sess, stored_hash))
+                            let created_at = parse_dt_col_opt(&r.get::<_, String>(27)?);
+                            let last_seen_at = parse_dt_col_opt(&r.get::<_, String>(28)?);
+                            let expires_at = parse_dt_col_opt(&r.get::<_, String>(29)?);
+                            let revoked_at = r
+                                .get::<_, Option<String>>(30)?
+                                .map(|s| parse_dt_col(&s));
+                            Ok((
+                                user,
+                                r.get::<_, String>(22)?,
+                                r.get::<_, String>(23)?,
+                                r.get::<_, Option<String>>(25)?,
+                                r.get::<_, Option<String>>(26)?,
+                                created_at,
+                                last_seen_at,
+                                expires_at,
+                                revoked_at,
+                                stored_hash,
+                            ))
                         },
                     )
                     .optional()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-                let Some((user, mut sess, stored_hash)) = row else {
+                let Some((
+                    user,
+                    sess_id,
+                    sess_user_id,
+                    user_agent,
+                    ip_hint,
+                    Some(created_at),
+                    Some(last_seen_at),
+                    Some(expires_at),
+                    revoked_at,
+                    stored_hash,
+                )) = row
+                else {
                     return Ok(None);
+                };
+                let mut sess = SessionRecord {
+                    id: sess_id,
+                    user_id: sess_user_id,
+                    user_agent,
+                    ip_hint,
+                    created_at,
+                    last_seen_at,
+                    expires_at,
+                    revoked_at,
                 };
 
                 let Ok(stored_bytes) = hex::decode(stored_hash.trim()) else {
@@ -1468,10 +1769,41 @@ impl AuthService {
     // ---- Invite Link System (0022 user_invites & user_invite_redemptions) ----
 
     pub async fn create_invite(&self, input: CreateInviteInput) -> Result<UserInviteRecord> {
+        self.create_invite_inner(input, None).await
+    }
+
+    /// Create an invite bound to explicit server, provider, library, and/or playback constraints.
+    pub async fn create_scoped_invite(
+        &self,
+        input: CreateInviteInput,
+        scope: InviteScope,
+    ) -> Result<UserInviteRecord> {
+        let normalized = normalize_invite_scope(scope)?;
+        self.create_invite_inner(input, Some(normalized)).await
+    }
+
+    async fn create_invite_inner(
+        &self,
+        input: CreateInviteInput,
+        scope: Option<InviteScope>,
+    ) -> Result<UserInviteRecord> {
         let now = Utc::now();
         let expires_at = input
             .expiry_hours
-            .map(|h| now + ChronoDuration::hours(i64::try_from(h.max(1)).unwrap_or(72)));
+            .map(|h| {
+                i64::try_from(h.max(1))
+                    .ok()
+                    .and_then(ChronoDuration::try_hours)
+                    .and_then(|delta| now.checked_add_signed(delta))
+                    .ok_or_else(|| MonarrError::Parse("invite expiry is out of range".into()))
+            })
+            .transpose()?;
+        let max_uses = input.max_uses.unwrap_or(1);
+        if !(1..=100).contains(&max_uses) {
+            return Err(MonarrError::Parse(
+                "invite max_uses must be between 1 and 100".into(),
+            ));
+        }
         let rec = UserInviteRecord {
             id: Uuid::new_v4().to_string(),
             code: generate_invite_code(),
@@ -1485,7 +1817,7 @@ impl AuthService {
             movie_quota_limit: input.movie_quota_limit,
             tv_quota_limit: input.tv_quota_limit,
             allow_4k_requests: input.allow_4k_requests,
-            max_uses: input.max_uses.unwrap_or(1).max(1),
+            max_uses,
             uses: 0,
             expires_at,
             note: input
@@ -1495,11 +1827,15 @@ impl AuthService {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             created_at: now,
+            scope,
         };
         let r = rec.clone();
         self.db
             .with_conn(move |conn| {
-                conn.execute(
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
                     "INSERT INTO user_invites (
                         id, code, created_by_user_id, created_by_label, assigned_role,
                         movie_quota_limit, tv_quota_limit, allow_4k_requests,
@@ -1522,10 +1858,37 @@ impl AuthService {
                     ],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if let Some(ref sc) = r.scope {
+                    let val = serde_json::to_value(sc)
+                        .map_err(|e| MonarrError::Parse(format!("serialize invite scope: {e}")))?;
+                    external_identity::upsert_kv_tx(
+                        &tx,
+                        &invite_scope_kv_key(&r.id),
+                        &val,
+                        &r.created_at.to_rfc3339(),
+                    )?;
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(())
             })
             .await?;
         Ok(rec)
+    }
+
+    /// Return any explicit `InviteScope` attached to `invite_id`.
+    pub async fn get_invite_scope(&self, invite_id: &str) -> Result<Option<InviteScope>> {
+        let key = invite_scope_kv_key(invite_id);
+        self.db
+            .with_conn(move |conn| {
+                let Some(val) = external_identity::load_kv_json_tx(conn, &key)? else {
+                    return Ok(None);
+                };
+                let scope: InviteScope = serde_json::from_value(val)
+                    .map_err(|e| MonarrError::Parse(format!("corrupt invite scope: {e}")))?;
+                Ok(Some(scope))
+            })
+            .await
     }
 
     pub async fn list_invites(&self) -> Result<Vec<UserInviteRecord>> {
@@ -1535,7 +1898,8 @@ impl AuthService {
                     .prepare(
                         "SELECT id, code, created_by_user_id, created_by_label, assigned_role,
                                 movie_quota_limit, tv_quota_limit, allow_4k_requests,
-                                max_uses, uses, expires_at, note, created_at
+                                max_uses, uses, expires_at, note, created_at,
+                                (SELECT value_json FROM kv_settings WHERE key='seerr:invite_scope:' || user_invites.id)
                          FROM user_invites ORDER BY created_at DESC",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -1561,7 +1925,8 @@ impl AuthService {
                 conn.query_row(
                     "SELECT id, code, created_by_user_id, created_by_label, assigned_role,
                             movie_quota_limit, tv_quota_limit, allow_4k_requests,
-                            max_uses, uses, expires_at, note, created_at
+                            max_uses, uses, expires_at, note, created_at,
+                            (SELECT value_json FROM kv_settings WHERE key='seerr:invite_scope:' || user_invites.id)
                      FROM user_invites WHERE code = ?1",
                     params![c],
                     map_invite_row,
@@ -1631,6 +1996,30 @@ impl AuthService {
         &self,
         input: RedeemInviteInput,
     ) -> Result<(SeerrUserRecord, UserInviteRecord, IssuedSession)> {
+        self.redeem_invite_inner(input, None, None, None).await
+    }
+
+    /// Atomically redeem a server/provider-scoped invite inside a SQLite `BEGIN IMMEDIATE`
+    /// transaction, enforcing `InviteScope`, optional playback grant, and optional atomic
+    /// `(provider, server_instance, remote_user_id)` binding without partial writes on collision.
+    pub async fn redeem_scoped_invite(
+        &self,
+        input: RedeemInviteInput,
+        server_instance: Option<&str>,
+        provider: Option<ExternalAuthProvider>,
+        remote_user_id: Option<&str>,
+    ) -> Result<(SeerrUserRecord, UserInviteRecord, IssuedSession)> {
+        self.redeem_invite_inner(input, server_instance, provider, remote_user_id)
+            .await
+    }
+
+    async fn redeem_invite_inner(
+        &self,
+        input: RedeemInviteInput,
+        server_instance: Option<&str>,
+        provider: Option<ExternalAuthProvider>,
+        remote_user_id: Option<&str>,
+    ) -> Result<(SeerrUserRecord, UserInviteRecord, IssuedSession)> {
         let code = input.code.trim().to_string();
         if code.is_empty() {
             return Err(MonarrError::Parse("invite code must not be empty".into()));
@@ -1644,11 +2033,42 @@ impl AuthService {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
 
+        let req_server = match server_instance {
+            Some(raw) => Some(external_identity::validate_scoped_component(
+                raw,
+                "server_instance",
+                128,
+            )?),
+            None => None,
+        };
+        let req_remote_uid = match remote_user_id {
+            Some(raw) => Some(external_identity::validate_scoped_component(
+                raw,
+                "remote_user_id",
+                128,
+            )?),
+            None => None,
+        };
+        if req_remote_uid.is_some() && (provider.is_none() || req_server.is_none()) {
+            return Err(MonarrError::Parse(
+                "external invite binding requires both provider and server_instance".into(),
+            ));
+        }
+
+        if let Some(ref plex) = input.plex {
+            if plex.plex_user_id.trim().is_empty() || plex.plex_username.trim().is_empty() {
+                return Err(MonarrError::Parse(
+                    "plex_user_id and plex_username are required".into(),
+                ));
+            }
+        }
+        let has_external_identity = input.plex.is_some()
+            || (provider.is_some() && req_server.is_some() && req_remote_uid.is_some());
         let pw_hash = if let Some(ref pw) = input.password {
             Some(self.hasher.hash_password(pw.expose_secret()).await?)
-        } else if input.plex.is_none() {
+        } else if !has_external_identity {
             return Err(MonarrError::Parse(
-                "invite redemption requires a password or Plex OAuth identity".into(),
+                "invite redemption requires a password or external identity".into(),
             ));
         } else {
             None
@@ -1679,6 +2099,15 @@ impl AuthService {
 
         let uid_for_tx = user_id.clone();
         let sid_for_tx = session_id.clone();
+        let sealed_token = match input.plex.as_ref().and_then(|p| p.plex_token.as_ref()) {
+            Some(token) if !token.expose_secret().trim().is_empty() => {
+                let key = monarr_core::validate_secret_key(&plex_token_vault_key(&user_id))?;
+                let (ct, nonce) = self.vault.seal(&key, token.expose_secret())?;
+                let hint = monarr_core::mask_secret_hint(token.expose_secret());
+                Some((key, ct, nonce, hint))
+            }
+            _ => None,
+        };
         let (created_user, updated_invite) = self
             .db
             .with_conn(move |conn| {
@@ -1686,71 +2115,122 @@ impl AuthService {
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
 
+                let inv_row = tx
+                    .query_row(
+                        "SELECT id, code, created_by_user_id, created_by_label, assigned_role,
+                                movie_quota_limit, tv_quota_limit, allow_4k_requests,
+                                max_uses, uses, expires_at, note, created_at,
+                                (SELECT value_json FROM kv_settings WHERE key='seerr:invite_scope:' || user_invites.id)
+                         FROM user_invites WHERE code = ?1",
+                        params![code],
+                        |row| {
+                            let raw_exp: Option<String> = row.get(10)?;
+                            let inv = map_invite_row(row)?;
+                            Ok((inv, raw_exp))
+                        },
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                let Some((mut inv, raw_exp)) = inv_row else {
+                    return Err(MonarrError::NotFound(format!(
+                        "invite code '{code}' not found"
+                    )));
+                };
+                if let Some(ref exp_str) = raw_exp {
+                    match parse_dt_col_opt(exp_str) {
+                        Some(exp_dt) if exp_dt > now => {}
+                        _ => {
+                            return Err(MonarrError::Policy("invite code has expired".into()));
+                        }
+                    }
+                }
+                if inv.uses >= inv.max_uses {
+                    return Err(MonarrError::Policy("invite code max uses exhausted".into()));
+                }
+
+                let stored_scope = inv.scope.as_ref();
+                if let Some(scope) = stored_scope {
+                    if (scope.provider.is_some() || scope.server_instance.is_some())
+                        && req_remote_uid.is_none()
+                    {
+                        return Err(MonarrError::Policy("scoped invite requires a verified external identity".into()));
+                    }
+                    if let Some(ref expected_srv) = scope.server_instance {
+                        if req_server.as_deref() != Some(expected_srv.as_str()) {
+                            return Err(MonarrError::Policy(
+                                "invite is restricted to a different media server instance".into(),
+                            ));
+                        }
+                    }
+                    if let Some(expected_prov) = scope.provider {
+                        if provider != Some(expected_prov) {
+                            return Err(MonarrError::Policy(
+                                "invite is restricted to a different identity provider".into(),
+                            ));
+                        }
+                    }
+                }
+
                 let changed = tx
                     .execute(
                         "UPDATE user_invites
                          SET uses = uses + 1
-                         WHERE code = ?1 AND uses < max_uses AND (expires_at IS NULL OR expires_at > ?2)",
-                        params![code, now_s],
+                         WHERE id = ?1 AND uses = ?2 AND uses < max_uses",
+                        params![inv.id, i64::from(inv.uses)],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-                if changed == 0 {
-                    let existing = tx
-                        .query_row(
-                            "SELECT id, code, created_by_user_id, created_by_label, assigned_role,
-                                    movie_quota_limit, tv_quota_limit, allow_4k_requests,
-                                    max_uses, uses, expires_at, note, created_at
-                             FROM user_invites WHERE code = ?1",
-                            params![code],
-                            map_invite_row,
-                        )
-                        .optional()
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    return match existing {
-                        None => Err(MonarrError::NotFound(format!(
-                            "invite code '{code}' not found"
-                        ))),
-                        Some(inv) if inv.expires_at.is_some_and(|e| e <= now) => {
-                            Err(MonarrError::Policy("invite code has expired".into()))
-                        }
-                        Some(_) => Err(MonarrError::Policy(
-                            "invite code max uses exhausted".into(),
-                        )),
-                    };
+                if changed != 1 {
+                    return Err(MonarrError::Policy("invite code max uses exhausted".into()));
                 }
-
-                let inv = tx
-                    .query_row(
-                        "SELECT id, code, created_by_user_id, created_by_label, assigned_role,
-                                movie_quota_limit, tv_quota_limit, allow_4k_requests,
-                                max_uses, uses, expires_at, note, created_at
-                         FROM user_invites WHERE code = ?1",
-                        params![code],
-                        map_invite_row,
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                inv.uses = inv.uses.saturating_add(1);
 
                 let mut perms = PermissionFlags::default_for_role(inv.assigned_role);
                 if inv.allow_4k_requests {
                     perms.grant(Permission::Request4k);
                 }
-                let auth_provider = match (&pw_hash, &plex_info) {
-                    (Some(_), Some(_)) => "both",
-                    (Some(_), None) => "local",
-                    (None, Some(_)) => "plex",
-                    (None, None) => "local",
+                if stored_scope.is_some_and(|s| s.allow_playback) {
+                    perms.grant(Permission::Playback);
+                }
+                let auth_provider = match (&pw_hash, &plex_info, provider) {
+                    (Some(_), Some(_), _) => "both",
+                    (Some(_), None, Some(_)) if req_remote_uid.is_some() => "both",
+                    (Some(_), None, _) => "local",
+                    (None, Some(_), _) => "plex",
+                    (None, None, Some(ExternalAuthProvider::Plex)) => "plex",
+                    (None, None, Some(ExternalAuthProvider::Jellyfin)) => "jellyfin",
+                    (None, None, Some(ExternalAuthProvider::Emby)) => "emby",
+                    (None, None, None) => "local",
                 };
+                let mut notify_prefs = json!({ "permissions": perms.bits() });
+                if let Some(scope) = stored_scope {
+                    if let Some(obj) = notify_prefs.as_object_mut() {
+                        obj.insert(
+                            "invite_scope".to_string(),
+                            serde_json::to_value(scope).map_err(|e| {
+                                MonarrError::Parse(format!("serialize invite scope: {e}"))
+                            })?,
+                        );
+                        if scope.allow_playback {
+                            obj.insert("media_playback".to_string(), json!(true));
+                        }
+                    }
+                }
                 let user = SeerrUserRecord {
                     id: uid_for_tx.clone(),
-                    username,
+                    username: username.clone(),
                     email,
                     display_name,
                     role: inv.assigned_role,
                     permissions: perms,
                     auth_provider: auth_provider.to_string(),
-                    plex_user_id: plex_info.as_ref().map(|p| p.plex_user_id.trim().to_string()),
-                    plex_username: plex_info.as_ref().map(|p| p.plex_username.trim().to_string()),
+                    plex_user_id: plex_info
+                        .as_ref()
+                        .map(|p| p.plex_user_id.trim().to_string()),
+                    plex_username: plex_info
+                        .as_ref()
+                        .map(|p| p.plex_username.trim().to_string()),
                     plex_thumb_url: plex_info.as_ref().and_then(|p| p.thumb_url.clone()),
                     movie_quota_limit: inv.movie_quota_limit,
                     movie_quota_days: 7,
@@ -1759,8 +2239,9 @@ impl AuthService {
                     auto_approve_movies: perms.contains(Permission::AutoApprove),
                     auto_approve_tv: perms.contains(Permission::AutoApprove),
                     auto_approve_4k: perms.contains(Permission::AutoApprove4k),
-                    allow_4k_requests: inv.allow_4k_requests || perms.contains(Permission::Request4k),
-                    notify_prefs_json: json!({ "permissions": perms.bits() }),
+                    allow_4k_requests: inv.allow_4k_requests
+                        || perms.contains(Permission::Request4k),
+                    notify_prefs_json: notify_prefs,
                     enabled: true,
                     created_at: now,
                     updated_at: now,
@@ -1768,6 +2249,31 @@ impl AuthService {
                 };
 
                 insert_user_row(&tx, &user, pw_hash.as_deref())?;
+
+                if let (Some(prov), Some(srv), Some(rid)) =
+                    (provider, req_server.as_deref(), req_remote_uid.as_deref())
+                {
+                    external_identity::bind_external_identity_kv_tx(
+                        &tx,
+                        &user.id,
+                        prov,
+                        srv,
+                        rid,
+                        &user.username,
+                        now,
+                    )?;
+                }
+
+                if let Some((key, ct, nonce, hint)) = sealed_token {
+                    Database::upsert_vault_secret_on_conn(
+                        &tx,
+                        &key,
+                        &ct,
+                        &nonce,
+                        "Seerr User Plex Token",
+                        &hint,
+                    )?;
+                }
 
                 tx.execute(
                     "INSERT INTO user_invite_redemptions (id, invite_id, user_id, redeemed_at)
@@ -1790,14 +2296,6 @@ impl AuthService {
                 Ok((user, inv))
             })
             .await?;
-
-        if let Some(ref plex) = input.plex {
-            if let Some(ref token) = plex.plex_token {
-                if !token.expose_secret().trim().is_empty() {
-                    self.seal_plex_token(&created_user.id, token).await?;
-                }
-            }
-        }
 
         Ok((
             created_user,
@@ -1929,10 +2427,14 @@ fn resolve_user_permissions(
     perms
 }
 
-fn parse_dt_col(raw: &str) -> DateTime<Utc> {
+fn parse_dt_col_opt(raw: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(raw)
+        .ok()
         .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+}
+
+fn parse_dt_col(raw: &str) -> DateTime<Utc> {
+    parse_dt_col_opt(raw).unwrap_or_else(Utc::now)
 }
 
 const USER_SELECT_SQL: &str = "SELECT
@@ -2104,6 +2606,18 @@ fn map_invite_row(
         expires_at: row.get::<_, Option<String>>(10)?.map(|s| parse_dt_col(&s)),
         note: row.get(11)?,
         created_at: parse_dt_col(&row.get::<_, String>(12)?),
+        scope: row
+            .get::<_, Option<String>>(13)?
+            .map(|raw| {
+                serde_json::from_str(&raw).map_err(|err| {
+                    monarr_db::rusqlite::Error::FromSqlConversionFailure(
+                        13,
+                        monarr_db::rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })
+            })
+            .transpose()?,
     })
 }
 
@@ -2166,4 +2680,1643 @@ mod tests {
             .await
             .unwrap());
     }
+
+    fn test_auth(db: &Database) -> AuthService {
+        AuthService::new(db.clone(), SecretVault::ephemeral())
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()))
+    }
+
+    #[tokio::test]
+    async fn equal_display_names_and_plex_usernames_remain_isolated() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+
+        let local_admin = auth
+            .create_user(CreateUserInput {
+                username: "alice".into(),
+                email: None,
+                display_name: Some("Alice".into()),
+                password: Some(SecretString::new("LocalPass123!")),
+                role: UserRole::Admin,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: true,
+                auto_approve_tv: true,
+                auto_approve_4k: true,
+                allow_4k_requests: true,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let (plex_viewer, sess_viewer) = auth
+            .authenticate_plex(
+                PlexUserLinkInput {
+                    plex_user_id: "plex-server-a-101".into(),
+                    plex_username: "alice".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("plex-tok-a")),
+                },
+                true,
+                UserRole::Viewer,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (plex_requester, sess_requester) = auth
+            .authenticate_plex(
+                PlexUserLinkInput {
+                    plex_user_id: "plex-server-b-202".into(),
+                    plex_username: "alice".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("plex-tok-b")),
+                },
+                true,
+                UserRole::Requester,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_ne!(local_admin.id, plex_viewer.id);
+        assert_ne!(local_admin.id, plex_requester.id);
+        assert_ne!(plex_viewer.id, plex_requester.id);
+        assert_eq!(local_admin.username, "alice");
+        assert_eq!(plex_viewer.username, "alice_1");
+        assert_eq!(plex_requester.username, "alice_2");
+
+        assert!(local_admin.is_admin());
+        assert!(!plex_viewer.can_request(false));
+        assert!(!plex_viewer.can_request(true));
+        assert!(plex_requester.can_request(false));
+        assert!(!plex_requester.can_request(true));
+
+        let (v_user, v_sess) = auth
+            .validate_session(sess_viewer.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .expect("viewer session valid");
+        assert_eq!(v_user.id, plex_viewer.id);
+        assert_eq!(v_sess.user_id, plex_viewer.id);
+
+        let (r_user, r_sess) = auth
+            .validate_session(sess_requester.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .expect("requester session valid");
+        assert_eq!(r_user.id, plex_requester.id);
+        assert_eq!(r_sess.user_id, plex_requester.id);
+
+        // Display name alone must never authenticate a local account.
+        let by_display = auth
+            .authenticate_local("Alice", "LocalPass123!", None, None)
+            .await;
+        // Note: SQLite username is COLLATE NOCASE so "Alice" matches "alice" (username),
+        // whereas a distinct display name like "Alice Shared" must not match.
+        assert!(by_display.is_ok());
+
+        let (shared_user, _) = auth
+            .authenticate_plex(
+                PlexUserLinkInput {
+                    plex_user_id: "plex-server-c-303".into(),
+                    plex_username: "Alice Shared".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: None,
+                },
+                true,
+                UserRole::Viewer,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(shared_user.display_name.as_deref(), Some("Alice Shared"));
+        let by_other_display = auth
+            .authenticate_local("Alice Shared", "LocalPass123!", None, None)
+            .await;
+        assert!(matches!(by_other_display, Err(MonarrError::Policy(_))));
+    }
+
+    #[tokio::test]
+    async fn disabled_user_and_stale_or_revoked_sessions_are_rejected() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db).with_session_config(SessionConfig {
+            absolute_ttl_secs: 3600,
+            idle_ttl_secs: 60,
+            touch_throttle_secs: 1,
+        });
+
+        let user = auth
+            .create_user(CreateUserInput {
+                username: "stale_check".into(),
+                email: Some("stale@example.com".into()),
+                display_name: Some("Stale User".into()),
+                password: Some(SecretString::new("ValidPassword!99")),
+                role: UserRole::Requester,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let (_, issued) = auth
+            .authenticate_local("stale_check", "ValidPassword!99", None, None)
+            .await
+            .unwrap();
+        assert!(auth
+            .validate_session(issued.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_some());
+
+        // Disabling the user revokes active sessions and blocks new sessions.
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(auth
+            .validate_session(issued.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            auth.authenticate_local("stale_check", "ValidPassword!99", None, None)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            auth.create_session(&user.id, None, None).await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Re-enabling the user must not resurrect the previously revoked session.
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(auth
+            .validate_session(issued.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Idle-expired and malformed session timestamps are rejected.
+        let fresh = auth.create_session(&user.id, None, None).await.unwrap();
+        let stale_seen = (Utc::now() - ChronoDuration::seconds(120)).to_rfc3339();
+        let sid = fresh.session_id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE user_sessions SET last_seen_at = ?2 WHERE id = ?1",
+                params![sid, stale_seen],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(auth
+            .validate_session(fresh.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
+
+        let corrupt = auth.create_session(&user.id, None, None).await.unwrap();
+        let corrupt_sid = corrupt.session_id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE user_sessions SET last_seen_at = 'not-a-timestamp' WHERE id = ?1",
+                params![corrupt_sid],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(auth
+            .validate_session(corrupt.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn revoked_invite_unresolved_plex_and_legacy_auto_approve_role() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+
+        let inv = auth
+            .create_invite(CreateInviteInput {
+                created_by_user_id: None,
+                created_by_label: "admin".into(),
+                assigned_role: UserRole::Requester,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                allow_4k_requests: false,
+                max_uses: Some(1),
+                expiry_hours: Some(24),
+                note: None,
+            })
+            .await
+            .unwrap();
+
+        // Unresolved/empty Plex identity must be refused without consuming the invite.
+        let bad_redeem = auth
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code.clone(),
+                username: "bad_plex".into(),
+                email: None,
+                display_name: None,
+                password: None,
+                plex: Some(PlexUserLinkInput {
+                    plex_user_id: "   ".into(),
+                    plex_username: "alice".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: None,
+                }),
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(bad_redeem, Err(MonarrError::Parse(_))));
+        assert_eq!(
+            auth.get_invite_by_code(&inv.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+
+        // Revoking the invite prevents redemption.
+        assert!(auth.delete_invite(&inv.id).await.unwrap());
+        let revoked_redeem = auth
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code.clone(),
+                username: "late_user".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("ValidPassword!99")),
+                plex: None,
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(revoked_redeem, Err(MonarrError::NotFound(_))));
+
+        // Unambiguous legacy `auto_approve` role string preserves AutoApprove permission.
+        let legacy_id = Uuid::new_v4().to_string();
+        let now_s = Utc::now().to_rfc3339();
+        let lid = legacy_id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO users (
+                    id, username, email, display_name, password_hash, role, auth_provider,
+                    movie_quota_days, tv_quota_days, auto_approve_movies, auto_approve_tv,
+                    auto_approve_4k, allow_4k_requests, notify_prefs_json, enabled,
+                    created_at, updated_at
+                 ) VALUES (?1, 'legacy_aa', NULL, 'Legacy AA', NULL, 'auto_approve', 'local',
+                           7, 7, 0, 0, 0, 0, '{}', 1, ?2, ?2)",
+                params![lid, now_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let legacy = auth.get_user_by_id(&legacy_id).await.unwrap().unwrap();
+        assert_eq!(legacy.role, UserRole::Requester);
+        assert!(legacy.permissions.contains(Permission::AutoApprove));
+        assert!(legacy.can_request(false));
+        assert!(!legacy.is_admin());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_username_and_email_login_is_rejected() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+
+        auth.create_user(CreateUserInput {
+            username: "shared@example.com".into(),
+            email: None,
+            display_name: None,
+            password: Some(SecretString::new("FirstUserPass1!")),
+            role: UserRole::Requester,
+            permissions: None,
+            movie_quota_limit: None,
+            movie_quota_days: None,
+            tv_quota_limit: None,
+            tv_quota_days: None,
+            auto_approve_movies: false,
+            auto_approve_tv: false,
+            auto_approve_4k: false,
+            allow_4k_requests: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+        auth.create_user(CreateUserInput {
+            username: "other_user".into(),
+            email: Some("shared@example.com".into()),
+            display_name: None,
+            password: Some(SecretString::new("SecondUserPass1!")),
+            role: UserRole::Requester,
+            permissions: None,
+            movie_quota_limit: None,
+            movie_quota_days: None,
+            tv_quota_limit: None,
+            tv_quota_days: None,
+            auto_approve_movies: false,
+            auto_approve_tv: false,
+            auto_approve_4k: false,
+            allow_4k_requests: false,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+
+        let err1 = auth
+            .authenticate_local("shared@example.com", "FirstUserPass1!", None, None)
+            .await;
+        assert!(matches!(err1, Err(MonarrError::Policy(_))));
+
+        let err2 = auth
+            .authenticate_local("shared@example.com", "SecondUserPass1!", None, None)
+            .await;
+        assert!(matches!(err2, Err(MonarrError::Policy(_))));
+
+        let (user, _) = auth
+            .authenticate_local("other_user", "SecondUserPass1!", None, None)
+            .await
+            .unwrap();
+        assert_eq!(user.username, "other_user");
+    }
+
+    #[tokio::test]
+    async fn link_plex_account_failure_does_not_mutate_link_or_other_account_token() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+
+        let owner = auth
+            .create_user(CreateUserInput {
+                username: "plex_owner".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("OwnerPass123!")),
+                role: UserRole::Requester,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        auth.link_plex_account(
+            &owner.id,
+            PlexUserLinkInput {
+                plex_user_id: "plex-owner-1".into(),
+                plex_username: "plex_owner".into(),
+                email: None,
+                thumb_url: None,
+                plex_token: Some(SecretString::new("owner-secret-token")),
+            },
+        )
+        .await
+        .unwrap();
+
+        let other = auth
+            .create_user(CreateUserInput {
+                username: "other_local".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("OtherPass123!")),
+                role: UserRole::Requester,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let conflict = auth
+            .link_plex_account(
+                &other.id,
+                PlexUserLinkInput {
+                    plex_user_id: "plex-owner-1".into(),
+                    plex_username: "attacker".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("overwrite-attempt")),
+                },
+            )
+            .await;
+        assert!(matches!(conflict, Err(MonarrError::Policy(_))));
+
+        let owner_token = auth
+            .get_user_plex_token(&owner.id)
+            .await
+            .unwrap()
+            .expect("owner token preserved");
+        assert_eq!(owner_token.expose_secret(), "owner-secret-token");
+
+        let other_after = auth.get_user_by_id(&other.id).await.unwrap().unwrap();
+        assert_eq!(other_after.plex_user_id, None);
+        assert!(auth.get_user_plex_token(&other.id).await.unwrap().is_none());
+
+        // A vault key/sealing validation error must not leave a changed link on the user row.
+        let invalid_vault_id = format!("invalid:{}", "x".repeat(80));
+        let now_s = Utc::now().to_rfc3339();
+        let bad_id = invalid_vault_id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO users (
+                    id, username, email, display_name, password_hash, role, auth_provider,
+                    movie_quota_days, tv_quota_days, auto_approve_movies, auto_approve_tv,
+                    auto_approve_4k, allow_4k_requests, notify_prefs_json, enabled,
+                    created_at, updated_at
+                 ) VALUES (?1, 'bad_vault_key_user', NULL, NULL, NULL, 'requester', 'local',
+                           7, 7, 0, 0, 0, 0, '{}', 1, ?2, ?2)",
+                params![bad_id, now_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let key_err = auth
+            .link_plex_account(
+                &invalid_vault_id,
+                PlexUserLinkInput {
+                    plex_user_id: "plex-bad-key".into(),
+                    plex_username: "bad_key".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("should-not-persist")),
+                },
+            )
+            .await;
+        assert!(matches!(key_err, Err(MonarrError::Parse(_))));
+
+        let bad_after = auth
+            .get_user_by_id(&invalid_vault_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bad_after.plex_user_id, None);
+        assert_eq!(bad_after.plex_username, None);
+        assert_eq!(bad_after.auth_provider, "local");
+    }
+
+    #[tokio::test]
+    async fn link_plex_account_vault_trigger_abort_and_id_replacement_token_isolation() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+
+        let user = auth
+            .create_user(CreateUserInput {
+                username: "plex_tx_user".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("TxUserPass123!")),
+                role: UserRole::Requester,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+
+        let linked = auth
+            .link_plex_account(
+                &user.id,
+                PlexUserLinkInput {
+                    plex_user_id: "plex-id-1".into(),
+                    plex_username: "plex_one".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("token-one")),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(linked.plex_user_id.as_deref(), Some("plex-id-1"));
+        assert_eq!(linked.plex_username.as_deref(), Some("plex_one"));
+        assert_eq!(
+            auth.get_user_plex_token(&user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "token-one"
+        );
+
+        // Same-ID refresh without a token preserves the existing stored token.
+        let refreshed = auth
+            .link_plex_account(
+                &user.id,
+                PlexUserLinkInput {
+                    plex_user_id: "plex-id-1".into(),
+                    plex_username: "plex_one_renamed".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(refreshed.plex_user_id.as_deref(), Some("plex-id-1"));
+        assert_eq!(refreshed.plex_username.as_deref(), Some("plex_one_renamed"));
+        assert_eq!(
+            auth.get_user_plex_token(&user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "token-one"
+        );
+
+        // Aborting the vault insert/update via DB trigger must roll back both link and token.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER abort_vault_insert BEFORE INSERT ON secrets_vault
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated vault insert failure');
+                 END;
+                 CREATE TRIGGER abort_vault_update BEFORE UPDATE ON secrets_vault
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated vault update failure');
+                 END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let err = auth
+            .link_plex_account(
+                &user.id,
+                PlexUserLinkInput {
+                    plex_user_id: "plex-id-2".into(),
+                    plex_username: "plex_two".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("token-two")),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Database(_)));
+
+        let after_abort = auth.get_user_by_id(&user.id).await.unwrap().unwrap();
+        assert_eq!(after_abort.plex_user_id.as_deref(), Some("plex-id-1"));
+        assert_eq!(
+            after_abort.plex_username.as_deref(),
+            Some("plex_one_renamed")
+        );
+        assert_eq!(
+            auth.get_user_plex_token(&user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "token-one"
+        );
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TRIGGER abort_vault_insert;
+                 DROP TRIGGER abort_vault_update;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Replacing a different Plex ID with no token must clear the previous ID's stored token.
+        let replaced = auth
+            .link_plex_account(
+                &user.id,
+                PlexUserLinkInput {
+                    plex_user_id: "plex-id-2".into(),
+                    plex_username: "plex_two".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replaced.plex_user_id.as_deref(), Some("plex-id-2"));
+        assert_eq!(replaced.plex_username.as_deref(), Some("plex_two"));
+        assert!(auth.get_user_plex_token(&user.id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_invite_redemption_admits_exact_max_uses_without_oversubscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrent_invite.db");
+        let vault = SecretVault::ephemeral();
+        let db = Database::open(&db_path).unwrap();
+        let auth = AuthService::new(db.clone(), vault.clone())
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        let inv = auth
+            .create_invite(CreateInviteInput {
+                created_by_user_id: None,
+                created_by_label: "admin".into(),
+                assigned_role: UserRole::Viewer,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                allow_4k_requests: false,
+                max_uses: Some(2),
+                expiry_hours: Some(24),
+                note: Some("concurrent test".into()),
+            })
+            .await
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..6 {
+            let auth_c = auth.clone();
+            let code = inv.code.clone();
+            handles.push(tokio::spawn(async move {
+                auth_c
+                    .redeem_invite(RedeemInviteInput {
+                        code,
+                        username: format!("concurrent_user_{idx}"),
+                        email: None,
+                        display_name: None,
+                        password: Some(SecretString::new("ValidPassword!99")),
+                        plex: None,
+                        user_agent: None,
+                        ip_hint: None,
+                    })
+                    .await
+            }));
+        }
+
+        let mut succeeded = Vec::new();
+        let mut policy_rejected = 0usize;
+        for h in handles {
+            match h.await.unwrap() {
+                Ok(res) => succeeded.push(res),
+                Err(MonarrError::Policy(_)) => policy_rejected += 1,
+                Err(other) => panic!("unexpected error during concurrent redemption: {other:?}"),
+            }
+        }
+
+        assert_eq!(succeeded.len(), 2);
+        assert_eq!(policy_rejected, 4);
+
+        for (user, _, _) in &succeeded {
+            assert_eq!(user.role, UserRole::Viewer);
+            assert!(!user.is_admin());
+            assert!(!user.can_request(false));
+            assert!(!user.can_request(true));
+        }
+
+        let stored_inv = auth.get_invite_by_code(&inv.code).await.unwrap().unwrap();
+        assert_eq!(stored_inv.uses, 2);
+        assert_eq!(stored_inv.max_uses, 2);
+
+        let redemptions = auth.list_invite_redemptions(Some(&inv.id)).await.unwrap();
+        assert_eq!(redemptions.len(), 2);
+
+        let winner_tokens: Vec<String> = succeeded
+            .iter()
+            .map(|(_, _, sess)| sess.raw_token.expose_secret().to_string())
+            .collect();
+
+        drop(auth);
+        drop(db);
+
+        let db_reopened = Database::open(&db_path).unwrap();
+        let auth_reopened = AuthService::new(db_reopened, vault)
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        let reopened_inv = auth_reopened
+            .get_invite_by_code(&inv.code)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened_inv.uses, 2);
+        assert_eq!(
+            auth_reopened
+                .list_invite_redemptions(Some(&inv.id))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        for tok in &winner_tokens {
+            assert!(auth_reopened.validate_session(tok).await.unwrap().is_some());
+        }
+        let late = auth_reopened
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code.clone(),
+                username: "late_concurrent_user".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("ValidPassword!99")),
+                plex: None,
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(late, Err(MonarrError::Policy(_))));
+    }
+
+    #[tokio::test]
+    async fn interrupted_invite_redemption_rolls_back_atomically_and_allows_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("interrupted_invite.db");
+        let vault = SecretVault::ephemeral();
+        let db = Database::open(&db_path).unwrap();
+        let auth = AuthService::new(db.clone(), vault.clone())
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        let inv = auth
+            .create_invite(CreateInviteInput {
+                created_by_user_id: None,
+                created_by_label: "admin".into(),
+                assigned_role: UserRole::Requester,
+                movie_quota_limit: Some(3),
+                tv_quota_limit: Some(2),
+                allow_4k_requests: false,
+                max_uses: Some(1),
+                expiry_hours: Some(24),
+                note: None,
+            })
+            .await
+            .unwrap();
+
+        // Corrupt expiry timestamp must fail closed without consuming the invite.
+        let bad_exp_inv = auth
+            .create_invite(CreateInviteInput {
+                created_by_user_id: None,
+                created_by_label: "admin".into(),
+                assigned_role: UserRole::Requester,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                allow_4k_requests: false,
+                max_uses: Some(1),
+                expiry_hours: Some(24),
+                note: None,
+            })
+            .await
+            .unwrap();
+        let bad_exp_id = bad_exp_inv.id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE user_invites SET expires_at = 'not-a-timestamp' WHERE id = ?1",
+                params![bad_exp_id],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let bad_exp_res = auth
+            .redeem_invite(RedeemInviteInput {
+                code: bad_exp_inv.code.clone(),
+                username: "bad_exp_user".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("ValidPassword!99")),
+                plex: None,
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(bad_exp_res, Err(MonarrError::Policy(_))));
+        assert_eq!(
+            auth.get_invite_by_code(&bad_exp_inv.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+
+        // Simulate interruption during Plex token persistence inside the redemption transaction.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER abort_invite_vault_insert BEFORE INSERT ON secrets_vault
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated interruption during vault write');
+                 END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let interrupted = auth
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code.clone(),
+                username: "interrupted_user".into(),
+                email: Some("interrupted@example.com".into()),
+                display_name: Some("Interrupted User".into()),
+                password: None,
+                plex: Some(PlexUserLinkInput {
+                    plex_user_id: "plex-interrupted-1".into(),
+                    plex_username: "interrupted_plex".into(),
+                    email: Some("interrupted@example.com".into()),
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("plex-invite-secret")),
+                }),
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(interrupted, Err(MonarrError::Database(_))));
+        assert_eq!(
+            auth.get_invite_by_code(&inv.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+        assert!(auth
+            .list_invite_redemptions(Some(&inv.id))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(auth
+            .get_user_by_username("interrupted_user")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(auth
+            .get_user_by_plex_id("plex-interrupted-1")
+            .await
+            .unwrap()
+            .is_none());
+
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER abort_invite_vault_insert;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        drop(auth);
+        drop(db);
+
+        // Reopen database and complete the redemption once.
+        let db2 = Database::open(&db_path).unwrap();
+        let auth2 = AuthService::new(db2.clone(), vault.clone())
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        let (user, updated_inv, sess) = auth2
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code.clone(),
+                username: "interrupted_user".into(),
+                email: Some("interrupted@example.com".into()),
+                display_name: Some("Interrupted User".into()),
+                password: None,
+                plex: Some(PlexUserLinkInput {
+                    plex_user_id: "plex-interrupted-1".into(),
+                    plex_username: "interrupted_plex".into(),
+                    email: Some("interrupted@example.com".into()),
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("plex-invite-secret")),
+                }),
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(updated_inv.uses, 1);
+        assert_eq!(user.role, UserRole::Requester);
+        assert!(user.can_request(false));
+        assert!(!user.can_request(true));
+        assert_eq!(
+            auth2
+                .get_user_plex_token(&user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "plex-invite-secret"
+        );
+
+        drop(auth2);
+        drop(db2);
+
+        // Reopen a second time and verify receipt, token, session, and replay refusal.
+        let db3 = Database::open(&db_path).unwrap();
+        let auth3 = AuthService::new(db3, vault)
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        assert_eq!(
+            auth3
+                .list_invite_redemptions(Some(&inv.id))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(auth3
+            .validate_session(sess.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            auth3
+                .get_user_plex_token(&user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "plex-invite-secret"
+        );
+        let replay = auth3
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code,
+                username: "replay_user".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("ValidPassword!99")),
+                plex: None,
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(replay, Err(MonarrError::Policy(_))));
+    }
+
+    #[tokio::test]
+    async fn revoked_and_rotated_identity_denied_across_database_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("revoked_rotated_identity.db");
+        let vault = SecretVault::ephemeral();
+        let db = Database::open(&db_path).unwrap();
+        let auth = AuthService::new(db.clone(), vault.clone())
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        let inv = auth
+            .create_invite(CreateInviteInput {
+                created_by_user_id: None,
+                created_by_label: "admin".into(),
+                assigned_role: UserRole::Requester,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                allow_4k_requests: false,
+                max_uses: Some(1),
+                expiry_hours: Some(24),
+                note: None,
+            })
+            .await
+            .unwrap();
+
+        let revoked_inv = auth
+            .create_invite(CreateInviteInput {
+                created_by_user_id: None,
+                created_by_label: "admin".into(),
+                assigned_role: UserRole::Requester,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                allow_4k_requests: false,
+                max_uses: Some(1),
+                expiry_hours: Some(24),
+                note: None,
+            })
+            .await
+            .unwrap();
+        assert!(auth.delete_invite(&revoked_inv.id).await.unwrap());
+
+        let (user, _, sess_1) = auth
+            .redeem_invite(RedeemInviteInput {
+                code: inv.code,
+                username: "rotated_user".into(),
+                email: None,
+                display_name: None,
+                password: None,
+                plex: Some(PlexUserLinkInput {
+                    plex_user_id: "plex-rot-1".into(),
+                    plex_username: "rot_one".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: Some(SecretString::new("tok-rot-1")),
+                }),
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await
+            .unwrap();
+
+        // Rotate Plex identity and revoke initial session.
+        auth.link_plex_account(
+            &user.id,
+            PlexUserLinkInput {
+                plex_user_id: "plex-rot-2".into(),
+                plex_username: "rot_two".into(),
+                email: None,
+                thumb_url: None,
+                plex_token: Some(SecretString::new("tok-rot-2")),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(auth.revoke_session(&sess_1.session_id).await.unwrap());
+
+        drop(auth);
+        drop(db);
+
+        let db2 = Database::open(&db_path).unwrap();
+        let auth2 = AuthService::new(db2.clone(), vault.clone())
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        // Revoked invite and revoked session stay denied after reopen.
+        let revoked_inv_redeem = auth2
+            .redeem_invite(RedeemInviteInput {
+                code: revoked_inv.code,
+                username: "should_not_exist".into(),
+                email: None,
+                display_name: None,
+                password: Some(SecretString::new("ValidPassword!99")),
+                plex: None,
+                user_agent: None,
+                ip_hint: None,
+            })
+            .await;
+        assert!(matches!(revoked_inv_redeem, Err(MonarrError::NotFound(_))));
+        assert!(auth2
+            .validate_session(sess_1.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Old Plex identity is denied; rotated identity authenticates with the rotated token.
+        let old_id_login = auth2
+            .authenticate_plex(
+                PlexUserLinkInput {
+                    plex_user_id: "plex-rot-1".into(),
+                    plex_username: "rot_one".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: None,
+                },
+                false,
+                UserRole::Viewer,
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(old_id_login, Err(MonarrError::Policy(_))));
+
+        let (rot_user, sess_2) = auth2
+            .authenticate_plex(
+                PlexUserLinkInput {
+                    plex_user_id: "plex-rot-2".into(),
+                    plex_username: "rot_two".into(),
+                    email: None,
+                    thumb_url: None,
+                    plex_token: None,
+                },
+                false,
+                UserRole::Viewer,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rot_user.id, user.id);
+        assert_eq!(
+            auth2
+                .get_user_plex_token(&user.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .expose_secret(),
+            "tok-rot-2"
+        );
+
+        // Disable user and unlink Plex identity, then verify denial persists across reopen.
+        auth2
+            .update_user(
+                &user.id,
+                UpdateUserInput {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        auth2.unlink_plex_account(&user.id).await.unwrap();
+
+        drop(auth2);
+        drop(db2);
+
+        let db3 = Database::open(&db_path).unwrap();
+        let auth3 = AuthService::new(db3, vault)
+            .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()));
+
+        assert!(auth3
+            .validate_session(sess_2.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(auth3.get_user_plex_token(&user.id).await.unwrap().is_none());
+        for pid in ["plex-rot-1", "plex-rot-2"] {
+            let res = auth3
+                .authenticate_plex(
+                    PlexUserLinkInput {
+                        plex_user_id: pid.into(),
+                        plex_username: "rot".into(),
+                        email: None,
+                        thumb_url: None,
+                        plex_token: None,
+                    },
+                    false,
+                    UserRole::Viewer,
+                    None,
+                    None,
+                )
+                .await;
+            assert!(matches!(res, Err(MonarrError::Policy(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn w05_password_hashing_wired_to_admission_protects_interactive_and_releases_permits() {
+        use monarr_kernel::{ContainerMemoryBudget, MIB};
+
+        for limit in [256 * MIB, 2048 * MIB] {
+            let budget = ContainerMemoryBudget::from_cgroup_limit(Some(limit));
+            let adm = SharedAdmissionController::new(&budget);
+            let max_med = budget.medium_slot_permits;
+
+            // Default Argon2id (19 MiB) shares controller and serializes concurrent KDFs.
+            let argon_prod = Argon2idPasswordHasher::new().with_admission(adm.clone());
+            let hash_19m = argon_prod
+                .hash_password("ProdPassword!123")
+                .await
+                .expect("19 MiB Argon2id hash fits budget");
+            assert!(argon_prod
+                .verify_password("ProdPassword!123", &hash_19m)
+                .await
+                .unwrap());
+
+            let db = Database::open_in_memory().unwrap();
+            let auth = AuthService::new(db, SecretVault::ephemeral())
+                .with_password_hasher(Arc::new(Pbkdf2PasswordHasher::for_tests()))
+                .with_admission(adm.clone());
+
+            // Verify Interactive Argon2Kdf preempts queued Background maintenance on both profiles
+            // when all Medium slots are occupied and one slot opens (deterministic, race-free).
+            let mut hold_all = Vec::with_capacity(max_med);
+            for _ in 0..max_med {
+                hold_all.push(adm.acquire_medium().await.unwrap());
+            }
+            let mut bg_queued = Box::pin(adm.acquire(AdmissionKind::DbMaintenance));
+            let mut kdf_queued = Box::pin(adm.acquire_argon2_kdf());
+            tokio::select! {
+                biased;
+                _ = &mut bg_queued => panic!("background acquired while medium saturated"),
+                _ = &mut kdf_queued => panic!("kdf acquired while medium saturated"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(adm.snapshot().medium_waiting, 2);
+            // Open exactly one Medium slot; Interactive Argon2Kdf must precede Background.
+            drop(hold_all.pop());
+            let kdf_permit = tokio::select! {
+                biased;
+                _ = &mut bg_queued => panic!("background maintenance preceded Interactive Argon2Kdf"),
+                p = &mut kdf_queued => p.unwrap(),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => panic!("Argon2Kdf starved"),
+            };
+            drop(kdf_permit);
+            drop(hold_all);
+            drop(bg_queued.await.unwrap());
+
+            // Also verify end-to-end Argon2idPasswordHasher + AuthService wiring.
+            let hasher = Argon2idPasswordHasher::for_tests().with_admission(adm.clone());
+            let encoded_pw = hasher.hash_password("StrongPass!123").await.unwrap();
+            assert!(hasher
+                .verify_password("StrongPass!123", &encoded_pw)
+                .await
+                .unwrap());
+
+            // Also verify end-to-end AuthService wiring with create_user + authenticate_local.
+            let _uid = auth
+                .create_user(CreateUserInput {
+                    username: "w05user".into(),
+                    email: None,
+                    display_name: None,
+                    password: Some(SecretString::new("StrongPass!123")),
+                    role: UserRole::Viewer,
+                    permissions: None,
+                    movie_quota_limit: None,
+                    movie_quota_days: None,
+                    tv_quota_limit: None,
+                    tv_quota_days: None,
+                    auto_approve_movies: false,
+                    auto_approve_tv: false,
+                    auto_approve_4k: false,
+                    allow_4k_requests: false,
+                    enabled: true,
+                })
+                .await
+                .unwrap()
+                .id;
+            let (_u, _sess) = auth
+                .authenticate_local("w05user", "StrongPass!123", None, None)
+                .await
+                .unwrap();
+
+            // Cancelled queued KDF releases queue & permits cleanly.
+            let mut blockers = Vec::with_capacity(max_med);
+            for _ in 0..max_med {
+                blockers.push(adm.acquire_medium().await.unwrap());
+            }
+            let hasher = auth.clone();
+            let cancelled = tokio::spawn(async move {
+                hasher
+                    .authenticate_local("w05user", "StrongPass!123", None, None)
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while adm.snapshot().medium_waiting == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            cancelled.abort();
+            let _ = cancelled.await;
+            drop(blockers);
+
+            // Hard pressure rejects new KDF work cleanly, then recovers on Normal.
+            adm.set_simulated_rss_bytes(Some(budget.hard_rss_bytes + 1024));
+            assert!(matches!(
+                auth.authenticate_local("w05user", "StrongPass!123", None, None)
+                    .await,
+                Err(MonarrError::RateLimited { .. })
+            ));
+            adm.set_simulated_rss_bytes(Some(16 * MIB));
+            assert!(auth
+                .authenticate_local("w05user", "StrongPass!123", None, None)
+                .await
+                .is_ok());
+
+            let snap = adm.snapshot();
+            assert_eq!(snap.argon2_kdf_available, 1);
+            assert_eq!(snap.medium_available, max_med);
+            assert_eq!(snap.medium_waiting, 0);
+            assert_eq!(snap.reserved_memory_bytes, 0);
+            assert!(snap.by_class["argon2_kdf"].granted >= 4);
+            assert!(snap.by_class["argon2_kdf"].cancellations >= 1);
+            assert!(snap.by_class["argon2_kdf"].pressure_rejections >= 1);
+            assert!(snap.by_class["argon2_kdf"].recoveries >= 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn p08a_scoped_invite_enforces_server_provider_playback_and_external_binding_atomically()
+    {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+
+        // Pre-existing user claiming (jellyfin, jf-s1, ext-taken) on another account.
+        let existing = auth
+            .create_user(CreateUserInput {
+                username: "existing-scoped".into(),
+                email: Some("existing-scoped@example.test".into()),
+                display_name: None,
+                password: Some(SecretString::new("ExistingPass!1")),
+                role: UserRole::Requester,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: false,
+                auto_approve_tv: false,
+                auto_approve_4k: false,
+                allow_4k_requests: false,
+                enabled: true,
+            })
+            .await
+            .unwrap();
+        auth.link_external_identity(
+            &existing.id,
+            ExternalIdentityInput {
+                provider: ExternalAuthProvider::Jellyfin,
+                server_instance: "jf-s1".into(),
+                remote_user_id: "ext-taken".into(),
+                remote_username: "existing-jf".into(),
+                email: None,
+                display_name: None,
+                thumb_url: None,
+                access_token: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let scope = InviteScope {
+            server_instance: Some("jf-s1".into()),
+            provider: Some(ExternalAuthProvider::Jellyfin),
+            library_scopes: vec!["movies".into(), "anime".into()],
+            allow_playback: true,
+        };
+        let inv = auth
+            .create_scoped_invite(
+                CreateInviteInput {
+                    created_by_user_id: None,
+                    created_by_label: "admin".into(),
+                    assigned_role: UserRole::Requester,
+                    movie_quota_limit: Some(5),
+                    tv_quota_limit: Some(3),
+                    allow_4k_requests: false,
+                    max_uses: Some(1),
+                    expiry_hours: Some(24),
+                    note: Some("jf scoped".into()),
+                },
+                scope.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            auth.get_invite_scope(&inv.id).await.unwrap(),
+            Some(scope.clone())
+        );
+
+        // Wrong server_instance fails closed without burning invite or creating user.
+        assert!(auth
+            .redeem_scoped_invite(
+                RedeemInviteInput {
+                    code: inv.code.clone(),
+                    username: "wrong-srv".into(),
+                    email: None,
+                    display_name: None,
+                    password: None,
+                    plex: None,
+                    user_agent: None,
+                    ip_hint: None,
+                },
+                Some("jf-other"),
+                Some(ExternalAuthProvider::Jellyfin),
+                Some("ext-free"),
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            auth.get_invite_by_code(&inv.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+
+        // Wrong provider fails closed without burning invite.
+        assert!(auth
+            .redeem_scoped_invite(
+                RedeemInviteInput {
+                    code: inv.code.clone(),
+                    username: "wrong-prov".into(),
+                    email: None,
+                    display_name: None,
+                    password: None,
+                    plex: None,
+                    user_agent: None,
+                    ip_hint: None,
+                },
+                Some("jf-s1"),
+                Some(ExternalAuthProvider::Plex),
+                Some("ext-free"),
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            auth.get_invite_by_code(&inv.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+
+        // External identity collision rolls back entire tx: invite remains unburned, user absent!
+        assert!(auth
+            .redeem_scoped_invite(
+                RedeemInviteInput {
+                    code: inv.code.clone(),
+                    username: "collide-user".into(),
+                    email: None,
+                    display_name: None,
+                    password: None,
+                    plex: None,
+                    user_agent: None,
+                    ip_hint: None,
+                },
+                Some("jf-s1"),
+                Some(ExternalAuthProvider::Jellyfin),
+                Some("ext-taken"),
+            )
+            .await
+            .is_err());
+        assert_eq!(
+            auth.get_invite_by_code(&inv.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+        assert!(auth
+            .get_user_by_username("collide-user")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Valid scoped redemption grants explicit Permission::Playback, preserves library_scopes,
+        // and binds (jellyfin, jf-s1, ext-fresh) atomically.
+        let (created, updated_inv, _sess) = auth
+            .redeem_scoped_invite(
+                RedeemInviteInput {
+                    code: inv.code.clone(),
+                    username: "scoped-winner".into(),
+                    email: Some("scoped-winner@example.test".into()),
+                    display_name: None,
+                    password: None,
+                    plex: None,
+                    user_agent: None,
+                    ip_hint: None,
+                },
+                Some("jf-s1"),
+                Some(ExternalAuthProvider::Jellyfin),
+                Some("ext-fresh"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated_inv.uses, 1);
+        assert_eq!(created.role, UserRole::Requester);
+        assert!(created.can_playback());
+        assert!(created.permissions.contains(Permission::Playback));
+        assert!(!created.is_admin());
+        assert_eq!(
+            created.notify_prefs_json["invite_scope"],
+            serde_json::to_value(&scope).unwrap()
+        );
+
+        let resolved = auth
+            .get_user_by_external_identity(ExternalAuthProvider::Jellyfin, "jf-s1", "ext-fresh")
+            .await
+            .unwrap()
+            .expect("bound external identity");
+        assert_eq!(resolved.id, created.id);
+    }
+
+    #[tokio::test]
+    async fn p08a_scoped_invite_concurrent_single_use_redemption_grants_exactly_one_winner() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = test_auth(&db);
+        let inv = auth
+            .create_scoped_invite(
+                CreateInviteInput {
+                    created_by_user_id: None,
+                    created_by_label: "admin".into(),
+                    assigned_role: UserRole::Requester,
+                    movie_quota_limit: Some(2),
+                    tv_quota_limit: None,
+                    allow_4k_requests: false,
+                    max_uses: Some(1),
+                    expiry_hours: Some(24),
+                    note: None,
+                },
+                InviteScope {
+                    server_instance: Some("plex-race".into()),
+                    provider: Some(ExternalAuthProvider::Plex),
+                    library_scopes: vec!["4k".into()],
+                    allow_playback: false,
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut futs = Vec::new();
+        for i in 0..10 {
+            let auth_c = auth.clone();
+            let code_c = inv.code.clone();
+            futs.push(tokio::spawn(async move {
+                auth_c
+                    .redeem_scoped_invite(
+                        RedeemInviteInput {
+                            code: code_c,
+                            username: format!("racer-{i}"),
+                            email: None,
+                            display_name: None,
+                            password: Some(SecretString::new("RacerPass!1")),
+                            plex: None,
+                            user_agent: None,
+                            ip_hint: None,
+                        },
+                        Some("plex-race"),
+                        Some(ExternalAuthProvider::Plex),
+                        Some(&format!("plex-racer-{i}")),
+                    )
+                    .await
+            }));
+        }
+        let mut results = Vec::with_capacity(futs.len());
+        for h in futs {
+            results.push(h.await);
+        }
+        let mut wins = 0usize;
+        let mut winner_id = String::new();
+        for res in results {
+            if let Ok(Ok((u, _, _))) = res {
+                wins += 1;
+                winner_id = u.id;
+            }
+        }
+        assert_eq!(
+            wins, 1,
+            "single-use scoped invite must allow exactly 1 winner"
+        );
+        let winner = auth.get_user_by_id(&winner_id).await.unwrap().unwrap();
+        assert!(
+            !winner.can_playback(),
+            "allow_playback=false must keep playback denied"
+        );
+        assert_eq!(
+            auth.get_invite_by_code(&inv.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            1
+        );
+        let users_count: i64 = db
+            .with_conn(|c| {
+                c.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(users_count, 1);
+    }
 }
+
+#[cfg(test)]
+mod grant_tests;

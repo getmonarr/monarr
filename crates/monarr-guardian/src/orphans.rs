@@ -2,17 +2,29 @@ use crate::store::{GuardianStore, OrphanRecycleRecord, ProtectedInodeContext};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use monarr_clients::TransferRouter;
 use monarr_core::config::{GuardianConfig, MutationPolicy};
-use monarr_core::{MediaKind, MonarrError, Result, TransferBackend, TransferInfo};
+use monarr_core::{
+    ActiveReaderEvidence, BatchReviewReceipt, DeletePolicy, MediaKind, MonarrError,
+    ObservedFileIdentity, ObservedMountInfo, Result, SafetyDecision, SafetyEvidenceFacts,
+    StagingReceiptState, StagingRestoreReceipt, TrackerRuleEvidence, TransferBackend, TransferInfo,
+    WriterLeaseEvidence,
+};
 use monarr_db::ProtectedInodeRaw;
-use monarr_storage::StorageEngine;
+use monarr_storage::{FileIdentity, StorageEngine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tracing::warn;
 use walkdir::{DirEntry, WalkDir};
+
+static ORPHAN_RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Predicate returning `true` when an active media reader holds the file at `(path, dev, ino)`.
+pub type OrphanActiveReaderCheck = Arc<dyn Fn(&Path, u64, u64) -> bool + Send + Sync>;
 
 pub const MAX_ORPHAN_REPORT_ROWS: usize = 1000;
 
@@ -45,6 +57,14 @@ pub struct OrphanCleanReport {
     pub staged: Vec<PathBuf>,
     pub skipped: Vec<String>,
     pub empty_dirs_removed: Vec<PathBuf>,
+    #[serde(default)]
+    pub review_digest: String,
+    #[serde(default)]
+    pub policy_digest: String,
+    #[serde(default)]
+    pub decisions: Vec<SafetyDecision>,
+    #[serde(default)]
+    pub staging_receipts: Vec<StagingRestoreReceipt>,
     pub generated_at: DateTime<Utc>,
 }
 
@@ -53,7 +73,57 @@ pub struct OrphanPurgeReport {
     pub dry_run: bool,
     pub purged: Vec<PathBuf>,
     pub skipped: Vec<String>,
+    #[serde(default)]
+    pub purge_disabled: bool,
     pub generated_at: DateTime<Utc>,
+}
+
+type DevAndOwnership = (u64, Option<u32>, Option<u32>, Option<u32>);
+type PlannedOrphan = (
+    OrphanRecycleRecord,
+    FileIdentity,
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+    SafetyDecision,
+);
+
+fn stat_ownership_and_dev(path: &Path) -> Option<DevAndOwnership> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        Some((
+            meta.dev(),
+            Some(meta.uid()),
+            Some(meta.gid()),
+            Some(meta.mode()),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some((0, None, None, None))
+    }
+}
+
+fn ensure_private_orphan_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_orphan_receipt_atomic(path: &Path, receipt: &StagingRestoreReceipt) -> Result<()> {
+    TransferRouter::write_staging_receipt_atomic(path, receipt)
+}
+
+fn restore_orphan_receipt_inner(
+    receipt: &mut StagingRestoreReceipt,
+    receipt_path: Option<&Path>,
+) -> Result<()> {
+    TransferRouter::inspect_or_restore_staging_receipt(receipt, receipt_path, false).map(|_| ())
 }
 
 pub(crate) fn should_skip_orphan_entry(entry: &DirEntry, extra_skip_prefixes: &[PathBuf]) -> bool {
@@ -92,7 +162,7 @@ pub(crate) fn should_skip_orphan_entry(entry: &DirEntry, extra_skip_prefixes: &[
         || low.ends_with(".aria2")
 }
 
-fn build_protected_inode_context(raw: ProtectedInodeRaw) -> ProtectedInodeContext {
+pub(crate) fn build_protected_inode_context(raw: ProtectedInodeRaw) -> ProtectedInodeContext {
     let mut ctx = ProtectedInodeContext {
         library_paths: HashSet::with_capacity(raw.media_files.len()),
         library_inodes: HashSet::with_capacity(raw.media_files.len()),
@@ -308,6 +378,10 @@ pub fn scan_orphans_with_context(
             if active_paths.contains(p)
                 || inode_ctx.library_paths.contains(p)
                 || inode_ctx.crossseed_paths.contains(p)
+                || inode_ctx
+                    .crossseed_paths
+                    .iter()
+                    .any(|cp| !cp.as_os_str().is_empty() && p.starts_with(cp))
             {
                 continue;
             }
@@ -384,6 +458,10 @@ pub struct OrphanManager {
     store: GuardianStore,
     transfers: TransferRouter,
     download_roots: Vec<PathBuf>,
+    exclusions: Option<crate::OrphanExclusions>,
+    active_reader_check: Option<OrphanActiveReaderCheck>,
+    review_scope: Option<(monarr_core::ReviewReceiptStore, String)>,
+    scheduled_write_gate: Option<std::sync::Arc<dyn monarr_core::ScheduledWriteGate>>,
 }
 
 impl OrphanManager {
@@ -396,7 +474,38 @@ impl OrphanManager {
             store,
             transfers,
             download_roots,
+            exclusions: None,
+            active_reader_check: None,
+            review_scope: None,
+            scheduled_write_gate: None,
         }
+    }
+
+    pub(super) fn with_exclusions(mut self, exclusions: Option<crate::OrphanExclusions>) -> Self {
+        self.exclusions = exclusions;
+        self
+    }
+
+    pub fn with_active_reader_check(mut self, check: Option<OrphanActiveReaderCheck>) -> Self {
+        self.active_reader_check = check;
+        self
+    }
+
+    pub(super) fn with_review_scope(
+        mut self,
+        store: monarr_core::ReviewReceiptStore,
+        principal: &str,
+    ) -> Self {
+        self.review_scope = Some((store, monarr_core::normalize_principal(principal)));
+        self
+    }
+
+    pub fn with_scheduled_write_gate(
+        mut self,
+        gate: Option<std::sync::Arc<dyn monarr_core::ScheduledWriteGate>>,
+    ) -> Self {
+        self.scheduled_write_gate = gate;
+        self
     }
 
     pub fn policy_forces_dry_run(
@@ -404,13 +513,15 @@ impl OrphanManager {
         mutation_policy: &MutationPolicy,
         dry_run_override: Option<bool>,
     ) -> bool {
-        if cfg.lock_dry_run
+        if cfg.general_cleanup_locked()
             || mutation_policy.lock_runtime_mutations
             || !mutation_policy.allows_destructive_delete(MediaKind::Tv, true)
         {
             return true;
         }
-        dry_run_override.unwrap_or(cfg.dry_run)
+        // Omitted dry_run defaults to preview (`true`) across Guardian unless explicitly applied.
+        let _ = cfg.dry_run;
+        dry_run_override.unwrap_or(true)
     }
 
     async fn fetch_hydrated_transfers_checked(&self) -> Result<(Vec<TransferInfo>, bool)> {
@@ -424,15 +535,15 @@ impl OrphanManager {
             return Ok((Vec::new(), false));
         }
 
-        let mut transfers = self.transfers.list_transfers().await?;
-        let hydrate_ok = tokio::time::timeout(
+        match tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            self.transfers.hydrate_transfers(&mut transfers),
+            self.transfers.list_transfers_for_prune(true),
         )
         .await
-        .is_ok();
-
-        Ok((transfers, hydrate_ok))
+        {
+            Ok(Ok(transfers)) => Ok((transfers, true)),
+            _ => Ok((Vec::new(), false)),
+        }
     }
 
     pub async fn scan_and_record_orphans(
@@ -492,35 +603,27 @@ impl OrphanManager {
         roots
     }
 
-    async fn translate_transfers_to_local(&self, transfers: &[TransferInfo]) -> Vec<TransferInfo> {
+    async fn translate_transfers_to_local(
+        &self,
+        transfers: &[TransferInfo],
+    ) -> Result<Vec<TransferInfo>> {
         let mut out = Vec::with_capacity(transfers.len());
         for t in transfers {
             let mut cloned = t.clone();
-            if let Ok(local_save) = self
+            let instance = (!t.instance_id.is_empty()).then_some(t.instance_id.as_str());
+            cloned.save_path = self
                 .transfers
-                .translate_remote_to_local_for_instance(
-                    (!t.instance_id.is_empty()).then_some(t.instance_id.as_str()),
-                    &t.save_path,
-                )
-                .await
-            {
-                cloned.save_path = local_save;
-            }
+                .translate_remote_to_local_for_instance(instance, &t.save_path)
+                .await?;
             for f in &mut cloned.files {
-                if let Ok(local_file) = self
+                f.path = self
                     .transfers
-                    .translate_remote_to_local_for_instance(
-                        (!t.instance_id.is_empty()).then_some(t.instance_id.as_str()),
-                        &f.path,
-                    )
-                    .await
-                {
-                    f.path = local_file;
-                }
+                    .translate_remote_to_local_for_instance(instance, &f.path)
+                    .await?;
             }
             out.push(cloned);
         }
-        out
+        Ok(out)
     }
 
     async fn scan_and_record_with_transfers_and_ctx(
@@ -554,9 +657,12 @@ impl OrphanManager {
         }
 
         let raw_ctx = self.store.database().load_protected_inode_raw().await?;
-        let transfers_owned = self.translate_transfers_to_local(transfers).await;
+        let transfers_owned = self.translate_transfers_to_local(transfers).await?;
         let cfg_owned = cfg.clone();
-        let extra = extra_skip_dirs.to_vec();
+        let mut extra = extra_skip_dirs.to_vec();
+        if let Some(exclusions) = &self.exclusions {
+            extra.extend(exclusions()?);
+        }
 
         let (report, inode_ctx) = tokio::task::spawn_blocking(move || {
             let inode_ctx = build_protected_inode_context(raw_ctx);
@@ -599,9 +705,20 @@ impl OrphanManager {
         Ok((report, Some(inode_ctx)))
     }
 
-    /// Stage verified `nlink <= 1` detected orphans into `.RecycleBin` via atomic `fs::rename`.
+    /// Restores a staged orphan exactly once from its durable JSON restore receipt.
+    pub fn restore_staged_orphan_from_receipt(
+        receipt_path: &Path,
+    ) -> Result<StagingRestoreReceipt> {
+        let raw = fs::read(receipt_path)?;
+        let mut receipt: StagingRestoreReceipt = serde_json::from_slice(&raw)
+            .map_err(|e| MonarrError::Parse(format!("invalid orphan receipt JSON: {e}")))?;
+        restore_orphan_receipt_inner(&mut receipt, Some(receipt_path))?;
+        Ok(receipt)
+    }
+
+    /// Stage verified `nlink <= 1` detected orphans into `.RecycleBin` via same-mount staging.
     /// Dry-run mode is strictly enforced whenever `!MutationPolicy::allows_destructive_delete()`,
-    /// `lock_runtime_mutations == true`, or `cfg.lock_dry_run == true`.
+    /// `lock_runtime_mutations == true`, `cfg.general_cleanup_locked() == true`, or `dry_run_override.is_none()`.
     pub async fn stage_orphans_to_recycle(
         &self,
         cfg: &GuardianConfig,
@@ -609,18 +726,45 @@ impl OrphanManager {
         ids: Option<&[String]>,
         dry_run_override: Option<bool>,
     ) -> Result<OrphanCleanReport> {
+        self.stage_orphans_reviewed(
+            cfg,
+            mutation_policy,
+            ids,
+            dry_run_override,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_orphans_reviewed(
+        &self,
+        cfg: &GuardianConfig,
+        mutation_policy: &MutationPolicy,
+        ids: Option<&[String]>,
+        dry_run_override: Option<bool>,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+        fail_staging_after: Option<usize>,
+    ) -> Result<OrphanCleanReport> {
         let (transfers, hydration_complete) = self.fetch_hydrated_transfers_checked().await?;
-        self.stage_orphans_with_transfers_to_recycle(
+        self.stage_orphans_with_transfers_reviewed(
             cfg,
             mutation_policy,
             &transfers,
             hydration_complete,
             ids,
             dry_run_override,
+            review_digest,
+            policy_digest,
+            fail_staging_after,
         )
         .await
     }
 
+    #[cfg(test)]
     async fn stage_orphans_with_transfers_to_recycle(
         &self,
         cfg: &GuardianConfig,
@@ -630,7 +774,37 @@ impl OrphanManager {
         ids: Option<&[String]>,
         dry_run_override: Option<bool>,
     ) -> Result<OrphanCleanReport> {
+        self.stage_orphans_with_transfers_reviewed(
+            cfg,
+            mutation_policy,
+            transfers,
+            hydration_complete,
+            ids,
+            dry_run_override,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_orphans_with_transfers_reviewed(
+        &self,
+        cfg: &GuardianConfig,
+        mutation_policy: &MutationPolicy,
+        transfers: &[TransferInfo],
+        hydration_complete: bool,
+        ids: Option<&[String]>,
+        dry_run_override: Option<bool>,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+        fail_staging_after: Option<usize>,
+    ) -> Result<OrphanCleanReport> {
         let dry_run = Self::policy_forces_dry_run(cfg, mutation_policy, dry_run_override);
+        if self.review_scope.is_some() && dry_run && dry_run_override == Some(false) {
+            return Err(MonarrError::Policy("orphan staging is locked".into()));
+        }
         let now = Utc::now();
 
         if !hydration_complete {
@@ -641,13 +815,21 @@ impl OrphanManager {
                     "fail-closed: backend unreachable or transfer hydration incomplete".into(),
                 ],
                 empty_dirs_removed: Vec::new(),
+                review_digest: String::new(),
+                policy_digest: String::new(),
+                decisions: Vec::new(),
+                staging_receipts: Vec::new(),
                 generated_at: now,
             });
         }
 
-        let (scan_rep, mut inode_ctx_opt) = self
+        let (mut scan_rep, mut inode_ctx_opt) = self
             .scan_and_record_with_transfers_and_ctx(cfg, transfers, true, &[])
             .await?;
+        // An explicit file selection never authorizes unrelated directory cleanup.
+        if ids.is_some() {
+            scan_rep.empty_dirs.clear();
+        }
         if scan_rep.aborted {
             return Ok(OrphanCleanReport {
                 dry_run: true,
@@ -656,6 +838,10 @@ impl OrphanManager {
                     .abort_reason
                     .unwrap_or_else(|| "orphan scan aborted".into())],
                 empty_dirs_removed: Vec::new(),
+                review_digest: String::new(),
+                policy_digest: String::new(),
+                decisions: Vec::new(),
+                staging_receipts: Vec::new(),
                 generated_at: now,
             });
         }
@@ -673,9 +859,16 @@ impl OrphanManager {
             .unwrap_or_else(|| PathBuf::from("/data/.RecycleBin/.monarr-orphans"));
         let ttl_days = i64::from(cfg.orphan_recycle_ttl_days.max(1));
         let cap = cfg.max_orphans_per_pass.max(1);
+        let policy_rev = format!(
+            "orphan:grace_h={};ttl_d={};cap={};destination={recycle_root:?}",
+            cfg.orphan_grace_hours, ttl_days, cap
+        );
 
+        let mut planned: Vec<PlannedOrphan> = Vec::new();
+        let mut decisions = Vec::new();
         let mut staged = Vec::new();
         let mut skipped = Vec::new();
+        let mut receipts = Vec::new();
 
         if !detected.is_empty() {
             let inode_ctx = match inode_ctx_opt.take() {
@@ -685,10 +878,18 @@ impl OrphanManager {
                     build_protected_inode_context(raw_ctx)
                 }
             };
+            // Historical detections can outlive an active transfer, a root change,
+            // or a grace-period update. Only this pass's candidates are eligible.
+            let candidates: std::collections::HashMap<_, _> = scan_rep
+                .candidates
+                .iter()
+                .map(|c| (c.path.as_path(), (c.dev, c.ino)))
+                .collect();
+            let local = self.translate_transfers_to_local(transfers).await?;
             let mut active_inodes: Option<HashSet<(u64, u64)>> = None;
 
             for rec in detected {
-                if staged.len() >= cap {
+                if planned.len() >= cap {
                     break;
                 }
                 if let Some(ref filter) = id_filter {
@@ -696,12 +897,19 @@ impl OrphanManager {
                         continue;
                     }
                 }
+                let Some(expected) = candidates.get(rec.original_path.as_path()) else {
+                    skipped.push(format!(
+                        "{}: no longer an orphan candidate",
+                        rec.original_path.display()
+                    ));
+                    continue;
+                };
                 if !rec.original_path.exists() {
                     skipped.push(format!("{}: file missing", rec.original_path.display()));
                     continue;
                 }
 
-                // Re-verify nlink <= 1 and active/library inodes immediately before rename (TOCTOU guard).
+                // Re-verify nlink <= 1 and active/library inodes immediately before decision/stage (TOCTOU guard).
                 let path_check = rec.original_path.clone();
                 let id_res = tokio::task::spawn_blocking(move || {
                     let sym = fs::symlink_metadata(&path_check)?;
@@ -713,76 +921,396 @@ impl OrphanManager {
                 .await
                 .map_err(|e| MonarrError::Internal(format!("orphan recheck failed: {e}")))?;
 
-                let Ok((dev_now, ino_now, nlink_now, _, _)) = id_res else {
+                let Ok((dev_now, ino_now, nlink_now, size_now, _)) = id_res else {
                     skipped.push(format!(
                         "{}: stat/symlink skipped",
                         rec.original_path.display()
                     ));
                     continue;
                 };
-                let active = active_inodes.get_or_insert_with(|| collect_active_inodes(transfers));
-                if is_protected_inode(dev_now, ino_now, nlink_now, active, &inode_ctx) {
+                if (dev_now, ino_now) != *expected {
                     skipped.push(format!(
-                        "{}: protected inode (nlink={})",
-                        rec.original_path.display(),
-                        nlink_now
+                        "{}: identity changed during scan",
+                        rec.original_path.display()
                     ));
                     continue;
                 }
+                let active = active_inodes.get_or_insert_with(|| collect_active_inodes(&local));
+                let protected = is_protected_inode(dev_now, ino_now, nlink_now, active, &inode_ctx);
+                let reader_active = self
+                    .active_reader_check
+                    .as_ref()
+                    .is_some_and(|f| f(&rec.original_path, dev_now, ino_now));
+                let file_id = StorageEngine::inspect_file(&rec.original_path);
+                let own = stat_ownership_and_dev(&rec.original_path);
+                let stage_same_mount = if recycle_root.exists() || !dry_run {
+                    stat_ownership_and_dev(&recycle_root)
+                        .or_else(|| {
+                            recycle_root
+                                .ancestors()
+                                .find(|p| !p.as_os_str().is_empty() && p.exists())
+                                .and_then(stat_ownership_and_dev)
+                        })
+                        .is_some_and(|(sdev, _, _, _)| sdev == dev_now)
+                } else {
+                    true
+                };
 
-                if dry_run {
-                    staged.push(rec.original_path.clone());
+                let facts = SafetyEvidenceFacts {
+                    instance_id: Some("orphan".into()),
+                    info_hash: rec.id.clone(),
+                    attempt_generation: None,
+                    delete_policy: Some(DeletePolicy::SafeHardlink),
+                    policy_revision: Some(policy_rev.clone()),
+                    files: vec![ObservedFileIdentity {
+                        path: rec.original_path.to_string_lossy().into_owned(),
+                        dev: dev_now,
+                        ino: ino_now,
+                        nlink: nlink_now,
+                        size_bytes: size_now,
+                        revision: file_id.as_ref().ok().map(|f| f.modified_at.to_rfc3339()),
+                        stat_ok: file_id.is_ok(),
+                        library_owned: protected,
+                        uid: own.and_then(|o| o.1),
+                        gid: own.and_then(|o| o.2),
+                        mode: own.and_then(|o| o.3),
+                    }],
+                    file_list_present: true,
+                    total_bytes: size_now,
+                    is_private_metainfo: Some(false),
+                    legacy_hnr_protected: false,
+                    tracker_rule: Some(TrackerRuleEvidence {
+                        tracker_domain: None,
+                        matched_rule: Some("orphan-recycle".into()),
+                        rule_verified: true,
+                        duty_satisfied: true,
+                        remaining_seed_secs: 0,
+                        bonus_point_keep: false,
+                        min_seed_hours: 0.0,
+                        min_ratio: 0.0,
+                        max_seed_days: None,
+                    }),
+                    protected_tag_or_category: false,
+                    active_transfer_busy: false,
+                    siblings: Vec::new(),
+                    offline_siblings: 0,
+                    mirrored_instance_ambiguous: false,
+                    mount: ObservedMountInfo {
+                        root_path: rec
+                            .original_path
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        exists: true,
+                        dev: Some(dev_now),
+                        same_mount_for_all_files: true,
+                        staging_same_mount: stage_same_mount,
+                    },
+                    active_readers: ActiveReaderEvidence {
+                        check_available: true,
+                        active_count: usize::from(reader_active),
+                        blocks_detach: reader_active,
+                        sources: if reader_active {
+                            vec!["orphan_active_reader".into()]
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                    writer_lease: WriterLeaseEvidence {
+                        lease_active: active.contains(&(dev_now, ino_now)),
+                        locked_publication: false,
+                        owner_job_id: None,
+                        attempt_generation: None,
+                    },
+                    guardian_enabled: true,
+                    guardian_healthy: hydration_complete && !scan_rep.aborted,
+                    caller_owns_catalog_item: false,
+                    target_present: true,
+                    evidence_timestamp: Some(now),
+                    observation_max_age_secs: 300,
+                    policy_context: policy_rev.clone(),
+                };
+                let decision = SafetyDecision::evaluate(facts, now);
+                if !decision.permissions.stage.is_known_safe() {
+                    skipped.push(format!(
+                        "{}: {}",
+                        rec.original_path.display(),
+                        decision.reasons.join("; ")
+                    ));
+                    decisions.push(decision);
                     continue;
                 }
+                let Ok(fid) = file_id else {
+                    skipped.push(format!("{}: stat failed", rec.original_path.display()));
+                    decisions.push(decision);
+                    continue;
+                };
+                decisions.push(decision.clone());
+                planned.push((
+                    rec,
+                    fid,
+                    own.and_then(|o| o.1),
+                    own.and_then(|o| o.2),
+                    own.and_then(|o| o.3),
+                    decision,
+                ));
+            }
+        }
 
-                let file_name = rec
-                    .original_path
-                    .file_name()
-                    .map(|s| s.to_os_string())
-                    .unwrap_or_else(|| std::ffi::OsString::from("orphan.bin"));
-                let dest_dir = recycle_root.join(&rec.id);
-                let dest_path = dest_dir.join(file_name);
-                let src_path = rec.original_path.clone();
-                let dest_clone = dest_path.clone();
+        let batch_policy_digest = monarr_core::compute_policy_digest(&policy_rev, None);
+        let review_receipt = if let Some((store, principal)) = &self.review_scope {
+            if ids.is_none_or(|ids| ids.len() != planned.len()) {
+                return Err(MonarrError::Policy(
+                    "not every selected orphan can be staged; review the selection again".into(),
+                ));
+            }
+            let scope = monarr_core::ReviewScopeKind::OrphanStage;
+            let checked_at = Utc::now();
+            if dry_run {
+                let receipt = BatchReviewReceipt::from_decisions_for_principal(
+                    &batch_policy_digest,
+                    principal,
+                    &decisions,
+                    checked_at,
+                    300,
+                );
+                store.issue(scope, principal, receipt, checked_at)
+            } else {
+                store.validate_and_consume(
+                    scope,
+                    principal,
+                    review_digest.unwrap_or_default(),
+                    policy_digest.unwrap_or_default(),
+                    &decisions,
+                    &batch_policy_digest,
+                    checked_at,
+                )?
+            }
+        } else {
+            BatchReviewReceipt::from_decisions(&batch_policy_digest, &decisions, now, 300)
+        };
 
-                let move_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                    fs::create_dir_all(&dest_dir)?;
-                    fs::rename(&src_path, &dest_clone)
-                })
-                .await
-                .map_err(|e| MonarrError::Storage(format!("orphan rename task failed: {e}")))?;
+        if dry_run {
+            for (rec, _, _, _, _, _) in planned {
+                staged.push(rec.original_path);
+            }
+            return Ok(OrphanCleanReport {
+                dry_run: true,
+                staged,
+                skipped,
+                empty_dirs_removed: scan_rep.empty_dirs,
+                review_digest: review_receipt.review_digest,
+                policy_digest: review_receipt.policy_digest,
+                decisions,
+                staging_receipts: Vec::new(),
+                generated_at: now,
+            });
+        }
 
-                match move_res {
-                    Ok(()) => {
-                        let purge_after = now + ChronoDuration::days(ttl_days);
-                        self.store
-                            .mark_orphan_staged(&rec.id, &dest_path, now, purge_after)
-                            .await?;
-                        staged.push(dest_path);
-                    }
-                    Err(e) => {
-                        warn!(
-                            src = %rec.original_path.display(),
-                            dst = %dest_path.display(),
-                            error = %e,
-                            "atomic orphan rename to RecycleBin failed"
-                        );
-                        skipped.push(format!(
-                            "{}: rename failed ({e})",
-                            rec.original_path.display()
-                        ));
-                    }
+        if let Some(expected_pd) = policy_digest {
+            if expected_pd.trim() != review_receipt.policy_digest {
+                return Err(MonarrError::Policy(
+                    "orphan policy_digest mismatch since preview; re-preview required".into(),
+                ));
+            }
+        }
+        if let Some(expected_rd) = review_digest {
+            if expected_rd.trim() != review_receipt.review_digest {
+                return Err(MonarrError::Policy(
+                    "orphan review_digest mismatch or state changed since preview; re-preview required"
+                        .into(),
+                ));
+            }
+        }
+
+        let mut staged_batch: Vec<(String, StagingRestoreReceipt, PathBuf)> = Vec::new();
+        let mut halted_by_fence = false;
+        let receipts_dir = recycle_root.join(".receipts");
+
+        for (rec, expected_id, uid, gid, mode, _decision) in planned {
+            let _permit = match monarr_core::ScheduledWritePermit::acquire(
+                self.scheduled_write_gate.as_deref(),
+                "orphan_scheduled_stage",
+                None,
+            )
+            .await
+            {
+                Ok(permit) => permit,
+                Err(err) => {
+                    warn!(
+                        path = %rec.original_path.display(),
+                        error = %err,
+                        "orphan staging held by writer fence"
+                    );
+                    skipped.push(format!(
+                        "{}: held_writer_fence ({err})",
+                        rec.original_path.display()
+                    ));
+                    halted_by_fence = true;
+                    break;
+                }
+            };
+            if fail_staging_after.is_some_and(|limit| staged_batch.len() >= limit) {
+                for (id, r, rp) in staged_batch.iter_mut().rev() {
+                    let _ = restore_orphan_receipt_inner(r, Some(rp.as_path()));
+                    let _ = self.store.mark_orphan_restored(id).await;
+                }
+                return Err(MonarrError::Storage(format!(
+                    "orphan staging interrupted at '{}'; restored {} staged file(s)",
+                    rec.original_path.display(),
+                    staged_batch.len()
+                )));
+            }
+
+            let file_name = rec
+                .original_path
+                .file_name()
+                .map(|s| s.to_os_string())
+                .unwrap_or_else(|| std::ffi::OsString::from("orphan.bin"));
+            let dest_dir = recycle_root.join(&rec.id);
+            let dest_path = dest_dir.join(&file_name);
+            let seq = ORPHAN_RECEIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let receipt_id = format!("{}-{seq}", rec.id);
+            let receipt_path = receipts_dir.join(format!("{receipt_id}.json"));
+            let root_hint = self
+                .download_roots
+                .iter()
+                .find(|r| rec.original_path.starts_with(r))
+                .cloned();
+            let _ = (uid, gid, mode);
+
+            let src_path = rec.original_path.clone();
+            let recycle_clone = recycle_root.clone();
+            let dest_dir_clone = dest_dir.clone();
+            let rp_clone = receipt_path.clone();
+            let rid_clone = receipt_id.clone();
+            let policy_rev_clone = policy_rev.clone();
+            let active_reader_check = self.active_reader_check.clone();
+
+            let permit = std::sync::Arc::new(_permit);
+            let worker_permit = permit.clone();
+            let move_res = tokio::task::spawn_blocking(move || -> Result<StagingRestoreReceipt> {
+                let _permit = worker_permit;
+                ensure_private_orphan_dir(&recycle_clone)?;
+                ensure_private_orphan_dir(&dest_dir_clone)?;
+                let canon_dest_dir = fs::canonicalize(&dest_dir_clone)?;
+                let (mut receipt_clone, canon_dest, verified_id) =
+                    TransferRouter::prepare_pending_staging_receipt(
+                        rid_clone,
+                        "orphan_stage",
+                        &src_path,
+                        &canon_dest_dir,
+                        &file_name,
+                        root_hint.as_deref(),
+                        Some(policy_rev_clone),
+                    )?;
+                if verified_id != expected_id {
+                    return Err(MonarrError::Storage(
+                        "orphan file identity drifted before staging".into(),
+                    ));
+                }
+                let stage_dev = stat_ownership_and_dev(&canon_dest_dir)
+                    .map(|(d, _, _, _)| d)
+                    .ok_or_else(|| {
+                        MonarrError::Storage("failed to inspect orphan stage directory".into())
+                    })?;
+                if stage_dev != verified_id.dev {
+                    return Err(MonarrError::Policy(
+                        "orphan recycle directory is on a different mount; cross-mount staging refused"
+                            .into(),
+                    ));
+                }
+                if active_reader_check.as_ref().is_some_and(|check| {
+                    check(&src_path, verified_id.dev, verified_id.ino)
+                }) {
+                    return Err(MonarrError::Policy(
+                        "orphan staging held by active reader".into(),
+                    ));
+                }
+                write_orphan_receipt_atomic(&rp_clone, &receipt_clone)?;
+                let canon_src = PathBuf::from(&receipt_clone.original_path);
+                let parent_id = receipt_clone.parent_dev.zip(receipt_clone.parent_ino);
+                StorageEngine::recycle_file_under_parent(
+                    &canon_src,
+                    &canon_dest,
+                    &verified_id,
+                    parent_id,
+                    true,
+                )?;
+                receipt_clone.state = StagingReceiptState::Staged;
+                write_orphan_receipt_atomic(&rp_clone, &receipt_clone)?;
+                Ok(receipt_clone)
+            })
+            .await
+            .map_err(|e| MonarrError::Storage(format!("orphan staging task failed: {e}")))?;
+
+            match move_res {
+                Ok(receipt) => {
+                    let purge_after = now + ChronoDuration::days(ttl_days);
+                    self.store
+                        .mark_orphan_staged(&rec.id, &dest_path, now, purge_after)
+                        .await?;
+                    staged.push(dest_path);
+                    staged_batch.push((rec.id.clone(), receipt.clone(), receipt_path));
+                    receipts.push(receipt);
+                }
+                Err(e) => {
+                    warn!(
+                        src = %rec.original_path.display(),
+                        dst = %dest_path.display(),
+                        error = %e,
+                        "same-mount orphan staging failed"
+                    );
+                    skipped.push(format!(
+                        "{}: stage failed ({e})",
+                        rec.original_path.display()
+                    ));
                 }
             }
         }
 
-        let empty_dirs_removed = if !dry_run {
-            let roots = self.download_roots.clone();
-            let empty_dirs = scan_rep.empty_dirs.clone();
+        let roots = self.download_roots.clone();
+        let empty_dirs = scan_rep.empty_dirs.clone();
+        let mut preserved_ancestors: HashSet<PathBuf> = HashSet::new();
+        for (_, rec_r, _) in &staged_batch {
+            let p = Path::new(&rec_r.original_path);
+            for anc in p.ancestors().skip(1) {
+                preserved_ancestors.insert(anc.to_path_buf());
+            }
+        }
+        let mut cleanup_permit = None;
+        if !halted_by_fence && !scan_rep.empty_dirs.is_empty() {
+            match monarr_core::ScheduledWritePermit::acquire(
+                self.scheduled_write_gate.as_deref(),
+                "orphan_scheduled_stage",
+                None,
+            )
+            .await
+            {
+                Ok(permit) => cleanup_permit = Some(permit),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "orphan empty_dirs cleanup held by writer fence"
+                    );
+                    skipped.push(format!("empty_dirs: held_writer_fence ({err})"));
+                    halted_by_fence = true;
+                }
+            }
+        }
+        let empty_dirs_removed = if halted_by_fence {
+            Vec::new()
+        } else {
             tokio::task::spawn_blocking(move || {
+                let _permit = cleanup_permit;
                 let mut removed = Vec::new();
                 for d in empty_dirs {
-                    if roots.iter().any(|r| r == &d) {
+                    if roots.iter().any(|r| r == &d)
+                        || preserved_ancestors.contains(&d)
+                        || fs::canonicalize(&d)
+                            .ok()
+                            .is_some_and(|cd| preserved_ancestors.contains(&cd))
+                    {
                         continue;
                     }
                     if fs::remove_dir(&d).is_ok() {
@@ -793,15 +1321,17 @@ impl OrphanManager {
             })
             .await
             .unwrap_or_default()
-        } else {
-            scan_rep.empty_dirs
         };
 
         Ok(OrphanCleanReport {
-            dry_run,
+            dry_run: false,
             staged,
             skipped,
             empty_dirs_removed,
+            review_digest: review_receipt.review_digest,
+            policy_digest: review_receipt.policy_digest,
+            decisions,
+            staging_receipts: receipts,
             generated_at: now,
         })
     }
@@ -809,71 +1339,153 @@ impl OrphanManager {
     pub async fn purge_expired_recycle(
         &self,
         cfg: &GuardianConfig,
-        mutation_policy: &MutationPolicy,
-        dry_run_override: Option<bool>,
+        _mutation_policy: &MutationPolicy,
+        _dry_run_override: Option<bool>,
     ) -> Result<OrphanPurgeReport> {
-        let dry_run = Self::policy_forces_dry_run(cfg, mutation_policy, dry_run_override);
+        // W02 / Tier-0B invariant: irreversible purge remains disabled even when
+        // callers pass `dry_run_override = Some(false)`. Retain staged files for restore.
         let now = Utc::now();
         let expired = self
             .store
             .list_expired_staged_orphans(now, cfg.max_orphans_per_pass.max(1))
             .await?;
-
-        let mut purged = Vec::new();
         let mut skipped = Vec::new();
         for rec in expired {
-            let Some(staged_path) = rec.staged_path.clone() else {
+            let Some(staged_path) = rec.staged_path else {
                 continue;
             };
-            if !staged_path.exists() {
-                if !dry_run {
-                    let _ = self.store.mark_orphan_purged(&rec.id).await;
-                }
-                purged.push(staged_path);
-                continue;
-            }
-            if let Ok(id) = StorageEngine::inspect_file(&staged_path) {
-                if id.nlink > 1 {
-                    skipped.push(format!(
-                        "{}: staged file unexpectedly has nlink={}",
-                        staged_path.display(),
-                        id.nlink
-                    ));
-                    continue;
-                }
-            }
-            if dry_run {
-                purged.push(staged_path);
-                continue;
-            }
-            let rm = staged_path.clone();
-            let rm_res = tokio::task::spawn_blocking(move || {
-                fs::remove_file(&rm)?;
-                if let Some(parent) = rm.parent() {
-                    let _ = fs::remove_dir(parent);
-                }
-                Ok::<(), std::io::Error>(())
-            })
-            .await
-            .map_err(|e| MonarrError::Storage(format!("orphan purge task failed: {e}")))?;
-
-            match rm_res {
-                Ok(()) => {
-                    self.store.mark_orphan_purged(&rec.id).await?;
-                    purged.push(staged_path);
-                }
-                Err(e) => {
-                    skipped.push(format!("{}: purge failed ({e})", staged_path.display()));
-                }
-            }
+            skipped.push(format!(
+                "{}: irreversible orphan purge disabled; staged copy retained for restore",
+                staged_path.display()
+            ));
         }
-
         Ok(OrphanPurgeReport {
-            dry_run,
-            purged,
+            dry_run: true,
+            purged: Vec::new(),
             skipped,
+            purge_disabled: true,
             generated_at: now,
         })
+    }
+
+    fn matches_orphan_receipt_stem(orphan_id: &str, stem: &str) -> Option<u64> {
+        if stem == orphan_id {
+            return Some(0);
+        }
+        let prefix = format!("{orphan_id}-");
+        let suffix = stem.strip_prefix(&prefix)?;
+        if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        suffix.parse::<u64>().ok()
+    }
+
+    fn find_orphan_staging_receipt(
+        orphan_id: &str,
+        orig_path: &Path,
+        staged_path: &Path,
+        recycle_dir: Option<&Path>,
+        expected_dev: u64,
+        expected_ino: u64,
+    ) -> Result<(PathBuf, StagingRestoreReceipt)> {
+        if orphan_id.is_empty()
+            || orphan_id.starts_with('.')
+            || orphan_id.contains('/')
+            || orphan_id.contains('\\')
+            || orphan_id.contains('\0')
+            || orphan_id.contains("..")
+        {
+            return Err(MonarrError::Storage(format!(
+                "invalid orphan id '{orphan_id}' for staging receipt lookup"
+            )));
+        }
+        let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(root) = staged_path.parent().and_then(|p| p.parent()) {
+            candidate_dirs.push(root.join(".receipts"));
+        }
+        if let Some(root) = staged_path.parent() {
+            candidate_dirs.push(root.join(".receipts"));
+        }
+        if let Some(root) = recycle_dir {
+            candidate_dirs.push(root.join(".receipts"));
+        }
+
+        let mut seen_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut matches = Vec::new();
+        for dir in candidate_dirs {
+            let meta = match fs::symlink_metadata(&dir) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(MonarrError::Storage(format!(
+                    "staging receipt directory '{}' is symlinked or not a directory",
+                    dir.display()
+                )));
+            }
+            let canon_dir = fs::canonicalize(&dir)?;
+            if !seen_dirs.insert(canon_dir.clone()) {
+                continue;
+            }
+            for entry_res in fs::read_dir(&canon_dir)? {
+                let entry = entry_res?;
+                let name_os = entry.file_name();
+                let Some(name) = name_os.to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.ends_with(".json") {
+                    continue;
+                }
+                let stem = &name[..name.len() - 5];
+                let Some(seq) = Self::matches_orphan_receipt_stem(orphan_id, stem) else {
+                    continue;
+                };
+                let entry_path = entry.path();
+                let entry_meta = fs::symlink_metadata(&entry_path)?;
+                if entry_meta.file_type().is_symlink() || !entry_meta.is_file() {
+                    return Err(MonarrError::Storage(format!(
+                        "staging receipt '{}' is symlinked or not a regular file",
+                        entry_path.display()
+                    )));
+                }
+                let canon_entry = fs::canonicalize(&entry_path)?;
+                if canon_entry.parent() != Some(canon_dir.as_path()) {
+                    return Err(MonarrError::Storage(format!(
+                        "staging receipt '{}' escaped receipt directory",
+                        entry_path.display()
+                    )));
+                }
+                let raw = fs::read(&canon_entry)?;
+                let receipt: StagingRestoreReceipt = serde_json::from_slice(&raw)
+                    .map_err(|e| MonarrError::Parse(format!("invalid orphan receipt JSON: {e}")))?;
+                if receipt.receipt_id != stem {
+                    continue;
+                }
+                if Path::new(&receipt.original_path).file_name() != orig_path.file_name() {
+                    continue;
+                }
+                if expected_ino != 0 && (receipt.dev != expected_dev || receipt.ino != expected_ino)
+                {
+                    continue;
+                }
+                matches.push((
+                    (receipt.created_at, seq, name.to_string()),
+                    canon_entry,
+                    receipt,
+                ));
+            }
+        }
+        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches
+            .into_iter()
+            .next()
+            .map(|(_, path, receipt)| (path, receipt))
+            .ok_or_else(|| {
+                MonarrError::Storage(format!(
+                    "staging receipt missing for orphan '{orphan_id}'; refusing unverified restore"
+                ))
+            })
     }
 
     pub async fn restore_orphan(
@@ -882,7 +1494,7 @@ impl OrphanManager {
         cfg: &GuardianConfig,
         mutation_policy: &MutationPolicy,
     ) -> Result<OrphanRecycleRecord> {
-        if cfg.lock_dry_run || mutation_policy.lock_runtime_mutations {
+        if cfg.general_cleanup_locked() || mutation_policy.lock_runtime_mutations {
             return Err(MonarrError::Policy(
                 "runtime mutations or dry_run lock active; restore refused".into(),
             ));
@@ -902,12 +1514,23 @@ impl OrphanManager {
             .staged_path
             .clone()
             .ok_or_else(|| MonarrError::Config(format!("orphan '{id}' has no staged_path")))?;
+        let orphan_id = rec.id.clone();
         let orig_path = rec.original_path.clone();
+        let recycle_dir = cfg.orphan_recycle_dir.clone();
+        let expected_dev = rec.dev;
+        let expected_ino = rec.ino;
         tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(parent) = orig_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(&staged_path, &orig_path)?;
+            let (receipt_path, mut receipt) = Self::find_orphan_staging_receipt(
+                &orphan_id,
+                &orig_path,
+                &staged_path,
+                recycle_dir.as_deref(),
+                expected_dev,
+                expected_ino,
+            )?;
+            // Restore strictly via the durable staging receipt (stage-time mount,
+            // parent_dev/parent_ino, and sha256 verification; persists Held on mismatch).
+            restore_orphan_receipt_inner(&mut receipt, Some(&receipt_path))?;
             if let Some(sp) = staged_path.parent() {
                 let _ = fs::remove_dir(sp);
             }
@@ -1166,6 +1789,545 @@ mod tests {
         assert!(
             !shm_path.exists(),
             "monarr.db-shm must stay absent after guardian orphan scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn orphan_purge_fails_closed_on_hardlink_identity_change_active_reader_and_inflight_crossseed(
+    ) {
+        let dir = tempdir().unwrap();
+        let dl_root = dir.path().join("downloads");
+        let xseed_root = dl_root.join("xseed/inflight-hash");
+        let recycle_root = dir.path().join("recycle");
+        fs::create_dir_all(&xseed_root).unwrap();
+        fs::create_dir_all(&recycle_root).unwrap();
+
+        let inflight_file = xseed_root.join("Show.S01E01.mkv");
+        fs::write(&inflight_file, b"inflight-crossseed").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        db.set_kv(
+            "bt.crossseed.v1.inflight-hash",
+            &serde_json::json!({
+                "stage": "rechecking",
+                "hash": "inflight-hash",
+                "root": xseed_root,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let store = GuardianStore::new(db.clone());
+        db.set_kv(
+            "bt.crossseed.v1.rejected-hash",
+            &serde_json::json!({
+                "stage": "Rejected",
+                "hash": "rejected-hash",
+                "root": dl_root.join("rejected"),
+            }),
+        )
+        .await
+        .unwrap();
+        let inode_ctx = store.load_protected_inode_context().await.unwrap();
+        let scan_ctx = build_protected_inode_context(db.load_protected_inode_raw().await.unwrap());
+        assert_eq!(inode_ctx.crossseed_paths, scan_ctx.crossseed_paths);
+        assert_eq!(inode_ctx.crossseed_hashes, scan_ctx.crossseed_hashes);
+        assert!(scan_ctx.crossseed_paths.contains(&xseed_root));
+        assert!(scan_ctx.crossseed_hashes.contains("inflight-hash"));
+        assert!(!scan_ctx.crossseed_hashes.contains("rejected-hash"));
+        let active = vec![sample_transfer(
+            vec![TransferFile {
+                index: 0,
+                path: dl_root.join("seed.mkv"),
+                size_bytes: 10,
+                verified_bytes: 10,
+                progress: 1.0,
+                priority: Default::default(),
+            }],
+            10,
+        )];
+        let cfg = GuardianConfig {
+            dry_run: false,
+            lock_dry_run: false,
+            orphan_grace_hours: 0,
+            orphan_recycle_dir: Some(recycle_root.clone()),
+            ..Default::default()
+        };
+        let scan = scan_orphans_with_context(
+            std::slice::from_ref(&dl_root),
+            &active,
+            &inode_ctx,
+            &cfg,
+            &[],
+            true,
+            Utc::now() + ChronoDuration::hours(2),
+        );
+        assert!(
+            scan.candidates.is_empty(),
+            "in-flight cross-seed link tree must never be flagged as orphan: {:?}",
+            scan.candidates
+        );
+
+        let now = Utc::now();
+        let past = now - ChronoDuration::days(1);
+        let live_policy = MutationPolicy {
+            lock_runtime_mutations: false,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+        };
+
+        // Create 3 expired staged orphans: (1) active reader held, (2) hardlink appeared, (3) inode swapped.
+        let staged_reader = recycle_root.join("orp-reader/r.mkv");
+        let staged_hl = recycle_root.join("orp-hl/h.mkv");
+        let staged_hl_other = dir.path().join("hardlinked-elsewhere.mkv");
+        let staged_swap = recycle_root.join("orp-swap/s.mkv");
+        for p in [&staged_reader, &staged_hl, &staged_swap] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"staged-bytes").unwrap();
+        }
+        fs::hard_link(&staged_hl, &staged_hl_other).unwrap();
+        let id_reader = StorageEngine::inspect_file(&staged_reader).unwrap();
+        let id_hl = StorageEngine::inspect_file(&staged_hl).unwrap();
+        let id_swap = StorageEngine::inspect_file(&staged_swap).unwrap();
+
+        store
+            .upsert_orphan_detected_batch(&[
+                OrphanRecycleRecord {
+                    id: "orp-reader".into(),
+                    original_path: dl_root.join("r.mkv"),
+                    staged_path: None,
+                    dev: id_reader.dev,
+                    ino: id_reader.ino,
+                    size_bytes: id_reader.size_bytes,
+                    nlink_at_scan: 1,
+                    state: "detected".into(),
+                    first_seen_at: past,
+                    staged_at: None,
+                    purge_after: None,
+                    updated_at: past,
+                },
+                OrphanRecycleRecord {
+                    id: "orp-hl".into(),
+                    original_path: dl_root.join("h.mkv"),
+                    staged_path: None,
+                    dev: id_hl.dev,
+                    ino: id_hl.ino,
+                    size_bytes: id_hl.size_bytes,
+                    nlink_at_scan: 1,
+                    state: "detected".into(),
+                    first_seen_at: past,
+                    staged_at: None,
+                    purge_after: None,
+                    updated_at: past,
+                },
+                OrphanRecycleRecord {
+                    id: "orp-swap".into(),
+                    original_path: dl_root.join("s.mkv"),
+                    staged_path: None,
+                    dev: id_swap.dev,
+                    ino: id_swap.ino.wrapping_add(1),
+                    size_bytes: id_swap.size_bytes,
+                    nlink_at_scan: 1,
+                    state: "detected".into(),
+                    first_seen_at: past,
+                    staged_at: None,
+                    purge_after: None,
+                    updated_at: past,
+                },
+            ])
+            .await
+            .unwrap();
+        store
+            .mark_orphan_staged("orp-reader", &staged_reader, past, past)
+            .await
+            .unwrap();
+        store
+            .mark_orphan_staged("orp-hl", &staged_hl, past, past)
+            .await
+            .unwrap();
+        store
+            .mark_orphan_staged("orp-swap", &staged_swap, past, past)
+            .await
+            .unwrap();
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let reader_path = staged_reader.clone();
+        let mgr = OrphanManager::new(store, router, vec![dl_root])
+            .with_active_reader_check(Some(Arc::new(move |p, _, _| p == reader_path.as_path())));
+        let report = mgr
+            .purge_expired_recycle(&cfg, &live_policy, Some(false))
+            .await
+            .unwrap();
+        assert!(
+            report.purged.is_empty(),
+            "expected 0 purges, got {:?}",
+            report.purged
+        );
+        assert_eq!(report.skipped.len(), 3, "skipped={:?}", report.skipped);
+        assert!(staged_reader.exists());
+        assert!(staged_hl.exists());
+        assert!(staged_swap.exists());
+
+        // An incomplete protection receipt cannot be treated as an empty tree.
+        db.set_kv(
+            "bt.crossseed.v1.broken",
+            &serde_json::json!({"stage": "linking", "hash": "broken"}),
+        )
+        .await
+        .unwrap();
+        assert!(mgr.store.load_protected_inode_context().await.is_err());
+        assert!(db.load_protected_inode_raw().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn orphan_staging_interruption_restores_once_and_purge_remains_disabled() {
+        let dir = tempdir().unwrap();
+        let dl_root = dir.path().join("downloads");
+        let recycle_root = dl_root.join(".RecycleBin/.monarr-orphans");
+        fs::create_dir_all(&dl_root).unwrap();
+
+        let f1 = dl_root.join("orphan-one.mkv");
+        let f2 = dl_root.join("orphan-two.mkv");
+        fs::write(&f1, b"orphan-one-payload").unwrap();
+        fs::write(&f2, b"orphan-two-payload").unwrap();
+        let id1_before = StorageEngine::inspect_file(&f1).unwrap();
+        let meta1_before = fs::symlink_metadata(&f1).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let store = GuardianStore::new(db);
+        let past = Utc::now() - ChronoDuration::hours(48);
+        store
+            .upsert_orphan_detected_batch(&[
+                OrphanRecycleRecord {
+                    id: "orp-int-1".into(),
+                    original_path: f1.clone(),
+                    staged_path: None,
+                    dev: id1_before.dev,
+                    ino: id1_before.ino,
+                    size_bytes: id1_before.size_bytes,
+                    nlink_at_scan: 1,
+                    state: "detected".into(),
+                    first_seen_at: past,
+                    staged_at: None,
+                    purge_after: None,
+                    updated_at: past,
+                },
+                OrphanRecycleRecord {
+                    id: "orp-int-2".into(),
+                    original_path: f2.clone(),
+                    staged_path: None,
+                    dev: id1_before.dev,
+                    ino: StorageEngine::inspect_file(&f2).unwrap().ino,
+                    size_bytes: 18,
+                    nlink_at_scan: 1,
+                    state: "detected".into(),
+                    first_seen_at: past,
+                    staged_at: None,
+                    purge_after: None,
+                    updated_at: past,
+                },
+            ])
+            .await
+            .unwrap();
+
+        let cfg = GuardianConfig {
+            orphan_grace_hours: 0,
+            orphan_recycle_dir: Some(recycle_root.clone()),
+            ..Default::default()
+        };
+        let live_policy = MutationPolicy {
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+            ..MutationPolicy::default()
+        };
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = OrphanManager::new(store.clone(), router, vec![dl_root.clone()]);
+        let active_keep = dl_root.join("active-keep.mkv");
+        fs::write(&active_keep, b"active-keep").unwrap();
+        let mut active_tr = sample_transfer(
+            vec![monarr_core::TransferFile {
+                index: 0,
+                path: active_keep,
+                size_bytes: 11,
+                verified_bytes: 11,
+                progress: 1.0,
+                priority: monarr_core::TransferFilePriority::Normal,
+            }],
+            11,
+        );
+        active_tr.info_hash = "active-keep".into();
+        let active_transfers = vec![active_tr];
+
+        // Interruption during multi-file staging rolls back staged item #1 cleanly.
+        let err = mgr
+            .stage_orphans_with_transfers_reviewed(
+                &cfg,
+                &live_policy,
+                &active_transfers,
+                true,
+                None,
+                Some(false),
+                None,
+                None,
+                Some(1),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("interrupted"), "{err}");
+        assert_eq!(fs::read(&f1).unwrap(), b"orphan-one-payload");
+        assert_eq!(fs::read(&f2).unwrap(), b"orphan-two-payload");
+        let id1_after = StorageEngine::inspect_file(&f1).unwrap();
+        assert_eq!(
+            (id1_after.dev, id1_after.ino, id1_after.nlink),
+            (id1_before.dev, id1_before.ino, id1_before.nlink)
+        );
+        #[cfg(unix)]
+        {
+            let meta1_after = fs::symlink_metadata(&f1).unwrap();
+            assert_eq!(meta1_after.uid(), meta1_before.uid());
+            assert_eq!(meta1_after.gid(), meta1_before.gid());
+            assert_eq!(meta1_after.mode(), meta1_before.mode());
+        }
+
+        // Exact-once idempotent restore from durable receipt JSON.
+        let receipt_path = fs::read_dir(recycle_root.join(".receipts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let r1 = OrphanManager::restore_staged_orphan_from_receipt(&receipt_path).unwrap();
+        assert_eq!(r1.state, StagingReceiptState::Restored);
+        let r2 = OrphanManager::restore_staged_orphan_from_receipt(&receipt_path).unwrap();
+        assert_eq!(r2.state, StagingReceiptState::Restored);
+
+        // Live stage + backdate -> irreversible purge remains disabled even with Some(false).
+        let preview = mgr
+            .stage_orphans_with_transfers_reviewed(
+                &cfg,
+                &live_policy,
+                &active_transfers,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(preview.dry_run);
+        assert!(!preview.review_digest.is_empty());
+
+        let staged = mgr
+            .stage_orphans_with_transfers_reviewed(
+                &cfg,
+                &live_policy,
+                &active_transfers,
+                true,
+                None,
+                Some(false),
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!staged.dry_run);
+        assert_eq!(staged.staged.len(), 2);
+        let past_purge = Utc::now() - ChronoDuration::days(10);
+        store
+            .mark_orphan_staged("orp-int-1", &staged.staged[0], past_purge, past_purge)
+            .await
+            .unwrap();
+        store
+            .mark_orphan_staged("orp-int-2", &staged.staged[1], past_purge, past_purge)
+            .await
+            .unwrap();
+        let purge_rep = mgr
+            .purge_expired_recycle(&cfg, &live_policy, Some(false))
+            .await
+            .unwrap();
+        assert!(purge_rep.dry_run);
+        assert!(purge_rep.purge_disabled);
+        assert!(purge_rep.purged.is_empty());
+        assert!(staged.staged[0].exists());
+    }
+
+    #[tokio::test]
+    async fn w02_orphan_preserves_staged_parents_and_never_recreates_unverified_parent() {
+        let dir = tempdir().unwrap();
+        let dl_root = dir.path().join("downloads");
+        let nested_parent = dl_root.join("Orphan.Release/Sub");
+        let recycle_root = dl_root.join(".RecycleBin/.monarr-orphans");
+        fs::create_dir_all(&nested_parent).unwrap();
+
+        let orphan_file = nested_parent.join("orphan.mkv");
+        fs::write(&orphan_file, b"nested-orphan-bytes").unwrap();
+        let id_before = StorageEngine::inspect_file(&orphan_file).unwrap();
+        let parent_id_before = StorageEngine::inspect_file(&nested_parent).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let store = GuardianStore::new(db);
+        let past = Utc::now() - ChronoDuration::hours(48);
+        store
+            .upsert_orphan_detected_batch(&[OrphanRecycleRecord {
+                id: "orp-nested-1".into(),
+                original_path: orphan_file.clone(),
+                staged_path: None,
+                dev: id_before.dev,
+                ino: id_before.ino,
+                size_bytes: id_before.size_bytes,
+                nlink_at_scan: 1,
+                state: "detected".into(),
+                first_seen_at: past,
+                staged_at: None,
+                purge_after: None,
+                updated_at: past,
+            }])
+            .await
+            .unwrap();
+
+        let cfg = GuardianConfig {
+            orphan_grace_hours: 0,
+            orphan_recycle_dir: Some(recycle_root.clone()),
+            ..Default::default()
+        };
+        let live_policy = MutationPolicy {
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+            ..MutationPolicy::default()
+        };
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = OrphanManager::new(store.clone(), router, vec![dl_root.clone()]);
+        let active_keep = dl_root.join("active-keep.mkv");
+        fs::write(&active_keep, b"active-keep").unwrap();
+        let mut active_tr = sample_transfer(
+            vec![monarr_core::TransferFile {
+                index: 0,
+                path: active_keep,
+                size_bytes: 11,
+                verified_bytes: 11,
+                progress: 1.0,
+                priority: monarr_core::TransferFilePriority::Normal,
+            }],
+            11,
+        );
+        active_tr.info_hash = "active-keep".into();
+        let active_transfers = vec![active_tr];
+
+        let preview = mgr
+            .stage_orphans_with_transfers_reviewed(
+                &cfg,
+                &live_policy,
+                &active_transfers,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let staged = mgr
+            .stage_orphans_with_transfers_reviewed(
+                &cfg,
+                &live_policy,
+                &active_transfers,
+                true,
+                None,
+                Some(false),
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged.staged.len(), 1);
+        assert!(!orphan_file.exists());
+        assert!(
+            nested_parent.is_dir(),
+            "empty parent of staged orphan must stay preserved"
+        );
+        assert!(
+            staged
+                .empty_dirs_removed
+                .iter()
+                .all(|d| d != &nested_parent),
+            "empty_dirs_removed must skip staged orphan ancestors: {:?}",
+            staged.empty_dirs_removed
+        );
+        assert_eq!(
+            (
+                StorageEngine::inspect_file(&nested_parent).unwrap().dev,
+                StorageEngine::inspect_file(&nested_parent).unwrap().ino
+            ),
+            (parent_id_before.dev, parent_id_before.ino)
+        );
+
+        // Removing the original parent must fail closed and persist Held without recreating the directory.
+        fs::remove_dir_all(dl_root.join("Orphan.Release")).unwrap();
+        let receipt_path = fs::read_dir(recycle_root.join(".receipts"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let receipt_err =
+            OrphanManager::restore_staged_orphan_from_receipt(&receipt_path).unwrap_err();
+        assert!(receipt_err.to_string().contains("held"), "{receipt_err}");
+        let held_rec: StagingRestoreReceipt =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(held_rec.state, StagingReceiptState::Held);
+        assert!(
+            !nested_parent.exists(),
+            "receipt restore must never recreate missing parent"
+        );
+
+        let db_restore_err = mgr
+            .restore_orphan("orp-nested-1", &cfg, &live_policy)
+            .await
+            .unwrap_err();
+        assert!(
+            db_restore_err.to_string().contains("held"),
+            "restore_orphan must fail closed via receipt hold when parent is missing: {db_restore_err}"
+        );
+        assert!(
+            !nested_parent.exists(),
+            "restore_orphan must never recreate missing parent"
+        );
+        let held_after_missing: StagingRestoreReceipt =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(held_after_missing.state, StagingReceiptState::Held);
+        assert!(Path::new(&held_after_missing.staged_path).exists());
+
+        // Replaced-parent negative control: recreating the original parent directory with a new
+        // inode must STILL fail closed via receipt parent_dev/parent_ino check and persist Held,
+        // leaving the staged payload untouched.
+        fs::create_dir_all(&nested_parent).unwrap();
+        let replaced_err = mgr
+            .restore_orphan("orp-nested-1", &cfg, &live_policy)
+            .await
+            .unwrap_err();
+        assert!(
+            replaced_err.to_string().contains("held"),
+            "restore_orphan must reject replaced parent with new inode and persist Held: {replaced_err}"
+        );
+        let held_after_replaced: StagingRestoreReceipt =
+            serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(held_after_replaced.state, StagingReceiptState::Held);
+        assert!(held_after_replaced.hold_reason.is_some());
+        assert!(Path::new(&held_after_replaced.staged_path).exists());
+        assert!(!Path::new(&held_after_replaced.original_path).exists());
+        assert_eq!(
+            mgr.store
+                .get_orphan_recycle("orp-nested-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "staged"
         );
     }
 }

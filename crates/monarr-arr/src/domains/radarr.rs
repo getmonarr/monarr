@@ -713,6 +713,12 @@ impl RadarrDomain {
         let is_avail = Self::is_movie_available(&meta, availability_delay_days, Utc::now());
         let runtime_mins = if meta.runtime > 0 { meta.runtime } else { 110 };
 
+        let rules = monarr_scoring::DecisionRules::new(
+            profile,
+            custom_formats,
+            delay_profile,
+            release_profiles,
+        );
         let mut out: Vec<RadarrCandidateDecision> = candidates
             .iter()
             .map(|cand| {
@@ -754,10 +760,7 @@ impl RadarrDomain {
                     blocklisted: is_bl,
                     user_invoked_search,
                     proper_preference: ProperDownloadTypes::PreferAndUpgrade,
-                    profile,
-                    custom_formats,
-                    delay_profile,
-                    release_profiles,
+                    rules,
                     item_tags,
                     existing_disk: existing_disk.clone().into_iter().collect(),
                     existing_queue: existing_queue.clone(),
@@ -848,6 +851,13 @@ impl RadarrDomain {
                 meta.whitelisted_hardcoded_subs.clone(),
             ),
         }
+    }
+
+    /// A missing-file lookup spends quota. Early availability preferences alone
+    /// are insufficient evidence of release, even with a negative delay.
+    pub fn can_search_missing(meta: &RadarrMovieMeta, now: DateTime<Utc>) -> bool {
+        Self::effective_release_date(meta).is_some_and(|date| date <= now)
+            && Self::is_movie_available_with_policy(meta, now)
     }
 
     pub fn is_movie_available_with_policy(meta: &RadarrMovieMeta, now: DateTime<Utc>) -> bool {

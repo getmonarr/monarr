@@ -82,8 +82,13 @@ fn read_box_header<R: Read + Seek>(r: &mut R, container_end: u64) -> Result<Opti
     let start = r
         .stream_position()
         .map_err(|e| MonarrError::Storage(format!("mp4 seek pos failed: {e}")))?;
-    if start + 8 > container_end {
+    if start >= container_end {
         return Ok(None);
+    }
+    if start + 8 > container_end {
+        return Err(MonarrError::Parse(format!(
+            "truncated mp4 box header at {start}"
+        )));
     }
     let mut hdr = [0u8; 8];
     r.read_exact(&mut hdr)
@@ -225,6 +230,7 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
     let mut samples: Vec<SampleRef> = Vec::new();
     let mut mono_stbl = MonolithicStbl::default();
     let mut saw_moof = false;
+    let mut mdat_ranges: Vec<(u64, u64)> = Vec::new();
 
     r.seek(SeekFrom::Start(0))
         .map_err(|e| MonarrError::Storage(format!("seek failed: {e}")))?;
@@ -250,6 +256,9 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
             b"moof" => {
                 saw_moof = true;
                 parse_moof(&mut r, &top, &trex, &mut samples)?;
+            }
+            b"mdat" => {
+                mdat_ranges.push((top.payload_start(), top.end));
             }
             _ => {}
         }
@@ -280,7 +289,43 @@ pub fn parse_mp4_track(path: &Path) -> Result<ParsedTrack> {
             path.display()
         )));
     }
+    if !samples.iter().any(|s| s.size > 0) {
+        return Err(MonarrError::Parse(format!(
+            "track in '{}' contains only empty samples",
+            path.display()
+        )));
+    }
+    for s in &samples {
+        if s.size == 0 {
+            continue;
+        }
+        let sample_end = s
+            .file_offset
+            .checked_add(s.size as u64)
+            .ok_or_else(|| MonarrError::Parse("mp4 sample offset overflow".into()))?;
+        if sample_end > file_len {
+            return Err(MonarrError::Parse(format!(
+                "mp4 sample at {}..{sample_end} exceeds file length {file_len}",
+                s.file_offset
+            )));
+        }
+        if !mdat_ranges
+            .iter()
+            .any(|&(m_start, m_end)| s.file_offset >= m_start && sample_end <= m_end)
+        {
+            return Err(MonarrError::Parse(format!(
+                "mp4 sample at {}..{sample_end} lies outside mdat",
+                s.file_offset
+            )));
+        }
+    }
     let total_duration: u64 = samples.iter().map(|s| s.duration as u64).sum();
+    if total_duration == 0 {
+        return Err(MonarrError::Parse(format!(
+            "track in '{}' has 0 total duration",
+            path.display()
+        )));
+    }
 
     Ok(ParsedTrack {
         kind,
@@ -485,108 +530,138 @@ fn parse_stbl<R: Read + Seek>(
     while let Some(bx) = read_box_header(r, stbl.end)? {
         match &bx.typ {
             b"stsd" => {
-                *stsd_payload = Some(read_box_payload(r, &bx, 1024 * 1024)?);
+                let p = read_box_payload(r, &bx, 1024 * 1024)?;
+                if p.len() < 8 || be_u32(&p, 4)? == 0 {
+                    return Err(MonarrError::Parse("invalid or empty stsd box".into()));
+                }
+                *stsd_payload = Some(p);
             }
             b"stts" => {
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
-                if p.len() >= 8 {
-                    let count = be_u32(&p, 4)? as usize;
-                    for i in 0..count {
-                        let o = 8 + i * 8;
-                        if o + 8 <= p.len() {
-                            mono.stts.push((be_u32(&p, o)?, be_u32(&p, o + 4)?));
-                        }
-                    }
+                let count = be_u32(&p, 4)? as usize;
+                let needed = count
+                    .checked_mul(8)
+                    .and_then(|n| n.checked_add(8))
+                    .ok_or_else(|| MonarrError::Parse("stts size overflow".into()))?;
+                if p.len() < needed {
+                    return Err(MonarrError::Parse("truncated stts".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 8;
+                    mono.stts.push((be_u32(&p, o)?, be_u32(&p, o + 4)?));
                 }
             }
             b"ctts" => {
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
-                if p.len() >= 8 {
-                    let ver = p[0];
-                    let count = be_u32(&p, 4)? as usize;
-                    for i in 0..count {
-                        let o = 8 + i * 8;
-                        if o + 8 <= p.len() {
-                            let c = be_u32(&p, o)?;
-                            let d = if ver == 1 {
-                                be_i32(&p, o + 4)?
-                            } else {
-                                be_u32(&p, o + 4)? as i32
-                            };
-                            mono.ctts.push((c, d));
-                        }
-                    }
+                let ver = *p
+                    .first()
+                    .ok_or_else(|| MonarrError::Parse("truncated ctts".into()))?;
+                let count = be_u32(&p, 4)? as usize;
+                let needed = count
+                    .checked_mul(8)
+                    .and_then(|n| n.checked_add(8))
+                    .ok_or_else(|| MonarrError::Parse("ctts size overflow".into()))?;
+                if p.len() < needed {
+                    return Err(MonarrError::Parse("truncated ctts".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 8;
+                    let c = be_u32(&p, o)?;
+                    let d = if ver == 1 {
+                        be_i32(&p, o + 4)?
+                    } else {
+                        be_u32(&p, o + 4)? as i32
+                    };
+                    mono.ctts.push((c, d));
                 }
             }
             b"stss" => {
                 let p = read_box_payload(r, &bx, 16 * 1024 * 1024)?;
-                if p.len() >= 8 {
-                    let count = be_u32(&p, 4)? as usize;
-                    for i in 0..count {
-                        let o = 8 + i * 4;
-                        if o + 4 <= p.len() {
-                            mono.stss.push(be_u32(&p, o)?);
-                        }
-                    }
+                let count = be_u32(&p, 4)? as usize;
+                let needed = count
+                    .checked_mul(4)
+                    .and_then(|n| n.checked_add(8))
+                    .ok_or_else(|| MonarrError::Parse("stss size overflow".into()))?;
+                if p.len() < needed {
+                    return Err(MonarrError::Parse("truncated stss".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 4;
+                    mono.stss.push(be_u32(&p, o)?);
                 }
             }
             b"stsc" => {
                 let p = read_box_payload(r, &bx, 16 * 1024 * 1024)?;
-                if p.len() >= 8 {
-                    let count = be_u32(&p, 4)? as usize;
-                    for i in 0..count {
-                        let o = 8 + i * 12;
-                        if o + 12 <= p.len() {
-                            mono.stsc.push((
-                                be_u32(&p, o)?,
-                                be_u32(&p, o + 4)?,
-                                be_u32(&p, o + 8)?,
-                            ));
-                        }
-                    }
+                let count = be_u32(&p, 4)? as usize;
+                let needed = count
+                    .checked_mul(12)
+                    .and_then(|n| n.checked_add(8))
+                    .ok_or_else(|| MonarrError::Parse("stsc size overflow".into()))?;
+                if p.len() < needed {
+                    return Err(MonarrError::Parse("truncated stsc".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 12;
+                    mono.stsc
+                        .push((be_u32(&p, o)?, be_u32(&p, o + 4)?, be_u32(&p, o + 8)?));
                 }
             }
             b"stsz" => {
                 let p = read_box_payload(r, &bx, 64 * 1024 * 1024)?;
-                if p.len() >= 12 {
-                    let usize_val = be_u32(&p, 4)?;
-                    let count = be_u32(&p, 8)? as usize;
-                    mono.uniform_size = usize_val;
-                    if usize_val == 0 {
-                        mono.sample_sizes.reserve(count.min(MAX_SAMPLES_PER_TRACK));
-                        for i in 0..count {
-                            let o = 12 + i * 4;
-                            if o + 4 <= p.len() {
-                                mono.sample_sizes.push(be_u32(&p, o)?);
-                            }
-                        }
-                    } else {
-                        mono.sample_sizes = vec![usize_val; count.min(MAX_SAMPLES_PER_TRACK)];
+                if p.len() < 12 {
+                    return Err(MonarrError::Parse("truncated stsz".into()));
+                }
+                let usize_val = be_u32(&p, 4)?;
+                let count = be_u32(&p, 8)? as usize;
+                if count > MAX_SAMPLES_PER_TRACK {
+                    return Err(MonarrError::Parse("track exceeds max sample limit".into()));
+                }
+                mono.uniform_size = usize_val;
+                if usize_val == 0 {
+                    let needed = count
+                        .checked_mul(4)
+                        .and_then(|n| n.checked_add(12))
+                        .ok_or_else(|| MonarrError::Parse("stsz size overflow".into()))?;
+                    if p.len() < needed {
+                        return Err(MonarrError::Parse("truncated stsz".into()));
                     }
+                    mono.sample_sizes.reserve(count);
+                    for i in 0..count {
+                        let o = 12 + i * 4;
+                        mono.sample_sizes.push(be_u32(&p, o)?);
+                    }
+                } else {
+                    mono.sample_sizes = vec![usize_val; count];
                 }
             }
             b"stco" => {
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
-                if p.len() >= 8 {
-                    let count = be_u32(&p, 4)? as usize;
-                    for i in 0..count {
-                        let o = 8 + i * 4;
-                        if o + 4 <= p.len() {
-                            mono.chunk_offsets.push(be_u32(&p, o)? as u64);
-                        }
-                    }
+                let count = be_u32(&p, 4)? as usize;
+                let needed = count
+                    .checked_mul(4)
+                    .and_then(|n| n.checked_add(8))
+                    .ok_or_else(|| MonarrError::Parse("stco size overflow".into()))?;
+                if p.len() < needed {
+                    return Err(MonarrError::Parse("truncated stco".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 4;
+                    mono.chunk_offsets.push(be_u32(&p, o)? as u64);
                 }
             }
             b"co64" => {
                 let p = read_box_payload(r, &bx, 32 * 1024 * 1024)?;
-                if p.len() >= 8 {
-                    let count = be_u32(&p, 4)? as usize;
-                    for i in 0..count {
-                        let o = 8 + i * 8;
-                        if o + 8 <= p.len() {
-                            mono.chunk_offsets.push(be_u64(&p, o)?);
-                        }
-                    }
+                let count = be_u32(&p, 4)? as usize;
+                let needed = count
+                    .checked_mul(8)
+                    .and_then(|n| n.checked_add(8))
+                    .ok_or_else(|| MonarrError::Parse("co64 size overflow".into()))?;
+                if p.len() < needed {
+                    return Err(MonarrError::Parse("truncated co64".into()));
+                }
+                for i in 0..count {
+                    let o = 8 + i * 8;
+                    mono.chunk_offsets.push(be_u64(&p, o)?);
                 }
             }
             _ => {}
@@ -699,7 +774,11 @@ fn parse_traf<R: Read + Seek>(
                 let version = p[0];
                 let flags = u32::from_be_bytes([0, p[1], p[2], p[3]]);
                 let sample_count = be_u32(&p, 4)? as usize;
-                if samples.len() + sample_count > MAX_SAMPLES_PER_TRACK {
+                if samples
+                    .len()
+                    .checked_add(sample_count)
+                    .is_none_or(|n| n > MAX_SAMPLES_PER_TRACK)
+                {
                     return Err(MonarrError::Parse("track exceeds max sample limit".into()));
                 }
                 let mut pos = 8usize;
@@ -727,10 +806,11 @@ fn parse_traf<R: Read + Seek>(
                 };
 
                 let mut cur_offset = if data_offset >= 0 {
-                    base.saturating_add(data_offset as u64)
+                    base.checked_add(data_offset as u64)
                 } else {
-                    base.saturating_sub(data_offset.unsigned_abs())
-                };
+                    base.checked_sub(data_offset.unsigned_abs())
+                }
+                .ok_or_else(|| MonarrError::Parse("mp4 trun data_offset out of range".into()))?;
 
                 samples.reserve(sample_count);
                 for idx in 0..sample_count {
@@ -777,7 +857,9 @@ fn parse_traf<R: Read + Seek>(
                         cto,
                         is_sync,
                     });
-                    cur_offset = cur_offset.saturating_add(size as u64);
+                    cur_offset = cur_offset
+                        .checked_add(size as u64)
+                        .ok_or_else(|| MonarrError::Parse("mp4 sample offset overflow".into()))?;
                 }
                 *prev_traf_end = Some(cur_offset);
             }
@@ -799,8 +881,10 @@ fn materialize_monolithic_samples(mono: &MonolithicStbl) -> Result<Vec<SampleRef
             }
         }
     }
-    while durations.len() < total {
-        durations.push(1);
+    if durations.len() < total {
+        return Err(MonarrError::Parse(
+            "monolithic stts shorter than sample count".into(),
+        ));
     }
 
     let mut ctos = Vec::with_capacity(total);
@@ -845,9 +929,16 @@ fn materialize_monolithic_samples(mono: &MonolithicStbl) -> Result<Vec<SampleRef
                 cto: ctos[s_idx],
                 is_sync,
             });
-            off = off.saturating_add(sz as u64);
+            off = off
+                .checked_add(sz as u64)
+                .ok_or_else(|| MonarrError::Parse("mp4 sample offset overflow".into()))?;
             s_idx += 1;
         }
+    }
+    if s_idx < total {
+        return Err(MonarrError::Parse(
+            "monolithic stsc/stco shorter than sample count".into(),
+        ));
     }
     Ok(out)
 }
@@ -1531,5 +1622,346 @@ mod tests {
         assert_eq!(rep_a.audio_samples, 2);
         let parsed_a = parse_mp4_track(&a_out).unwrap();
         assert_eq!(parsed_a.samples.len(), 2);
+    }
+
+    #[test]
+    fn rejects_truncated_or_missing_mdat_before_publishing_output() {
+        let dir = TempDir::new().unwrap();
+        let valid_v =
+            make_fmp4_single_track(TrackMediaKind::Video, &[(b"VID_FRAME_0", 1000, 0, true)]);
+        let valid_a =
+            make_fmp4_single_track(TrackMediaKind::Audio, &[(b"AUD_FRAME_0", 1024, 0, true)]);
+
+        let truncated_v = dir.path().join("truncated_v.fmp4");
+        let valid_a_path = dir.path().join("valid_a.fmp4");
+        let out_av = dir.path().join("out_av.mp4");
+        std::fs::write(&truncated_v, &valid_v[..valid_v.len() - 4]).unwrap();
+        std::fs::write(&valid_a_path, &valid_a).unwrap();
+
+        assert!(parse_mp4_track(&truncated_v).is_err());
+        assert!(mux_av_mp4(&truncated_v, &valid_a_path, &out_av).is_err());
+        assert!(!out_av.exists());
+
+        // Truncated box header at EOF (4 trailing bytes after moof, no mdat)
+        let truncated_hdr_a = dir.path().join("truncated_hdr_a.fmp4");
+        let out_a = dir.path().join("out_a.m4a");
+        // Strip mdat payload + 4 bytes of mdat header (last 11 + 4 = 15 bytes)
+        std::fs::write(&truncated_hdr_a, &valid_a[..valid_a.len() - 15]).unwrap();
+        assert!(parse_mp4_track(&truncated_hdr_a).is_err());
+        assert!(remux_single_mp4(&truncated_hdr_a, &out_a).is_err());
+        assert!(!out_a.exists());
+    }
+
+    fn tool_available(bin: &str) -> bool {
+        std::process::Command::new(bin)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    fn json_i64(v: &serde_json::Value) -> Option<i64> {
+        v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok())
+    }
+
+    fn json_usize(v: &serde_json::Value) -> Option<usize> {
+        v.as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .or_else(|| v.as_str()?.parse::<usize>().ok())
+    }
+
+    fn json_f64(v: &serde_json::Value) -> Option<f64> {
+        v.as_f64().or_else(|| v.as_str()?.parse::<f64>().ok())
+    }
+
+    #[test]
+    fn muxes_ffmpeg_synthetic_h264_and_aac_fmp4_and_verifies_playback_and_timestamps() {
+        let has_ffmpeg = tool_available("ffmpeg");
+        let has_ffprobe = tool_available("ffprobe");
+        if !has_ffmpeg || !has_ffprobe {
+            let required = std::env::var("MONARR_REQUIRE_FFMPEG")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if required {
+                panic!(
+                    "MONARR_REQUIRE_FFMPEG is set but tools are missing (ffmpeg={has_ffmpeg}, ffprobe={has_ffprobe})"
+                );
+            }
+            eprintln!(
+                "skipping ffmpeg integration regression: ffmpeg={has_ffmpeg}, ffprobe={has_ffprobe} not on PATH"
+            );
+            return;
+        }
+
+        let dir = TempDir::new().expect("tempdir");
+        let video_fmp4 = dir.path().join("synthetic_video.fmp4");
+        let audio_fmp4 = dir.path().join("synthetic_audio.fmp4");
+        let muxed_mp4 = dir.path().join("muxed_av.mp4");
+
+        // Generate 2s synthetic H.264 video-only fragmented MP4 (deterministic clock/metadata).
+        let v_gen = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=25:duration=2",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-g",
+                "25",
+                "-bf",
+                "0",
+                "-fflags",
+                "+bitexact",
+                "-metadata",
+                "creation_time=1970-01-01T00:00:00Z",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+            ])
+            .arg(&video_fmp4)
+            .output()
+            .expect("spawn ffmpeg for video fmp4");
+        assert!(
+            v_gen.status.success(),
+            "ffmpeg video generation failed: {}",
+            String::from_utf8_lossy(&v_gen.stderr)
+        );
+
+        // Generate 2s synthetic AAC audio-only fragmented MP4 (deterministic clock/metadata).
+        let a_gen = std::process::Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=2",
+                "-vn",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "64k",
+                "-fflags",
+                "+bitexact",
+                "-metadata",
+                "creation_time=1970-01-01T00:00:00Z",
+                "-movflags",
+                "+frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+            ])
+            .arg(&audio_fmp4)
+            .output()
+            .expect("spawn ffmpeg for audio fmp4");
+        assert!(
+            a_gen.status.success(),
+            "ffmpeg audio generation failed: {}",
+            String::from_utf8_lossy(&a_gen.stderr)
+        );
+
+        let report =
+            mux_av_mp4(&video_fmp4, &audio_fmp4, &muxed_mp4).expect("mux_av_mp4 should succeed");
+        assert_eq!(report.video_samples, 50);
+        assert!(
+            report.audio_samples >= 80,
+            "expected ~86 AAC frames, got {}",
+            report.audio_samples
+        );
+        assert!(
+            (1900..=2200).contains(&report.duration_ms),
+            "unexpected muxed duration_ms: {}",
+            report.duration_ms
+        );
+        let file_len = std::fs::metadata(&muxed_mp4).expect("stat muxed mp4").len();
+        assert_eq!(report.bytes_written, file_len);
+
+        // Verify fast-start ftyp + moov + mdat layout and major brand directly.
+        let out_bytes = std::fs::read(&muxed_mp4).expect("read muxed mp4");
+        let ftyp_len = u32::from_be_bytes(out_bytes[0..4].try_into().unwrap()) as usize;
+        assert_eq!(&out_bytes[4..8], b"ftyp");
+        assert_eq!(&out_bytes[8..12], b"isom");
+        assert_eq!(&out_bytes[ftyp_len + 4..ftyp_len + 8], b"moov");
+        let moov_len =
+            u32::from_be_bytes(out_bytes[ftyp_len..ftyp_len + 4].try_into().unwrap()) as usize;
+        assert_eq!(
+            &out_bytes[ftyp_len + moov_len + 4..ftyp_len + moov_len + 8],
+            b"mdat"
+        );
+
+        // Verify full decode without errors via ffmpeg -xerror -f null -.
+        let decode_check = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&muxed_mp4)
+            .args(["-f", "null", "-"])
+            .output()
+            .expect("spawn ffmpeg decode check");
+        assert!(
+            decode_check.status.success(),
+            "ffmpeg -xerror -f null - failed: {}",
+            String::from_utf8_lossy(&decode_check.stderr)
+        );
+
+        // Verify container brand, decoded stream counts, and packet timestamps via ffprobe.
+        let probe_out = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-count_frames",
+                "-show_format",
+                "-show_streams",
+                "-show_packets",
+                "-of",
+                "json",
+            ])
+            .arg(&muxed_mp4)
+            .output()
+            .expect("spawn ffprobe");
+        assert!(
+            probe_out.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&probe_out.stderr)
+        );
+
+        let probe: serde_json::Value =
+            serde_json::from_slice(&probe_out.stdout).expect("parse ffprobe json");
+
+        let tags = &probe["format"]["tags"];
+        assert_eq!(tags["major_brand"].as_str(), Some("isom"));
+        let compat = tags["compatible_brands"]
+            .as_str()
+            .expect("compatible_brands string");
+        assert!(
+            compat.contains("isom"),
+            "compatible_brands missing isom: {compat}"
+        );
+        assert!(
+            compat.contains("avc1"),
+            "compatible_brands missing avc1: {compat}"
+        );
+        assert!(
+            compat.contains("mp41"),
+            "compatible_brands missing mp41: {compat}"
+        );
+
+        let streams = probe["streams"].as_array().expect("streams array");
+        assert_eq!(streams.len(), 2);
+
+        let v_stream = streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some("video"))
+            .expect("video stream");
+        assert_eq!(v_stream["codec_name"].as_str(), Some("h264"));
+        assert_eq!(
+            json_usize(&v_stream["nb_read_frames"]),
+            Some(report.video_samples)
+        );
+
+        let a_stream = streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some("audio"))
+            .expect("audio stream");
+        assert_eq!(a_stream["codec_name"].as_str(), Some("aac"));
+        assert_eq!(
+            json_usize(&a_stream["nb_read_frames"]),
+            Some(report.audio_samples)
+        );
+
+        let packets = probe["packets"].as_array().expect("packets array");
+        let mut v_pkt_count = 0usize;
+        let mut a_pkt_count = 0usize;
+        let mut v_prev_dts: Option<i64> = None;
+        let mut a_prev_dts: Option<i64> = None;
+        let mut v_keyframes = 0usize;
+        let mut v_max_end_sec = 0.0f64;
+        let mut a_max_end_sec = 0.0f64;
+
+        for pkt in packets {
+            let ctype = pkt["codec_type"].as_str().expect("packet codec_type");
+            let pts = json_i64(&pkt["pts"]).expect("packet pts");
+            let dts = json_i64(&pkt["dts"]).expect("packet dts");
+            let dur = json_i64(&pkt["duration"]).expect("packet duration");
+            assert!(dur > 0, "packet duration must be positive");
+            let pts_time = json_f64(&pkt["pts_time"]).expect("packet pts_time");
+            let dur_time = json_f64(&pkt["duration_time"]).expect("packet duration_time");
+            let end_time = pts_time + dur_time;
+
+            match ctype {
+                "video" => {
+                    v_pkt_count += 1;
+                    if let Some(prev) = v_prev_dts {
+                        assert!(dts >= prev, "video dts regressed: {dts} < {prev}");
+                    }
+                    assert!(pts >= dts, "video pts {pts} < dts {dts}");
+                    v_prev_dts = Some(dts);
+                    if pkt["flags"].as_str().is_some_and(|f| f.contains('K')) {
+                        v_keyframes += 1;
+                    }
+                    v_max_end_sec = v_max_end_sec.max(end_time);
+                }
+                "audio" => {
+                    a_pkt_count += 1;
+                    if let Some(prev) = a_prev_dts {
+                        assert!(dts >= prev, "audio dts regressed: {dts} < {prev}");
+                    }
+                    a_prev_dts = Some(dts);
+                    a_max_end_sec = a_max_end_sec.max(end_time);
+                }
+                other => panic!("unexpected packet codec_type: {other}"),
+            }
+        }
+
+        assert_eq!(v_pkt_count, report.video_samples);
+        assert_eq!(a_pkt_count, report.audio_samples);
+        assert!(
+            v_keyframes >= 2,
+            "expected at least 2 keyframes in 2s GOP-25 video"
+        );
+        assert!(
+            (1.9..=2.2).contains(&v_max_end_sec),
+            "unexpected video end timestamp: {v_max_end_sec}"
+        );
+        assert!(
+            (1.9..=2.2).contains(&a_max_end_sec),
+            "unexpected audio end timestamp: {a_max_end_sec}"
+        );
+    }
+
+    #[test]
+    fn remux_single_mp4_preserves_video_sync_flags_and_timing_without_bframes() {
+        let dir = TempDir::new().unwrap();
+        let v_bytes = make_fmp4_single_track(
+            TrackMediaKind::Video,
+            &[
+                (b"KEY_0", 1000, 0, true),
+                (b"PRED_1", 1000, 0, false),
+                (b"KEY_2", 1000, 0, true),
+            ],
+        );
+        let vp = dir.path().join("no_bframes.fmp4");
+        let outp = dir.path().join("no_bframes_out.mp4");
+        std::fs::write(&vp, v_bytes).unwrap();
+
+        let rep = remux_single_mp4(&vp, &outp).unwrap();
+        assert_eq!(rep.video_samples, 3);
+        assert_eq!(rep.audio_samples, 0);
+
+        let parsed = parse_mp4_track(&outp).unwrap();
+        assert_eq!(parsed.kind, TrackMediaKind::Video);
+        assert_eq!(parsed.samples.len(), 3);
+        assert_eq!(parsed.samples[0].duration, 1000);
+        assert_eq!(parsed.samples[0].cto, 0);
+        assert!(parsed.samples[0].is_sync);
+        assert!(!parsed.samples[1].is_sync);
+        assert!(parsed.samples[2].is_sync);
     }
 }

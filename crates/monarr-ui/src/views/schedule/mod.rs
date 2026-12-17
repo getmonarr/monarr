@@ -1,6 +1,8 @@
 pub mod kit;
 pub mod model;
 mod views;
+mod overview;
+pub use overview::overview_calendar;
 
 use self::model::{
     build_ics_feed, current_local_hm, filter_events_with_premiere, local_today, month_grid_days,
@@ -226,21 +228,33 @@ pub fn schedule_view() -> AnyView {
     let initial_card_size =
         normalize_card_size(&get_stored("monarr_premieres_card_size").unwrap_or_default())
             .to_string();
-    let initial_legend_open = get_stored("monarr_cal_legend_open").as_deref() != Some("0");
+    let initial_legend_open = get_stored("monarr_cal_legend_open").as_deref() == Some("1");
+    let initial_day = get_stored("monarr_cal_day").as_deref().and_then(CalDate::parse_iso).unwrap_or(initial_today);
+    let day_panel = RwSignal::new(true);
 
-    let anchor = RwSignal::new(initial_today);
-    let selected_day = RwSignal::new(initial_today);
+    let anchor = RwSignal::new(initial_day);
+    let selected_day = RwSignal::new(initial_day);
     let week_start = RwSignal::new(initial_ws);
 
-    let view_mode = RwSignal::new("month".to_string());
-    let kind_filter = RwSignal::new("all".to_string());
-    let status_filter = RwSignal::new("All".to_string());
-    let premiere_filter = RwSignal::new("all".to_string());
+    let view_mode = RwSignal::new(get_stored("monarr_cal_mode").unwrap_or_else(||"month".to_string()));
+    let kind_filter = RwSignal::new(get_stored("monarr_cal_kind").unwrap_or_else(||"all".to_string()));
+    let status_filter = RwSignal::new(get_stored("monarr_cal_status").unwrap_or_else(||"All".to_string()));
+    let premiere_filter = RwSignal::new(get_stored("monarr_cal_premiere").unwrap_or_else(||"all".to_string()));
     let premieres_card_size = RwSignal::new(initial_card_size);
     let legend_open = RwSignal::new(initial_legend_open);
-    let include_unmonitored = RwSignal::new(false);
-    let horizon_mode = RwSignal::new("premieres".to_string());
-    let search = RwSignal::new(String::new());
+    let include_unmonitored = RwSignal::new(get_stored("monarr_cal_unmonitored").as_deref()==Some("1"));
+    let horizon_mode = RwSignal::new(get_stored("monarr_cal_horizon").unwrap_or_else(||"off".to_string()));
+    let search = RwSignal::new(get_stored("monarr_cal_filter").unwrap_or_default());
+    Effect::new(move |_| {
+        set_stored("monarr_cal_day",&selected_day.get().format_iso(),false);
+        set_stored("monarr_cal_mode",&view_mode.get(),false);
+        set_stored("monarr_cal_kind",&kind_filter.get(),false);
+        set_stored("monarr_cal_status",&status_filter.get(),false);
+        set_stored("monarr_cal_premiere",&premiere_filter.get(),false);
+        set_stored("monarr_cal_horizon",&horizon_mode.get(),false);
+        set_stored("monarr_cal_unmonitored",if include_unmonitored.get() {"1"} else {"0"},false);
+        set_stored("monarr_cal_filter",&search.get(),false);
+    });
 
     let events = RwSignal::new(Vec::<CalendarEvent>::new());
     let premieres = RwSignal::new(PremieresGroups::default());
@@ -302,9 +316,9 @@ pub fn schedule_view() -> AnyView {
                 "-",
                 crate::api::PadVal(&(cur_anchor.month), 2)
             );
-            spawn_local(async move {
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
                 let res = api_get(&ep).await;
-                if fetch_gen.get_untracked() != gen {
+                if fetch_gen.try_get_untracked() != Some(gen) {
                     return;
                 }
                 match res {
@@ -341,17 +355,17 @@ pub fn schedule_view() -> AnyView {
 
         let ep = crate::api::sbuf!(
             "/api/v1/calendar?start=",
-            start.format_iso(),
+            start.add_days(-1).format_iso(),
             "&end=",
-            end.format_iso(),
+            end.add_days(1).format_iso(),
             "&include_unmonitored=",
             unmon,
             "&horizon_overlay=",
             h_mode.as_str()
         );
-        spawn_local(async move {
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
             let res = api_get(&ep).await;
-            if fetch_gen.get_untracked() != gen {
+            if fetch_gen.try_get_untracked() != Some(gen) {
                 return;
             }
             match res {
@@ -366,6 +380,7 @@ pub fn schedule_view() -> AnyView {
                     let parsed: Vec<CalendarEvent> = arr_field(&v, &["items", "events"])
                         .iter()
                         .map(|item| parse_calendar_event(item, today, false))
+                        .filter(|e|e.date.is_none_or(|d| (start..=end).contains(&d)))
                         .collect();
                     events.set(parsed);
                     has_loaded_once.set(true);
@@ -392,9 +407,9 @@ pub fn schedule_view() -> AnyView {
         let gen = drawer_gen.get_untracked().wrapping_add(1);
         drawer_gen.set(gen);
 
-        spawn_local(async move {
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
             let res = api_get("/api/v1/horizon/conflicts?status=open&limit=50").await;
-            if drawer_gen.get_untracked() != gen {
+            if drawer_gen.try_get_untracked() != Some(gen) {
                 return;
             }
             match res {
@@ -424,9 +439,9 @@ pub fn schedule_view() -> AnyView {
             }
             _ => "/api/v1/horizon/recent?limit=48".to_string(),
         };
-        spawn_local(async move {
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
             let res = api_get(&ep).await;
-            if recent_gen.get_untracked() != gen {
+            if recent_gen.try_get_untracked() != Some(gen) {
                 return;
             }
             match res {
@@ -580,11 +595,13 @@ pub fn schedule_view() -> AnyView {
 
     let on_select_day: Arc<dyn Fn(CalDate) + Send + Sync> = Arc::new(move |d: CalDate| {
         selected_day.set(d);
+        day_panel.set(true);
     });
 
     let on_jump_day: Arc<dyn Fn(CalDate) + Send + Sync> = Arc::new(move |d: CalDate| {
         anchor.set(d);
         selected_day.set(d);
+        day_panel.set(true);
     });
 
     let on_open_detail: Arc<dyn Fn(String) + Send + Sync> = Arc::new(move |cid: String| {
@@ -610,7 +627,7 @@ pub fn schedule_view() -> AnyView {
     };
 
     let toolbar = view! {
-        <header class="cal-toolbar" aria-label="Schedule controls">
+        <header class="cal-toolbar" aria-label="Calendar controls">
             <div class="row">
                 <div class="cal-nav-group">
                     <button
@@ -692,6 +709,20 @@ pub fn schedule_view() -> AnyView {
                 )}
             </div>
 
+            <button type="button" class="btn sm" hidden=move || !matches!(view_mode.get().as_str(),"month"|"week") aria-expanded=move || day_panel.get().to_string() on:click=move |_|day_panel.update(|v| *v=!*v)>
+                {move || if day_panel.get() {"Hide day agenda"} else {"Show day agenda"}}
+            </button>
+            <details class="work-disclosure">
+                <summary>{move || {
+                    let mut parts=vec!["Filters and actions".to_owned()];
+                    if kind_filter.get()!="all" {parts.push(kind_filter.get());}
+                    if status_filter.get()!="All" {parts.push(status_filter.get());}
+                    if premiere_filter.get()!="all" {parts.push(premiere_filter.get());}
+                    if include_unmonitored.get() {parts.push("Including unmonitored".into());}
+                    if horizon_mode.get()!="off" {parts.push(format!("Discovery · {}",horizon_mode.get()));}
+                    if !search.get().is_empty() {parts.push("Title filter active".into());}
+                    parts.join(" · ")
+                }}</summary>
             <div class="cal-filter-strip">
                 {segmented_cb(
                     vec![("all", "All"), ("tv", "TV"), ("movie", "Movies")],
@@ -769,6 +800,7 @@ pub fn schedule_view() -> AnyView {
                 </div>
             </div>
 
+            </details>
             <div class="cal-legend-bar" aria-label="Color Key and release status legend">
                 <div class="cal-legend-head">
                     <button
@@ -880,7 +912,7 @@ pub fn schedule_view() -> AnyView {
                     action_busy,
                 );
                 view! {
-                    <div class="cal-layout">
+                    <div class="cal-layout" class:day-hidden=move || !day_panel.get()>
                         <div class="cal-main-panel">{grid}</div>
                         {insp}
                     </div>
@@ -919,7 +951,7 @@ pub fn schedule_view() -> AnyView {
                     action_busy,
                 );
                 view! {
-                    <div class="cal-layout">
+                    <div class="cal-layout" class:day-hidden=move || !day_panel.get()>
                         <div class="cal-main-panel">{board}</div>
                         {insp}
                     </div>
@@ -988,7 +1020,7 @@ pub fn schedule_view() -> AnyView {
     );
 
     view! {
-        <div class="page-wrap">
+        <div class="page-wrap calendar-page">
             {toolbar}
             {error_banner}
             {main_body}

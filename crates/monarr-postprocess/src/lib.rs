@@ -1,7 +1,28 @@
 pub mod worker;
 
+#[cfg(all(feature = "subtitles", unix))]
+pub mod legacy_subtitles;
+
 #[cfg(feature = "subtitles-core")]
 pub mod subtitles;
+
+#[cfg(feature = "subtitles-core")]
+mod subtitle_languages;
+
+#[cfg(feature = "subtitles-core")]
+pub use subtitle_languages::{subtitle_language_catalog, subtitle_language_name};
+
+#[cfg(feature = "subtitles")]
+mod audio_sync;
+
+#[cfg(feature = "subtitles")]
+mod reference_sync;
+
+#[cfg(feature = "subtitles")]
+mod sync_timeline;
+
+#[cfg(feature = "subtitles")]
+mod sync_tracks;
 
 #[cfg(feature = "subtitles")]
 pub mod postprocess;
@@ -12,13 +33,17 @@ pub mod providers;
 #[cfg(feature = "subtitles")]
 pub mod subtitle_module;
 
+#[cfg(feature = "subtitles")]
+pub mod subtitle_coverage;
+
 pub use worker::{
     cancel_postprocess_job, claim_next_postprocess_job, complete_postprocess_job,
     enqueue_or_requeue_postprocess_job, get_postprocess_job, list_postprocess_jobs_filtered,
     prune_old_postprocess_jobs, recover_stale_postprocess_leases, renew_postprocess_lease,
     retry_postprocess_job_manual, update_postprocess_progress, EnqueuePostprocessJob, JobContext,
-    JobOutcome, PostProcessJobHandler, PostProcessJobRecord, PostProcessJobStatus,
-    PostProcessWorker, PostprocessCompletion,
+    JobOutcome, OutputManifest, OutputManifestEntry, PostProcessJobHandler, PostProcessJobRecord,
+    PostProcessJobStatus, PostProcessStage, PostProcessWorker, PostprocessCompletion,
+    StageProvenance,
 };
 
 #[cfg(feature = "subtitles-core")]

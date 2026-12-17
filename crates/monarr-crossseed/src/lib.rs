@@ -1,9 +1,11 @@
+mod injection;
 pub mod matcher;
 pub mod rss_scan;
 pub mod season_pack;
 pub mod store;
 pub mod webhook;
 
+pub use injection::{CrossSeedSourceOwner, RecheckPollPolicy};
 pub use monarr_metainfo::metainfo::TorrentMetainfo;
 
 pub use matcher::{
@@ -43,22 +45,27 @@ use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
     redact_embedded_urls, redact_url_secrets, AddTransferRequest, AnnounceDownloadResolver,
     CrossSeedLinkType, CrossSeedMatchMode, EventBus, IndexerSearchIntent, InodeRecord, Module,
-    ModuleId, MonarrError, MonarrEvent, Result, SeasonPackMigrationMode, TransferBackend,
-    TransferContentLayout, TransferSource, DEFAULT_MAX_TORRENT_BYTES,
+    ModuleId, MonarrError, MonarrEvent, Result, ScheduledWriteGate, SeasonPackMigrationMode,
+    TransferBackend, TransferContentLayout, TransferSource, DEFAULT_MAX_TORRENT_BYTES,
 };
 use monarr_db::{Database, TrackerSnatchRecord};
 use monarr_indexers::btn_rpc::{validate_sha1_infohash, BtnJsonRpcClient};
+use monarr_kernel::admission::{AdmissionKind, OperationLease, OperationResources};
 use monarr_kernel::http::HttpClientPool;
-use monarr_metainfo::merkle::{compute_piece_merkle_root, compute_single_piece_file_merkle_root};
+use monarr_kernel::{SharedAdmissionController, MIB};
+use monarr_metainfo::merkle::{
+    compute_file_merkle_root, compute_piece_merkle_root, compute_single_piece_file_merkle_root,
+};
 use monarr_metainfo::metainfo::TorrentVersion;
 use monarr_storage::StorageEngine;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex, RwLock, Semaphore};
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -104,8 +111,38 @@ pub struct CrossSeedOutcomeSummary {
     pub at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossSeedRecoverySummary {
+    pub scanned: usize,
+    pub recovered: usize,
+    pub still_pending: usize,
+    pub newly_held: usize,
+    pub held_total: usize,
+    pub completed_seeding: usize,
+    pub verified_stopped: usize,
+    pub partial_stopped: usize,
+    pub corrupt: usize,
+    pub at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CrossSeedRuntimeStatus {
+    #[serde(default)]
+    pub search_running: bool,
+    #[serde(default)]
+    pub latest_batch: Option<CrossSeedSearchReport>,
+    #[serde(default)]
+    pub latest_rss_errors: usize,
+    #[serde(default)]
+    pub announce_errors: usize,
+    #[serde(default)]
+    pub completion_checks: usize,
+    #[serde(default)]
+    pub completion_errors: usize,
+    #[serde(default)]
+    pub last_completion_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub reviewed: Vec<rss_scan::ReviewedCandidate>,
     pub announces_evaluated: u64,
     pub announces_pre_fetch_skipped: u64,
     pub rss_sweeps: u64,
@@ -116,6 +153,12 @@ pub struct CrossSeedRuntimeStatus {
     pub last_rss_sweep_at: Option<DateTime<Utc>>,
     pub last_search_at: Option<DateTime<Utc>>,
     pub recent_outcomes: VecDeque<CrossSeedOutcomeSummary>,
+    #[serde(default)]
+    pub pending_receipts: usize,
+    #[serde(default)]
+    pub held_receipts: usize,
+    #[serde(default)]
+    pub last_recovery_summary: Option<CrossSeedRecoverySummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,10 +268,16 @@ pub struct CrossSeedEngine {
     announce_resolver: Arc<RwLock<Option<Arc<dyn AnnounceDownloadResolver>>>>,
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
     safety_eval: Arc<RwLock<Option<Arc<dyn TransferSafetyEvaluator>>>>,
+    scheduled_write_gate: Arc<std::sync::RwLock<Option<Arc<dyn ScheduledWriteGate>>>>,
+    admission: Arc<std::sync::RwLock<SharedAdmissionController>>,
     verify_sem: Arc<Semaphore>,
     in_flight_hashes: Arc<std::sync::Mutex<HashSet<String>>>,
+    recheck_policy: Arc<std::sync::RwLock<RecheckPollPolicy>>,
+    recovery_interval: Arc<std::sync::RwLock<Duration>>,
     pub(crate) rss_seen_lru: Arc<Mutex<BoundedDedupSet>>,
     status: Arc<RwLock<CrossSeedRuntimeStatus>>,
+    batch_lock: Arc<Mutex<()>>,
+    previews: Arc<Mutex<VecDeque<rss_scan::Preview>>>,
     search_trigger_tx: mpsc::Sender<CrossSeedSearchRequest>,
     search_trigger_rx: Arc<Mutex<mpsc::Receiver<CrossSeedSearchRequest>>>,
 }
@@ -262,6 +311,23 @@ impl Drop for InFlightHashGuard {
     }
 }
 
+const MAX_VERIFY_PIECE_BUFFER_BYTES: u64 = 64 * MIB;
+
+struct CancelFlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelFlagOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Single RAII permit owner for cross-seed piece verification.
+/// Releases local verification concurrency before releasing shared kernel/memory admission.
+struct CrossSeedVerifyPermit {
+    _local_permit: OwnedSemaphorePermit,
+    _operation_lease: OperationLease,
+}
+
 impl CrossSeedEngine {
     pub fn new(
         cfg: CrossSeedConfig,
@@ -284,13 +350,117 @@ impl CrossSeedEngine {
             announce_resolver: Arc::new(RwLock::new(None)),
             btn_rpc: Arc::new(RwLock::new(None)),
             safety_eval: Arc::new(RwLock::new(None)),
+            scheduled_write_gate: Arc::new(std::sync::RwLock::new(None)),
+            admission: Arc::new(std::sync::RwLock::new(SharedAdmissionController::shared())),
             verify_sem: Arc::new(Semaphore::new(permits)),
             in_flight_hashes: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            recheck_policy: Arc::new(std::sync::RwLock::new(RecheckPollPolicy::default())),
+            recovery_interval: Arc::new(std::sync::RwLock::new(Duration::from_secs(30))),
             rss_seen_lru: Arc::new(Mutex::new(BoundedDedupSet::default())),
             status: Arc::new(RwLock::new(CrossSeedRuntimeStatus::default())),
+            batch_lock: Arc::new(Mutex::new(())),
+            previews: Arc::new(Mutex::new(VecDeque::new())),
             search_trigger_tx: tx,
             search_trigger_rx: Arc::new(Mutex::new(rx)),
         }
+    }
+
+    pub fn with_scheduled_write_gate(self, gate: Option<Arc<dyn ScheduledWriteGate>>) -> Self {
+        self.set_scheduled_write_gate(gate);
+        self
+    }
+
+    pub fn set_scheduled_write_gate(&self, gate: Option<Arc<dyn ScheduledWriteGate>>) {
+        *self
+            .scheduled_write_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = gate;
+    }
+
+    pub fn scheduled_write_gate(&self) -> Option<Arc<dyn ScheduledWriteGate>> {
+        self.scheduled_write_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) async fn acquire_write(
+        &self,
+        action: &str,
+    ) -> Result<monarr_core::ScheduledWritePermit> {
+        monarr_core::ScheduledWritePermit::acquire(
+            self.scheduled_write_gate().as_deref(),
+            action,
+            None,
+        )
+        .await
+    }
+
+    pub fn with_recovery_interval(self, interval: Duration) -> Self {
+        let clamped = interval.clamp(Duration::from_millis(10), Duration::from_secs(30));
+        *self
+            .recovery_interval
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = clamped;
+        self
+    }
+
+    pub fn recovery_interval(&self) -> Duration {
+        *self
+            .recovery_interval
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn with_admission(self, admission: SharedAdmissionController) -> Self {
+        self.set_admission(admission);
+        self
+    }
+
+    pub fn set_admission(&self, admission: SharedAdmissionController) {
+        *self.admission.write().unwrap_or_else(|e| e.into_inner()) = admission;
+    }
+
+    pub fn admission(&self) -> SharedAdmissionController {
+        self.admission
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    async fn acquire_verify_permit(&self, reserve_bytes: u64) -> Result<CrossSeedVerifyPermit> {
+        let adm = self.admission();
+        let _operation_lease = adm
+            .acquire_operation(
+                OperationResources::new(AdmissionKind::TorrentVerify)
+                    .with_memory_bytes(reserve_bytes),
+            )
+            .await?;
+        let _local_permit = self
+            .verify_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| MonarrError::Internal(format!("verify semaphore closed: {e}")))?;
+        Ok(CrossSeedVerifyPermit {
+            _local_permit,
+            _operation_lease,
+        })
+    }
+
+    pub fn with_recheck_policy(self, policy: RecheckPollPolicy) -> Self {
+        *self
+            .recheck_policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = policy;
+        self
+    }
+
+    pub fn recheck_policy(&self) -> RecheckPollPolicy {
+        *self
+            .recheck_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub async fn config_snapshot(&self) -> CrossSeedConfig {
@@ -330,7 +500,10 @@ impl CrossSeedEngine {
     }
 
     pub async fn runtime_status(&self) -> CrossSeedRuntimeStatus {
-        self.status.read().await.clone()
+        let mut status = self.status.read().await.clone();
+        status.search_running = self.batch_lock.try_lock().is_err();
+        status.reviewed = self.reviewed_candidates().await;
+        status
     }
 
     pub async fn diagnose_link_safety(&self, candidate_roots: &[PathBuf]) -> LinkSafetyDiagnostics {
@@ -369,7 +542,7 @@ impl CrossSeedEngine {
 
     async fn record_outcome(&self, report: &CrossSeedMatchReport, trigger: TriggerSource) {
         let mut st = self.status.write().await;
-        if report.piece_verified {
+        if report.piece_verified && !report.reason.starts_with("dry_run:") {
             st.matches_verified += 1;
         }
         if report.injected {
@@ -397,14 +570,14 @@ impl CrossSeedEngine {
         let mut st = self.status.write().await;
         st.search_cycles += 1;
         st.last_search_at = Some(Utc::now());
-        let _ = report;
+        st.latest_batch = Some(report.clone());
     }
 
     pub(crate) async fn record_rss_sweep(&self, report: &CrossSeedRssSweepReport) {
         let mut st = self.status.write().await;
         st.rss_sweeps += 1;
         st.last_rss_sweep_at = Some(Utc::now());
-        let _ = report;
+        st.latest_rss_errors = report.errors.len();
     }
 
     /// Look up pre-2023 shared-infohash (or any v1 SHA-1 infohash) releases on BTN via batched
@@ -438,7 +611,7 @@ impl CrossSeedEngine {
         }
 
         let torrents = client
-            .get_torrents_by_hashes(&normalized, IndexerSearchIntent::BacklogHunt)
+            .get_torrents_by_hashes(&normalized, IndexerSearchIntent::CrossSeed)
             .await?;
 
         let mut hits = Vec::with_capacity(torrents.len());
@@ -610,7 +783,12 @@ impl CrossSeedEngine {
 
         let bytes = if let Some(indexer_src) = self.indexer_source.read().await.clone() {
             indexer_src
-                .download_torrent_bytes(None, download_url, MAX_TORRENT_BYTES)
+                .download_torrent_bytes_with_intent(
+                    None,
+                    download_url,
+                    MAX_TORRENT_BYTES,
+                    IndexerSearchIntent::CrossSeed,
+                )
                 .await?
         } else {
             let safe_url = redact_url_secrets(download_url);
@@ -631,6 +809,49 @@ impl CrossSeedEngine {
         };
         self.try_match_and_inject_with_source(&bytes, dry_run, trigger_source)
             .await
+    }
+
+    /// Priority ordering for candidate evaluation:
+    /// standard V1 first, then V1 BEP-47 padded, then Hybrid (v1+v2), then pure V2.
+    pub fn candidate_priority_rank(meta: &TorrentMetainfo) -> u8 {
+        let has_padding = meta.files.iter().any(|f| f.is_padding);
+        match (meta.protocol_version, has_padding) {
+            (TorrentVersion::V1, false) => 0,
+            (TorrentVersion::V1, true) => 1,
+            (TorrentVersion::Hybrid, false) => 2,
+            (TorrentVersion::Hybrid, true) => 3,
+            (TorrentVersion::V2, _) => 4,
+        }
+    }
+
+    /// Evaluate and inject candidate `.torrent` payloads in protocol priority order
+    /// (V1 first, then padded V1 / Hybrid / V2).
+    pub async fn try_match_and_inject_prioritized(
+        &self,
+        candidates: &[Vec<u8>],
+        dry_run: bool,
+        trigger_source: TriggerSource,
+    ) -> Vec<Result<CrossSeedMatchReport>> {
+        let mut ranked: Vec<(u8, usize, &[u8])> = candidates
+            .iter()
+            .enumerate()
+            .map(|(idx, bytes)| {
+                let rank = TorrentMetainfo::from_bytes(bytes)
+                    .map(|m| Self::candidate_priority_rank(&m))
+                    .unwrap_or(u8::MAX);
+                (rank, idx, bytes.as_slice())
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+
+        let mut reports = Vec::with_capacity(ranked.len());
+        for (_, _, bytes) in ranked {
+            reports.push(
+                self.try_match_and_inject_with_source(bytes, dry_run, trigger_source)
+                    .await,
+            );
+        }
+        reports
     }
 
     pub async fn try_match_and_inject(
@@ -728,8 +949,7 @@ impl CrossSeedEngine {
             && self
                 .db
                 .has_been_snatched(&tracker, Some(&meta.info_hash_v1_hex), None)
-                .await
-                .unwrap_or(false)
+                .await?
         {
             return Ok(CrossSeedMatchReport {
                 candidate_info_hash: meta.info_hash_v1_hex,
@@ -817,18 +1037,21 @@ impl CrossSeedEngine {
 
         let mut chosen_paths = plan.matched_paths.clone();
         let has_v1_pieces = !meta.pieces_v1.is_empty();
-        let has_v2_pieces = meta.pieces_v1.is_empty()
-            && meta.protocol_version == TorrentVersion::V2
-            && (!meta.piece_layers.is_empty()
-                || meta.files.iter().any(|f| f.pieces_root.is_some()));
-        let piece_verified = if cfg.verify_pieces_before_inject && (has_v1_pieces || has_v2_pieces)
+        let has_v2_pieces = matches!(
+            meta.protocol_version,
+            TorrentVersion::V2 | TorrentVersion::Hybrid
+        );
+        let piece_verified = if (cfg.verify_pieces_before_inject || !dry_run)
+            && (has_v1_pieces || has_v2_pieces)
         {
-            let _permit = self
-                .verify_sem
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|e| MonarrError::Internal(format!("verify semaphore closed: {e}")))?;
+            if meta.piece_length > MAX_VERIFY_PIECE_BUFFER_BYTES {
+                return Err(MonarrError::Policy(format!(
+                    "cross-seed piece_length {} exceeds {} byte verification buffer cap",
+                    meta.piece_length, MAX_VERIFY_PIECE_BUFFER_BYTES
+                )));
+            }
+            let reserve_bytes = meta.piece_length.clamp(256 * 1024, 32 * MIB);
+            let _permit = self.acquire_verify_permit(reserve_bytes).await?;
 
             let mut attempts = Vec::with_capacity(1 + plan.alternate_plans.len());
             attempts.push(plan.matched_paths.clone());
@@ -836,13 +1059,22 @@ impl CrossSeedEngine {
 
             let mut verified_paths: Option<Vec<Option<PathBuf>>> = None;
             let mut last_failure_reason = String::new();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let _cancel_on_drop = CancelFlagOnDrop(Arc::clone(&cancel_flag));
 
             for candidate_paths in attempts {
-                let meta_c = meta.clone();
-                let paths_c = candidate_paths.clone();
+                let mut v2_ok = !has_v2_pieces;
                 if has_v2_pieces {
+                    let meta_c = meta.clone();
+                    let paths_c = candidate_paths.clone();
+                    let cancel_c = Arc::clone(&cancel_flag);
                     let res = tokio::task::spawn_blocking(move || {
-                        verify_v2_piece_layers(&meta_c, &paths_c, is_partial)
+                        verify_v2_piece_layers_with_cancel(
+                            &meta_c,
+                            &paths_c,
+                            is_partial,
+                            Some(&cancel_c),
+                        )
                     })
                     .await
                     .map_err(|e| {
@@ -852,8 +1084,7 @@ impl CrossSeedEngine {
                         Ok((ok_pieces, total_pieces))
                             if total_pieces > 0 && ok_pieces == total_pieces =>
                         {
-                            verified_paths = Some(candidate_paths);
-                            break;
+                            v2_ok = true;
                         }
                         Ok((ok_pieces, total_pieces)) => {
                             last_failure_reason = format!(
@@ -865,7 +1096,19 @@ impl CrossSeedEngine {
                                 format!("BEP-52 piece_layers verification failed: {e}");
                         }
                     }
-                } else if !is_partial {
+                }
+                if !v2_ok {
+                    continue;
+                }
+
+                if !has_v1_pieces {
+                    verified_paths = Some(candidate_paths);
+                    break;
+                }
+
+                let meta_c = meta.clone();
+                let paths_c = candidate_paths.clone();
+                if !is_partial {
                     let concrete: Vec<PathBuf> = paths_c.iter().flatten().cloned().collect();
                     let res = tokio::task::spawn_blocking(move || {
                         meta_c.verify_pieces_against_paths(&concrete)
@@ -875,7 +1118,9 @@ impl CrossSeedEngine {
                         MonarrError::Internal(format!("piece verification task failed: {e}"))
                     })?;
                     match res {
-                        Ok((ok_pieces, total_pieces)) if ok_pieces == total_pieces => {
+                        Ok((ok_pieces, total_pieces))
+                            if total_pieces > 0 && ok_pieces == total_pieces =>
+                        {
                             verified_paths = Some(candidate_paths);
                             break;
                         }
@@ -956,7 +1201,9 @@ impl CrossSeedEngine {
             .unwrap_or_default();
 
         if dry_run {
-            let reason = if is_partial {
+            let reason = if !piece_verified {
+                "dry_run: candidate not piece verified, injection held".to_owned()
+            } else if is_partial {
                 format!(
                     "dry_run: partial match ({} missing bytes, {} skipped) verified and ready to link ({}) & inject paused",
                     plan.missing_bytes,
@@ -969,34 +1216,8 @@ impl CrossSeedEngine {
                     matcher::link_type_as_str(cfg.link_type)
                 )
             };
-            let _ = store::record_crossseed_detailed(
-                &self.db,
-                &store::CrossSeedRecordRow {
-                    id: store::next_record_id(),
-                    source_info_hash: source_hash,
-                    candidate_info_hash: meta.info_hash_v1_hex.clone(),
-                    tracker_domain: tracker.clone(),
-                    link_path: link_root.to_string_lossy().to_string(),
-                    verified: piece_verified,
-                    injected: false,
-                    created_at: Utc::now(),
-                    candidate_name: meta.name.clone(),
-                    source_path: primary_source_path,
-                    link_type: matcher::link_type_as_str(cfg.link_type).to_string(),
-                    match_mode: matcher::match_mode_as_str(cfg.match_mode).to_string(),
-                    trigger_source: trigger_source.as_str().to_string(),
-                    matched_files: plan.matched_files,
-                    total_files,
-                    partial_match: is_partial,
-                    missing_bytes: plan.missing_bytes,
-                    reason: reason.clone(),
-                    matched_bytes: plan.matched_bytes,
-                    skipped_files: plan.skipped_indices.len(),
-                    size_diff_bytes: plan.missing_bytes,
-                },
-            )
-            .await;
-
+            // Keep tests in recent outcomes only. A preview must never replace an addition
+            // keyed by the same candidate hash, or inflate the persistent match totals.
             let rep = CrossSeedMatchReport {
                 candidate_info_hash: meta.info_hash_v1_hex,
                 candidate_name: meta.name,
@@ -1090,30 +1311,17 @@ impl CrossSeedEngine {
             }
         }
 
-        // Strict fail-closed link inside spawn_blocking (zero silent copy, atomic rollback on error).
-        let target_paths = meta.resolved_file_paths(&link_root);
-        let link_root_c = link_root.clone();
-        let chosen_c = chosen_paths.clone();
-        let targets_c = target_paths.clone();
-        let link_type = cfg.link_type;
-        let created_links = tokio::task::spawn_blocking(move || {
-            link_matched_files(&link_root_c, &chosen_c, &targets_c, link_type)
-        })
-        .await
-        .map_err(|e| MonarrError::Internal(format!("link task failed: {e}")))??;
-
-        let _ = self.storage.scan_root(&link_root, false).await;
-
-        let source_category = if let Some(ref sh) = plan.source_hash_opt {
-            self.transfers
-                .get_transfer(sh)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|t| t.category)
-        } else {
-            None
-        };
+        if !piece_verified {
+            return Err(MonarrError::Policy(
+                "cross-seed injection requires piece verification".into(),
+            ));
+        }
+        let (source_category, source_owner) = injection::resolve_source_owner(
+            &self.transfers,
+            plan.source_hash_opt.as_deref(),
+            plan.primary_source_path.as_deref(),
+        )
+        .await?;
         let category = resolve_crossseed_category(&cfg, source_category.as_deref());
 
         let mut tags = vec!["cross-seed".to_string(), tracker.clone()];
@@ -1121,13 +1329,9 @@ impl CrossSeedEngine {
             tags.push("cross-seed-partial".to_string());
         }
 
-        let inject_paused =
-            if is_partial || (is_strict_tracker && !cfg.strict_tracker_auto_resume_verified) {
-                true
-            } else {
-                cfg.inject_paused
-            };
-        let skip_hash_check = !is_partial && cfg.skip_hash_check_on_verified && piece_verified;
+        let resume_requested = !is_partial
+            && !cfg.inject_paused
+            && (!(is_strict_tracker || meta.is_private) || cfg.strict_tracker_auto_resume_verified);
         let initial_file_priorities = if is_partial {
             Some(build_partial_file_priorities(&chosen_paths))
         } else {
@@ -1139,8 +1343,8 @@ impl CrossSeedEngine {
         add_req.save_path = Some(remote_save_path);
         add_req.category = Some(category);
         add_req.tags = tags;
-        add_req.paused = inject_paused;
-        add_req.skip_hash_check = skip_hash_check;
+        add_req.paused = true;
+        add_req.skip_hash_check = false;
         add_req.tracker_hint = Some(tracker.clone());
         add_req.auto_tmm = Some(false);
         add_req.content_layout = Some(TransferContentLayout::Original);
@@ -1148,33 +1352,25 @@ impl CrossSeedEngine {
         add_req.preferred_backend_name = preferred_backend_name;
         add_req.initial_file_priorities = initial_file_priorities;
 
-        let add_res = if let Some(ref qb) = target_qbit {
-            if qb
-                .ensure_capabilities()
-                .await
-                .is_ok_and(|c| c.requires_share_limits_mode)
-            {
-                qb.add_transfer_with_options(
-                    add_req,
-                    monarr_core::QbitAddOptions {
-                        share_limits_mode: Some("Default".to_string()),
-                        ..Default::default()
-                    },
-                )
-                .await
-            } else {
-                self.transfers.add_transfer(add_req).await
+        let outcome = match injection::inject_with_source_owner(
+            self,
+            &meta,
+            add_req,
+            &link_root,
+            &chosen_paths,
+            cfg.link_type,
+            resume_requested,
+            source_owner,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.refresh_receipt_status_counts().await;
+                return Err(err);
             }
-        } else {
-            self.transfers.add_transfer(add_req).await
         };
-        if let Err(err) = add_res {
-            for p in created_links.iter().rev() {
-                let _ = std::fs::remove_file(p);
-            }
-            let _ = std::fs::remove_dir_all(&link_root);
-            return Err(err);
-        }
+        let _ = self.storage.scan_root(&link_root, false).await;
 
         let reason = if is_partial {
             format!(
@@ -1185,8 +1381,13 @@ impl CrossSeedEngine {
             )
         } else {
             format!(
-                "verified, linked ({}), and injected",
-                matcher::link_type_as_str(cfg.link_type)
+                "verified, linked ({}), rechecked and {}",
+                matcher::link_type_as_str(cfg.link_type),
+                if outcome.resumed {
+                    "seeding"
+                } else {
+                    "held stopped"
+                }
             )
         };
 
@@ -1250,7 +1451,8 @@ impl CrossSeedEngine {
         });
 
         // Automatically evaluate/tag superseded episodes when a multi-file season pack lands.
-        if !meta.is_single_file
+        if outcome.resumed
+            && !meta.is_single_file
             && meta.files.len() > 1
             && cfg.season_pack_migration_mode == SeasonPackMigrationMode::TagForGuardian
         {
@@ -1300,8 +1502,340 @@ impl CrossSeedEngine {
             reason,
         };
         self.record_outcome(&rep, trigger_source).await;
+        self.refresh_receipt_status_counts().await;
         drop(_in_flight_guard);
         Ok(rep)
+    }
+
+    async fn refresh_receipt_status_counts(&self) {
+        let Ok(entries) = injection::list_receipt_entries(&self.db).await else {
+            return;
+        };
+        let mut pending = 0usize;
+        let mut held = 0usize;
+        for (_, res) in entries {
+            match res {
+                Ok(receipt) => {
+                    if injection::is_pending_stage(&receipt.stage) {
+                        pending += 1;
+                    } else if receipt.stage == "held" {
+                        held += 1;
+                    }
+                }
+                Err(_) => {
+                    held += 1;
+                }
+            }
+        }
+        let mut st = self.status.write().await;
+        st.pending_receipts = pending;
+        st.held_receipts = held;
+    }
+
+    async fn reconcile_verified_pending(
+        &self,
+        cfg: &CrossSeedConfig,
+        meta: &TorrentMetainfo,
+        torrent_bytes: &[u8],
+        tracker: String,
+    ) -> Result<(CrossSeedMatchReport, String)> {
+        let category = resolve_crossseed_category(cfg, None);
+        let outcome =
+            injection::reconcile(self, meta, torrent_bytes, category, tracker.clone()).await?;
+        let _ = self.storage.scan_root(&outcome.link_root, false).await;
+        let stage = outcome.stage.clone();
+        let rep = self
+            .finalize_reconciled_report(cfg, meta, tracker, outcome)
+            .await?;
+        Ok((rep, stage))
+    }
+
+    async fn finalize_reconciled_report(
+        &self,
+        cfg: &CrossSeedConfig,
+        meta: &TorrentMetainfo,
+        tracker: String,
+        outcome: injection::InjectionOutcome,
+    ) -> Result<CrossSeedMatchReport> {
+        let total_files = meta.files.len();
+        let matched_files = meta
+            .files
+            .iter()
+            .zip(&outcome.sources)
+            .filter(|(f, s)| !f.is_padding && s.is_some())
+            .count();
+        let skipped_files = meta
+            .files
+            .iter()
+            .zip(&outcome.sources)
+            .filter(|(f, s)| !f.is_padding && s.is_none())
+            .count();
+        let matched_bytes: u64 = meta
+            .files
+            .iter()
+            .zip(&outcome.sources)
+            .filter_map(|(f, s)| {
+                (!f.is_padding)
+                    .then_some(s.as_ref().map(|_| f.length))
+                    .flatten()
+            })
+            .sum();
+        let missing_bytes: u64 = meta
+            .files
+            .iter()
+            .zip(&outcome.sources)
+            .filter_map(|(f, s)| (!f.is_padding && s.is_none()).then_some(f.length))
+            .sum();
+        let primary_source_path = outcome
+            .sources
+            .iter()
+            .flatten()
+            .next()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let reason = if outcome.partial {
+            format!(
+                "reconciled partial match ({missing_bytes} missing bytes, {skipped_files} skipped): verified, linked ({}), and held at {}",
+                matcher::link_type_as_str(outcome.link_type),
+                outcome.stage
+            )
+        } else {
+            format!(
+                "reconciled ({}), rechecked and {}",
+                matcher::link_type_as_str(outcome.link_type),
+                if outcome.resumed {
+                    "seeding"
+                } else {
+                    "held stopped"
+                }
+            )
+        };
+
+        store::record_crossseed_detailed(
+            &self.db,
+            &store::CrossSeedRecordRow {
+                id: store::next_record_id(),
+                source_info_hash: "local-index".to_string(),
+                candidate_info_hash: meta.info_hash_v1_hex.clone(),
+                tracker_domain: tracker.clone(),
+                link_path: outcome.link_root.to_string_lossy().to_string(),
+                verified: true,
+                injected: true,
+                created_at: Utc::now(),
+                candidate_name: meta.name.clone(),
+                source_path: primary_source_path,
+                link_type: matcher::link_type_as_str(outcome.link_type).to_string(),
+                match_mode: matcher::match_mode_as_str(cfg.match_mode).to_string(),
+                trigger_source: TriggerSource::Manual.as_str().to_string(),
+                matched_files,
+                total_files,
+                partial_match: outcome.partial,
+                missing_bytes,
+                reason: reason.clone(),
+                matched_bytes,
+                skipped_files,
+                size_diff_bytes: missing_bytes,
+            },
+        )
+        .await?;
+
+        self.events.publish(MonarrEvent::CrossSeedMatched {
+            source_info_hash: "local-index".to_string(),
+            candidate_info_hash: meta.info_hash_v1_hex.clone(),
+            tracker: tracker.clone(),
+            injected: true,
+            at: Utc::now(),
+        });
+
+        let rep = CrossSeedMatchReport {
+            candidate_info_hash: meta.info_hash_v1_hex.clone(),
+            candidate_name: meta.name.clone(),
+            tracker_domain: tracker,
+            matched_files,
+            total_files,
+            partial_match: outcome.partial,
+            missing_bytes,
+            matched_bytes,
+            skipped_files,
+            match_mode: cfg.match_mode,
+            link_type: outcome.link_type,
+            piece_verified: true,
+            injected: true,
+            link_root: Some(outcome.link_root),
+            reason,
+        };
+        self.record_outcome(&rep, TriggerSource::Manual).await;
+        Ok(rep)
+    }
+
+    /// Reconcile an existing in-flight durable cross-seed receipt (`linking`, `submitting`,
+    /// `rechecking`, or `checking_seen`) after a restart or long recheck window without
+    /// duplicating client submissions or recheck commands.
+    pub async fn reconcile_pending_injection(
+        &self,
+        torrent_bytes: &[u8],
+    ) -> Result<CrossSeedMatchReport> {
+        let cfg = self.config_snapshot().await;
+        let meta = TorrentMetainfo::from_bytes(torrent_bytes)?;
+        let tracker = meta
+            .tracker_domain()
+            .unwrap_or_else(|| "unknown-tracker".to_string());
+        let _in_flight_guard =
+            InFlightHashGuard::try_acquire(&self.in_flight_hashes, &meta.info_hash_v1_hex)
+                .ok_or_else(|| {
+                    MonarrError::Policy(
+                        "cross-seed held: infohash already in-flight from concurrent trigger"
+                            .into(),
+                    )
+                })?;
+
+        let category = resolve_crossseed_category(&cfg, None);
+        let outcome =
+            match injection::reconcile(self, &meta, torrent_bytes, category, tracker.clone()).await
+            {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    self.refresh_receipt_status_counts().await;
+                    return Err(err);
+                }
+            };
+        let _ = self.storage.scan_root(&outcome.link_root, false).await;
+        let rep = self
+            .finalize_reconciled_report(&cfg, &meta, tracker, outcome)
+            .await?;
+        self.refresh_receipt_status_counts().await;
+        drop(_in_flight_guard);
+        Ok(rep)
+    }
+
+    /// Scan `kv_settings` (`LIKE 'bt.crossseed.v1.%'`) for pending receipts and durably recover
+    /// valid staged injections or visibly hold tampered/unrecoverable receipts (`stage = "held"`).
+    pub async fn reconcile_all_pending_receipts(&self) -> Result<CrossSeedRecoverySummary> {
+        let entries = injection::list_receipt_entries(&self.db).await?;
+        let mut summary = CrossSeedRecoverySummary {
+            scanned: entries.len(),
+            ..Default::default()
+        };
+
+        for (key, entry) in entries {
+            let mut receipt = match entry {
+                Ok(r) => r,
+                Err(err_msg) => {
+                    warn!(
+                        receipt_key = %key,
+                        error = %injection::redact_reason(&err_msg),
+                        "cross-seed pending receipt JSON is corrupt; holding"
+                    );
+                    summary.corrupt += 1;
+                    summary.held_total += 1;
+                    continue;
+                }
+            };
+
+            if injection::is_terminal_stage(&receipt.stage) {
+                injection::cleanup_staged_torrent_file(receipt.staged_torrent_path.as_ref());
+                match receipt.stage.as_str() {
+                    "seeding" => summary.completed_seeding += 1,
+                    "verified_stopped" => summary.verified_stopped += 1,
+                    "partial_stopped" => summary.partial_stopped += 1,
+                    _ => {}
+                }
+                continue;
+            }
+            if receipt.stage == "held" {
+                summary.held_total += 1;
+                continue;
+            }
+            if !injection::is_pending_stage(&receipt.stage) {
+                continue;
+            }
+
+            let Some(_in_flight_guard) =
+                InFlightHashGuard::try_acquire(&self.in_flight_hashes, &receipt.hash)
+            else {
+                summary.still_pending += 1;
+                continue;
+            };
+
+            let (meta, torrent_bytes) = match injection::load_verified_staged_torrent(&receipt) {
+                Ok(verified) => verified,
+                Err(err) => {
+                    let reason = injection::redact_reason(&err.to_string());
+                    let _ = injection::mark_receipt_held(&self.db, &mut receipt, &reason).await;
+                    warn!(
+                        hash = %receipt.hash,
+                        error = %reason,
+                        "cross-seed recovery held receipt due to missing/tampered staged torrent"
+                    );
+                    summary.newly_held += 1;
+                    summary.held_total += 1;
+                    continue;
+                }
+            };
+
+            let tracker = if receipt.tracker_domain.trim().is_empty() {
+                meta.tracker_domain()
+                    .unwrap_or_else(|| "unknown-tracker".to_string())
+            } else {
+                receipt.tracker_domain.clone()
+            };
+            let cfg = self.config_snapshot().await;
+            match self
+                .reconcile_verified_pending(&cfg, &meta, &torrent_bytes, tracker)
+                .await
+            {
+                Ok((_, stage)) => {
+                    summary.recovered += 1;
+                    match stage.as_str() {
+                        "seeding" => summary.completed_seeding += 1,
+                        "verified_stopped" => summary.verified_stopped += 1,
+                        "partial_stopped" => summary.partial_stopped += 1,
+                        _ => {}
+                    }
+                }
+                Err(err) => {
+                    let msg = injection::redact_reason(&err.to_string());
+                    let is_transient = matches!(err, MonarrError::Network(_))
+                        || msg.contains("no completed recheck observed")
+                        || msg.contains("recheck still in progress")
+                        || msg.contains("target instance unavailable")
+                        || msg.contains("target client unreachable")
+                        || msg.contains("client capability unavailable");
+                    if is_transient {
+                        summary.still_pending += 1;
+                    } else {
+                        if injection::is_pending_stage(&receipt.stage) {
+                            let _ =
+                                injection::mark_receipt_held(&self.db, &mut receipt, &msg).await;
+                        }
+                        summary.newly_held += 1;
+                        summary.held_total += 1;
+                    }
+                }
+            }
+        }
+
+        // Re-read authoritative pending/held totals from kv_settings.
+        let latest = injection::list_receipt_entries(&self.db).await?;
+        let mut live_pending = 0usize;
+        let mut live_held = 0usize;
+        for (_, entry) in latest {
+            match entry {
+                Ok(r) if injection::is_pending_stage(&r.stage) => live_pending += 1,
+                Ok(r) if r.stage == "held" => live_held += 1,
+                Err(_) => live_held += 1,
+                _ => {}
+            }
+        }
+        summary.still_pending = live_pending;
+        summary.held_total = live_held;
+        summary.at = Some(Utc::now());
+
+        let mut st = self.status.write().await;
+        st.pending_receipts = live_pending;
+        st.held_receipts = live_held;
+        st.last_recovery_summary = Some(summary.clone());
+        Ok(summary)
     }
 
     pub async fn evaluate_season_pack_migration(
@@ -1323,6 +1857,82 @@ impl CrossSeedEngine {
     }
 }
 
+const MAX_PER_INDEXER_RSS_CURSORS: usize = 256;
+
+/// Tracks the global periodic RSS sweep cursor independently of per-provider
+/// `IndexerRssPolled` advances, with bounded per-source progress.
+struct RssSweepCursorState {
+    global_cursor: DateTime<Utc>,
+    per_indexer_cursors: HashMap<String, DateTime<Utc>>,
+    per_indexer_order: VecDeque<String>,
+}
+
+impl RssSweepCursorState {
+    fn new(initial_cursor: DateTime<Utc>) -> Self {
+        Self {
+            global_cursor: initial_cursor,
+            per_indexer_cursors: HashMap::new(),
+            per_indexer_order: VecDeque::new(),
+        }
+    }
+
+    fn since_for_global(&self) -> DateTime<Utc> {
+        self.global_cursor
+    }
+
+    fn since_for_indexer(&self, indexer_id: &str) -> DateTime<Utc> {
+        self.per_indexer_cursors
+            .get(indexer_id)
+            .copied()
+            .map_or(self.global_cursor, |c| c.max(self.global_cursor))
+    }
+
+    fn advance_global(&mut self, window_start: DateTime<Utc>) {
+        if window_start > self.global_cursor {
+            self.global_cursor = window_start;
+        }
+    }
+
+    fn advance_indexer(&mut self, indexer_id: &str, window_start: DateTime<Utc>) {
+        if let Some(existing) = self.per_indexer_cursors.get_mut(indexer_id) {
+            if window_start > *existing {
+                *existing = window_start;
+            }
+            return;
+        }
+        while self.per_indexer_order.len() >= MAX_PER_INDEXER_RSS_CURSORS {
+            if let Some(evicted) = self.per_indexer_order.pop_front() {
+                self.per_indexer_cursors.remove(&evicted);
+            }
+        }
+        self.per_indexer_cursors
+            .insert(indexer_id.to_string(), window_start);
+        self.per_indexer_order.push_back(indexer_id.to_string());
+    }
+}
+
+/// Captures a safe window start before running `run_rss_sweep` and advances the
+/// relevant cursor only when the sweep completes with no errors.
+async fn execute_rss_sweep_with_cursor(
+    engine: &CrossSeedEngine,
+    cursor_state: &mut RssSweepCursorState,
+    indexer_id: Option<&str>,
+) -> Result<CrossSeedRssSweepReport> {
+    let since = match indexer_id {
+        Some(id) => cursor_state.since_for_indexer(id),
+        None => cursor_state.since_for_global(),
+    };
+    let safe_window_start = Utc::now();
+    let report = run_rss_sweep(engine, indexer_id, since, None).await?;
+    if report.errors.is_empty() {
+        match indexer_id {
+            Some(id) => cursor_state.advance_indexer(id, safe_window_start),
+            None => cursor_state.advance_global(safe_window_start),
+        }
+    }
+    Ok(report)
+}
+
 #[async_trait]
 impl Module for CrossSeedEngine {
     fn id(&self) -> ModuleId {
@@ -1338,9 +1948,18 @@ impl Module for CrossSeedEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        if !cancel.is_cancelled() {
+            if let Err(e) = self.reconcile_all_pending_receipts().await {
+                warn!(
+                    error = %redact_embedded_urls(&e.to_string()),
+                    "startup cross-seed pending receipt recovery failed"
+                );
+            }
+        }
+
         let mut rx = self.events.subscribe();
         let cfg_init = self.config_snapshot().await;
-        let mut rss_cursor = Utc::now() - chrono::Duration::hours(2);
+        let mut rss_cursors = RssSweepCursorState::new(Utc::now() - chrono::Duration::hours(2));
         let mut rss_tick = tokio::time::interval(Duration::from_secs(
             cfg_init.rss_check_interval_secs.max(30),
         ));
@@ -1352,17 +1971,34 @@ impl Module for CrossSeedEngine {
         search_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         search_tick.tick().await;
 
+        let mut recovery_tick = tokio::time::interval(self.recovery_interval());
+        recovery_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        recovery_tick.tick().await;
+
         let trigger_rx_guard = self.search_trigger_rx.lock().await;
         let mut trigger_rx = trigger_rx_guard;
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = recovery_tick.tick() => {
+                    if let Err(e) = self.reconcile_all_pending_receipts().await {
+                        warn!(
+                            error = %redact_embedded_urls(&e.to_string()),
+                            "periodic cross-seed pending receipt recovery failed"
+                        );
+                    }
+                }
                 ev = rx.recv() => {
                     match ev {
                         Ok(MonarrEvent::TransferCompleted { info_hash, name, save_path, .. }) => {
                             let cfg = self.config_snapshot().await;
                             if cfg.enabled_on_complete {
+                                {
+                                    let mut status = self.status.write().await;
+                                    status.completion_checks += 1;
+                                    status.last_completion_at = Some(Utc::now());
+                                }
                                 let instance_id = self
                                     .transfers
                                     .get_transfer(&info_hash)
@@ -1403,7 +2039,7 @@ impl Module for CrossSeedEngine {
                                     )
                                     .await;
                                     if cfg.search_enabled && self.indexer_source().await.is_some() {
-                                        let _ = run_proactive_search(
+                                        let completion = run_proactive_search(
                                             self,
                                             CrossSeedSearchRequest {
                                                 mode: CrossSeedSearchMode::Transfer { info_hash: ih },
@@ -1415,6 +2051,9 @@ impl Module for CrossSeedEngine {
                                             cancel.clone(),
                                         )
                                         .await;
+                                        if completion.is_err() || completion.is_ok_and(|r|!r.errors.is_empty()) {
+                                            self.status.write().await.completion_errors += 1;
+                                        }
                                     }
                                 }
                             }
@@ -1457,17 +2096,35 @@ impl Module for CrossSeedEngine {
 
                                 debug!(title = %title, url = %redact_url_secrets(&download_url), dry_run = cfg.dry_run, "evaluating announced release for cross-seed");
                                 if let Err(e) = self.handle_announce_url_with_source(&download_url, cfg.dry_run, TriggerSource::Announce).await {
+                                    self.status.write().await.announce_errors += 1;
                                     warn!(title = %title, error = %redact_embedded_urls(&e.to_string()), "announce-triggered cross-seed failed");
                                 }
                             }
                         }
                         Ok(MonarrEvent::IndexerRssPolled { indexer_id, new_items }) => {
                             let cfg = self.config_snapshot().await;
-                            if cfg.rss_enabled && new_items > 0 {
-                                let since = rss_cursor;
-                                rss_cursor = Utc::now();
-                                if let Err(e) = run_rss_sweep(self, Some(&indexer_id), since, None).await {
-                                    warn!(indexer = %indexer_id, error = %redact_embedded_urls(&e.to_string()), "RSS cross-seed sweep failed");
+                            if cfg.rss_enabled
+                                && new_items > 0
+                                && self.indexer_source().await.is_some()
+                            {
+                                match execute_rss_sweep_with_cursor(
+                                    self,
+                                    &mut rss_cursors,
+                                    Some(&indexer_id),
+                                )
+                                .await
+                                {
+                                    Ok(report) if !report.errors.is_empty() => {
+                                        warn!(
+                                            indexer = %indexer_id,
+                                            error_count = report.errors.len(),
+                                            "RSS cross-seed sweep completed with item errors; retaining cursor window"
+                                        );
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        warn!(indexer = %indexer_id, error = %redact_embedded_urls(&e.to_string()), "RSS cross-seed sweep failed");
+                                    }
                                 }
                             }
                         }
@@ -1477,10 +2134,17 @@ impl Module for CrossSeedEngine {
                 _ = rss_tick.tick() => {
                     let cfg = self.config_snapshot().await;
                     if cfg.rss_enabled && self.indexer_source().await.is_some() {
-                        let since = rss_cursor;
-                        rss_cursor = Utc::now();
-                        if let Err(e) = run_rss_sweep(self, None, since, None).await {
-                            warn!(error = %redact_embedded_urls(&e.to_string()), "periodic RSS cross-seed sweep failed");
+                        match execute_rss_sweep_with_cursor(self, &mut rss_cursors, None).await {
+                            Ok(report) if !report.errors.is_empty() => {
+                                warn!(
+                                    error_count = report.errors.len(),
+                                    "periodic RSS cross-seed sweep completed with item errors; retaining cursor window"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                warn!(error = %redact_embedded_urls(&e.to_string()), "periodic RSS cross-seed sweep failed");
+                            }
                         }
                     }
                 }
@@ -1511,10 +2175,20 @@ impl Module for CrossSeedEngine {
 
 /// Verify BEP-52 v2-only `piece_layers` SHA-256 Merkle roots against matched files on disk.
 /// Supports both full and partial matches (skipping unmatched `None` files during partial verification).
+#[allow(dead_code)]
 fn verify_v2_piece_layers(
     meta: &TorrentMetainfo,
     matched_paths: &[Option<PathBuf>],
     is_partial: bool,
+) -> Result<(usize, usize)> {
+    verify_v2_piece_layers_with_cancel(meta, matched_paths, is_partial, None)
+}
+
+fn verify_v2_piece_layers_with_cancel(
+    meta: &TorrentMetainfo,
+    matched_paths: &[Option<PathBuf>],
+    is_partial: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(usize, usize)> {
     use std::io::Read;
 
@@ -1525,16 +2199,22 @@ fn verify_v2_piece_layers(
             matched_paths.len()
         )));
     }
-    let piece_len = meta.piece_length as usize;
-    if piece_len == 0 {
-        return Err(MonarrError::Parse(
-            "invalid zero piece_length in BEP-52 torrent".into(),
-        ));
+    if meta.piece_length == 0 || meta.piece_length > MAX_VERIFY_PIECE_BUFFER_BYTES {
+        return Err(MonarrError::Parse(format!(
+            "invalid or oversized piece_length {} in BEP-52 torrent",
+            meta.piece_length
+        )));
     }
+    let piece_len = meta.piece_length as usize;
     let mut verified = 0usize;
     let mut total = 0usize;
     let mut buf = vec![0u8; piece_len];
     for (idx, f) in meta.files.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(MonarrError::Internal(
+                "BEP-52 verification cancelled".into(),
+            ));
+        }
         if f.is_padding || f.length == 0 {
             continue;
         }
@@ -1557,11 +2237,29 @@ fn verify_v2_piece_layers(
                 fs_meta.len()
             )));
         }
-        let layer = f.pieces_root.and_then(|r| meta.piece_layers.get(&r));
         let file_pieces = f.length.div_ceil(meta.piece_length) as usize;
+        let Some(root) = f.pieces_root else {
+            return Err(MonarrError::Parse(format!(
+                "missing BEP-52 pieces root for '{}'",
+                f.relative_path.display()
+            )));
+        };
+        let layer = meta.piece_layers.get(&root);
+        let layer_valid = if file_pieces == 1 {
+            true
+        } else {
+            layer.is_some_and(|hashes| {
+                hashes.len() == file_pieces && compute_file_merkle_root(hashes, piece_len) == root
+            })
+        };
         total += file_pieces;
         let mut file = std::fs::File::open(path)?;
         for p_i in 0..file_pieces {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(MonarrError::Internal(
+                    "BEP-52 verification cancelled".into(),
+                ));
+            }
             let expected_read =
                 ((f.length - (p_i as u64 * meta.piece_length)) as usize).min(piece_len);
             file.read_exact(&mut buf[..expected_read])?;
@@ -1570,6 +2268,9 @@ fn verify_v2_piece_layers(
             } else {
                 compute_piece_merkle_root(&buf[..expected_read], piece_len)
             };
+            if !layer_valid {
+                continue;
+            }
             if let Some(hashes) = layer {
                 if hashes.get(p_i) == Some(&got_root) {
                     verified += 1;
@@ -1588,16 +2289,20 @@ mod tests {
     use monarr_core::config::ExternalClientsConfig;
     use monarr_core::irc_locator::ResolvedDownloadSpec;
     use monarr_core::{
-        DeletePolicy, IndexerSearchIntent, ReleaseCandidate, ResolvedTorrentBytes, SearchQuery,
-        SecretString, TransferAction, TransferBackendKind, TransferFilePriority, TransferInfo,
-        TransferState, TransferTuningPatch,
+        ClientVersionInfo, DeletePolicy, IndexerSearchIntent, ReleaseCandidate,
+        ResolvedTorrentBytes, SearchQuery, SecretString, TransferAction, TransferBackendKind,
+        TransferFilePriority, TransferInfo, TransferState, TransferTuningPatch,
     };
     use monarr_indexers::FanoutSearchReport;
     use monarr_metainfo::bencode::BencodeValue;
     use sha1::{Digest, Sha1};
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tempfile::tempdir;
+    // macOS temporary paths normally begin with /var, a symlink. Fixtures
+    // that exercise strict link roots must use the mounted physical path.
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)
+    }
 
     #[derive(Default)]
     struct InMemoryQbitBackend {
@@ -1621,7 +2326,14 @@ mod tests {
         }
 
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-            Ok(self.transfers.lock().await.clone())
+            let mut guard = self.transfers.lock().await;
+            let rows = guard.clone();
+            for tr in guard.iter_mut() {
+                if tr.state == TransferState::Checking {
+                    tr.state = TransferState::Paused;
+                }
+            }
+            Ok(rows)
         }
 
         async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
@@ -1636,6 +2348,33 @@ mod tests {
         }
 
         async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+            assert!(req.paused && !req.skip_hash_check);
+            let root = req.save_path.clone().unwrap();
+            let TransferSource::TorrentBytes(raw) = &req.source else {
+                unreachable!()
+            };
+            let meta = TorrentMetainfo::from_bytes(raw)?;
+            let files = meta
+                .resolved_file_paths(&root)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (path, size))| {
+                    let priority = req
+                        .initial_file_priorities
+                        .as_ref()
+                        .and_then(|p| p.get(&index).copied())
+                        .unwrap_or_default();
+                    let skip = priority == TransferFilePriority::DoNotDownload;
+                    monarr_core::TransferFile {
+                        index,
+                        path,
+                        size_bytes: size,
+                        verified_bytes: if skip { 0 } else { size },
+                        progress: if skip { 0.0 } else { 1.0 },
+                        priority,
+                    }
+                })
+                .collect();
             let (hash, name, total_bytes, is_private) = match &req.source {
                 TransferSource::TorrentBytes(raw) => {
                     let meta = TorrentMetainfo::from_bytes(raw)?;
@@ -1652,6 +2391,8 @@ mod tests {
             };
             let info = TransferInfo {
                 id: hash.clone(),
+                instance_id: req.instance_id.clone().unwrap(),
+                files,
                 info_hash: hash,
                 name,
                 backend: TransferBackendKind::Qbittorrent,
@@ -1700,7 +2441,15 @@ mod tests {
                         t.state = TransferState::Seeding;
                     }
                 }
-                _ => {}
+                TransferAction::Recheck => {
+                    let t = guard
+                        .iter_mut()
+                        .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                        .unwrap();
+                    assert_eq!(t.state, TransferState::Paused);
+                    t.state = TransferState::Checking;
+                    t.client_state = Some("checkingUP".into());
+                }
             }
             Ok(())
         }
@@ -1715,6 +2464,16 @@ mod tests {
         payload: &[u8],
         piece_len: usize,
         announce: &str,
+    ) -> Vec<u8> {
+        make_single_file_torrent_with_private(name, payload, piece_len, announce, true)
+    }
+
+    fn make_single_file_torrent_with_private(
+        name: &str,
+        payload: &[u8],
+        piece_len: usize,
+        announce: &str,
+        private: bool,
     ) -> Vec<u8> {
         let mut pieces = Vec::new();
         for chunk in payload.chunks(piece_len) {
@@ -1731,7 +2490,9 @@ mod tests {
             BencodeValue::Int(piece_len as i64),
         );
         info.insert(b"pieces".to_vec(), BencodeValue::Bytes(pieces));
-        info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        if private {
+            info.insert(b"private".to_vec(), BencodeValue::Int(1));
+        }
 
         let mut root = BTreeMap::new();
         root.insert(
@@ -1834,19 +2595,74 @@ mod tests {
             .register_backend(Arc::new(InMemoryQbitBackend::new()))
             .await;
 
+        #[cfg(unix)]
+        {
+            let alias = dir.path().join("aliased");
+            std::os::unix::fs::symlink(&orig_dir, &alias).unwrap();
+            let blocked = CrossSeedEngine::new(
+                CrossSeedConfig {
+                    link_dir: alias,
+                    dry_run: false,
+                    ..Default::default()
+                },
+                db.clone(),
+                storage.clone(),
+                router.clone(),
+                events.clone(),
+            );
+            let err = blocked
+                .try_match_and_inject(&candidate_bytes, false)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("unsafe source mapping"));
+            assert_eq!(StorageEngine::inspect_file(&orig_file).unwrap().nlink, 1);
+            assert!(router.list_transfers().await.unwrap().is_empty());
+        }
+
         let xseed = CrossSeedEngine::new(
             CrossSeedConfig {
                 link_dir: dir.path().join("cross-seeds"),
                 verify_pieces_before_inject: true,
                 inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
                 dry_run: false,
                 ..Default::default()
             },
-            db,
+            db.clone(),
             storage,
             router.clone(),
             events,
         );
+
+        // A former acquisition can still have catalog and seeding obligations
+        // even when the client no longer reports the hash.
+        let retired = make_single_file_torrent(
+            "Awesome.Film.2024.1080p.mkv",
+            &payload,
+            32768,
+            "http://127.0.0.1:9/announce",
+        );
+        let hash = TorrentMetainfo::from_bytes(&retired)
+            .unwrap()
+            .info_hash_v1_hex;
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,
+                    created_at,accepted_at,generation,ended_at)
+                    VALUES ('old','qbittorrent','previous',?1,'{}',?1,'now','now',1,'removed')",
+                [hash],
+            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        }).await.unwrap();
+        let err = xseed
+            .try_match_and_inject(&retired, false)
+            .await
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("existing submission or transfer ownership"));
+        assert!(router.list_transfers().await.unwrap().is_empty());
+        assert_eq!(StorageEngine::inspect_file(&orig_file).unwrap().nlink, 1);
 
         let report = xseed
             .try_match_and_inject(&candidate_bytes, false)
@@ -2597,6 +3413,7 @@ mod tests {
         );
 
         struct SpyBackend {
+            backend: InMemoryQbitBackend,
             last_req: Arc<Mutex<Option<AddTransferRequest>>>,
         }
         #[async_trait]
@@ -2608,51 +3425,22 @@ mod tests {
                 "spy_qbit"
             }
             async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
-                Ok(Vec::new())
+                self.backend.list_transfers().await
             }
-            async fn get_transfer(&self, _info_hash: &str) -> Result<Option<TransferInfo>> {
-                Ok(None)
+            async fn get_transfer(&self, hash: &str) -> Result<Option<TransferInfo>> {
+                self.backend.get_transfer(hash).await
             }
             async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
-                *self.last_req.lock().await = Some(req);
-                Ok(TransferInfo {
-                    id: "spy".into(),
-                    info_hash: "0".repeat(40),
-                    name: "spy".into(),
-                    backend: TransferBackendKind::Qbittorrent,
-                    state: TransferState::Paused,
-                    is_private: true,
-                    tracker_domain: Some("tracker-b.example".into()),
-                    tracker_status: None,
-                    category: Some("cross-seed".into()),
-                    tags: vec!["cross-seed".into()],
-                    save_path: PathBuf::from("/tmp"),
-                    total_bytes: 40_000,
-                    downloaded_bytes: 40_000,
-                    uploaded_bytes: 0,
-                    download_rate_bps: 0,
-                    upload_rate_bps: 0,
-                    progress: 1.0,
-                    ratio: 0.0,
-                    seed_time_secs: 0,
-                    added_at: Utc::now(),
-                    completed_at: None,
-                    files: vec![],
-                    last_activity_at: None,
-                    ratio_limit: None,
-                    seeding_time_limit_mins: None,
-                    inactive_seeding_time_limit_mins: None,
-                    client_state: None,
-                    ..TransferInfo::default()
-                })
+                *self.last_req.lock().await = Some(req.clone());
+                self.backend.add_transfer(req).await
             }
             async fn control_transfer(
                 &self,
-                _info_hash: &str,
-                _action: TransferAction,
-                _delete_policy: DeletePolicy,
+                hash: &str,
+                action: TransferAction,
+                policy: DeletePolicy,
             ) -> Result<()> {
-                Ok(())
+                self.backend.control_transfer(hash, action, policy).await
             }
             async fn health_check(&self) -> Result<()> {
                 Ok(())
@@ -2666,6 +3454,7 @@ mod tests {
         });
         router
             .register_backend(Arc::new(SpyBackend {
+                backend: InMemoryQbitBackend::new(),
                 last_req: Arc::clone(&last_req),
             }))
             .await;
@@ -2891,6 +3680,15 @@ mod tests {
         .unwrap();
         assert_eq!(created.len(), 1);
         assert!(dst_sym.symlink_metadata().unwrap().file_type().is_symlink());
+
+        // A failed injection must never recursively delete unrelated contents.
+        let sentinel = link_root.join("preexisting.mkv");
+        std::fs::write(&sentinel, b"unrelated").unwrap();
+        matcher::rollback_links(&created, &link_root, false);
+        assert!(!dst_sym.exists());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"unrelated");
+        matcher::rollback_links(&[], &link_root, true);
+        assert!(sentinel.exists(), "concurrent writes must survive rollback");
 
         let diag = diagnose_link_safety(
             &link_root,
@@ -3415,7 +4213,7 @@ mod tests {
                 exclude_same_tracker: true,
                 exclude_older_secs: Some(14 * 86400),
                 exclude_recent_search_secs: 3 * 86400,
-                dry_run: true,
+                dry_run: false,
                 ..Default::default()
             },
             db.clone(),
@@ -3457,10 +4255,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(state_after_defer.last_status, "quota_deferred");
+        assert_eq!(state_after_defer.last_status, "pending");
+        let cursor=store::search_eligibility(&db,now,Some(14*86400),3*86400).await.unwrap();
+        assert_eq!(cursor["preview_deferred"],1);
         assert!(state_after_defer.last_searched_at.is_none());
 
-        // 2. Now allow search to succeed -> matches candidate and advances last_searched_at.
+        // 2. Now allow search to succeed -> matches candidate and advances the preview cursor only.
         quota_yield_mode.store(false, Ordering::SeqCst);
         let rep2 = run_proactive_search(
             &engine,
@@ -3481,8 +4281,19 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(state_after_ok.last_status, "matched");
-        assert!(state_after_ok.last_searched_at.is_some());
+        assert_eq!(state_after_ok.last_status, "pending");
+        assert!(state_after_ok.last_searched_at.is_none());
+        assert_eq!(rep2.injected_count,0);
+        assert!(!dir.path().join("xseed").exists());
+        assert_eq!(store::get_crossseed_summary_counts(&db).await.unwrap().total_matched,0);
+        let cursor=store::search_eligibility(&db,Utc::now(),Some(14*86400),3*86400).await.unwrap();
+        assert_eq!(cursor["due_live"],1);
+        assert_eq!(cursor["due_preview"],0);
+        assert_eq!(cursor["age_excluded"],1);
+        {
+            let _guard=engine.batch_lock.lock().await;
+            assert!(run_proactive_search(&engine, CrossSeedSearchRequest::default(), CancellationToken::new()).await.is_err());
+        }
 
         // 3. Re-running immediately skips tx:aaaa due to exclude_recent_search_secs cooldown!
         let rep3 = run_proactive_search(
@@ -3516,6 +4327,16 @@ mod tests {
             .unwrap();
         assert_eq!(rss2.dedup_skipped, 2);
         assert_eq!(rss2.fetched_count, 0);
+
+        // Apply the exact previously verified candidate without another query or metadata fetch.
+        let preview=engine.runtime_status().await.reviewed.pop().unwrap();
+        let before=queries_seen.lock().await.len();
+        let added=engine.apply_reviewed_candidate(&preview.id).await.unwrap();
+        assert!(added.injected);
+        assert!(engine.apply_reviewed_candidate(&preview.id).await.is_err());
+        assert_eq!(queries_seen.lock().await.len(),before);
+        assert_eq!(downloads.load(Ordering::SeqCst),1);
+        assert_eq!(store::get_crossseed_summary_counts(&db).await.unwrap().injected_count,1);
     }
 
     #[tokio::test]
@@ -3584,6 +4405,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(size_hits.len(), 2);
+        for (lo, hi, cap, expected) in
+            [(4096, 4096, 32, 2), (4000, 4200, 1, 1), (4097, 4200, 32, 0)]
+        {
+            assert_eq!(
+                store::count_size_candidates(&db, lo, hi, cap)
+                    .await
+                    .unwrap(),
+                expected,
+            );
+        }
 
         let data_dirs =
             store::list_data_dirs_from_inodes(&db, &[dir.path().to_path_buf()], 1024, 10, 0)
@@ -3745,6 +4576,7 @@ mod tests {
         use tokio::sync::Notify;
 
         struct BlockingBackend {
+            backend: InMemoryQbitBackend,
             add_calls: Arc<AtomicUsize>,
             started: Arc<Notify>,
             release: Arc<Notify>,
@@ -3758,66 +4590,28 @@ mod tests {
             fn name(&self) -> &str {
                 "blocking-qbit"
             }
-            async fn list_transfers(&self) -> Result<Vec<monarr_core::TransferInfo>> {
-                Ok(Vec::new())
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                self.backend.list_transfers().await
             }
-            async fn get_transfer(
-                &self,
-                _info_hash: &str,
-            ) -> Result<Option<monarr_core::TransferInfo>> {
-                Ok(None)
+            async fn get_transfer(&self, hash: &str) -> Result<Option<TransferInfo>> {
+                self.backend.get_transfer(hash).await
             }
-            async fn add_transfer(
-                &self,
-                req: AddTransferRequest,
-            ) -> Result<monarr_core::TransferInfo> {
+            async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
                 self.add_calls.fetch_add(1, Ordering::SeqCst);
                 self.started.notify_one();
-                self.release.notified().await;
-                let hash = match req.source {
-                    TransferSource::TorrentBytes(raw) => {
-                        TorrentMetainfo::from_bytes(&raw)?.info_hash_v1_hex
-                    }
-                    _ => "0000".into(),
-                };
-                Ok(monarr_core::TransferInfo {
-                    id: hash.clone(),
-                    info_hash: hash,
-                    name: "InFlight.Movie.2025".into(),
-                    backend: monarr_core::TransferBackendKind::Qbittorrent,
-                    state: monarr_core::TransferState::Paused,
-                    is_private: true,
-                    tracker_domain: req.tracker_hint,
-                    tracker_status: None,
-                    category: req.category,
-                    tags: req.tags,
-                    save_path: req.save_path.unwrap_or_default(),
-                    total_bytes: 0,
-                    downloaded_bytes: 0,
-                    uploaded_bytes: 0,
-                    download_rate_bps: 0,
-                    upload_rate_bps: 0,
-                    progress: 0.0,
-                    ratio: 0.0,
-                    seed_time_secs: 0,
-                    added_at: Utc::now(),
-                    completed_at: None,
-                    files: vec![],
-                    last_activity_at: None,
-                    ratio_limit: None,
-                    seeding_time_limit_mins: None,
-                    inactive_seeding_time_limit_mins: None,
-                    client_state: None,
-                    ..monarr_core::TransferInfo::default()
-                })
+                tokio::time::timeout(Duration::from_secs(5), self.release.notified())
+                    .await
+                    .expect("second trigger did not finish");
+                self.backend.add_transfer(req).await?;
+                Err(MonarrError::Network("lost add reply".into()))
             }
             async fn control_transfer(
                 &self,
-                _info_hash: &str,
-                _action: monarr_core::TransferAction,
-                _delete_policy: monarr_core::DeletePolicy,
+                hash: &str,
+                action: TransferAction,
+                policy: DeletePolicy,
             ) -> Result<()> {
-                Ok(())
+                self.backend.control_transfer(hash, action, policy).await
             }
             async fn health_check(&self) -> Result<()> {
                 Ok(())
@@ -3851,6 +4645,7 @@ mod tests {
         });
         router
             .register_backend(Arc::new(BlockingBackend {
+                backend: InMemoryQbitBackend::new(),
                 add_calls: Arc::clone(&add_calls),
                 started: Arc::clone(&started),
                 release: Arc::clone(&release),
@@ -3877,7 +4672,9 @@ mod tests {
         let (res_a, res_b) = tokio::join!(
             eng_a.try_match_and_inject_with_source(&bytes_a, false, TriggerSource::Announce),
             async {
-                started.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), started.notified())
+                    .await
+                    .expect("first injection failed before entering the client");
                 let r = eng_b
                     .try_match_and_inject_with_source(&bytes_b, false, TriggerSource::Rss)
                     .await;
@@ -3898,5 +4695,2492 @@ mod tests {
 
         // RAII guard must have removed the hash upon completion.
         assert!(engine.in_flight_hashes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rss_cursor_isolates_provider_sweeps_from_global_and_bounds_state() {
+        use std::sync::atomic::AtomicBool;
+
+        type RssCallLog = Arc<Mutex<Vec<(Option<String>, DateTime<Utc>)>>>;
+
+        struct IsolationIndexerSource {
+            rss_calls: RssCallLog,
+            items: Vec<ReleaseCandidate>,
+            torrent_bytes: Vec<u8>,
+            fail_downloads: Arc<AtomicBool>,
+        }
+
+        #[async_trait]
+        impl CrossSeedIndexerSource for IsolationIndexerSource {
+            async fn search_with_intent(
+                &self,
+                _query: &SearchQuery,
+                _intent: IndexerSearchIntent,
+            ) -> Result<FanoutSearchReport> {
+                Ok(FanoutSearchReport {
+                    results: Vec::new(),
+                    queried_indexers: Vec::new(),
+                    errors: Default::default(),
+                })
+            }
+
+            async fn download_torrent_bytes(
+                &self,
+                _indexer_id: Option<&str>,
+                _download_url: &str,
+                _max_bytes: usize,
+            ) -> Result<Vec<u8>> {
+                if self.fail_downloads.load(Ordering::SeqCst) {
+                    return Err(MonarrError::Network("simulated download failure".into()));
+                }
+                Ok(self.torrent_bytes.clone())
+            }
+
+            async fn recent_rss_items(
+                &self,
+                indexer_id: Option<&str>,
+                since: DateTime<Utc>,
+            ) -> Result<Vec<ReleaseCandidate>> {
+                self.rss_calls
+                    .lock()
+                    .await
+                    .push((indexer_id.map(str::to_string), since));
+                Ok(self
+                    .items
+                    .iter()
+                    .filter(|cand| indexer_id.is_none_or(|id| cand.indexer_id == id))
+                    .cloned()
+                    .collect())
+            }
+
+            async fn indexer_domains(&self) -> HashMap<String, String> {
+                HashMap::from([
+                    ("idx-a".to_string(), "tracker-a.example".to_string()),
+                    ("idx-b".to_string(), "tracker-b.example".to_string()),
+                ])
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let payload = vec![0x42u8; 32_768];
+        let movie_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        std::fs::write(movie_dir.join("Isolated.Movie.2025.mkv"), &payload).unwrap();
+        storage.scan_root(&movie_dir, true).await.unwrap();
+
+        let torrent_bytes = make_single_file_torrent(
+            "Isolated.Movie.2025.mkv",
+            &payload,
+            16_384,
+            "https://tracker-b.example/announce",
+        );
+
+        let now = Utc::now();
+        let rss_calls = Arc::new(Mutex::new(Vec::new()));
+        let items = vec![
+            ReleaseCandidate {
+                id: "a-1".into(),
+                indexer_id: "idx-a".into(),
+                indexer_name: "TrackerA".into(),
+                title: "Unmatched.A.2025".into(),
+                download_url: "https://tracker-a.example/dl/1".into(),
+                info_hash: None,
+                size_bytes: 999_999_999,
+                seeders: Some(1),
+                leechers: Some(0),
+                is_freeleech: false,
+                download_volume_factor: 1.0,
+                upload_volume_factor: 1.0,
+                published_at: Some(now),
+                categories: vec![2000],
+                imdb_id: None,
+                tmdb_id: None,
+                tvdb_id: None,
+                protocol: "torrent".into(),
+                extra: BTreeMap::new(),
+            },
+            ReleaseCandidate {
+                id: "b-1".into(),
+                indexer_id: "idx-b".into(),
+                indexer_name: "TrackerB".into(),
+                title: "Isolated.Movie.2025".into(),
+                download_url: "https://tracker-b.example/dl/1".into(),
+                info_hash: None,
+                size_bytes: payload.len() as u64,
+                seeders: Some(5),
+                leechers: Some(0),
+                is_freeleech: true,
+                download_volume_factor: 0.0,
+                upload_volume_factor: 1.0,
+                published_at: Some(now),
+                categories: vec![2000],
+                imdb_id: None,
+                tmdb_id: None,
+                tvdb_id: None,
+                protocol: "torrent".into(),
+                extra: BTreeMap::new(),
+            },
+        ];
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed"),
+                dry_run: true,
+                ..Default::default()
+            },
+            db,
+            storage,
+            router,
+            events,
+        );
+        engine
+            .set_indexer_source(Some(Arc::new(IsolationIndexerSource {
+                rss_calls: Arc::clone(&rss_calls),
+                items,
+                torrent_bytes,
+                fail_downloads: Arc::new(AtomicBool::new(false)),
+            })))
+            .await;
+
+        let t0 = now - chrono::Duration::hours(2);
+        let mut cursors = RssSweepCursorState::new(t0);
+
+        // 1. Isolated sweep for idx-a succeeds; idx-a advances, global & idx-b stay at t0.
+        let before_a = Utc::now();
+        let rep_a = execute_rss_sweep_with_cursor(&engine, &mut cursors, Some("idx-a"))
+            .await
+            .unwrap();
+        assert!(rep_a.errors.is_empty());
+        assert_eq!(rep_a.items_seen, 1);
+        assert_eq!(cursors.since_for_global(), t0);
+        assert_eq!(cursors.since_for_indexer("idx-b"), t0);
+        assert!(cursors.since_for_indexer("idx-a") >= before_a);
+
+        // 2. Global sweep still starts at t0 so idx-b is not lost, then advances global_cursor.
+        let before_global = Utc::now();
+        let rep_global = execute_rss_sweep_with_cursor(&engine, &mut cursors, None)
+            .await
+            .unwrap();
+        assert!(rep_global.errors.is_empty());
+        assert_eq!(rep_global.matched_count, 1);
+        assert!(cursors.since_for_global() >= before_global);
+
+        let calls = rss_calls.lock().await;
+        assert_eq!(calls[0], (Some("idx-a".to_string()), t0));
+        assert_eq!(calls[1], (None, t0));
+        drop(calls);
+
+        // 3. Per-indexer cursor map stays bounded at MAX_PER_INDEXER_RSS_CURSORS.
+        let later = Utc::now();
+        for i in 0..(MAX_PER_INDEXER_RSS_CURSORS + 16) {
+            cursors.advance_indexer(&format!("idx-{i}"), later);
+        }
+        assert_eq!(
+            cursors.per_indexer_cursors.len(),
+            MAX_PER_INDEXER_RSS_CURSORS
+        );
+        assert_eq!(
+            cursors.since_for_indexer("idx-0"),
+            cursors.since_for_global()
+        );
+    }
+
+    #[tokio::test]
+    async fn rss_cursor_retains_window_on_sweep_and_report_errors_then_advances_on_retry_success() {
+        use std::sync::atomic::AtomicBool;
+
+        type RssCallLog = Arc<Mutex<Vec<(Option<String>, DateTime<Utc>)>>>;
+
+        struct FlakyRssIndexerSource {
+            rss_calls: RssCallLog,
+            fail_rss_list: Arc<AtomicBool>,
+            fail_download: Arc<AtomicBool>,
+            include_second_item: Arc<AtomicBool>,
+            torrent_bytes: Vec<u8>,
+            second_torrent_bytes: Vec<u8>,
+        }
+
+        #[async_trait]
+        impl CrossSeedIndexerSource for FlakyRssIndexerSource {
+            async fn search_with_intent(
+                &self,
+                _query: &SearchQuery,
+                _intent: IndexerSearchIntent,
+            ) -> Result<FanoutSearchReport> {
+                Ok(FanoutSearchReport {
+                    results: Vec::new(),
+                    queried_indexers: Vec::new(),
+                    errors: Default::default(),
+                })
+            }
+
+            async fn download_torrent_bytes(
+                &self,
+                _indexer_id: Option<&str>,
+                download_url: &str,
+                _max_bytes: usize,
+            ) -> Result<Vec<u8>> {
+                if self.fail_download.load(Ordering::SeqCst) && download_url.ends_with("/fail-dl") {
+                    return Err(MonarrError::Network(
+                        "transient rss torrent fetch error".into(),
+                    ));
+                }
+                if download_url.ends_with("/ok-2") {
+                    return Ok(self.second_torrent_bytes.clone());
+                }
+                Ok(self.torrent_bytes.clone())
+            }
+
+            async fn recent_rss_items(
+                &self,
+                indexer_id: Option<&str>,
+                since: DateTime<Utc>,
+            ) -> Result<Vec<ReleaseCandidate>> {
+                self.rss_calls
+                    .lock()
+                    .await
+                    .push((indexer_id.map(str::to_string), since));
+                if self.fail_rss_list.load(Ordering::SeqCst) {
+                    return Err(MonarrError::Network("rss ring read failed".into()));
+                }
+                let now = Utc::now();
+                let mut out = vec![
+                    ReleaseCandidate {
+                        id: "item-ok-1".into(),
+                        indexer_id: "idx-a".into(),
+                        indexer_name: "TrackerA".into(),
+                        title: "Retry.Movie.One.2025".into(),
+                        download_url: "https://tracker-a.example/dl/ok-1".into(),
+                        info_hash: None,
+                        size_bytes: 32_768,
+                        seeders: Some(5),
+                        leechers: Some(0),
+                        is_freeleech: true,
+                        download_volume_factor: 0.0,
+                        upload_volume_factor: 1.0,
+                        published_at: Some(now),
+                        categories: vec![2000],
+                        imdb_id: None,
+                        tmdb_id: None,
+                        tvdb_id: None,
+                        protocol: "torrent".into(),
+                        extra: BTreeMap::new(),
+                    },
+                    ReleaseCandidate {
+                        id: "item-fail-dl".into(),
+                        indexer_id: "idx-a".into(),
+                        indexer_name: "TrackerA".into(),
+                        title: "Retry.Movie.One.2025".into(),
+                        download_url: "https://tracker-a.example/dl/fail-dl".into(),
+                        info_hash: None,
+                        size_bytes: 32_768,
+                        seeders: Some(5),
+                        leechers: Some(0),
+                        is_freeleech: true,
+                        download_volume_factor: 0.0,
+                        upload_volume_factor: 1.0,
+                        published_at: Some(now),
+                        categories: vec![2000],
+                        imdb_id: None,
+                        tmdb_id: None,
+                        tvdb_id: None,
+                        protocol: "torrent".into(),
+                        extra: BTreeMap::new(),
+                    },
+                ];
+                if self.include_second_item.load(Ordering::SeqCst) {
+                    out.push(ReleaseCandidate {
+                        id: "item-ok-2".into(),
+                        indexer_id: "idx-a".into(),
+                        indexer_name: "TrackerA".into(),
+                        title: "Retry.Movie.Two.2025".into(),
+                        download_url: "https://tracker-a.example/dl/ok-2".into(),
+                        info_hash: None,
+                        size_bytes: 32_768,
+                        seeders: Some(5),
+                        leechers: Some(0),
+                        is_freeleech: true,
+                        download_volume_factor: 0.0,
+                        upload_volume_factor: 1.0,
+                        published_at: Some(now),
+                        categories: vec![2000],
+                        imdb_id: None,
+                        tmdb_id: None,
+                        tvdb_id: None,
+                        protocol: "torrent".into(),
+                        extra: BTreeMap::new(),
+                    });
+                }
+                Ok(out)
+            }
+
+            async fn indexer_domains(&self) -> HashMap<String, String> {
+                HashMap::from([("idx-a".to_string(), "tracker-a.example".to_string())])
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let payload_one = vec![0x31u8; 32_768];
+        let payload_two = vec![0x32u8; 32_768];
+        let movie_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        std::fs::write(movie_dir.join("Retry.Movie.One.2025.mkv"), &payload_one).unwrap();
+        std::fs::write(movie_dir.join("Retry.Movie.Two.2025.mkv"), &payload_two).unwrap();
+        storage.scan_root(&movie_dir, true).await.unwrap();
+
+        let torrent_one = make_single_file_torrent(
+            "Retry.Movie.One.2025.mkv",
+            &payload_one,
+            16_384,
+            "https://tracker-a.example/announce",
+        );
+        let torrent_two = make_single_file_torrent(
+            "Retry.Movie.Two.2025.mkv",
+            &payload_two,
+            16_384,
+            "https://tracker-a.example/announce",
+        );
+
+        let rss_calls = Arc::new(Mutex::new(Vec::new()));
+        let fail_rss_list = Arc::new(AtomicBool::new(true));
+        let fail_download = Arc::new(AtomicBool::new(true));
+        let include_second_item = Arc::new(AtomicBool::new(false));
+
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed"),
+                dry_run: true,
+                ..Default::default()
+            },
+            db,
+            storage,
+            router,
+            events,
+        );
+        engine
+            .set_indexer_source(Some(Arc::new(FlakyRssIndexerSource {
+                rss_calls: Arc::clone(&rss_calls),
+                fail_rss_list: Arc::clone(&fail_rss_list),
+                fail_download: Arc::clone(&fail_download),
+                include_second_item: Arc::clone(&include_second_item),
+                torrent_bytes: torrent_one,
+                second_torrent_bytes: torrent_two,
+            })))
+            .await;
+
+        let t0 = Utc::now() - chrono::Duration::hours(2);
+        let mut cursors = RssSweepCursorState::new(t0);
+
+        // 1. Err from recent_rss_items retains both global and per-indexer cursors.
+        assert!(execute_rss_sweep_with_cursor(&engine, &mut cursors, None)
+            .await
+            .is_err());
+        assert_eq!(cursors.since_for_global(), t0);
+
+        assert!(
+            execute_rss_sweep_with_cursor(&engine, &mut cursors, Some("idx-a"))
+                .await
+                .is_err()
+        );
+        assert_eq!(cursors.since_for_indexer("idx-a"), t0);
+
+        // 2. Partial sweep failure (Ok(report) with !report.errors.is_empty()) also retains cursor.
+        fail_rss_list.store(false, Ordering::SeqCst);
+        let rep_err = execute_rss_sweep_with_cursor(&engine, &mut cursors, None)
+            .await
+            .unwrap();
+        assert_eq!(rep_err.matched_count, 1);
+        assert_eq!(rep_err.errors.len(), 1);
+        assert_eq!(cursors.since_for_global(), t0);
+
+        // 3. Retry after recovery uses retained window t0, dedups already-seen items,
+        // matches new item in the window, and advances global_cursor to safe_window_start.
+        fail_download.store(false, Ordering::SeqCst);
+        include_second_item.store(true, Ordering::SeqCst);
+        let before_ok = Utc::now();
+        let rep_ok = execute_rss_sweep_with_cursor(&engine, &mut cursors, None)
+            .await
+            .unwrap();
+        let after_ok = Utc::now();
+        assert!(rep_ok.errors.is_empty());
+        assert_eq!(rep_ok.dedup_skipped, 2);
+        assert_eq!(rep_ok.matched_count, 1);
+        let advanced = cursors.since_for_global();
+        assert!(advanced >= before_ok && advanced <= after_ok);
+
+        // 4. Subsequent sweep uses the advanced cursor.
+        let _ = execute_rss_sweep_with_cursor(&engine, &mut cursors, None)
+            .await
+            .unwrap();
+        let calls = rss_calls.lock().await;
+        assert_eq!(calls[0], (None, t0));
+        assert_eq!(calls[1], (Some("idx-a".to_string()), t0));
+        assert_eq!(calls[2], (None, t0));
+        assert_eq!(calls[3], (None, t0));
+        assert_eq!(calls[4], (None, advanced));
+    }
+
+    struct ControlledRecheckBackend {
+        instance: String,
+        transfers: Mutex<Vec<TransferInfo>>,
+        adds: AtomicUsize,
+        rechecks: AtomicUsize,
+        resumes: AtomicUsize,
+        pauses: AtomicUsize,
+        stay_checking: std::sync::atomic::AtomicBool,
+        skip_checking: std::sync::atomic::AtomicBool,
+        reject_adds: std::sync::atomic::AtomicBool,
+        client_version_info: Mutex<Option<ClientVersionInfo>>,
+    }
+
+    impl ControlledRecheckBackend {
+        fn new(instance: &str) -> Self {
+            Self {
+                instance: instance.to_string(),
+                transfers: Mutex::new(Vec::new()),
+                adds: AtomicUsize::new(0),
+                rechecks: AtomicUsize::new(0),
+                resumes: AtomicUsize::new(0),
+                pauses: AtomicUsize::new(0),
+                stay_checking: std::sync::atomic::AtomicBool::new(false),
+                skip_checking: std::sync::atomic::AtomicBool::new(false),
+                reject_adds: std::sync::atomic::AtomicBool::new(false),
+                client_version_info: Mutex::new(None),
+            }
+        }
+
+        async fn set_client_version(&self, info: Option<ClientVersionInfo>) {
+            *self.client_version_info.lock().await = info;
+        }
+    }
+
+    #[async_trait]
+    impl TransferBackend for ControlledRecheckBackend {
+        fn kind(&self) -> TransferBackendKind {
+            TransferBackendKind::Qbittorrent
+        }
+
+        fn name(&self) -> &str {
+            &self.instance
+        }
+
+        async fn client_version(&self) -> Option<ClientVersionInfo> {
+            self.client_version_info.lock().await.clone()
+        }
+
+        async fn add_bound_transfer(
+            &self,
+            req: AddTransferRequest,
+        ) -> std::result::Result<TransferInfo, monarr_core::traits::TransferSubmissionError>
+        {
+            if self.reject_adds.load(Ordering::SeqCst) {
+                return Err(monarr_core::traits::TransferSubmissionError::Rejected(
+                    MonarrError::Policy("client rejected transfer".into()),
+                ));
+            }
+            self.add_transfer(req)
+                .await
+                .map_err(monarr_core::traits::TransferSubmissionError::Rejected)
+        }
+
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            let mut guard = self.transfers.lock().await;
+            let rows = guard.clone();
+            if !self.stay_checking.load(Ordering::SeqCst) {
+                for tr in guard.iter_mut() {
+                    if tr.state == TransferState::Checking {
+                        tr.state = TransferState::Paused;
+                        tr.client_state = Some("stoppedUP".into());
+                    }
+                }
+            }
+            Ok(rows)
+        }
+
+        async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+            let needle = info_hash.trim().to_ascii_lowercase();
+            Ok(self
+                .transfers
+                .lock()
+                .await
+                .iter()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(&needle))
+                .cloned())
+        }
+
+        async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
+            assert!(req.paused && !req.skip_hash_check);
+            self.adds.fetch_add(1, Ordering::SeqCst);
+            let root = req.save_path.clone().unwrap();
+            let TransferSource::TorrentBytes(raw) = &req.source else {
+                unreachable!()
+            };
+            let meta = TorrentMetainfo::from_bytes(raw)?;
+            let files = meta
+                .resolved_file_paths(&root)
+                .into_iter()
+                .enumerate()
+                .map(|(index, (path, size))| {
+                    let priority = req
+                        .initial_file_priorities
+                        .as_ref()
+                        .and_then(|p| p.get(&index).copied())
+                        .unwrap_or_default();
+                    let skip = priority == TransferFilePriority::DoNotDownload;
+                    monarr_core::TransferFile {
+                        index,
+                        path,
+                        size_bytes: size,
+                        verified_bytes: if skip { 0 } else { size },
+                        progress: if skip { 0.0 } else { 1.0 },
+                        priority,
+                    }
+                })
+                .collect();
+            let total: u64 = meta.files.iter().map(|f| f.length).sum();
+            let info = TransferInfo {
+                id: meta.info_hash_v1_hex.clone(),
+                instance_id: self.instance.clone(),
+                files,
+                info_hash: meta.info_hash_v1_hex,
+                info_hash_v2: meta.info_hash_v2_hex,
+                name: meta.name,
+                backend: TransferBackendKind::Qbittorrent,
+                state: TransferState::Paused,
+                is_private: meta.is_private,
+                tracker_domain: req.tracker_hint,
+                category: req.category,
+                tags: req.tags,
+                save_path: root,
+                total_bytes: total,
+                downloaded_bytes: total,
+                progress: 1.0,
+                added_at: Utc::now(),
+                client_state: Some("stoppedDL".into()),
+                ..TransferInfo::default()
+            };
+            let mut guard = self.transfers.lock().await;
+            guard.retain(|t| !t.info_hash.eq_ignore_ascii_case(&info.info_hash));
+            guard.push(info.clone());
+            Ok(info)
+        }
+
+        async fn control_transfer(
+            &self,
+            info_hash: &str,
+            action: TransferAction,
+            _delete_policy: DeletePolicy,
+        ) -> Result<()> {
+            let mut guard = self.transfers.lock().await;
+            let tr = guard
+                .iter_mut()
+                .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                .ok_or_else(|| MonarrError::NotFound("transfer missing".into()))?;
+            match action {
+                TransferAction::Recheck => {
+                    self.rechecks.fetch_add(1, Ordering::SeqCst);
+                    if self.skip_checking.load(Ordering::SeqCst) {
+                        tr.state = TransferState::Paused;
+                        tr.client_state = Some("stoppedUP".into());
+                    } else {
+                        tr.state = TransferState::Checking;
+                        tr.client_state = Some("checkingUP".into());
+                    }
+                }
+                TransferAction::Resume => {
+                    self.resumes.fetch_add(1, Ordering::SeqCst);
+                    tr.state = TransferState::Seeding;
+                    tr.client_state = Some("uploading".into());
+                }
+                TransferAction::Pause => {
+                    self.pauses.fetch_add(1, Ordering::SeqCst);
+                    tr.state = TransferState::Paused;
+                    tr.client_state = Some("stoppedUP".into());
+                }
+                TransferAction::Remove => {
+                    guard.retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+            }
+            Ok(())
+        }
+
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_crossseed_long_recheck_reconciles_across_passes_without_duplicate_add_or_recheck(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+
+        let orig_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        let payload = vec![0x7Au8; 64 * 1024];
+        let orig_file = orig_dir.join("Long.Recheck.2026.mkv");
+        std::fs::write(&orig_file, &payload).unwrap();
+        storage.scan_root(&orig_dir, true).await.unwrap();
+
+        let candidate_bytes = make_single_file_torrent(
+            "Long.Recheck.2026.mkv",
+            &payload,
+            16 * 1024,
+            "https://longcheck.example/announce",
+        );
+        let meta = TorrentMetainfo::from_bytes(&candidate_bytes).unwrap();
+        let key = format!("bt.crossseed.v1.{}", meta.info_hash_v1_hex);
+
+        let backend = Arc::new(ControlledRecheckBackend::new("qbit-long"));
+        backend.stay_checking.store(true, Ordering::SeqCst);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let fast_policy = RecheckPollPolicy {
+            poll_interval: Duration::from_millis(10),
+            max_wait_before_checking: Duration::from_millis(80),
+            max_wait_while_checking: Duration::from_millis(60),
+        };
+        let cfg = CrossSeedConfig {
+            link_dir: dir.path().join("xseed"),
+            verify_pieces_before_inject: true,
+            inject_paused: false,
+            strict_tracker_auto_resume_verified: true,
+            dry_run: false,
+            ..Default::default()
+        };
+
+        let engine1 = CrossSeedEngine::new(
+            cfg.clone(),
+            db.clone(),
+            storage.clone(),
+            router.clone(),
+            events.clone(),
+        )
+        .with_recheck_policy(fast_policy);
+
+        // Pass 1 observes active checking and holds durably in `checking_seen` when window expires.
+        let err = engine1
+            .try_match_and_inject(&candidate_bytes, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("recheck still in progress"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+
+        let receipt = db.get_kv(&key).await.unwrap().unwrap();
+        assert_eq!(receipt["stage"], "checking_seen");
+        assert!(receipt["remote_id"].as_str().is_some());
+        assert!(receipt["link_proof"].is_array());
+
+        // Recheck finishes on client; a fresh engine (post-restart) reconciles from receipt.
+        backend.stay_checking.store(false, Ordering::SeqCst);
+        {
+            let mut guard = backend.transfers.lock().await;
+            guard[0].state = TransferState::Paused;
+            guard[0].client_state = Some("stoppedUP".into());
+        }
+        let engine2 = CrossSeedEngine::new(cfg, db.clone(), storage, router.clone(), events)
+            .with_recheck_policy(fast_policy);
+        let rep = engine2
+            .reconcile_pending_injection(&candidate_bytes)
+            .await
+            .unwrap();
+        assert!(rep.injected);
+        assert!(rep.piece_verified);
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 1);
+        assert_eq!(db.get_kv(&key).await.unwrap().unwrap()["stage"], "seeding");
+        assert_eq!(
+            router.list_transfers().await.unwrap()[0].state,
+            TransferState::Seeding
+        );
+
+        // Reconciling a terminal receipt fails closed with zero extra client commands.
+        let repeat = engine2
+            .reconcile_pending_injection(&candidate_bytes)
+            .await
+            .unwrap_err();
+        assert!(repeat
+            .to_string()
+            .contains("terminal or requires inspection"));
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_crossseed_missed_checking_stays_held_in_rechecking_and_never_resumes() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+
+        let orig_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        let payload = vec![0x3Cu8; 32 * 1024];
+        std::fs::write(orig_dir.join("Missed.Check.2026.mkv"), &payload).unwrap();
+        storage.scan_root(&orig_dir, true).await.unwrap();
+
+        let candidate_bytes = make_single_file_torrent(
+            "Missed.Check.2026.mkv",
+            &payload,
+            16 * 1024,
+            "https://missed.example/announce",
+        );
+        let meta = TorrentMetainfo::from_bytes(&candidate_bytes).unwrap();
+        let key = format!("bt.crossseed.v1.{}", meta.info_hash_v1_hex);
+
+        let backend = Arc::new(ControlledRecheckBackend::new("qbit-missed"));
+        backend.skip_checking.store(true, Ordering::SeqCst);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed"),
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            db.clone(),
+            storage,
+            router.clone(),
+            events,
+        )
+        .with_recheck_policy(RecheckPollPolicy {
+            poll_interval: Duration::from_millis(10),
+            max_wait_before_checking: Duration::from_millis(60),
+            max_wait_while_checking: Duration::from_millis(60),
+        });
+
+        let err = engine
+            .try_match_and_inject(&candidate_bytes, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no completed recheck observed"));
+        assert_eq!(
+            db.get_kv(&key).await.unwrap().unwrap()["stage"],
+            "rechecking"
+        );
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            router.list_transfers().await.unwrap()[0].state,
+            TransferState::Paused
+        );
+
+        // Reconciling while checking was still never observed must stay held and NOT re-issue Recheck.
+        let err2 = engine
+            .reconcile_pending_injection(&candidate_bytes)
+            .await
+            .unwrap_err();
+        assert!(err2.to_string().contains("no completed recheck observed"));
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn durable_crossseed_interrupted_linking_recovers_partial_hardlinks_and_rejects_tampered_link(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+
+        let src_dir = dir.path().join("downloads/Pack.S01");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let ep1_bytes = vec![0x11u8; 32 * 1024];
+        let ep2_bytes = vec![0x22u8; 32 * 1024];
+        let ep1_src = src_dir.join("Show.S01E01.mkv");
+        let ep2_src = src_dir.join("Show.S01E02.mkv");
+        std::fs::write(&ep1_src, &ep1_bytes).unwrap();
+        std::fs::write(&ep2_src, &ep2_bytes).unwrap();
+
+        let pack_bytes = make_multi_file_torrent(
+            "Pack.S01",
+            &[
+                (&["Show.S01E01.mkv"], &ep1_bytes),
+                (&["Show.S01E02.mkv"], &ep2_bytes),
+            ],
+            16 * 1024,
+            "https://pack.example/announce",
+        );
+        let meta = TorrentMetainfo::from_bytes(&pack_bytes).unwrap();
+        let link_dir = dir.path().join("xseed");
+        let link_root = link_dir.join(&meta.info_hash_v1_hex);
+        let targets = meta.resolved_file_paths(&link_root);
+
+        // Simulate crash mid-linking: ep1 already hardlinked, ep2 missing.
+        std::fs::create_dir_all(targets[0].0.parent().unwrap()).unwrap();
+        std::fs::hard_link(&ep1_src, &targets[0].0).unwrap();
+        assert!(!targets[1].0.exists());
+
+        let key = format!("bt.crossseed.v1.{}", meta.info_hash_v1_hex);
+        let receipt_json = serde_json::json!({
+            "stage": "linking",
+            "instance_id": "qbit-link-rec",
+            "driver": TransferBackendKind::Qbittorrent,
+            "hash": meta.info_hash_v1_hex,
+            "marker": "monarr-interrupted-1",
+            "root": link_root,
+            "remote_root": link_root,
+            "sources": [Some(ep1_src.clone()), Some(ep2_src.clone())],
+            "partial": false,
+            "resume_requested": true,
+            "link_type": CrossSeedLinkType::HardlinkStrict,
+        });
+        db.set_kv(&key, &receipt_json).await.unwrap();
+
+        let backend = Arc::new(ControlledRecheckBackend::new("qbit-link-rec"));
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: link_dir.clone(),
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            db.clone(),
+            storage.clone(),
+            router.clone(),
+            events.clone(),
+        );
+
+        // First test tampered stray file in link_root -> must fail closed with zero adds.
+        let stray = link_root.join("stray.tmp");
+        std::fs::write(&stray, b"stray").unwrap();
+        let stray_err = engine
+            .reconcile_pending_injection(&pack_bytes)
+            .await
+            .unwrap_err();
+        assert!(stray_err.to_string().contains("unexpected or skipped file"));
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(&stray).unwrap();
+
+        // Remove genuine hardlink and write an unrelated copy -> must reject inode mismatch.
+        std::fs::remove_file(&targets[0].0).unwrap();
+        std::fs::write(&targets[0].0, &ep1_bytes).unwrap();
+        let mismatch_err = engine
+            .reconcile_pending_injection(&pack_bytes)
+            .await
+            .unwrap_err();
+        assert!(mismatch_err.to_string().contains("identity mismatch"));
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 0);
+
+        // Restore genuine ep1 hardlink and recover cleanly!
+        std::fs::remove_file(&targets[0].0).unwrap();
+        std::fs::hard_link(&ep1_src, &targets[0].0).unwrap();
+
+        let rep = engine
+            .reconcile_pending_injection(&pack_bytes)
+            .await
+            .unwrap();
+        assert!(rep.injected);
+        assert_eq!(rep.matched_files, 2);
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 1);
+        assert_eq!(StorageEngine::inspect_file(&ep1_src).unwrap().nlink, 2);
+        assert_eq!(StorageEngine::inspect_file(&ep2_src).unwrap().nlink, 2);
+        assert_eq!(db.get_kv(&key).await.unwrap().unwrap()["stage"], "seeding");
+    }
+
+    #[tokio::test]
+    async fn durable_crossseed_partial_match_stays_partial_stopped_and_rejects_v2_hybrid_padding_symlink(
+    ) {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+
+        let orig_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&orig_dir).unwrap();
+        let video = vec![0x44u8; 64 * 1024];
+        let nfo = b"missing sidecar info".to_vec();
+        let orig_video = orig_dir.join("Movie.2026.mkv");
+        std::fs::write(&orig_video, &video).unwrap();
+        storage.scan_root(&orig_dir, true).await.unwrap();
+
+        let partial_bytes = make_multi_file_torrent(
+            "Movie.2026",
+            &[(&["Movie.2026.mkv"], &video), (&["Movie.2026.nfo"], &nfo)],
+            16 * 1024,
+            "https://partial.example/announce",
+        );
+        let partial_meta = TorrentMetainfo::from_bytes(&partial_bytes).unwrap();
+        let partial_key = format!("bt.crossseed.v1.{}", partial_meta.info_hash_v1_hex);
+
+        let backend = Arc::new(ControlledRecheckBackend::new("qbit-partial"));
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed"),
+                allow_partial_match: true,
+                match_mode: CrossSeedMatchMode::Partial,
+                max_size_diff_bytes: 1024,
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            db.clone(),
+            storage.clone(),
+            router.clone(),
+            events.clone(),
+        );
+
+        let rep = engine
+            .try_match_and_inject(&partial_bytes, false)
+            .await
+            .unwrap();
+        assert!(rep.injected);
+        assert!(rep.partial_match);
+        assert_eq!(rep.skipped_files, 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            db.get_kv(&partial_key).await.unwrap().unwrap()["stage"],
+            "partial_stopped"
+        );
+        let tr = router.list_transfers().await.unwrap().pop().unwrap();
+        assert_eq!(tr.state, TransferState::Paused);
+        assert_eq!(tr.files[1].priority, TransferFilePriority::DoNotDownload);
+        assert!(!rep
+            .link_root
+            .unwrap()
+            .join("Movie.2026/Movie.2026.nfo")
+            .exists());
+
+        // 1. Symlink link_type must fail closed.
+        let single_bytes = make_single_file_torrent(
+            "Movie.2026.mkv",
+            &video,
+            16 * 1024,
+            "https://symlink.example/announce",
+        );
+        let sym_engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: dir.path().join("xseed-sym"),
+                link_type: CrossSeedLinkType::Symlink,
+                dry_run: false,
+                ..Default::default()
+            },
+            db.clone(),
+            storage.clone(),
+            router.clone(),
+            events.clone(),
+        );
+        let sym_err = sym_engine
+            .try_match_and_inject(&single_bytes, false)
+            .await
+            .unwrap_err();
+        assert!(sym_err
+            .to_string()
+            .contains("unsupported layout or shared symbolic link"));
+
+        // 2. Padded file torrent without verified client capability or with padding mapped to a
+        //    physical source must fail closed before creating any links.
+        let pad_bytes = vec![0u8; 16 * 1024];
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&video);
+        combined.extend_from_slice(&pad_bytes);
+        let mut pad_pieces = Vec::new();
+        for chunk in combined.chunks(16 * 1024) {
+            pad_pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let pad_info = BTreeMap::from([
+            (b"name".to_vec(), BencodeValue::Bytes(b"Pad.Movie".to_vec())),
+            (
+                b"files".to_vec(),
+                BencodeValue::List(vec![
+                    BencodeValue::Dict(BTreeMap::from([
+                        (b"length".to_vec(), BencodeValue::Int(video.len() as i64)),
+                        (
+                            b"path".to_vec(),
+                            BencodeValue::List(vec![BencodeValue::Bytes(
+                                b"Movie.2026.mkv".to_vec(),
+                            )]),
+                        ),
+                    ])),
+                    BencodeValue::Dict(BTreeMap::from([
+                        (b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec())),
+                        (
+                            b"length".to_vec(),
+                            BencodeValue::Int(pad_bytes.len() as i64),
+                        ),
+                        (
+                            b"path".to_vec(),
+                            BencodeValue::List(vec![
+                                BencodeValue::Bytes(b".pad".to_vec()),
+                                BencodeValue::Bytes(b"16384".to_vec()),
+                            ]),
+                        ),
+                    ])),
+                ]),
+            ),
+            (b"piece length".to_vec(), BencodeValue::Int(16 * 1024)),
+            (b"pieces".to_vec(), BencodeValue::Bytes(pad_pieces)),
+        ]);
+        let pad_torrent = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"announce".to_vec(),
+                BencodeValue::Bytes(b"https://pad.example/announce".to_vec()),
+            ),
+            (b"info".to_vec(), BencodeValue::Dict(pad_info)),
+        ]))
+        .encode();
+        let pad_meta = TorrentMetainfo::from_bytes(&pad_torrent).unwrap();
+        assert!(pad_meta.files.iter().any(|f| f.is_padding));
+        let pad_err = injection::inject(
+            &engine,
+            &pad_meta,
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(pad_torrent.clone())),
+            &dir.path().join("xseed-pad"),
+            &[Some(orig_video.clone()), Some(orig_video.clone())],
+            CrossSeedLinkType::HardlinkStrict,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(pad_err.to_string().contains("padding"));
+        let pad_cap_err = injection::inject(
+            &engine,
+            &pad_meta,
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(pad_torrent)),
+            &dir.path().join("xseed-pad-nocap"),
+            &[Some(orig_video.clone()), None],
+            CrossSeedLinkType::HardlinkStrict,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(pad_cap_err
+            .to_string()
+            .contains("client capability unavailable"));
+
+        // 3. Hybrid/v2 torrent without canonical v2 hash/roots or client capability must fail closed.
+        let mut hybrid_meta = TorrentMetainfo::from_bytes(&single_bytes).unwrap();
+        hybrid_meta.protocol_version = TorrentVersion::Hybrid;
+        hybrid_meta.info_hash_v2 = Some([0xABu8; 32]);
+        let hybrid_err = injection::inject(
+            &engine,
+            &hybrid_meta,
+            AddTransferRequest::from_source(TransferSource::TorrentBytes(single_bytes)),
+            &dir.path().join("xseed-hybrid"),
+            &[Some(orig_video)],
+            CrossSeedLinkType::HardlinkStrict,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(hybrid_err.to_string().contains("SHA-256"));
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn durable_crossseed_season_pack_multi_file_preservation_protects_tagged_and_mirrored_episodes(
+    ) {
+        let dir = tempdir().unwrap();
+        let p1 = vec![0x11u8; 16_384];
+        let p2 = vec![0x22u8; 16_384];
+        let p3 = vec![0x33u8; 16_384];
+        let p4 = vec![0x44u8; 16_384];
+        let ep1_path = dir.path().join("Show.S02E01.mkv");
+        let ep2_path = dir.path().join("Show.S02E02.mkv");
+        let ep3_path = dir.path().join("Show.S02E03.mkv");
+        let ep4_path = dir.path().join("Show.S02E04.mkv");
+        std::fs::write(&ep1_path, &p1).unwrap();
+        std::fs::write(&ep2_path, &p2).unwrap();
+        std::fs::write(&ep3_path, &p3).unwrap();
+        std::fs::write(&ep4_path, &p4).unwrap();
+
+        let pack_raw = make_multi_file_torrent(
+            "Show.S02.1080p",
+            &[
+                (&["Show.S02E01.mkv"], &p1),
+                (&["Show.S02E02.mkv"], &p2),
+                (&["Show.S02E03.mkv"], &p3),
+                (&["Show.S02E04.mkv"], &p4),
+            ],
+            16_384,
+            "https://broadcasthe.net/announce/s2",
+        );
+        let pack_meta = TorrentMetainfo::from_bytes(&pack_raw).unwrap();
+
+        let make_ep =
+            |hash: &str, inst: &str, path: PathBuf, seed_h: u64, tags: Vec<String>| TransferInfo {
+                id: format!("{inst}:{hash}"),
+                instance_id: inst.into(),
+                info_hash: hash.into(),
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                backend: TransferBackendKind::Qbittorrent,
+                state: TransferState::Seeding,
+                is_private: true,
+                tracker_domain: Some("broadcasthe.net".into()),
+                tags,
+                save_path: dir.path().to_path_buf(),
+                total_bytes: 16_384,
+                downloaded_bytes: 16_384,
+                progress: 1.0,
+                ratio: 0.2,
+                seed_time_secs: seed_h * 3600,
+                added_at: Utc::now(),
+                files: vec![monarr_core::TransferFile {
+                    path,
+                    size_bytes: 16_384,
+                    verified_bytes: 16_384,
+                    progress: 1.0,
+                    ..Default::default()
+                }],
+                ..TransferInfo::default()
+            };
+
+        // ep1: eligible, ep2: protected tag "keep", ep3: mirrored across two instances, ep4: HnR deferred
+        let ep1 = make_ep("ep1_s2", "qbit-a", ep1_path, 30, vec![]);
+        let ep2 = make_ep("ep2_s2", "qbit-a", ep2_path, 30, vec!["keep".into()]);
+        let ep3_a = make_ep("ep3_mirrored", "qbit-a", ep3_path.clone(), 30, vec![]);
+        let ep3_b = make_ep("ep3_mirrored", "qbit-b", ep3_path, 30, vec![]);
+        let ep4 = make_ep("ep4_hnr", "qbit-a", ep4_path, 2, vec![]);
+
+        struct MultiInstTagBackend {
+            inst: String,
+            items: Vec<TransferInfo>,
+            tuned: Arc<Mutex<Vec<(String, String)>>>,
+            deleted: Arc<AtomicUsize>,
+        }
+        #[async_trait]
+        impl TransferBackend for MultiInstTagBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                &self.inst
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.items.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .items
+                    .iter()
+                    .find(|t| t.info_hash == info_hash)
+                    .cloned())
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == TransferAction::Remove {
+                    self.deleted.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            async fn tune_transfer(
+                &self,
+                info_hash: &str,
+                _patch: &TransferTuningPatch,
+            ) -> Result<()> {
+                self.tuned
+                    .lock()
+                    .await
+                    .push((self.inst.clone(), info_hash.to_string()));
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let tuned = Arc::new(Mutex::new(Vec::new()));
+        let deleted = Arc::new(AtomicUsize::new(0));
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router
+            .register_backend(Arc::new(MultiInstTagBackend {
+                inst: "qbit-a".into(),
+                items: vec![ep1, ep2, ep3_a, ep4],
+                tuned: Arc::clone(&tuned),
+                deleted: Arc::clone(&deleted),
+            }))
+            .await;
+        router
+            .register_backend(Arc::new(MultiInstTagBackend {
+                inst: "qbit-b".into(),
+                items: vec![ep3_b],
+                tuned: Arc::clone(&tuned),
+                deleted: Arc::clone(&deleted),
+            }))
+            .await;
+
+        let cfg = CrossSeedConfig {
+            season_pack_migration_mode: SeasonPackMigrationMode::TagForGuardian,
+            ..Default::default()
+        };
+        let eval: Arc<dyn TransferSafetyEvaluator> = Arc::new(default_hnr_safety_assessment);
+        let plan = execute_season_pack_migration(&router, &cfg, &pack_meta, Some(&eval), false)
+            .await
+            .unwrap();
+
+        assert_eq!(deleted.load(Ordering::SeqCst), 0);
+        // Mirrored ep3_mirrored is excluded completely; ep1 is safe_to_replace; ep2 (keep) & ep4 (HnR) are deferred.
+        assert_eq!(plan.covered_episodes, 3);
+        assert_eq!(plan.safe_to_replace.len(), 1);
+        assert_eq!(plan.safe_to_replace[0].info_hash, "ep1_s2");
+        assert_eq!(plan.deferred_hnr_risk.len(), 2);
+        // Only ep1_s2 and ep4_hnr get tagged — protected ep2_s2 and mirrored ep3_mirrored are untouched!
+        let tagged = tuned.lock().await;
+        let hashes: Vec<&str> = tagged.iter().map(|(_, h)| h.as_str()).collect();
+        assert!(hashes.contains(&"ep1_s2"));
+        assert!(hashes.contains(&"ep4_hnr"));
+        assert!(!hashes.contains(&"ep2_s2"));
+        assert!(!hashes.contains(&"ep3_mirrored"));
+        assert_eq!(plan.tagged_count, 2);
+    }
+
+    #[tokio::test]
+    async fn w05_crossseed_verification_shares_admission_respects_profiles_and_releases_on_cancel()
+    {
+        use monarr_kernel::{ContainerMemoryBudget, MIB};
+
+        for limit in [256 * MIB, 2048 * MIB] {
+            let dir = tempdir().unwrap();
+            let db = Database::open_in_memory().unwrap();
+            let storage = StorageEngine::new(db.clone());
+            let events = EventBus::default();
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router
+                .register_backend(Arc::new(InMemoryQbitBackend::new()))
+                .await;
+
+            let orig_dir = dir.path().join("downloads");
+            std::fs::create_dir_all(&orig_dir).unwrap();
+            let payload_a = vec![0x11u8; 32_768];
+            let payload_b = vec![0x22u8; 49_152];
+            std::fs::write(orig_dir.join("Alpha.2025.1080p.mkv"), &payload_a).unwrap();
+            std::fs::write(orig_dir.join("Beta.2025.1080p.mkv"), &payload_b).unwrap();
+            storage.scan_root(&orig_dir, true).await.unwrap();
+
+            let torrent_a = make_single_file_torrent(
+                "Alpha.2025.1080p.mkv",
+                &payload_a,
+                16384,
+                "http://127.0.0.1:9/announce",
+            );
+            let torrent_b = make_single_file_torrent(
+                "Beta.2025.1080p.mkv",
+                &payload_b,
+                16384,
+                "http://127.0.0.1:9/announce",
+            );
+
+            let budget = ContainerMemoryBudget::from_cgroup_limit(Some(limit));
+            let adm = SharedAdmissionController::new(&budget);
+            let xseed = CrossSeedEngine::new(
+                CrossSeedConfig {
+                    link_dir: dir.path().join("cross-seeds"),
+                    verify_pieces_before_inject: true,
+                    max_concurrent_verifications: 2,
+                    dry_run: true,
+                    ..Default::default()
+                },
+                db,
+                storage,
+                router,
+                events,
+            )
+            .with_admission(adm.clone());
+
+            let bg = adm.acquire(AdmissionKind::DbMaintenance).await.unwrap();
+            let t1 = {
+                let x = xseed.clone();
+                let bytes = torrent_a.clone();
+                tokio::spawn(async move { x.try_match_and_inject(&bytes, true).await })
+            };
+            let t2 = {
+                let x = xseed.clone();
+                let bytes = torrent_b.clone();
+                tokio::spawn(async move { x.try_match_and_inject(&bytes, true).await })
+            };
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(bg);
+
+            let (r1, r2) = tokio::try_join!(t1, t2).unwrap();
+            assert!(r1.unwrap().piece_verified);
+            assert!(r2.unwrap().piece_verified);
+
+            // Cancel a queued verification while Medium tier is occupied and assert full cleanup.
+            let mut med_hold = Vec::with_capacity(budget.medium_slot_permits);
+            for _ in 0..budget.medium_slot_permits {
+                med_hold.push(adm.acquire_medium().await.unwrap());
+            }
+            let t_cancel = {
+                let x = xseed.clone();
+                let bytes = torrent_a.clone();
+                tokio::spawn(async move { x.try_match_and_inject(&bytes, true).await })
+            };
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while adm.snapshot().medium_waiting == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            t_cancel.abort();
+            let _ = t_cancel.await;
+            drop(med_hold);
+
+            // Reject absurdly oversized piece length without OOM allocation in verify_v2_piece_layers.
+            let mut huge_meta = TorrentMetainfo::from_bytes(&torrent_a).unwrap();
+            huge_meta.piece_length = MAX_VERIFY_PIECE_BUFFER_BYTES + 1024;
+            assert!(verify_v2_piece_layers(&huge_meta, &[], false).is_err());
+
+            let snap = adm.snapshot();
+            assert_eq!(snap.medium_available, budget.medium_slot_permits);
+            assert_eq!(snap.medium_waiting, 0);
+            assert_eq!(snap.torrent_verify_available, budget.medium_slot_permits);
+            assert_eq!(snap.reserved_memory_bytes, 0);
+            assert!(snap.by_class["torrent_verify"].granted >= 2);
+            assert!(snap.by_class["torrent_verify"].cancellations >= 1);
+            assert!(xseed.in_flight_hashes.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn w10_crossseed_v1_first_then_v2_hybrid_padded_and_rollback_preserves_existing_links() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+
+        let src_dir = dir.path().join("library");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file_a = vec![0x31u8; 32 * 1024];
+        let file_b = vec![0x57u8; 24 * 1024];
+        let path_a = src_dir.join("Ep01.mkv");
+        let path_b = src_dir.join("Ep02.mkv");
+        std::fs::write(&path_a, &file_a).unwrap();
+        std::fs::write(&path_b, &file_b).unwrap();
+        storage.scan_root(&src_dir, true).await.unwrap();
+
+        let piece_len: usize = 16 * 1024;
+
+        // Helper to build a valid BEP-52 V2 or Hybrid multi-file torrent.
+        let build_bep52 = |name: &str, hybrid: bool, announce: &str, pad_size: usize| -> Vec<u8> {
+            let mut tree = BTreeMap::new();
+            let mut layers = BTreeMap::new();
+            for (fname, data) in [("Ep01.mkv", &file_a[..]), ("Ep02.mkv", &file_b[..])] {
+                let fp = data.len().div_ceil(piece_len);
+                let root = if fp == 1 {
+                    compute_single_piece_file_merkle_root(data)
+                } else {
+                    let piece_hashes: Vec<[u8; 32]> = data
+                        .chunks(piece_len)
+                        .map(|c| compute_piece_merkle_root(c, piece_len))
+                        .collect();
+                    let layer_bytes: Vec<u8> = piece_hashes.iter().flatten().copied().collect();
+                    let root = compute_file_merkle_root(&piece_hashes, piece_len);
+                    layers.insert(root.to_vec(), BencodeValue::Bytes(layer_bytes));
+                    root
+                };
+                tree.insert(
+                    fname.as_bytes().to_vec(),
+                    BencodeValue::Dict(BTreeMap::from([(
+                        b"".to_vec(),
+                        BencodeValue::Dict(BTreeMap::from([
+                            (b"length".to_vec(), BencodeValue::Int(data.len() as i64)),
+                            (b"pieces root".to_vec(), BencodeValue::Bytes(root.to_vec())),
+                        ])),
+                    )])),
+                );
+            }
+
+            let mut info = BTreeMap::new();
+            info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree));
+            info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+            info.insert(
+                b"name".to_vec(),
+                BencodeValue::Bytes(name.as_bytes().to_vec()),
+            );
+            info.insert(
+                b"piece length".to_vec(),
+                BencodeValue::Int(piece_len as i64),
+            );
+            info.insert(b"private".to_vec(), BencodeValue::Int(1));
+
+            if hybrid {
+                let mut combined = Vec::new();
+                let mut v1_files = Vec::new();
+                for (fname, data) in [("Ep01.mkv", &file_a[..]), ("Ep02.mkv", &file_b[..])] {
+                    combined.extend_from_slice(data);
+                    v1_files.push(BencodeValue::Dict(BTreeMap::from([
+                        (b"length".to_vec(), BencodeValue::Int(data.len() as i64)),
+                        (
+                            b"path".to_vec(),
+                            BencodeValue::List(vec![BencodeValue::Bytes(
+                                fname.as_bytes().to_vec(),
+                            )]),
+                        ),
+                    ])));
+                    if pad_size > 0 && fname == "Ep02.mkv" {
+                        combined.extend(vec![0u8; pad_size]);
+                        v1_files.push(BencodeValue::Dict(BTreeMap::from([
+                            (b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec())),
+                            (b"length".to_vec(), BencodeValue::Int(pad_size as i64)),
+                            (
+                                b"path".to_vec(),
+                                BencodeValue::List(vec![
+                                    BencodeValue::Bytes(b".pad".to_vec()),
+                                    BencodeValue::Bytes(pad_size.to_string().into_bytes()),
+                                ]),
+                            ),
+                        ])));
+                    }
+                }
+                let mut v1_pieces = Vec::new();
+                for chunk in combined.chunks(piece_len) {
+                    v1_pieces.extend_from_slice(&Sha1::digest(chunk));
+                }
+                info.insert(b"files".to_vec(), BencodeValue::List(v1_files));
+                info.insert(b"pieces".to_vec(), BencodeValue::Bytes(v1_pieces));
+            }
+
+            BencodeValue::Dict(BTreeMap::from([
+                (
+                    b"announce".to_vec(),
+                    BencodeValue::Bytes(announce.as_bytes().to_vec()),
+                ),
+                (b"info".to_vec(), BencodeValue::Dict(info)),
+                (b"piece layers".to_vec(), BencodeValue::Dict(layers)),
+            ]))
+            .encode()
+        };
+
+        let v1_bytes = make_single_file_torrent(
+            "Ep01.mkv",
+            &file_a,
+            piece_len,
+            "https://v1.example/announce",
+        );
+        let pad_zero = vec![0u8; 8 * 1024];
+        let v1_pad_combined: Vec<u8> = file_a.iter().chain(&pad_zero).copied().collect();
+        let mut v1_pad_pieces = Vec::new();
+        for chunk in v1_pad_combined.chunks(piece_len) {
+            v1_pad_pieces.extend_from_slice(&Sha1::digest(chunk));
+        }
+        let v1_padded_bytes = BencodeValue::Dict(BTreeMap::from([
+            (
+                b"announce".to_vec(),
+                BencodeValue::Bytes(b"https://pad-ok.example/announce".to_vec()),
+            ),
+            (
+                b"info".to_vec(),
+                BencodeValue::Dict(BTreeMap::from([
+                    (b"name".to_vec(), BencodeValue::Bytes(b"PadPack".to_vec())),
+                    (
+                        b"files".to_vec(),
+                        BencodeValue::List(vec![
+                            BencodeValue::Dict(BTreeMap::from([
+                                (b"length".to_vec(), BencodeValue::Int(file_a.len() as i64)),
+                                (
+                                    b"path".to_vec(),
+                                    BencodeValue::List(vec![BencodeValue::Bytes(
+                                        b"Ep01.mkv".to_vec(),
+                                    )]),
+                                ),
+                            ])),
+                            BencodeValue::Dict(BTreeMap::from([
+                                (b"attr".to_vec(), BencodeValue::Bytes(b"p".to_vec())),
+                                (b"length".to_vec(), BencodeValue::Int(pad_zero.len() as i64)),
+                                (
+                                    b"path".to_vec(),
+                                    BencodeValue::List(vec![
+                                        BencodeValue::Bytes(b".pad".to_vec()),
+                                        BencodeValue::Bytes(b"8192".to_vec()),
+                                    ]),
+                                ),
+                            ])),
+                        ]),
+                    ),
+                    (
+                        b"piece length".to_vec(),
+                        BencodeValue::Int(piece_len as i64),
+                    ),
+                    (b"pieces".to_vec(), BencodeValue::Bytes(v1_pad_pieces)),
+                    (b"private".to_vec(), BencodeValue::Int(1)),
+                ])),
+            ),
+        ]))
+        .encode();
+        let v2_bytes = build_bep52("V2Pack", false, "https://v2.example/announce", 0);
+        let hybrid_bytes =
+            build_bep52("HybridPack", true, "https://hyb.example/announce", 8 * 1024);
+
+        assert_eq!(
+            CrossSeedEngine::candidate_priority_rank(
+                &TorrentMetainfo::from_bytes(&v1_bytes).unwrap()
+            ),
+            0
+        );
+        assert_eq!(
+            CrossSeedEngine::candidate_priority_rank(
+                &TorrentMetainfo::from_bytes(&v1_padded_bytes).unwrap()
+            ),
+            1
+        );
+        assert_eq!(
+            CrossSeedEngine::candidate_priority_rank(
+                &TorrentMetainfo::from_bytes(&hybrid_bytes).unwrap()
+            ),
+            3
+        );
+        assert_eq!(
+            CrossSeedEngine::candidate_priority_rank(
+                &TorrentMetainfo::from_bytes(&v2_bytes).unwrap()
+            ),
+            4
+        );
+
+        let link_dir = dir.path().join("xseed");
+        let backend = Arc::new(ControlledRecheckBackend::new("qbit-w10"));
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let engine = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: link_dir.clone(),
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            db.clone(),
+            storage.clone(),
+            router.clone(),
+            events.clone(),
+        );
+
+        // 1. Old libtorrent 1.2.x must reject V2 & Hybrid BEFORE creating hardlinks.
+        backend
+            .set_client_version(Some(ClientVersionInfo {
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qbit-w10".into(),
+                client_name: "qBittorrent".into(),
+                app_version: "4.6.5".into(),
+                api_version: Some("2.9.3".into()),
+                engine_version: Some("libtorrent 1.2.19.0".into()),
+                read_only: false,
+                reachable: true,
+                error: None,
+            }))
+            .await;
+        let v2_meta = TorrentMetainfo::from_bytes(&v2_bytes).unwrap();
+        let err_old = engine
+            .try_match_and_inject(&v2_bytes, false)
+            .await
+            .unwrap_err();
+        assert!(err_old.to_string().contains("libtorrent >= 2.0.0"));
+        assert!(!link_dir.join(&v2_meta.info_hash_v1_hex).exists());
+
+        // 2. Upgrade client capability to libtorrent 2.0.14.0 -> V1 first, then Padded/Hybrid/V2 succeed after full recheck.
+        backend
+            .set_client_version(Some(ClientVersionInfo {
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "qbit-w10".into(),
+                client_name: "qBittorrent".into(),
+                app_version: "5.2.3".into(),
+                api_version: Some("2.16.2".into()),
+                engine_version: Some("libtorrent 2.0.14.0".into()),
+                read_only: false,
+                reachable: true,
+                error: None,
+            }))
+            .await;
+        let batch = vec![
+            v2_bytes.clone(),
+            hybrid_bytes.clone(),
+            v1_padded_bytes.clone(),
+            v1_bytes.clone(),
+        ];
+        let v1_hash = TorrentMetainfo::from_bytes(&v1_bytes)
+            .unwrap()
+            .info_hash_v1_hex;
+        let reports = engine
+            .try_match_and_inject_prioritized(&batch, false, TriggerSource::Manual)
+            .await;
+        let ok_reports: Vec<CrossSeedMatchReport> =
+            reports.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(
+            ok_reports[0].candidate_info_hash, v1_hash,
+            "V1 must evaluate first"
+        );
+        assert!(ok_reports.iter().all(|r| r.injected && r.piece_verified));
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 4);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 4);
+        let pad_hash = TorrentMetainfo::from_bytes(&v1_padded_bytes)
+            .unwrap()
+            .info_hash_v1_hex;
+        assert!(!link_dir.join(&pad_hash).join("PadPack/.pad").exists());
+
+        // 3. Rollback on interrupted/rejected hardlink attempt removes ONLY links created by that attempt
+        //    and preserves pre-existing valid hardlinks.
+        let hyb_rollback = build_bep52("HybridRollback", true, "https://rb.example/announce", 0);
+        let rb_meta = TorrentMetainfo::from_bytes(&hyb_rollback).unwrap();
+        let rb_root = link_dir.join(&rb_meta.info_hash_v1_hex);
+        let preexisting_dest = rb_root.join("HybridRollback/Ep01.mkv");
+        let new_dest = rb_root.join("HybridRollback/Ep02.mkv");
+        std::fs::create_dir_all(preexisting_dest.parent().unwrap()).unwrap();
+        std::fs::hard_link(&path_a, &preexisting_dest).unwrap();
+        let pre_id = StorageEngine::inspect_file(&preexisting_dest).unwrap();
+
+        backend.reject_adds.store(true, Ordering::SeqCst);
+        let rb_err = engine
+            .try_match_and_inject(&hyb_rollback, false)
+            .await
+            .unwrap_err();
+        assert!(rb_err.to_string().contains("client rejected submission"));
+        assert!(
+            preexisting_dest.exists(),
+            "pre-existing valid hardlink must survive rollback"
+        );
+        assert_eq!(
+            StorageEngine::inspect_file(&preexisting_dest).unwrap().ino,
+            pre_id.ino
+        );
+        assert!(
+            !new_dest.exists(),
+            "newly created hardlink from failed attempt must be rolled back"
+        );
+    }
+
+    struct ToggleWriteGate {
+        deny: AtomicBool,
+    }
+
+    impl ToggleWriteGate {
+        fn new(deny: bool) -> Self {
+            Self {
+                deny: AtomicBool::new(deny),
+            }
+        }
+        fn set_deny(&self, deny: bool) {
+            self.deny.store(deny, Ordering::SeqCst);
+        }
+    }
+
+    impl monarr_core::ScheduledWriteGate for ToggleWriteGate {
+        fn check_write_authority<'a>(
+            &'a self,
+            action: &'a str,
+            _kind: Option<monarr_core::MediaKind>,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async move {
+                if self.deny.load(Ordering::SeqCst) {
+                    return Err(MonarrError::Policy(format!(
+                        "scheduled write '{action}' held: test runtime mutation lock active"
+                    )));
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn gate1_sha256_hex_matches_nist_vector_and_qbit_supervisor() {
+        assert_eq!(
+            injection::sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("sample.torrent");
+        let bytes = b"d8:announce19:https://a.test/ann4:infod6:lengthi1e4:name1:a12:piece lengthi16384e6:pieces20:12345678901234567890ee";
+        std::fs::write(&path, bytes).unwrap();
+        let digest = injection::sha256_hex(bytes);
+        let verified = monarr_clients::qbit_supervisor::verify_file_sha256(&path, &digest).unwrap();
+        assert_eq!(verified, digest);
+    }
+
+    #[tokio::test]
+    async fn gate1_normal_mid_recheck_policy_change_and_write_gate_lock_holds_paused() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src_dir = root.join("downloads");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let payload = vec![0x5Au8; 32 * 1024];
+        let src_file = src_dir.join("MidRecheck.Gate.mkv");
+        std::fs::write(&src_file, &payload).unwrap();
+
+        let leak_secret = "pk_super_secret_do_not_persist_987654";
+        let private_bytes = make_single_file_torrent_with_private(
+            "MidRecheck.Gate.mkv",
+            &payload,
+            16 * 1024,
+            &format!("https://strict.example/announce?passkey={leak_secret}"),
+            true,
+        );
+        let public_bytes = make_single_file_torrent_with_private(
+            "MidRecheck.Gate.mkv",
+            &payload,
+            16 * 1024,
+            &format!("https://midgate.example/announce?passkey={leak_secret}"),
+            false,
+        );
+        let priv_hash = TorrentMetainfo::from_bytes(&private_bytes)
+            .unwrap()
+            .info_hash_v1_hex;
+        let pub_hash = TorrentMetainfo::from_bytes(&public_bytes)
+            .unwrap()
+            .info_hash_v1_hex;
+
+        // Subcase A: update_config flips strict_tracker_auto_resume_verified=false mid-recheck -> verified_stopped.
+        {
+            let db_path = root.join("mid_policy.sqlite");
+            let db = Database::open(&db_path).unwrap();
+            let storage = StorageEngine::new(db.clone());
+            storage.scan_root(&src_dir, true).await.unwrap();
+            let backend = Arc::new(ControlledRecheckBackend::new("qbit-mid-policy"));
+            backend.stay_checking.store(true, Ordering::SeqCst);
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let gate = Arc::new(ToggleWriteGate::new(false));
+            let engine = Arc::new(
+                CrossSeedEngine::new(
+                    CrossSeedConfig {
+                        link_dir: root.join("xseed-a"),
+                        verify_pieces_before_inject: true,
+                        inject_paused: false,
+                        strict_tracker_auto_resume_verified: true,
+                        dry_run: false,
+                        ..Default::default()
+                    },
+                    db.clone(),
+                    storage,
+                    router.clone(),
+                    EventBus::default(),
+                )
+                .with_scheduled_write_gate(Some(gate))
+                .with_recheck_policy(RecheckPollPolicy {
+                    poll_interval: Duration::from_millis(10),
+                    max_wait_before_checking: Duration::from_secs(2),
+                    max_wait_while_checking: Duration::from_secs(5),
+                }),
+            );
+
+            let eng_c = Arc::clone(&engine);
+            let bytes_c = private_bytes.clone();
+            let inject_task =
+                tokio::spawn(async move { eng_c.try_match_and_inject(&bytes_c, false).await });
+
+            // Wait until recheck is active (`checking_seen`), then update_config to forbid strict auto-resume.
+            let key = format!("bt.crossseed.v1.{priv_hash}");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(Some(row)) = db.get_kv(&key).await {
+                        if row["stage"] == "checking_seen" {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut next_cfg = engine.config_snapshot().await;
+            next_cfg.strict_tracker_auto_resume_verified = false;
+            next_cfg.inject_paused = true;
+            engine.update_config(next_cfg).await;
+            backend.stay_checking.store(false, Ordering::SeqCst);
+
+            let rep = inject_task.await.unwrap().unwrap();
+            assert!(rep.injected);
+            assert!(rep.reason.contains("held stopped"), "{}", rep.reason);
+            assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                router.list_transfers().await.unwrap()[0].state,
+                TransferState::Paused
+            );
+            let saved = db.get_kv(&key).await.unwrap().unwrap();
+            assert_eq!(saved["stage"], "verified_stopped");
+            assert!(!saved.to_string().contains(leak_secret));
+            let staged_opt = saved["staged_torrent_path"].as_str().map(PathBuf::from);
+            assert!(staged_opt.is_none_or(|p| !p.exists()));
+            assert!(rep.link_root.unwrap().join("MidRecheck.Gate.mkv").exists());
+        }
+
+        // Subcase B: ScheduledWriteGate locks mid-recheck -> stays Paused in `held`, 0 resume, links intact.
+        {
+            let db_path = root.join("mid_gate.sqlite");
+            let db = Database::open(&db_path).unwrap();
+            let storage = StorageEngine::new(db.clone());
+            storage.scan_root(&src_dir, true).await.unwrap();
+            let backend = Arc::new(ControlledRecheckBackend::new("qbit-mid-gate"));
+            backend.stay_checking.store(true, Ordering::SeqCst);
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let gate = Arc::new(ToggleWriteGate::new(false));
+            let engine = Arc::new(
+                CrossSeedEngine::new(
+                    CrossSeedConfig {
+                        link_dir: root.join("xseed-b"),
+                        verify_pieces_before_inject: true,
+                        inject_paused: false,
+                        strict_tracker_auto_resume_verified: true,
+                        dry_run: false,
+                        ..Default::default()
+                    },
+                    db.clone(),
+                    storage,
+                    router.clone(),
+                    EventBus::default(),
+                )
+                .with_scheduled_write_gate(Some(gate.clone()))
+                .with_recheck_policy(RecheckPollPolicy {
+                    poll_interval: Duration::from_millis(10),
+                    max_wait_before_checking: Duration::from_secs(2),
+                    max_wait_while_checking: Duration::from_secs(5),
+                }),
+            );
+
+            let eng_c = Arc::clone(&engine);
+            let bytes_c = public_bytes.clone();
+            let inject_task =
+                tokio::spawn(async move { eng_c.try_match_and_inject(&bytes_c, false).await });
+
+            let key = format!("bt.crossseed.v1.{pub_hash}");
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(Some(row)) = db.get_kv(&key).await {
+                        if row["stage"] == "checking_seen" {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            gate.set_deny(true);
+            backend.stay_checking.store(false, Ordering::SeqCst);
+
+            let err = inject_task.await.unwrap().unwrap_err();
+            assert!(!err.to_string().contains(leak_secret));
+            assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                router.list_transfers().await.unwrap()[0].state,
+                TransferState::Paused
+            );
+            let saved = db.get_kv(&key).await.unwrap().unwrap();
+            assert_eq!(saved["stage"], "held");
+            assert!(saved["hold_reason"].as_str().is_some());
+            assert!(!saved.to_string().contains(leak_secret));
+            assert!(root
+                .join("xseed-b")
+                .join(&pub_hash)
+                .join("MidRecheck.Gate.mkv")
+                .exists());
+            let staged_path = PathBuf::from(saved["staged_torrent_path"].as_str().unwrap());
+            assert!(
+                staged_path.exists(),
+                "held receipt must keep staged torrent"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gate1_double_reopen_recovery_matrix_with_file_sqlite_and_engine_run() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let src_dir = root.join("downloads");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let fast_policy = RecheckPollPolicy {
+            poll_interval: Duration::from_millis(10),
+            max_wait_before_checking: Duration::from_millis(120),
+            max_wait_while_checking: Duration::from_millis(60),
+        };
+        let leak_secret = "passkey_double_reopen_secret_xyz";
+
+        let make_src = |fname: &str, byte: u8, tracker: &str, private: bool| {
+            let data = vec![byte; 32 * 1024];
+            let p = src_dir.join(fname);
+            std::fs::write(&p, &data).unwrap();
+            let raw = make_single_file_torrent_with_private(
+                fname,
+                &data,
+                16 * 1024,
+                &format!("{tracker}?passkey={leak_secret}"),
+                private,
+            );
+            let meta = TorrentMetainfo::from_bytes(&raw).unwrap();
+            let id = StorageEngine::inspect_file(&p).unwrap();
+            (p, id, raw, meta)
+        };
+
+        // Helper to seed an active source owner transfer in router + inode_index with source_transfer_hash.
+        let seed_source_owner = |backend: &Arc<ControlledRecheckBackend>,
+                                 db: &Database,
+                                 path: &PathBuf,
+                                 id: &monarr_storage::FileIdentity,
+                                 src_hash: &str| {
+            let backend = Arc::clone(backend);
+            let db = db.clone();
+            let path = path.clone();
+            let id = id.clone();
+            let src_hash = src_hash.to_string();
+            async move {
+                backend.transfers.lock().await.push(TransferInfo {
+                    id: format!("rem-{src_hash}"),
+                    info_hash: src_hash.clone(),
+                    name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                    backend: TransferBackendKind::Qbittorrent,
+                    instance_id: backend.instance.clone(),
+                    state: TransferState::Seeding,
+                    save_path: path.parent().unwrap().to_path_buf(),
+                    total_bytes: id.size_bytes,
+                    progress: 1.0,
+                    added_at: Utc::now(),
+                    ..Default::default()
+                });
+                db.upsert_inode(&InodeRecord {
+                    path,
+                    dev: id.dev,
+                    ino: id.ino,
+                    nlink: id.nlink,
+                    size_bytes: id.size_bytes,
+                    partial_hash: None,
+                    modified_at: Utc::now(),
+                    source_transfer_hash: Some(src_hash),
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        // Case 1: Positive control (with source_owner) + missing/tampered staged .torrent cases
+        // tested through Open #1 -> close -> Open #2 -> close -> Open #3 via CrossSeedEngine::run().
+        {
+            let db_path = root.join("pos_and_tamper.sqlite");
+            let link_dir = root.join("links-1");
+            let backend = Arc::new(ControlledRecheckBackend::new("qbit-recover-1"));
+            backend.stay_checking.store(true, Ordering::SeqCst);
+
+            let (p_pos, id_pos, raw_pos, m_pos) =
+                make_src("Pos.Show.mkv", 0x11, "https://pos.example/announce", true);
+            let (p_mis, id_mis, raw_mis, m_mis) = make_src(
+                "Missing.Show.mkv",
+                0x22,
+                "https://mis.example/announce",
+                false,
+            );
+            let (p_tam, id_tam, raw_tam, m_tam) = make_src(
+                "Tamper.Show.mkv",
+                0x33,
+                "https://tam.example/announce",
+                false,
+            );
+
+            let cfg = CrossSeedConfig {
+                link_dir: link_dir.clone(),
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
+                dry_run: false,
+                ..Default::default()
+            };
+
+            // --- Open #1 ---
+            let (pos_staged, mis_staged, tam_staged) = {
+                let db = Database::open(&db_path).unwrap();
+                let storage = StorageEngine::new(db.clone());
+                seed_source_owner(&backend, &db, &p_pos, &id_pos, "src-pos-hash-0001").await;
+                seed_source_owner(&backend, &db, &p_mis, &id_mis, "src-mis-hash-0002").await;
+                seed_source_owner(&backend, &db, &p_tam, &id_tam, "src-tam-hash-0003").await;
+                let router = TransferRouter::new(ExternalClientsConfig::default());
+                router.register_backend(backend.clone()).await;
+
+                let eng = CrossSeedEngine::new(
+                    cfg.clone(),
+                    db.clone(),
+                    storage,
+                    router,
+                    EventBus::default(),
+                )
+                .with_recheck_policy(fast_policy);
+
+                for raw in [&raw_pos, &raw_mis, &raw_tam] {
+                    let err = eng.try_match_and_inject(raw, false).await.unwrap_err();
+                    assert!(
+                        err.to_string().contains("recheck still in progress"),
+                        "{err}"
+                    );
+                }
+                assert_eq!(backend.adds.load(Ordering::SeqCst), 3);
+                assert_eq!(backend.rechecks.load(Ordering::SeqCst), 3);
+                assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+
+                let get_staged = |hash: &str| {
+                    let db = db.clone();
+                    let k = format!("bt.crossseed.v1.{hash}");
+                    async move {
+                        let v = db.get_kv(&k).await.unwrap().unwrap();
+                        assert_eq!(v["stage"], "checking_seen");
+                        assert!(v["source_owner"].is_object());
+                        assert!(!v.to_string().contains(leak_secret));
+                        PathBuf::from(v["staged_torrent_path"].as_str().unwrap())
+                    }
+                };
+                let s1 = get_staged(&m_pos.info_hash_v1_hex).await;
+                let s2 = get_staged(&m_mis.info_hash_v1_hex).await;
+                let s3 = get_staged(&m_tam.info_hash_v1_hex).await;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::symlink_metadata(&s1).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600);
+                }
+                drop(eng);
+                drop(db);
+                (s1, s2, s3)
+            };
+
+            // Client finishes rechecking while daemon is down; remove Missing.torrent and tamper Tamper.torrent.
+            backend.stay_checking.store(false, Ordering::SeqCst);
+            {
+                let mut guard = backend.transfers.lock().await;
+                for tr in guard.iter_mut() {
+                    if tr.state == TransferState::Checking {
+                        tr.state = TransferState::Paused;
+                        tr.client_state = Some("stoppedUP".into());
+                    }
+                }
+            }
+            std::fs::remove_file(&mis_staged).unwrap();
+            let mut tampered = std::fs::read(&tam_staged).unwrap();
+            tampered[0] ^= 0xff;
+            std::fs::write(&tam_staged, &tampered).unwrap();
+
+            // --- Open #2 (Startup CrossSeedEngine::run recovery) ---
+            {
+                let db = Database::open(&db_path).unwrap();
+                let storage = StorageEngine::new(db.clone());
+                let router = TransferRouter::new(ExternalClientsConfig::default());
+                router.register_backend(backend.clone()).await;
+                let eng = CrossSeedEngine::new(
+                    cfg.clone(),
+                    db.clone(),
+                    storage,
+                    router,
+                    EventBus::default(),
+                )
+                .with_recheck_policy(fast_policy)
+                .with_recovery_interval(Duration::from_secs(30));
+
+                let cancel = CancellationToken::new();
+                let c_run = cancel.clone();
+                let eng_run = eng.clone();
+                let h = tokio::spawn(async move {
+                    let _ = monarr_core::Module::run(&eng_run, c_run).await;
+                });
+
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let st = eng.runtime_status().await;
+                        if st.last_recovery_summary.is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                cancel.cancel();
+                let _ = h.await;
+
+                let st = eng.runtime_status().await;
+                let summary = st.last_recovery_summary.as_ref().unwrap();
+                assert_eq!(summary.recovered, 1, "{summary:?}");
+                assert_eq!(summary.newly_held, 2, "{summary:?}");
+                assert_eq!(st.pending_receipts, 0);
+                assert_eq!(st.held_receipts, 2);
+
+                assert_eq!(backend.adds.load(Ordering::SeqCst), 3);
+                assert_eq!(backend.rechecks.load(Ordering::SeqCst), 3);
+                assert_eq!(backend.resumes.load(Ordering::SeqCst), 1);
+                assert!(!pos_staged.exists(), "terminal seeding removes staged file");
+                assert!(tam_staged.exists(), "held receipt retains staged file");
+                assert_eq!(
+                    db.get_kv(&format!("bt.crossseed.v1.{}", m_pos.info_hash_v1_hex))
+                        .await
+                        .unwrap()
+                        .unwrap()["stage"],
+                    "seeding"
+                );
+                for h_hex in [&m_mis.info_hash_v1_hex, &m_tam.info_hash_v1_hex] {
+                    let r = db
+                        .get_kv(&format!("bt.crossseed.v1.{h_hex}"))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(r["stage"], "held");
+                    let hr = r["hold_reason"].as_str().unwrap();
+                    assert!(
+                        hr.contains("staged torrent"),
+                        "unexpected hold_reason: {hr}"
+                    );
+                    assert!(!r.to_string().contains(leak_secret));
+                }
+                for (hash, fname) in [
+                    (&m_pos.info_hash_v1_hex, "Pos.Show.mkv"),
+                    (&m_mis.info_hash_v1_hex, "Missing.Show.mkv"),
+                    (&m_tam.info_hash_v1_hex, "Tamper.Show.mkv"),
+                ] {
+                    assert!(link_dir.join(hash).join(fname).exists(), "links preserved");
+                }
+            }
+
+            // --- Open #3 (Second genuine reopen must be strictly idempotent) ---
+            {
+                let db = Database::open(&db_path).unwrap();
+                let storage = StorageEngine::new(db.clone());
+                let router = TransferRouter::new(ExternalClientsConfig::default());
+                router.register_backend(backend.clone()).await;
+                let eng =
+                    CrossSeedEngine::new(cfg, db.clone(), storage, router, EventBus::default())
+                        .with_recheck_policy(fast_policy);
+
+                let cancel = CancellationToken::new();
+                let c_run = cancel.clone();
+                let eng_run = eng.clone();
+                let h = tokio::spawn(async move {
+                    let _ = monarr_core::Module::run(&eng_run, c_run).await;
+                });
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if eng.runtime_status().await.last_recovery_summary.is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                cancel.cancel();
+                let _ = h.await;
+
+                let st = eng.runtime_status().await;
+                let summary = st.last_recovery_summary.as_ref().unwrap();
+                assert_eq!(summary.recovered, 0);
+                assert_eq!(summary.newly_held, 0);
+                assert_eq!(st.pending_receipts, 0);
+                assert_eq!(st.held_receipts, 2);
+                assert_eq!(backend.adds.load(Ordering::SeqCst), 3);
+                assert_eq!(backend.rechecks.load(Ordering::SeqCst), 3);
+                assert_eq!(backend.resumes.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        // Case 2: Policy change (`inject_paused`, `strict_tracker_auto_resume_verified`, `dry_run`),
+        // ScheduledWriteGate lock, and source_owner generation drift across TWO reopenings.
+        enum HoldScenario {
+            PolicyPaused,
+            StrictPolicyDisabled,
+            DryRunEnabled,
+            WriteGateLocked,
+            SourceOwnerDrifted,
+        }
+        for (idx, scenario) in [
+            HoldScenario::PolicyPaused,
+            HoldScenario::StrictPolicyDisabled,
+            HoldScenario::DryRunEnabled,
+            HoldScenario::WriteGateLocked,
+            HoldScenario::SourceOwnerDrifted,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let case_root = root.join(format!("hold_case_{idx}"));
+            std::fs::create_dir_all(&case_root).unwrap();
+            let db_path = case_root.join("case.sqlite");
+            let link_dir = case_root.join("links");
+            let backend = Arc::new(ControlledRecheckBackend::new("qbit-hold"));
+            backend.stay_checking.store(true, Ordering::SeqCst);
+
+            let (p_file, id_file, raw_file, m_file) = make_src(
+                &format!("HoldCase{idx}.mkv"),
+                0x40 + idx as u8,
+                if matches!(scenario, HoldScenario::StrictPolicyDisabled) {
+                    "https://strict.example/announce"
+                } else {
+                    "https://hold.example/announce"
+                },
+                matches!(scenario, HoldScenario::StrictPolicyDisabled),
+            );
+            let src_hash = format!("src-hold-{idx:04}");
+            let base_cfg = CrossSeedConfig {
+                link_dir: link_dir.clone(),
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
+                dry_run: false,
+                ..Default::default()
+            };
+
+            // Open #1 -> inject into `checking_seen`.
+            {
+                let db = Database::open(&db_path).unwrap();
+                let storage = StorageEngine::new(db.clone());
+                seed_source_owner(&backend, &db, &p_file, &id_file, &src_hash).await;
+                let router = TransferRouter::new(ExternalClientsConfig::default());
+                router.register_backend(backend.clone()).await;
+                let eng = CrossSeedEngine::new(
+                    base_cfg.clone(),
+                    db,
+                    storage,
+                    router,
+                    EventBus::default(),
+                )
+                .with_recheck_policy(fast_policy);
+                let err = eng
+                    .try_match_and_inject(&raw_file, false)
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("recheck still in progress"));
+            }
+
+            // Finish checking on client, then apply scenario condition before Open #2.
+            backend.stay_checking.store(false, Ordering::SeqCst);
+            {
+                let mut guard = backend.transfers.lock().await;
+                for tr in guard.iter_mut() {
+                    if tr.state == TransferState::Checking {
+                        tr.state = TransferState::Paused;
+                        tr.client_state = Some("stoppedUP".into());
+                    }
+                    if matches!(scenario, HoldScenario::SourceOwnerDrifted)
+                        && tr.info_hash == src_hash
+                    {
+                        tr.added_at += chrono::Duration::seconds(30);
+                    }
+                }
+            }
+            let mut next_cfg = base_cfg.clone();
+            let deny_gate = matches!(scenario, HoldScenario::WriteGateLocked);
+            match scenario {
+                HoldScenario::PolicyPaused => next_cfg.inject_paused = true,
+                HoldScenario::StrictPolicyDisabled => {
+                    next_cfg.strict_tracker_auto_resume_verified = false
+                }
+                HoldScenario::DryRunEnabled => next_cfg.dry_run = true,
+                HoldScenario::WriteGateLocked | HoldScenario::SourceOwnerDrifted => {}
+            }
+
+            // Open #2 and Open #3: must NEVER resume, duplicate add, duplicate recheck, or drop links.
+            for reopen in 2..=3 {
+                let db = Database::open(&db_path).unwrap();
+                let storage = StorageEngine::new(db.clone());
+                let router = TransferRouter::new(ExternalClientsConfig::default());
+                router.register_backend(backend.clone()).await;
+                let gate = Arc::new(ToggleWriteGate::new(deny_gate));
+                let eng = CrossSeedEngine::new(
+                    next_cfg.clone(),
+                    db.clone(),
+                    storage,
+                    router.clone(),
+                    EventBus::default(),
+                )
+                .with_scheduled_write_gate(Some(gate))
+                .with_recheck_policy(fast_policy);
+
+                let summary = eng.reconcile_all_pending_receipts().await.unwrap();
+                assert_eq!(backend.adds.load(Ordering::SeqCst), 1, "reopen {reopen}");
+                assert_eq!(
+                    backend.rechecks.load(Ordering::SeqCst),
+                    1,
+                    "reopen {reopen}"
+                );
+                assert_eq!(backend.resumes.load(Ordering::SeqCst), 0, "reopen {reopen}");
+                assert!(link_dir
+                    .join(&m_file.info_hash_v1_hex)
+                    .join(format!("HoldCase{idx}.mkv"))
+                    .exists());
+                let row = db
+                    .get_kv(&format!("bt.crossseed.v1.{}", m_file.info_hash_v1_hex))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let st_expected = match scenario {
+                    HoldScenario::PolicyPaused | HoldScenario::StrictPolicyDisabled => {
+                        "verified_stopped"
+                    }
+                    HoldScenario::DryRunEnabled
+                    | HoldScenario::WriteGateLocked
+                    | HoldScenario::SourceOwnerDrifted => "held",
+                };
+                assert_eq!(row["stage"], st_expected, "reopen {reopen} {summary:?}");
+                assert!(!row.to_string().contains(leak_secret));
+                let target_t = backend
+                    .get_transfer(&m_file.info_hash_v1_hex)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(target_t.state, TransferState::Paused);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn gate1_periodic_recovery_tick_reconciles_checking_seen_without_restart() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let downloads = root.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let payload = vec![0x7Eu8; 32 * 1024];
+        std::fs::write(downloads.join("Periodic.Tick.mkv"), &payload).unwrap();
+        let raw = make_single_file_torrent_with_private(
+            "Periodic.Tick.mkv",
+            &payload,
+            16 * 1024,
+            "https://periodic.example/announce",
+            false,
+        );
+        let hash = TorrentMetainfo::from_bytes(&raw).unwrap().info_hash_v1_hex;
+        let fast_policy = RecheckPollPolicy {
+            poll_interval: Duration::from_millis(10),
+            max_wait_before_checking: Duration::from_millis(120),
+            max_wait_while_checking: Duration::from_millis(40),
+        };
+        let db = Database::open(&root.join("periodic.sqlite")).unwrap();
+        let storage = StorageEngine::new(db.clone());
+        storage.scan_root(&downloads, true).await.unwrap();
+        let backend = Arc::new(ControlledRecheckBackend::new("qbit-periodic"));
+        backend.stay_checking.store(true, Ordering::SeqCst);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let eng = CrossSeedEngine::new(
+            CrossSeedConfig {
+                link_dir: root.join("xseed"),
+                verify_pieces_before_inject: true,
+                inject_paused: false,
+                strict_tracker_auto_resume_verified: true,
+                dry_run: false,
+                ..Default::default()
+            },
+            db.clone(),
+            storage,
+            router,
+            EventBus::default(),
+        )
+        .with_recheck_policy(fast_policy)
+        .with_recovery_interval(Duration::from_millis(40));
+
+        assert_eq!(eng.recovery_interval(), Duration::from_millis(40));
+        let default_eng = CrossSeedEngine::new(
+            CrossSeedConfig::default(),
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            EventBus::default(),
+        );
+        assert!(default_eng.recovery_interval() <= Duration::from_secs(30));
+
+        let err = eng.try_match_and_inject(&raw, false).await.unwrap_err();
+        assert!(err.to_string().contains("recheck still in progress"));
+
+        let cancel = CancellationToken::new();
+        let c_run = cancel.clone();
+        let eng_run = eng.clone();
+        let handle = tokio::spawn(async move {
+            let _ = monarr_core::Module::run(&eng_run, c_run).await;
+        });
+
+        // Startup pass runs immediately and sees recheck still active (`checking_seen`).
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let st = eng.runtime_status().await;
+                if st.last_recovery_summary.is_some() {
+                    let row = db.get_kv(&format!("bt.crossseed.v1.{hash}")).await.unwrap();
+                    assert_eq!(st.pending_receipts, 1, "st={st:?}, row={row:?}");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 0);
+
+        // Complete client check while `Module::run` keeps running; periodic recovery tick completes it.
+        backend.stay_checking.store(false, Ordering::SeqCst);
+        {
+            let mut guard = backend.transfers.lock().await;
+            guard[0].state = TransferState::Paused;
+            guard[0].client_state = Some("stoppedUP".into());
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let st = eng.runtime_status().await;
+                if st.pending_receipts == 0
+                    && st
+                        .last_recovery_summary
+                        .as_ref()
+                        .is_some_and(|s| s.recovered == 1)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        let _ = handle.await;
+
+        assert_eq!(backend.adds.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.rechecks.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.resumes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            db.get_kv(&format!("bt.crossseed.v1.{hash}"))
+                .await
+                .unwrap()
+                .unwrap()["stage"],
+            "seeding"
+        );
     }
 }

@@ -51,6 +51,8 @@ fn utc_build_timestamp() -> String {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=MONARR_GIT_SHA");
+    println!("cargo:rerun-if-env-changed=MONARR_BUILD_UTC");
     if let Some(head) = git_path("HEAD") {
         if head.exists() {
             println!("cargo:rerun-if-changed={}", head.display());

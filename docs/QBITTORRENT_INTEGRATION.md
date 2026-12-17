@@ -200,7 +200,9 @@ When `Session\ResumeDataStorageType=SQLite` is enabled, qBittorrent stores fastr
 
 ## 7. Sub-100ms Completion Push (`monarr qbit-hook` HMAC Webhook)
 
-In Mode A (or shared-binary sidecar setups), Monarr lowers download-to-import latency from `5–60s` polling to `<100ms` using qBittorrent's `[AutoRun]` finished hook while keeping `sync/maindata` as a resilient fallback:
+In Mode A or a shared-binary sidecar setup, qBittorrent can trigger a delta sync as soon as a download finishes. The hook defaults to `http://127.0.0.1:8787`. Pass `--url` to select a different Monarr listener. Hooks, cache refreshes and periodic polls use the same completion transition. An accepted hook confirms receipt. Import success is recorded separately on the transfer binding.
+
+When automatic imports are enabled, Monarr also checks pending bindings against completed transfers on startup and every 30 seconds. It skips ambiguous hashes, retains failed imports for retry, and avoids re-importing successful files. Keep a transfer in its client until the library shows the imported file.
 
 1. Create a high-entropy random HMAC secret file readable **only** by the qBittorrent and Monarr user (`chmod 0600`):
    ```bash
@@ -230,7 +232,19 @@ In Mode A (or shared-binary sidecar setups), Monarr lowers download-to-import la
 
 ## 8. Optional External Adaptive Tuner
 
-When `tuner_enabled = true` in `[clients.qbittorrent]`, Monarr runs a bounded Discounted-UCB tuner (`γ = 0.95`, `+2%` keep margin, `30–60s` evaluation window) over safe `app/setPreferences` keys (always enforcing `send_buffer_low_watermark <= send_buffer_watermark`). Leave `tuner_dry_run = true` (default) to inspect advisory recommendations with rollback snapshots before applying changes.
+Keep the official client in charge of peer connections, tracker identity, announces and accounting. MonarrBT is deprecated as a production engine. The optional Rust controller uses supported WebAPI telemetry and a small allowlist of reversible preferences. It leaves tracker announce concurrency alone. Use the version and build permitted by each tracker.
+
+Set `tuner_enabled = true` for the selected client. Keep `tuner_dry_run = true` for recommendations. A dry-run proposal cannot write preferences, train the controller or authorize a rollback. A live trial requires explicit live configuration, a writable instance and fresh, unpaused telemetry. The controller can change only values actually observed within their supported range.
+
+`step` drives evaluation. At least three advancing observations over a 30–60 second window are required. An early counter advance is remembered even when it arrives too soon to count as a sample. Reading that same value from cache later cannot qualify it as fresh. A partial reset is detected against the last observation. The measured gain must meet the configured margin, a minimum gain and the sample noise threshold. A counter reset, an expired trial, a configured memory ceiling or a missing required RSS reading triggers a rollback decision on evaluation. A checked rollback refuses to overwrite a later manual edit.
+
+Monarr holds new trials when the queue exceeds 200 disk I/O jobs or reported free space is positive and below 2 GiB. Zero free space is treated as missing telemetry. During a trial, a change in either speed limit, an alternate-speed mode change, a complete reversal of upload and download demand or disk pressure triggers a rollback decision without training the tuner. Dry runs send no rollback patch.
+
+Monarr serializes tuner actions and preference edits for each instance. An operator using the qBittorrent UI can still change a preference between WebAPI calls. If rollback detects a conflict, inspect the current value. Use `abandon` to keep the operator's value and discard the trial and its undo record. It sends no preference change to qBittorrent. A preview with `dry_run = true` keeps the undo record. Live `step`, `apply`, `rollback` and `abandon` requests through MCP require a two-phase confirmation token.
+
+Before sending a trial change the controller records the affected preference values and the expected new values in SQLite. The record is scoped to a digest of the instance ID, endpoint and profile. Live telemetry and learning stay in memory. After journaling, Monarr reads the affected preferences again. If a value changed before apply, Monarr cancels the trial and restores the previous journal without sending a preference change. Rollback also rechecks the values and skips a redundant write if the original settings have already returned. A change after the final read can still race the WebAPI write. A restart or an uncertain WebAPI reply can set `recovery_required`. Further trials then wait for an operator decision. No automatic writes occur on restart.
+
+Review the current values. Use `rollback` to restore the original values when they still match the trial, or to confirm that the client already restored them. Use `abandon` to preserve a manual change. Dry-run mode keeps the record intact. There is no independent watchdog.
 
 ---
 

@@ -19,7 +19,7 @@ pub fn globe_view() -> AnyView {
     let app = expect_context::<AppState>();
 
     Effect::new(move |_| {
-        if app.qbit_instances.get_untracked().is_empty() {
+        if app.module_active("bt-external") && app.qbit_instances.get_untracked().is_empty() {
             fetch_qbit_instances(app);
         }
     });
@@ -55,9 +55,9 @@ pub fn globe_view() -> AnyView {
     view! {
         <div class="page-wrap full-bleed">
             <section id="tab-globe" class="globe-section" aria-label="Swarm Globe">
-                <div id="globe-stage" class="globe-stage">
+                <div id="globe-stage" class="globe-stage" data-bt=move || app.module_active("bt-external").to_string()>
                     <canvas id="globe-canvas"></canvas>
-                    <canvas id="globe-2d-canvas" class="hidden"></canvas>
+                    <canvas id="globe-2d-canvas" style="display:none"></canvas>
                     <canvas id="globe-label-canvas"></canvas>
                     <div id="globe-a11y-live" class="sr-only" aria-live="polite"></div>
                     <div id="globe-tooltip" class="globe-tooltip hidden"></div>
@@ -67,7 +67,7 @@ pub fn globe_view() -> AnyView {
                             <div class="globe-topbar-left">
                                 <button id="globe-exit-btn" class="globe-exit-btn" type="button" data-gaction="exitGlobe" title="Return to previous view (Esc)">
                                     <span aria-hidden="true">"←"</span>
-                                    <span id="globe-exit-label">{exit_label}</span>
+                                    <span id="globe-exit-label" class="sr-only">{exit_label}</span>
                                 </button>
                                 <div id="globe-backend-seg" class="globe-seg" role="tablist" aria-label="Download client source">
                                     <button class="globe-seg-btn active" type="button" role="tab" aria-selected="true" data-gbackend="all">
@@ -75,7 +75,7 @@ pub fn globe_view() -> AnyView {
                                     </button>
                                     {dom::dyn_v_boxed(Box::new(move || {
                                         let insts = app.qbit_instances.get();
-                                        let btns: Vec<AnyView> = if insts.len() > 1 {
+                                        let btns: Vec<AnyView> = if !app.module_active("bt-external") { vec![] } else if insts.len() > 1 {
                                             insts
                                                 .iter()
                                                 .filter_map(|i| {
@@ -114,7 +114,7 @@ pub fn globe_view() -> AnyView {
                                 <div class="globe-actions">
                                     <button id="globe-proj-btn" class="globe-act-btn" type="button" data-gaction="toggleProjection" title="Switch 3D Globe / 2D Equal Earth Map (M)">"2D Map"</button>
                                     <button id="globe-table-btn" class="globe-act-btn" type="button" data-gaction="toggleTable" title="Toggle Synchronized Peer List">"Peers"</button>
-                                    <button id="globe-settings-btn" class="globe-act-btn primary" type="button" data-gaction="toggleSettings" title="City Atlas, Location & Map Layers">
+                                    <button id="globe-settings-btn" aria-controls="globe-settings-popover" aria-expanded="false" class="globe-act-btn primary" type="button" data-gaction="toggleSettings" title="City Atlas, Location & Map Layers">
                                         <span>"Setup"</span>
                                         <span id="globe-setup-dot" class="globe-setup-dot hidden"></span>
                                     </button>
@@ -139,10 +139,9 @@ pub fn globe_view() -> AnyView {
                         </div>
 
                         <div class="globe-callout-stack">
-                            <div id="globe-atlas-banner" class="globe-callout hidden" role="status">
-                                <span class="globe-callout-text">"Country centroids active — install the free offline DB-IP City Atlas for city-level arcs."</span>
-                                <button id="globe-atlas-banner-btn" class="btn xs primary" type="button" data-gaction="downloadAtlas">"Install City Atlas"</button>
-                                <button class="globe-icon-close" type="button" data-gaction="dismissAtlasBanner" aria-label="Dismiss atlas notice">"×"</button>
+                            <div id="globe-pin-prompt" class="globe-callout hidden" role="status">
+                                <strong>"Pick a point on the map"</strong>
+                                <button type="button" class="btn sm" data-gaction="toggleSettings">"Cancel"</button>
                             </div>
                             <div id="globe-empty-banner" class="globe-empty-card hidden" role="status">
                                 <div id="globe-empty-title" class="globe-empty-title">"No visible peers"</div>
@@ -169,46 +168,48 @@ pub fn globe_view() -> AnyView {
                     </aside>
 
                     <div id="globe-settings-popover" class="globe-popover hidden" role="dialog" aria-label="Globe Setup and Layers">
-                        <div class="row mb-10">
-                            <strong class="fs-14">"Swarm Globe Setup"</strong>
-                            <button class="btn xs" type="button" data-gaction="toggleSettings">"Close"</button>
+                        <div class="row globe-setup-head">
+                            <strong>"Globe setup"</strong>
+                            <button class="btn sm" type="button" data-gaction="toggleSettings">"Close"</button>
                         </div>
-                        <div class="subbox stack g-8 mb-10">
-                            <div class="fw-600 fs-125">"Offline City/District Atlas (Zero Peer Leaks)"</div>
-                            <div id="globe-atlas-status" class="field-hint">"Checking status..."</div>
-                            <div id="globe-atlas-install-wrap" class="stack g-6">
-                                <button id="globe-atlas-dl-btn" class="btn sm primary" type="button" data-gaction="downloadAtlas">"Download Free City Atlas (DB-IP Lite)"</button>
-                            </div>
-                            <div id="globe-asn-status" class="field-hint"></div>
-                            <div id="globe-asn-install-wrap" class="stack g-6">
-                                <button id="globe-asn-dl-btn" class="btn sm" type="button" data-gaction="downloadAsnAtlas">"Download Free ASN/ISP Atlas"</button>
-                            </div>
-                        </div>
-                        <div class="subbox stack g-8 mb-10">
-                            <div class="row">
-                                <span class="fw-600 fs-125">"Custom Location Override"</span>
-                                <div class="flex g-4">
-                                    <button id="globe-reset-wan-btn" class="btn xs" type="button" data-gaction="resetHomeWan">"Use WAN"</button>
-                                    <button id="globe-droppin-btn" class="btn xs" type="button" data-gaction="startDropPin">"Click Globe"</button>
-                                </div>
-                            </div>
+                        <div id="globe-privacy-note" class="field-hint hidden">"Turn off the privacy mask to change your location."</div>
+                        <fieldset id="globe-location">
+                            <legend>"Home location"</legend>
                             <div class="globe-search-wrap">
                                 <div class="flex g-6">
-                                    <input id="globe-home-search" class="sensitive-text f-1" type="search" placeholder="Search city, state, ZIP, or country..." autocomplete="off" />
-                                    <button id="globe-home-search-btn" class="btn xs" type="button" data-gaction="searchHomeLocation">"Search"</button>
+                                    <input id="globe-home-search" aria-label="Find a city" class="sensitive-text f-1" type="search" placeholder="City, region or country" autocomplete="off" />
+                                    <button id="globe-home-search-btn" class="btn" type="button" data-gaction="searchHomeLocation">"Search"</button>
                                 </div>
-                                <div id="globe-home-search-results" class="globe-search-results hidden" role="listbox"></div>
+                                <div id="globe-home-search-results" class="globe-search-results hidden" role="group" aria-label="Select a location" aria-live="polite"></div>
                             </div>
-                            <div id="globe-home-presets" class="flex wrap g-4"></div>
                             <div class="flex wrap g-6">
-                                <input id="globe-home-label" class="sensitive-text f-110" type="text" placeholder="Label" />
-                                <input id="globe-home-lat" class="sensitive-text w-76" type="number" step="0.01" placeholder="Lat" />
-                                <input id="globe-home-lon" class="sensitive-text w-76" type="number" step="0.01" placeholder="Lon" />
-                                <button class="btn xs primary" type="button" data-gaction="saveHome">"Save"</button>
+                                <button id="globe-droppin-btn" class="btn" type="button" data-gaction="startDropPin">"Click globe"</button>
+                                <button id="globe-reset-wan-btn" class="btn" type="button" data-gaction="resetHomeWan">"Use WAN"</button>
                             </div>
-                        </div>
-                        <div class="subbox stack g-6">
-                            <div class="fw-600 fs-125">"Cartographic Layers"</div>
+                            <details><summary>"Popular cities"</summary><div id="globe-home-presets" class="flex wrap g-4"></div></details>
+                            <div class="globe-coordinates">
+                                <label>"Pin name"<input id="globe-home-label" maxlength="64" type="text" /></label>
+                                <label>"Latitude"<input id="globe-home-lat" type="number" step="0.01" min="-90" max="90" /></label>
+                                <label>"Longitude"<input id="globe-home-lon" type="number" step="0.01" min="-180" max="180" /></label>
+                            </div>
+                            <div id="globe-home-feedback" class="field-hint" role="status">"Choose a location, then save to move your home pin."</div>
+                            <button class="btn primary" type="button" data-gaction="saveHome">"Save location"</button>
+                        </fieldset>
+                        <section class="globe-atlases">
+                            <strong>"Offline peer details"</strong>
+                            <p class="field-hint">"DB-IP Lite runs on your server. Peer addresses stay local."</p>
+                            <div id="globe-atlas-status" class="field-hint">"Checking city data…"</div>
+                            <div id="globe-atlas-install-wrap">
+                                <button id="globe-atlas-dl-btn" class="btn" type="button" data-gaction="downloadAtlas">"Download city atlas"</button>
+                            </div>
+                            <div id="globe-asn-status" class="field-hint"></div>
+                            <div id="globe-asn-install-wrap">
+                                <button id="globe-asn-dl-btn" class="btn" type="button" data-gaction="downloadAsnAtlas">"Download network atlas"</button>
+                            </div>
+                            <div id="globe-download-feedback" class="field-hint" role="status"></div>
+                        </section>
+                        <details class="globe-layer-options">
+                            <summary>"Map layers"</summary>
                             <div class="flex wrap g-10">
                                 <label class="check-row"><input type="checkbox" checked=true data-glayer="subseaCables" />" Undersea Cables"</label>
                                 <label class="check-row"><input type="checkbox" checked=true data-glayer="overlandCables" />" Overland Backbones"</label>
@@ -223,7 +224,7 @@ pub fn globe_view() -> AnyView {
                                 <label class="check-row"><input type="checkbox" checked=true data-glayer="terminator" />" Day/Night"</label>
                                 <label class="check-row"><input type="checkbox" checked=true data-glayer="labels" />" Peer City Labels"</label>
                             </div>
-                        </div>
+                        </details>
                     </div>
 
                     <div id="globe-table-drawer" class="globe-table-drawer hidden">
@@ -253,7 +254,7 @@ pub fn globe_view() -> AnyView {
                             <span id="globe-replay-label" class="globe-live-badge mono">"LIVE"</span>
                             <button id="globe-live-pause-btn" class="btn xs" type="button" data-gaction="toggleLivePause">"Pause"</button>
                             <span class="field-hint">"60s Buffer"</span>
-                            <input id="globe-replay-slider" class="w-150" type="range" min="0" max="0" value="0" />
+                            <input id="globe-replay-slider" aria-label="Replay recent connections" class="w-150" type="range" min="0" max="0" value="0" />
                         </div>
                         <div id="globe-tl-bar" class="stack hidden g-6 mw-320">
                             <div id="globe-range-bar" class="flex g-4 jc-c">
@@ -267,7 +268,7 @@ pub fn globe_view() -> AnyView {
                             <div class="flex g-6">
                                 <button id="globe-tl-play-btn" class="btn xs primary" type="button" data-gaction="toggleTimelapsePlay">"Play"</button>
                                 <button id="globe-tl-speed-btn" class="btn xs" type="button" data-gaction="cycleTimelapseSpeed">"1x"</button>
-                                <input id="globe-tl-slider" class="f-1" type="range" min="0" max="0" value="0" />
+                                <input id="globe-tl-slider" aria-label="Time-lapse position" class="f-1" type="range" min="0" max="0" value="0" />
                             </div>
                             <div id="globe-tl-ts" class="field-hint mono ta-c"></div>
                         </div>

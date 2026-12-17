@@ -1,0 +1,3667 @@
+//! Removal needs a complete inventory. The dashboard deliberately tolerates
+//! unavailable backends and stale snapshots, so it cannot supply this data.
+use super::TransferRouter;
+use chrono::{DateTime, Utc};
+use monarr_core::{
+    normalize_principal, ActiveReaderEvidence, BatchReviewReceipt, DeletePolicy, MonarrError,
+    ObservedFileIdentity, ObservedMountInfo, RemovalApplyAuth, RemovalFileOutcome,
+    RemovalHoldRecord, RemovalTargetOutcome, Result, ReviewScopeKind, SafetyDecision,
+    SafetyEvidenceFacts, SiblingObservation, StagingReceiptState, StagingRestoreReceipt,
+    TransferBackend, TransferInfo,
+};
+use monarr_storage::{FileIdentity, StorageEngine};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tracing::warn;
+
+static RECEIPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Serialize)]
+pub struct RemovalReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub delete_policy: DeletePolicy,
+    pub affected_transfers: usize,
+    pub hashes: Vec<String>,
+    pub total_files_inspected: usize,
+    pub unshared_files_to_delete: usize,
+    pub deleted_files: usize,
+    pub hardlinks_preserved: usize,
+    pub crossseed_siblings_preserved: usize,
+    pub missing_or_skipped: usize,
+    pub review_digest: String,
+    pub policy_digest: String,
+    pub reviewed_at: String,
+    pub decisions: Vec<SafetyDecision>,
+    pub target_results: Vec<RemovalTargetOutcome>,
+    pub file_results: Vec<RemovalFileOutcome>,
+    pub holds: Vec<RemovalHoldRecord>,
+    pub staging_receipts: Vec<StagingRestoreReceipt>,
+    /// Internal handoff to Guardian quarantine, never part of an API response.
+    #[serde(skip)]
+    pub verified_files: Vec<(PathBuf, (u64, u64))>,
+}
+
+struct ScopedTransfer {
+    backend: Arc<dyn TransferBackend>,
+    info: TransferInfo,
+}
+
+fn local_path(backend: &dyn TransferBackend, remote: &Path) -> Result<PathBuf> {
+    let path = backend.translate_remote_to_local(remote)?;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(MonarrError::Policy(format!(
+            "invalid download path on '{}': '{}'",
+            backend.instance_id(),
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+type MountAndIds = (u64, Option<u32>, Option<u32>, Option<u32>);
+type QueuedFile = (
+    PathBuf,
+    PathBuf,
+    FileIdentity,
+    Option<u32>,
+    Option<u32>,
+    Option<u32>,
+);
+type ActiveReaderCheck = Arc<dyn Fn(&Path, u64, u64) -> bool + Send + Sync>;
+
+fn stat_mount_and_ids(path: &Path) -> Option<MountAndIds> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.dev(),
+            Some(meta.uid()),
+            Some(meta.gid()),
+            Some(meta.mode()),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some((0, None, None, None))
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub fn write_staging_receipt_atomic(path: &Path, receipt: &StagingRestoreReceipt) -> Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .ok_or_else(|| MonarrError::Storage("receipt path missing parent".into()))?;
+    ensure_private_dir(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("receipt")
+    ));
+    let bytes = serde_json::to_vec_pretty(receipt)
+        .map_err(|e| MonarrError::Internal(format!("serialize staging receipt: {e}")))?;
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Returns true iff `raw` is a clean basename identifier without traversal or `.json` suffix.
+pub fn is_valid_staging_receipt_id(raw: &str) -> bool {
+    monarr_core::is_valid_staging_receipt_id(raw)
+}
+
+#[allow(clippy::type_complexity)]
+fn check_dir_nofollow(
+    path: &Path,
+) -> std::result::Result<(u64, u64, Option<u32>, Option<u32>, Option<u32>), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink directory not permitted: '{}'",
+            path.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!("expected directory at '{}'", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok((
+            meta.dev(),
+            meta.ino(),
+            Some(meta.uid()),
+            Some(meta.gid()),
+            Some(meta.mode()),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok((0, 0, None, None, None))
+    }
+}
+
+fn verify_no_symlink_components_under_root(
+    root: &Path,
+    target_dir: &Path,
+) -> std::result::Result<(), String> {
+    let _ = check_dir_nofollow(root)?;
+    if let Ok(rel) = target_dir.strip_prefix(root) {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(part) => {
+                    cur.push(part);
+                    let _ = check_dir_nofollow(&cur)?;
+                }
+                _ => {
+                    return Err(format!(
+                        "unsafe path component under mount '{}'",
+                        root.display()
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+type NoFollowFileObs = (FileIdentity, Option<u32>, Option<u32>, Option<u32>);
+
+fn file_identity_from_meta(meta: &std::fs::Metadata) -> FileIdentity {
+    let modified_at = meta
+        .modified()
+        .map(DateTime::<Utc>::from)
+        .unwrap_or_else(|_| DateTime::<Utc>::from(std::time::UNIX_EPOCH));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            nlink: meta.nlink(),
+            size_bytes: meta.len(),
+            modified_at,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        FileIdentity {
+            dev: 0,
+            ino: 0,
+            nlink: 1,
+            size_bytes: meta.len(),
+            modified_at,
+        }
+    }
+}
+
+fn inspect_file_nofollow(path: &Path) -> std::result::Result<Option<NoFollowFileObs>, String> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to stat '{}': {e}", path.display())),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("unexpected symlink at '{}'", path.display()));
+    }
+    if !meta.is_file() {
+        return Err(format!("expected regular file at '{}'", path.display()));
+    }
+    let id = file_identity_from_meta(&meta);
+    #[cfg(unix)]
+    let (uid, gid, mode) = {
+        use std::os::unix::fs::MetadataExt;
+        (Some(meta.uid()), Some(meta.gid()), Some(meta.mode()))
+    };
+    #[cfg(not(unix))]
+    let (uid, gid, mode) = (None, None, None);
+    Ok(Some((id, uid, gid, mode)))
+}
+
+/// Computes SHA-256 over a verified non-symlink file after confirming identity matches `expected`.
+pub fn compute_verified_file_sha256(path: &Path, expected: &FileIdentity) -> Result<String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    }
+    let mut file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(MonarrError::Storage(format!(
+            "cannot hash non-regular file '{}'",
+            path.display()
+        )));
+    }
+    let obs = file_identity_from_meta(&meta);
+    if obs.dev != expected.dev
+        || obs.ino != expected.ino
+        || obs.nlink != expected.nlink
+        || obs.size_bytes != expected.size_bytes
+    {
+        return Err(MonarrError::Storage(format!(
+            "file identity drifted while computing sha256 for '{}'",
+            path.display()
+        )));
+    }
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    if total != expected.size_bytes {
+        return Err(MonarrError::Storage(format!(
+            "file size drifted while hashing '{}'",
+            path.display()
+        )));
+    }
+    Ok(hex::encode(ctx.finish().as_ref()))
+}
+
+/// Captures canonical source/dest paths, stage-time parent identity/permissions, mount root, and SHA-256
+/// before writing the durable `Pending` receipt.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_pending_staging_receipt(
+    receipt_id: String,
+    operation: &str,
+    raw_src: &Path,
+    canon_dest_dir: &Path,
+    dest_file_name: &std::ffi::OsStr,
+    root_hint: Option<&Path>,
+    revision: Option<String>,
+) -> Result<(StagingRestoreReceipt, PathBuf, FileIdentity)> {
+    let raw_meta = std::fs::symlink_metadata(raw_src)?;
+    if raw_meta.file_type().is_symlink() || !raw_meta.is_file() {
+        return Err(MonarrError::Storage(format!(
+            "source '{}' must be a regular non-symlink file",
+            raw_src.display()
+        )));
+    }
+    let raw_parent = raw_src
+        .parent()
+        .ok_or_else(|| MonarrError::Storage("source file missing parent directory".into()))?;
+    check_dir_nofollow(raw_parent).map_err(MonarrError::Storage)?;
+    let canon_src_parent = std::fs::canonicalize(raw_parent)?;
+    let file_name = raw_src
+        .file_name()
+        .ok_or_else(|| MonarrError::Storage("source file missing filename".into()))?;
+    let canon_src = canon_src_parent.join(file_name);
+    let (id_now, file_uid, file_gid, file_mode) = inspect_file_nofollow(&canon_src)
+        .map_err(MonarrError::Storage)?
+        .ok_or_else(|| {
+            MonarrError::Storage(format!(
+                "source '{}' disappeared before staging",
+                canon_src.display()
+            ))
+        })?;
+    let (parent_dev, parent_ino, parent_uid, parent_gid, parent_mode) =
+        check_dir_nofollow(&canon_src_parent).map_err(MonarrError::Storage)?;
+    let canon_root = root_hint
+        .and_then(|rh| std::fs::canonicalize(rh).ok())
+        .filter(|cr| {
+            canon_src_parent.starts_with(cr)
+                && check_dir_nofollow(cr).is_ok_and(|(d, _, _, _, _)| d == id_now.dev)
+        })
+        .unwrap_or_else(|| canon_src_parent.clone());
+    let sha256 = compute_verified_file_sha256(&canon_src, &id_now)?;
+    let canon_dest = canon_dest_dir.join(dest_file_name);
+    let receipt = StagingRestoreReceipt {
+        receipt_id,
+        operation: operation.to_string(),
+        original_path: canon_src.to_string_lossy().into_owned(),
+        staged_path: canon_dest.to_string_lossy().into_owned(),
+        dev: id_now.dev,
+        ino: id_now.ino,
+        nlink: id_now.nlink,
+        size_bytes: id_now.size_bytes,
+        uid: file_uid,
+        gid: file_gid,
+        mode: file_mode,
+        revision,
+        root_path: Some(canon_root.to_string_lossy().into_owned()),
+        parent_dev: Some(parent_dev),
+        parent_ino: Some(parent_ino),
+        parent_uid,
+        parent_gid,
+        parent_mode,
+        sha256: Some(sha256),
+        hold_reason: None,
+        state: StagingReceiptState::Pending,
+        created_at: Utc::now(),
+    };
+    Ok((receipt, canon_dest, id_now))
+}
+
+fn verify_file_integrity(
+    path: &Path,
+    obs: &NoFollowFileObs,
+    receipt: &StagingRestoreReceipt,
+) -> std::result::Result<(), String> {
+    let (id, uid, gid, mode) = obs;
+    if id.dev != receipt.dev
+        || id.ino != receipt.ino
+        || id.nlink != receipt.nlink
+        || id.size_bytes != receipt.size_bytes
+    {
+        return Err(format!(
+            "file identity mismatch for '{}': expected ({},{},nlink={},size={}), got ({},{},nlink={},size={})",
+            path.display(),
+            receipt.dev,
+            receipt.ino,
+            receipt.nlink,
+            receipt.size_bytes,
+            id.dev,
+            id.ino,
+            id.nlink,
+            id.size_bytes
+        ));
+    }
+    if (receipt.uid.is_some() && *uid != receipt.uid)
+        || (receipt.gid.is_some() && *gid != receipt.gid)
+        || (receipt.mode.is_some() && *mode != receipt.mode)
+    {
+        return Err(format!(
+            "file ownership or permissions mismatch for '{}'",
+            path.display()
+        ));
+    }
+    if let Some(ref expected_sha) = receipt.sha256 {
+        let actual_sha = compute_verified_file_sha256(path, id).map_err(|e| e.to_string())?;
+        if actual_sha != *expected_sha {
+            return Err(format!(
+                "file sha256 mismatch for '{}' (expected {expected_sha}, got {actual_sha})",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Shared 4-boundary preflight/recovery routine for `StagingRestoreReceipt`.
+/// When `dry_run == true`, validates without moving or modifying the receipt file (`Ok(true)` if restorable, `Ok(false)` if already `Restored`).
+/// When `dry_run == false`, recovers across `Pending` pre-move, `Pending` post-move, `Staged`, and `Restored` (0 FS ops) and persists `Held` + `hold_reason` on mount/parent/content mismatches.
+pub fn inspect_or_restore_staging_receipt(
+    receipt: &mut StagingRestoreReceipt,
+    receipt_path: Option<&Path>,
+    dry_run: bool,
+) -> Result<bool> {
+    if receipt.state == StagingReceiptState::Restored {
+        return Ok(false);
+    }
+    if receipt.state == StagingReceiptState::Failed {
+        return Err(MonarrError::Storage(format!(
+            "staging receipt '{}' failed before move and cannot be restored",
+            receipt.receipt_id
+        )));
+    }
+    let persist_hold =
+        |receipt: &mut StagingRestoreReceipt, reason: String, dry: bool| -> MonarrError {
+            if !dry {
+                receipt.state = StagingReceiptState::Held;
+                receipt.hold_reason = Some(reason.clone());
+                if let Some(rp) = receipt_path {
+                    let _ = write_staging_receipt_atomic(rp, receipt);
+                }
+            }
+            MonarrError::Storage(format!("staging receipt held: {reason}"))
+        };
+
+    let original = Path::new(&receipt.original_path);
+    let staged = Path::new(&receipt.staged_path);
+    let orig_parent = match original.parent().filter(|p| p.is_absolute()) {
+        Some(p) => p,
+        None => {
+            return Err(persist_hold(
+                receipt,
+                "original_path missing absolute parent".into(),
+                dry_run,
+            ))
+        }
+    };
+    let staged_parent = match staged.parent().filter(|p| p.is_absolute()) {
+        Some(p) => p,
+        None => {
+            return Err(persist_hold(
+                receipt,
+                "staged_path missing absolute parent".into(),
+                dry_run,
+            ))
+        }
+    };
+    if original.file_name().is_none() || staged.file_name().is_none() {
+        return Err(persist_hold(
+            receipt,
+            "original or staged path missing filename".into(),
+            dry_run,
+        ));
+    }
+
+    if let Some(ref root_s) = receipt.root_path {
+        let root = Path::new(root_s);
+        match check_dir_nofollow(root) {
+            Ok((rdev, _, _, _, _)) => {
+                if rdev != receipt.dev {
+                    return Err(persist_hold(
+                        receipt,
+                        format!(
+                            "target mount '{}' device {} does not match expected dev={}",
+                            root.display(),
+                            rdev,
+                            receipt.dev
+                        ),
+                        dry_run,
+                    ));
+                }
+                if let Err(err) = verify_no_symlink_components_under_root(root, orig_parent) {
+                    return Err(persist_hold(receipt, err, dry_run));
+                }
+            }
+            Err(err) => {
+                return Err(persist_hold(
+                    receipt,
+                    format!(
+                        "target mount '{}' missing or unavailable: {err}",
+                        root.display()
+                    ),
+                    dry_run,
+                ))
+            }
+        }
+    }
+
+    let (pdev, pino, puid, pgid, pmode) = match check_dir_nofollow(orig_parent) {
+        Ok(p) => p,
+        Err(err) => {
+            return Err(persist_hold(
+                receipt,
+                format!(
+                    "original parent '{}' missing or unverified: {err}",
+                    orig_parent.display()
+                ),
+                dry_run,
+            ))
+        }
+    };
+    if pdev != receipt.dev
+        || receipt.parent_dev.is_some_and(|d| d != pdev)
+        || receipt.parent_ino.is_some_and(|i| i != pino)
+        || (receipt.parent_uid.is_some() && receipt.parent_uid != puid)
+        || (receipt.parent_gid.is_some() && receipt.parent_gid != pgid)
+        || (receipt.parent_mode.is_some() && receipt.parent_mode != pmode)
+    {
+        return Err(persist_hold(
+            receipt,
+            format!(
+                "original parent '{}' identity or permissions replaced since staging",
+                orig_parent.display()
+            ),
+            dry_run,
+        ));
+    }
+
+    if let Ok(true) = staged_parent.try_exists() {
+        if let Err(err) = check_dir_nofollow(staged_parent) {
+            return Err(persist_hold(receipt, err, dry_run));
+        }
+    }
+
+    let orig_obs = match inspect_file_nofollow(original) {
+        Ok(obs) => obs,
+        Err(err) => return Err(persist_hold(receipt, err, dry_run)),
+    };
+    let staged_obs = match inspect_file_nofollow(staged) {
+        Ok(obs) => obs,
+        Err(err) => return Err(persist_hold(receipt, err, dry_run)),
+    };
+
+    match (orig_obs, staged_obs) {
+        (Some(_), Some(_)) => Err(persist_hold(
+            receipt,
+            "ambiguous state: both original and staged files exist".into(),
+            dry_run,
+        )),
+        (None, None) => Err(persist_hold(
+            receipt,
+            "both original and staged files are missing".into(),
+            dry_run,
+        )),
+        (Some(obs), None) => {
+            if let Err(err) = verify_file_integrity(original, &obs, receipt) {
+                return Err(persist_hold(receipt, err, dry_run));
+            }
+            if !dry_run {
+                receipt.state = StagingReceiptState::Restored;
+                receipt.hold_reason = None;
+                if let Some(rp) = receipt_path {
+                    write_staging_receipt_atomic(rp, receipt)?;
+                }
+            }
+            Ok(true)
+        }
+        (None, Some(obs)) => {
+            if let Err(err) = verify_file_integrity(staged, &obs, receipt) {
+                return Err(persist_hold(receipt, err, dry_run));
+            }
+            if dry_run {
+                return Ok(true);
+            }
+            if let Err(err) = check_dir_nofollow(staged_parent) {
+                return Err(persist_hold(receipt, err, dry_run));
+            }
+            let mut expected = obs.0.clone();
+            expected.dev = receipt.dev;
+            expected.ino = receipt.ino;
+            expected.nlink = receipt.nlink;
+            expected.size_bytes = receipt.size_bytes;
+            let parent_id = receipt.parent_dev.zip(receipt.parent_ino);
+            if let Err(err) =
+                StorageEngine::restore_recycled_file(original, staged, &expected, parent_id)
+            {
+                return Err(persist_hold(receipt, err.to_string(), dry_run));
+            }
+            let post_obs = match inspect_file_nofollow(original) {
+                Ok(Some(o)) => o,
+                Ok(None) => {
+                    return Err(persist_hold(
+                        receipt,
+                        format!("restored file missing at '{}'", original.display()),
+                        dry_run,
+                    ))
+                }
+                Err(err) => return Err(persist_hold(receipt, err, dry_run)),
+            };
+            if let Err(err) = verify_file_integrity(original, &post_obs, receipt) {
+                return Err(persist_hold(receipt, err, dry_run));
+            }
+            receipt.state = StagingReceiptState::Restored;
+            receipt.hold_reason = None;
+            if let Some(rp) = receipt_path {
+                write_staging_receipt_atomic(rp, receipt)?;
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn write_receipt_atomic(path: &Path, receipt: &StagingRestoreReceipt) -> Result<()> {
+    write_staging_receipt_atomic(path, receipt)
+}
+
+fn safe_stage_filename(receipt_id: &str, original: &Path) -> String {
+    let base = original
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("payload");
+    let sanitized: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{receipt_id}-{sanitized}")
+}
+
+fn rollback_staged_batch(staged: &mut [(StagingRestoreReceipt, PathBuf)]) {
+    for (receipt, receipt_path) in staged.iter_mut().rev() {
+        if let Err(err) = restore_single_receipt_inner(receipt, Some(receipt_path.as_path())) {
+            warn!(
+                receipt_id = %receipt.receipt_id,
+                original = %receipt.original_path,
+                error = %err,
+                "failed to roll back staged file during interrupted batch"
+            );
+        }
+    }
+}
+
+fn restore_single_receipt_inner(
+    receipt: &mut StagingRestoreReceipt,
+    receipt_path: Option<&Path>,
+) -> Result<()> {
+    inspect_or_restore_staging_receipt(receipt, receipt_path, false).map(|_| ())
+}
+
+struct PlannedTarget {
+    hash: String,
+    instance_id: String,
+    decision: SafetyDecision,
+    #[allow(dead_code)]
+    root: PathBuf,
+    mount_dev: Option<u64>,
+    queued_files: Vec<QueuedFile>,
+}
+
+impl TransferRouter {
+    async fn scoped_inventory(&self, with_files: bool) -> Result<Vec<ScopedTransfer>> {
+        let mut inventory = Vec::new();
+        let mut instances = HashSet::new();
+        for backend in self.active_backends().await {
+            let instance = backend.instance_id().trim();
+            if instance.is_empty() || !instances.insert(instance.to_ascii_lowercase()) {
+                return Err(MonarrError::Policy(format!(
+                    "ambiguous transfer instance '{instance}'"
+                )));
+            }
+            let rows = backend.removal_inventory(with_files).await?;
+            for mut info in rows {
+                // The backend which supplied this row owns its routing and path mapping.
+                info.instance_id = instance.to_string();
+                inventory.push(ScopedTransfer {
+                    backend: Arc::clone(&backend),
+                    info,
+                });
+            }
+        }
+        Ok(inventory)
+    }
+
+    /// Fresh, all-or-error inventory for Guardian decisions.
+    pub async fn list_transfers_for_prune(&self, with_files: bool) -> Result<Vec<TransferInfo>> {
+        self.list_transfers_fresh(with_files).await
+    }
+
+    /// Recovering an unconfirmed add requires the same complete, uncached
+    /// view as removal. Discard a partial snapshot on any backend failure.
+    pub async fn list_transfers_fresh(&self, with_files: bool) -> Result<Vec<TransferInfo>> {
+        Ok(self
+            .scoped_inventory(with_files)
+            .await?
+            .into_iter()
+            .map(|t| t.info)
+            .collect())
+    }
+
+    /// Torrent-only removal leaves the data in place. Before recycling it,
+    /// account for clients using other mount names or symlinks to the same file.
+    pub async fn verify_detached_payload(
+        &self,
+        original: &TransferInfo,
+        expected: &FileIdentity,
+    ) -> Result<()> {
+        let rows = self.scoped_inventory(true).await?;
+        let (dev, ino) = (expected.dev, expected.ino);
+        let conflict = || MonarrError::Policy("withdrawn payload still in use or uncertain".into());
+        if ino == 0
+            || rows.iter().any(|s| {
+                let row = &s.info;
+                row.files.is_empty()
+                    || (row.id == original.id && row.instance_id == original.instance_id)
+                    || [Some(row.info_hash.as_str()), row.info_hash_v2.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|h| {
+                            h.eq_ignore_ascii_case(&original.info_hash)
+                                || original
+                                    .info_hash_v2
+                                    .as_ref()
+                                    .is_some_and(|v| !v.is_empty() && v.eq_ignore_ascii_case(h))
+                        })
+            })
+        {
+            return Err(conflict());
+        }
+        tokio::task::spawn_blocking(move || {
+            for sibling in rows {
+                for file in sibling.info.files {
+                    let path = local_path(sibling.backend.as_ref(), &file.path)?;
+                    // stat follows aliases, including a symlink in a parent directory.
+                    let id = StorageEngine::inspect_file(&path)?;
+                    if id.ino == 0 || (id.dev, id.ino) == (dev, ino) {
+                        return Err(conflict());
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| conflict())?
+    }
+
+    /// Builds a timestamped `BatchReviewReceipt` from a preview `RemovalReport`.
+    #[must_use]
+    pub fn build_review_receipt(
+        report: &RemovalReport,
+        reviewed_at: DateTime<Utc>,
+        max_review_age_secs: i64,
+    ) -> BatchReviewReceipt {
+        Self::build_review_receipt_for_principal(
+            report,
+            "local-default",
+            reviewed_at,
+            max_review_age_secs,
+        )
+    }
+
+    /// Builds a timestamped, principal-scoped `BatchReviewReceipt` from a preview `RemovalReport`.
+    #[must_use]
+    pub fn build_review_receipt_for_principal(
+        report: &RemovalReport,
+        principal: &str,
+        reviewed_at: DateTime<Utc>,
+        max_review_age_secs: i64,
+    ) -> BatchReviewReceipt {
+        BatchReviewReceipt::from_decisions_for_principal(
+            &report.policy_digest,
+            principal,
+            &report.decisions,
+            reviewed_at,
+            max_review_age_secs,
+        )
+    }
+
+    /// Restores a reversibly staged payload from a durable receipt JSON file exactly once.
+    pub fn restore_staged_from_receipt(receipt_path: &Path) -> Result<StagingRestoreReceipt> {
+        let raw = std::fs::read(receipt_path)?;
+        let mut receipt: StagingRestoreReceipt = serde_json::from_slice(&raw)
+            .map_err(|e| MonarrError::Parse(format!("invalid staging receipt JSON: {e}")))?;
+        restore_single_receipt_inner(&mut receipt, Some(receipt_path))?;
+        Ok(receipt)
+    }
+
+    /// Atomically writes a durable `StagingRestoreReceipt` JSON file (private parent dir + fsync).
+    pub fn write_staging_receipt_atomic(
+        path: &Path,
+        receipt: &StagingRestoreReceipt,
+    ) -> Result<()> {
+        write_staging_receipt_atomic(path, receipt)
+    }
+
+    /// Returns true iff `raw` is a clean basename identifier without traversal or `.json` suffix.
+    #[must_use]
+    pub fn is_valid_staging_receipt_id(raw: &str) -> bool {
+        is_valid_staging_receipt_id(raw)
+    }
+
+    /// Captures canonical source/destination paths, stage-time parent identity/permissions,
+    /// mount root, and SHA-256 before writing a durable `Pending` staging receipt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_pending_staging_receipt(
+        receipt_id: String,
+        operation: &str,
+        raw_src: &Path,
+        canon_dest_dir: &Path,
+        dest_file_name: &std::ffi::OsStr,
+        root_hint: Option<&Path>,
+        revision: Option<String>,
+    ) -> Result<(StagingRestoreReceipt, PathBuf, FileIdentity)> {
+        prepare_pending_staging_receipt(
+            receipt_id,
+            operation,
+            raw_src,
+            canon_dest_dir,
+            dest_file_name,
+            root_hint,
+            revision,
+        )
+    }
+
+    /// Shared 4-boundary preflight and crash-safe restore routine for `StagingRestoreReceipt`.
+    pub fn inspect_or_restore_staging_receipt(
+        receipt: &mut StagingRestoreReceipt,
+        receipt_path: Option<&Path>,
+        dry_run: bool,
+    ) -> Result<bool> {
+        inspect_or_restore_staging_receipt(receipt, receipt_path, dry_run)
+    }
+
+    /// Remove public transfers after file and sibling checks. Private transfers
+    /// require explicit Guardian duty evidence via `remove_transfers_reviewed`.
+    pub async fn remove_transfers_checked(
+        &self,
+        storage: &StorageEngine,
+        instance_id: Option<&str>,
+        hashes: &[String],
+        policy: DeletePolicy,
+        dry_run: bool,
+        validate: impl Fn(&TransferInfo) -> Result<()> + Send + Sync,
+    ) -> Result<RemovalReport> {
+        self.remove_transfers_with_authority(
+            storage,
+            instance_id,
+            hashes,
+            policy,
+            dry_run,
+            validate,
+            |_| async { Ok(()) },
+        )
+        .await
+    }
+
+    /// Remove public transfers, revalidating authority immediately before each
+    /// backend removal after inventory and file checks complete.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remove_transfers_with_authority<F, Fut>(
+        &self,
+        storage: &StorageEngine,
+        instance_id: Option<&str>,
+        hashes: &[String],
+        policy: DeletePolicy,
+        dry_run: bool,
+        validate: impl Fn(&TransferInfo) -> Result<()> + Send + Sync,
+        authority: F,
+    ) -> Result<RemovalReport>
+    where
+        F: Fn(TransferInfo) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        let auth = if dry_run {
+            RemovalApplyAuth::Preview {
+                principal: "local-default".into(),
+            }
+        } else {
+            RemovalApplyAuth::AutomatedPolicy {
+                scheduler_owner: "internal_verified_caller".into(),
+                policy_digest: None,
+            }
+        };
+        self.remove_transfers_inner(
+            storage,
+            instance_id,
+            hashes,
+            policy,
+            auth,
+            None,
+            None,
+            None,
+            validate,
+            authority,
+        )
+        .await
+    }
+
+    /// Preview (`dry_run = true`) or manual apply (`dry_run = false`) bound to an
+    /// instance-scoped, single-use, principal-scoped preview receipt stored on `self.review_store`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remove_transfers_for_principal<F, Fut>(
+        &self,
+        storage: &StorageEngine,
+        instance_id: Option<&str>,
+        hashes: &[String],
+        policy: DeletePolicy,
+        dry_run: bool,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+        target_facts: &HashMap<String, SafetyEvidenceFacts>,
+        active_reader_check: Option<ActiveReaderCheck>,
+        prefer_same_mount_staging: bool,
+        fail_staging_after: Option<usize>,
+        validate: impl Fn(&TransferInfo) -> Result<()> + Send + Sync,
+        authority: F,
+    ) -> Result<RemovalReport>
+    where
+        F: Fn(TransferInfo) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        let principal_norm = normalize_principal(principal);
+        let auth = if dry_run {
+            RemovalApplyAuth::Preview {
+                principal: principal_norm,
+            }
+        } else {
+            let rd = review_digest
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MonarrError::Policy(
+                        "manual transfer removal requires review_digest from a current preview"
+                            .into(),
+                    )
+                })?;
+            let pd = policy_digest
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MonarrError::Policy(
+                        "manual transfer removal requires policy_digest from a current preview"
+                            .into(),
+                    )
+                })?;
+            let receipt = self.review_store.peek_for_apply(
+                ReviewScopeKind::TransferRemove,
+                &principal_norm,
+                rd,
+                Utc::now(),
+            )?;
+            RemovalApplyAuth::ManualReviewed {
+                principal: principal_norm,
+                review_digest: rd.to_string(),
+                policy_digest: pd.to_string(),
+                receipt,
+            }
+        };
+        self.remove_transfers_reviewed(
+            storage,
+            instance_id,
+            hashes,
+            policy,
+            auth,
+            target_facts,
+            active_reader_check,
+            prefer_same_mount_staging,
+            fail_staging_after,
+            validate,
+            authority,
+        )
+        .await
+    }
+
+    /// Remove transfers using unified `SafetyDecision` preflight, typed `RemovalApplyAuth`
+    /// verification against the instance-scoped `ReviewReceiptStore`, batch-atomic authority &
+    /// detach checks, partial-failure reconciliation, and reversible same-mount staging.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn remove_transfers_reviewed<F, Fut>(
+        &self,
+        storage: &StorageEngine,
+        instance_id: Option<&str>,
+        hashes: &[String],
+        policy: DeletePolicy,
+        auth: RemovalApplyAuth,
+        target_facts: &HashMap<String, SafetyEvidenceFacts>,
+        active_reader_check: Option<ActiveReaderCheck>,
+        prefer_same_mount_staging: bool,
+        fail_staging_after: Option<usize>,
+        validate: impl Fn(&TransferInfo) -> Result<()> + Send + Sync,
+        authority: F,
+    ) -> Result<RemovalReport>
+    where
+        F: Fn(TransferInfo) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        if !prefer_same_mount_staging && policy != DeletePolicy::TorrentOnly {
+            return Err(MonarrError::Policy(
+                "transfer removal requires reversible same-mount staging".into(),
+            ));
+        }
+        self.remove_transfers_inner(
+            storage,
+            instance_id,
+            hashes,
+            policy,
+            auth,
+            Some(target_facts),
+            active_reader_check,
+            fail_staging_after,
+            validate,
+            authority,
+        )
+        .await
+    }
+
+    // Callback-only entry points have no tracker evidence. They can only
+    // handle public transfers and cannot mint a manual review receipt.
+    #[allow(clippy::too_many_arguments)]
+    async fn remove_transfers_inner<F, Fut>(
+        &self,
+        storage: &StorageEngine,
+        instance_id: Option<&str>,
+        hashes: &[String],
+        policy: DeletePolicy,
+        auth: RemovalApplyAuth,
+        target_facts: Option<&HashMap<String, SafetyEvidenceFacts>>,
+        active_reader_check: Option<ActiveReaderCheck>,
+        fail_staging_after: Option<usize>,
+        validate: impl Fn(&TransferInfo) -> Result<()> + Send + Sync,
+        authority: F,
+    ) -> Result<RemovalReport>
+    where
+        F: Fn(TransferInfo) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        let now = Utc::now();
+        let dry_run = auth.is_preview();
+        let mut requested = HashSet::new();
+        let hashes: Vec<_> = hashes
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && requested.insert(h.clone()))
+            .collect();
+        if hashes.is_empty() {
+            return Err(MonarrError::Parse("hashes cannot be empty".into()));
+        }
+
+        // Always load full scoped inventory regardless of DeletePolicy so ForceDelete
+        // receives the exact same mirrored-hash, sibling, and file protection checks.
+        let mut targets = HashMap::new();
+        let mut siblings = Vec::new();
+        for transfer in self.scoped_inventory(true).await? {
+            let key = transfer.info.info_hash.trim().to_ascii_lowercase();
+            if requested.contains(&key)
+                && instance_id
+                    .is_none_or(|id| transfer.info.instance_id.eq_ignore_ascii_case(id.trim()))
+            {
+                if targets.insert(key.clone(), transfer).is_some() {
+                    return Err(MonarrError::Policy(format!(
+                        "ambiguous transfer '{key}', specify a unique instance_id"
+                    )));
+                }
+            } else {
+                siblings.push(transfer);
+            }
+        }
+        for key in &hashes {
+            let target = targets.get_mut(key).ok_or_else(|| {
+                MonarrError::NotFound(format!("transfer '{key}' not found on selected instance"))
+            })?;
+            // qBittorrent omits the current tracker when all announces fail.
+            // Reconstruct it only from live, unanimous routes for this exact
+            // generation. Never copy a domain from the approval itself.
+            if policy == DeletePolicy::TorrentOnly
+                && target.info.tracker_domain.is_none()
+                && target.info.backend == monarr_core::TransferBackendKind::Qbittorrent
+                && target_facts.and_then(|m| m.get(key))
+                    .and_then(|f| f.tracker_rule.as_ref())
+                    .is_some_and(|r| r.rule_verified && r.tracker_domain.is_some())
+            {
+                let detail = target.backend.inspect_transfer(key).await?;
+                let live = &detail.info;
+                let domain = detail.trackers.first().and_then(|r| super::extract_tracker_host(&r.url));
+                if live.instance_id == target.info.instance_id && live.id == target.info.id
+                    && live.info_hash.eq_ignore_ascii_case(key) && live.added_at == target.info.added_at
+                    && live.is_private == target.info.is_private
+                    && domain.is_some() && live.tracker_domain.as_ref().is_none_or(|d| Some(d)==domain.as_ref())
+                    && detail.trackers.iter().all(|r| super::extract_tracker_host(&r.url)==domain)
+                {
+                    target.info.tracker_domain = domain;
+                }
+            }
+            target.backend.validate_removal(&target.info)?;
+            validate(&target.info)?;
+            if target_facts.is_none()
+                && (target.info.is_private
+                    || target
+                        .info
+                        .tracker_domain
+                        .as_deref()
+                        .is_some_and(monarr_core::is_strict_whitelist_tracker_domain))
+            {
+                return Err(MonarrError::Policy(format!(
+                    "private transfer '{key}' requires verified Guardian tracker duty evidence"
+                )));
+            }
+        }
+
+        let mut report = RemovalReport {
+            ok: true,
+            dry_run,
+            delete_policy: policy,
+            affected_transfers: hashes.len(),
+            hashes,
+            total_files_inspected: 0,
+            unshared_files_to_delete: 0,
+            deleted_files: 0,
+            hardlinks_preserved: 0,
+            crossseed_siblings_preserved: 0,
+            missing_or_skipped: 0,
+            review_digest: String::new(),
+            policy_digest: String::new(),
+            reviewed_at: now.to_rfc3339(),
+            decisions: Vec::new(),
+            target_results: Vec::new(),
+            file_results: Vec::new(),
+            holds: Vec::new(),
+            staging_receipts: Vec::new(),
+            verified_files: Vec::new(),
+        };
+
+        let check_files = policy != DeletePolicy::TorrentOnly;
+        for transfer in siblings.iter_mut().chain(targets.values_mut()) {
+            let t = &mut transfer.info;
+            if t.files.is_empty() && check_files {
+                let detail = transfer.backend.inspect_transfer(&t.info_hash).await?.info;
+                if !detail.info_hash.eq_ignore_ascii_case(&t.info_hash) || detail.files.is_empty() {
+                    return Err(MonarrError::Policy(format!(
+                        "incomplete file list for '{}' on '{}', refusing safe removal",
+                        t.info_hash, t.instance_id
+                    )));
+                }
+                if detail.id != t.id
+                    || detail.added_at != t.added_at
+                    || detail.is_private != t.is_private
+                    || detail.tracker_domain != t.tracker_domain
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "transfer identity or tracker evidence changed during hydration for '{}'",
+                        t.info_hash
+                    )));
+                }
+                t.files = detail.files;
+                t.save_path = detail.save_path;
+            }
+        }
+
+        let mut sibling_paths = HashSet::new();
+        let mut sibling_inodes = HashSet::new();
+        let mut sibling_observations_by_hash: HashMap<String, Vec<SiblingObservation>> =
+            HashMap::new();
+        for other in &siblings {
+            let sib_key = other.info.info_hash.trim().to_ascii_lowercase();
+            sibling_observations_by_hash
+                .entry(sib_key)
+                .or_default()
+                .push(SiblingObservation {
+                    instance_id: other.info.instance_id.clone(),
+                    info_hash: other.info.info_hash.clone(),
+                    online: true,
+                    shares_payload: false,
+                    state: format!("{:?}", other.info.state),
+                });
+            for file in &other.info.files {
+                let path = local_path(other.backend.as_ref(), &file.path)?;
+                if let Ok(id) = StorageEngine::inspect_file(&path) {
+                    if id.ino != 0 {
+                        sibling_inodes.insert((id.dev, id.ino));
+                    }
+                }
+                sibling_paths.insert(std::fs::canonicalize(&path).unwrap_or(path));
+            }
+        }
+
+        let mut planned_paths = HashSet::new();
+        let mut planned_targets: Vec<PlannedTarget> = Vec::with_capacity(report.hashes.len());
+        let mut target_policy_digests = BTreeMap::new();
+
+        // Preflight EVERY target in the batch before any authority side effect or remote detach.
+        for hash in &report.hashes {
+            let target = &targets[hash];
+            let root = if check_files || !target.info.save_path.as_os_str().is_empty() {
+                local_path(target.backend.as_ref(), &target.info.save_path)?
+            } else {
+                PathBuf::new()
+            };
+            let root_stat = if root.as_os_str().is_empty() {
+                None
+            } else {
+                stat_mount_and_ids(&root)
+            };
+            let mount_dev = root_stat.map(|(d, _, _, _)| d);
+            let mount_exists = mount_dev.is_some();
+
+            let row = &target.info;
+            let mut facts = if let Some(evidence) = target_facts {
+                let facts = evidence.get(hash).ok_or_else(|| {
+                    MonarrError::Policy(format!("missing safety evidence for transfer '{hash}'"))
+                })?;
+                if !facts.guardian_enabled || !facts.guardian_healthy {
+                    return Err(MonarrError::Policy(
+                        "guardian offline or disabled: safety status unknown".into(),
+                    ));
+                }
+                if !facts.target_present
+                    || !facts.info_hash.eq_ignore_ascii_case(hash)
+                    || !facts
+                        .instance_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&row.instance_id))
+                    || facts.delete_policy != Some(policy)
+                    || facts.attempt_generation != facts.writer_lease.attempt_generation
+                    || facts.attempt_generation.is_some_and(|g| g <= 0)
+                    || (facts.writer_lease.owner_job_id.is_some()
+                        && facts.attempt_generation.is_none())
+                    || (check_files && !facts.file_list_present)
+                    || facts.total_bytes != row.total_bytes
+                    || facts.is_private_metainfo != Some(row.is_private)
+                    || !facts
+                        .tracker_rule
+                        .as_ref()
+                        .is_some_and(|rule| rule.tracker_domain == row.tracker_domain)
+                    || !facts.active_readers.check_available
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "stale or incomplete safety evidence for transfer '{hash}' on '{}'",
+                        row.instance_id
+                    )));
+                }
+                facts.clone()
+            } else {
+                // Only public transfers reach this path. A successful callback
+                // is not a tracker duty evaluation.
+                SafetyEvidenceFacts {
+                    instance_id: Some(row.instance_id.clone()),
+                    info_hash: row.info_hash.clone(),
+                    delete_policy: Some(policy),
+                    total_bytes: row.total_bytes,
+                    is_private_metainfo: Some(row.is_private),
+                    tracker_rule: None,
+                    active_readers: ActiveReaderEvidence {
+                        check_available: true,
+                        ..Default::default()
+                    },
+                    guardian_enabled: true,
+                    guardian_healthy: true,
+                    target_present: true,
+                    evidence_timestamp: Some(now),
+                    policy_context: format!(
+                        "checked policy={policy:?};instance={}",
+                        row.instance_id
+                    ),
+                    ..Default::default()
+                }
+            };
+            // Unmanaged transfers can lack a DB generation. Bind the receipt
+            // to the observed client generation as well as the DB owner.
+            let identity = serde_json::to_string(&(
+                row.backend,
+                &row.id,
+                row.added_at,
+                &row.info_hash_v2,
+                &facts.writer_lease.owner_job_id,
+            ))
+            .map_err(|e| MonarrError::Internal(e.to_string()))?;
+            facts
+                .policy_context
+                .push_str(&monarr_core::compute_policy_digest(&identity, None));
+            facts.file_list_present = !row.files.is_empty();
+
+            let mut observed_files = Vec::new();
+            let mut target_queued = Vec::new();
+            let mut active_reader_hits = 0usize;
+            let mut shared_sibling_hits = 0usize;
+
+            if check_files {
+                for file in &target.info.files {
+                    report.total_files_inspected += 1;
+                    let path = local_path(target.backend.as_ref(), &file.path)?;
+                    if !path.starts_with(&root) || path == root {
+                        return Err(MonarrError::Policy(format!(
+                            "transfer file '{}' outside save root '{}'",
+                            path.display(),
+                            root.display()
+                        )));
+                    }
+                    let canonical = match std::fs::canonicalize(&path) {
+                        Ok(p) => p,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            report.missing_or_skipped += 1;
+                            observed_files.push(ObservedFileIdentity {
+                                path: path.to_string_lossy().into_owned(),
+                                dev: 0,
+                                ino: 0,
+                                nlink: 0,
+                                size_bytes: file.size_bytes,
+                                revision: None,
+                                stat_ok: false,
+                                library_owned: false,
+                                uid: None,
+                                gid: None,
+                                mode: None,
+                            });
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let id = StorageEngine::inspect_file(&path)?;
+                    let ownership = stat_mount_and_ids(&path);
+                    let library_owned = facts.files.iter().any(|f| {
+                        f.library_owned
+                            && ((f.dev == id.dev && f.ino == id.ino)
+                                || f.path == path.to_string_lossy())
+                    });
+                    observed_files.push(ObservedFileIdentity {
+                        path: path.to_string_lossy().into_owned(),
+                        dev: id.dev,
+                        ino: id.ino,
+                        nlink: id.nlink,
+                        size_bytes: id.size_bytes,
+                        revision: None,
+                        stat_ok: true,
+                        library_owned,
+                        uid: ownership.and_then(|o| o.1),
+                        gid: ownership.and_then(|o| o.2),
+                        mode: ownership.and_then(|o| o.3),
+                    });
+
+                    if active_reader_check
+                        .as_ref()
+                        .is_some_and(|chk| chk(&path, id.dev, id.ino))
+                    {
+                        active_reader_hits += 1;
+                        facts.active_readers.active_count =
+                            facts.active_readers.active_count.saturating_add(1);
+                        facts.active_readers.blocks_detach = true;
+                        facts
+                            .active_readers
+                            .sources
+                            .push(format!("local_reader:{}", path.display()));
+                        continue;
+                    }
+
+                    if sibling_paths.contains(&canonical)
+                        || sibling_inodes.contains(&(id.dev, id.ino))
+                    {
+                        shared_sibling_hits += 1;
+                        report.crossseed_siblings_preserved += 1;
+                        continue;
+                    }
+
+                    let outcome = storage
+                        .delete_with_policy_under_root(
+                            &root,
+                            &path,
+                            DeletePolicy::SafeHardlink,
+                            true,
+                        )
+                        .await?;
+                    if outcome.nlink_before == 1 && outcome.reason.starts_with("dry_run: eligible")
+                    {
+                        if planned_paths.insert(canonical) {
+                            target_queued.push((
+                                root.clone(),
+                                path,
+                                id,
+                                ownership.and_then(|o| o.1),
+                                ownership.and_then(|o| o.2),
+                                ownership.and_then(|o| o.3),
+                            ));
+                        }
+                    } else if outcome.nlink_before > 1 || outcome.reason.starts_with("protected") {
+                        report.hardlinks_preserved += 1;
+                    } else {
+                        report.missing_or_skipped += 1;
+                    }
+                }
+            } else {
+                observed_files = facts.files.clone();
+            }
+
+            if !observed_files.is_empty() {
+                facts.files = observed_files;
+            }
+            if shared_sibling_hits > 0 {
+                let mut sibs = sibling_observations_by_hash
+                    .get(hash)
+                    .cloned()
+                    .unwrap_or_default();
+                if sibs.is_empty() {
+                    sibs.push(SiblingObservation {
+                        instance_id: "cross-seed".into(),
+                        info_hash: hash.clone(),
+                        online: true,
+                        shares_payload: true,
+                        state: "Seeding".into(),
+                    });
+                } else {
+                    for s in &mut sibs {
+                        s.shares_payload = true;
+                    }
+                }
+                facts.siblings = sibs;
+            }
+
+            let same_mount_for_all_files = match mount_dev {
+                Some(mdev) => facts
+                    .files
+                    .iter()
+                    .filter(|f| f.stat_ok)
+                    .all(|f| f.dev == mdev),
+                None => !check_files && facts.files.is_empty(),
+            };
+            facts.mount = ObservedMountInfo {
+                root_path: root.to_string_lossy().into_owned(),
+                exists: mount_exists || (!check_files && root.as_os_str().is_empty()),
+                dev: mount_dev,
+                same_mount_for_all_files,
+                staging_same_mount: mount_exists,
+            };
+
+            let decision = SafetyDecision::evaluate(facts, Utc::now());
+            target_policy_digests.insert(hash.clone(), decision.policy_digest.clone());
+            if !decision.permissions.detach.is_known_safe() {
+                report.holds.push(RemovalHoldRecord {
+                    scope: "preflight".into(),
+                    target: hash.clone(),
+                    reason: decision.reasons.join("; "),
+                    reconciled_targets: Vec::new(),
+                });
+                return Err(MonarrError::Policy(format!(
+                    "removal blocked for '{}' on '{}': {}",
+                    hash,
+                    target.info.instance_id,
+                    decision.reasons.join("; ")
+                )));
+            }
+            if !dry_run && check_files {
+                if !mount_exists {
+                    return Err(MonarrError::Policy(format!(
+                        "target mount '{}' missing or unstatable before file operation on '{}'",
+                        root.display(),
+                        hash
+                    )));
+                }
+                if active_reader_hits > 0 {
+                    return Err(MonarrError::Policy(format!(
+                        "active media reader/playback session blocks removal for '{hash}'",
+                    )));
+                }
+                if policy == DeletePolicy::ForceDelete
+                    && (!decision.permissions.unlink.is_known_safe()
+                        || !decision.permissions.stage.is_known_safe())
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "force_delete blocked for '{}' on '{}': {}",
+                        hash,
+                        target.info.instance_id,
+                        decision.reasons.join("; ")
+                    )));
+                }
+            }
+            let stage_unshared_allowed = if decision.permissions.stage.is_known_safe() {
+                true
+            } else if policy == DeletePolicy::SafeHardlink && !target_queued.is_empty() {
+                let queued_paths: HashSet<String> = target_queued
+                    .iter()
+                    .map(|(_, p, _, _, _, _)| p.to_string_lossy().into_owned())
+                    .collect();
+                let mut subset_facts = decision.facts.clone();
+                subset_facts
+                    .files
+                    .retain(|f| queued_paths.contains(&f.path));
+                for sib in &mut subset_facts.siblings {
+                    sib.shares_payload = false;
+                }
+                !subset_facts.files.is_empty()
+                    && SafetyDecision::evaluate(subset_facts, now)
+                        .permissions
+                        .stage
+                        .is_known_safe()
+            } else {
+                false
+            };
+            if !stage_unshared_allowed {
+                target_queued.clear();
+            } else {
+                report.unshared_files_to_delete += target_queued.len();
+            }
+
+            planned_targets.push(PlannedTarget {
+                hash: hash.clone(),
+                instance_id: target.info.instance_id.clone(),
+                decision: decision.clone(),
+                root,
+                mount_dev,
+                queued_files: target_queued,
+            });
+            report.decisions.push(decision);
+        }
+
+        let batch_policy_digest = {
+            let joined: Vec<String> = target_policy_digests
+                .iter()
+                .map(|(h, d)| format!("{h}:{d}"))
+                .collect();
+            monarr_core::compute_policy_digest(&joined.join("|"), None)
+        };
+        let principal_label = auth.principal();
+        let current_receipt = BatchReviewReceipt::from_decisions_for_principal(
+            &batch_policy_digest,
+            &principal_label,
+            &report.decisions,
+            now,
+            300,
+        );
+        report.policy_digest = current_receipt.policy_digest.clone();
+        report.review_digest = current_receipt.review_digest.clone();
+
+        match auth {
+            RemovalApplyAuth::Preview { principal } => {
+                if target_facts.is_some() {
+                    let issued = self.review_store.issue(
+                        ReviewScopeKind::TransferRemove,
+                        &principal,
+                        current_receipt,
+                        now,
+                    );
+                    report.policy_digest = issued.policy_digest;
+                    report.review_digest = issued.review_digest;
+                }
+                report.verified_files = planned_targets
+                    .iter()
+                    .flat_map(|pt| {
+                        pt.queued_files
+                            .iter()
+                            .map(|(_, path, id, _, _, _)| (path.clone(), (id.dev, id.ino)))
+                    })
+                    .collect();
+                report.target_results = planned_targets
+                    .iter()
+                    .map(|pt| RemovalTargetOutcome {
+                        instance_id: pt.instance_id.clone(),
+                        info_hash: pt.hash.clone(),
+                        attempt_generation: pt.decision.facts.attempt_generation,
+                        disposition: pt.decision.disposition,
+                        permissions: pt.decision.permissions,
+                        detach_outcome: "preview".into(),
+                        reconciled_present: Some(true),
+                        detail: (!pt.decision.reasons.is_empty())
+                            .then(|| pt.decision.reasons.join("; ")),
+                    })
+                    .collect();
+                return Ok(report);
+            }
+            RemovalApplyAuth::ManualReviewed {
+                principal,
+                review_digest,
+                policy_digest,
+                receipt,
+            } => {
+                let consumed = self.review_store.validate_and_consume(
+                    ReviewScopeKind::TransferRemove,
+                    &principal,
+                    &review_digest,
+                    &policy_digest,
+                    &report.decisions,
+                    &batch_policy_digest,
+                    now,
+                )?;
+                if consumed != receipt {
+                    return Err(MonarrError::Policy(
+                        "review receipt mismatch; re-preview required".into(),
+                    ));
+                }
+            }
+            RemovalApplyAuth::AutomatedPolicy {
+                scheduler_owner: _,
+                policy_digest,
+            } => {
+                if let Some(expected_pd) = policy_digest {
+                    if expected_pd.trim() != batch_policy_digest {
+                        return Err(MonarrError::Policy(
+                            "automated removal policy_digest mismatch; re-evaluation required"
+                                .into(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Recheck authority for ALL targets in the batch before detaching the first target,
+        // then recheck authority again immediately before EACH remote detach call.
+        for pt in &planned_targets {
+            let target = &targets[&pt.hash];
+            authority(target.info.clone()).await?;
+        }
+
+        let mut remote_outcomes: Vec<RemovalTargetOutcome> =
+            Vec::with_capacity(planned_targets.len());
+        let mut partial_failure: Option<(String, String)> = None;
+
+        for (idx, pt) in planned_targets.iter().enumerate() {
+            let target = &targets[&pt.hash];
+            if let Err(err) = authority(target.info.clone()).await {
+                partial_failure = Some(("authority_revoked".into(), err.to_string()));
+                for rem in &planned_targets[idx..] {
+                    remote_outcomes.push(RemovalTargetOutcome {
+                        instance_id: rem.instance_id.clone(),
+                        info_hash: rem.hash.clone(),
+                        attempt_generation: rem.decision.facts.attempt_generation,
+                        disposition: rem.decision.disposition,
+                        permissions: rem.decision.permissions,
+                        detach_outcome: if rem.hash == pt.hash {
+                            "authority_revoked".into()
+                        } else {
+                            "not_attempted".into()
+                        },
+                        reconciled_present: None,
+                        detail: (rem.hash == pt.hash).then(|| err.to_string()),
+                    });
+                }
+                break;
+            }
+            // A client-side purge cannot be reversed if a later detach fails.
+            // All file operations wait for confirmed absence of the full batch.
+            if let Err(err) = target
+                .backend
+                .remove_observed_transfer(&target.info, DeletePolicy::TorrentOnly)
+                .await
+            {
+                partial_failure = Some(("remote_detach_failed".into(), err.to_string()));
+                remote_outcomes.push(RemovalTargetOutcome {
+                    instance_id: pt.instance_id.clone(),
+                    info_hash: pt.hash.clone(),
+                    attempt_generation: pt.decision.facts.attempt_generation,
+                    disposition: pt.decision.disposition,
+                    permissions: pt.decision.permissions,
+                    detach_outcome: "remote_failed".into(),
+                    reconciled_present: None,
+                    detail: Some(err.to_string()),
+                });
+                for rem in &planned_targets[(idx + 1)..] {
+                    remote_outcomes.push(RemovalTargetOutcome {
+                        instance_id: rem.instance_id.clone(),
+                        info_hash: rem.hash.clone(),
+                        attempt_generation: rem.decision.facts.attempt_generation,
+                        disposition: rem.decision.disposition,
+                        permissions: rem.decision.permissions,
+                        detach_outcome: "not_attempted".into(),
+                        reconciled_present: None,
+                        detail: None,
+                    });
+                }
+                break;
+            }
+            remote_outcomes.push(RemovalTargetOutcome {
+                instance_id: pt.instance_id.clone(),
+                info_hash: pt.hash.clone(),
+                attempt_generation: pt.decision.facts.attempt_generation,
+                disposition: pt.decision.disposition,
+                permissions: pt.decision.permissions,
+                detach_outcome: "detach_requested".into(),
+                reconciled_present: None,
+                detail: None,
+            });
+        }
+
+        if let Some((kind, reason)) = partial_failure {
+            // Reconcile every selected backend so callers see which targets actually detached vs remain listed.
+            let mut present_by_hash: HashMap<String, Option<bool>> = HashMap::new();
+            let mut checked = HashSet::new();
+            for pt in &planned_targets {
+                let target = &targets[&pt.hash];
+                if !checked.insert(target.info.instance_id.clone()) {
+                    continue;
+                }
+                match target.backend.removal_inventory(false).await {
+                    Ok(rows) => {
+                        let listed: HashSet<String> = rows
+                            .into_iter()
+                            .map(|r| r.info_hash.trim().to_ascii_lowercase())
+                            .collect();
+                        for sub in &planned_targets {
+                            if Arc::ptr_eq(&targets[&sub.hash].backend, &target.backend) {
+                                present_by_hash
+                                    .insert(sub.hash.clone(), Some(listed.contains(&sub.hash)));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for sub in &planned_targets {
+                            if Arc::ptr_eq(&targets[&sub.hash].backend, &target.backend) {
+                                present_by_hash.insert(sub.hash.clone(), None);
+                            }
+                        }
+                    }
+                }
+            }
+            for outcome in &mut remote_outcomes {
+                if let Some(pres) = present_by_hash.get(&outcome.info_hash).copied() {
+                    outcome.reconciled_present = pres;
+                }
+            }
+            let summary: Vec<String> = remote_outcomes
+                .iter()
+                .map(|o| {
+                    format!(
+                        "{}@{}:{} (present={:?})",
+                        o.info_hash, o.instance_id, o.detach_outcome, o.reconciled_present
+                    )
+                })
+                .collect();
+            return Err(MonarrError::Policy(format!(
+                "{kind}: {reason}; local file deletion held; reconciled=[{}]",
+                summary.join(", ")
+            )));
+        }
+
+        // An accepted command may still be pending. Confirm the entire batch on
+        // its original clients before staging or unlinking even the first payload.
+        let mut checked = HashSet::new();
+        for target in targets.values() {
+            if !checked.insert(&target.info.instance_id) {
+                continue;
+            }
+            for row in target.backend.removal_inventory(false).await? {
+                let hash = row.info_hash.trim().to_ascii_lowercase();
+                if targets
+                    .get(&hash)
+                    .is_some_and(|selected| Arc::ptr_eq(&selected.backend, &target.backend))
+                {
+                    return Err(MonarrError::Policy(format!(
+                        "transfer '{hash}' still listed on '{}', preserving all local files",
+                        target.info.instance_id
+                    )));
+                }
+            }
+        }
+        for outcome in &mut remote_outcomes {
+            outcome.detach_outcome = "detached_confirmed".into();
+            outcome.reconciled_present = Some(false);
+        }
+        report.target_results = remote_outcomes;
+
+        if !check_files {
+            return Ok(report);
+        }
+
+        let mut staged_this_batch: Vec<(StagingRestoreReceipt, PathBuf)> = Vec::new();
+        let mut staged_count = 0usize;
+
+        for pt in &planned_targets {
+            if pt.queued_files.is_empty() {
+                continue;
+            }
+            let current_root_dev = stat_mount_and_ids(&pt.root).map(|(d, _, _, _)| d);
+            if current_root_dev.is_none() || current_root_dev != pt.mount_dev {
+                rollback_staged_batch(&mut staged_this_batch);
+                return Err(MonarrError::Policy(format!(
+                    "mount '{}' disappeared or changed device before local file operation; restored staged files",
+                    pt.root.display()
+                )));
+            }
+
+            for (root, path, expected, uid, gid, mode) in &pt.queued_files {
+                // Re-check mount device immediately before EVERY file operation.
+                let mount_now = stat_mount_and_ids(root).map(|(d, _, _, _)| d);
+                if mount_now.is_none() || mount_now != pt.mount_dev {
+                    rollback_staged_batch(&mut staged_this_batch);
+                    return Err(MonarrError::Policy(format!(
+                        "mount '{}' disappeared before local file operation '{}'; restored staged files",
+                        root.display(),
+                        path.display()
+                    )));
+                }
+
+                // Re-check local (dev, ino), nlink == 1, and active readers immediately before file op.
+                let ok_identity = StorageEngine::inspect_file(path)
+                    .ok()
+                    .filter(|id| id.dev == expected.dev && id.ino == expected.ino && id.nlink == 1);
+                let Some(id_now) = ok_identity else {
+                    report.missing_or_skipped += 1;
+                    report.file_results.push(RemovalFileOutcome {
+                        path: path.to_string_lossy().into_owned(),
+                        dev: expected.dev,
+                        ino: expected.ino,
+                        action: "held_identity_or_link_changed".into(),
+                        staged_path: None,
+                        receipt_id: None,
+                        detail: Some("local (dev, ino) or nlink!=1 changed before file op".into()),
+                    });
+                    report.holds.push(RemovalHoldRecord {
+                        scope: "local_recheck".into(),
+                        target: path.to_string_lossy().into_owned(),
+                        reason: "local file identity changed or new hardlink appeared".into(),
+                        reconciled_targets: Vec::new(),
+                    });
+                    continue;
+                };
+                if active_reader_check
+                    .as_ref()
+                    .is_some_and(|chk| chk(path, id_now.dev, id_now.ino))
+                {
+                    report.missing_or_skipped += 1;
+                    report.file_results.push(RemovalFileOutcome {
+                        path: path.to_string_lossy().into_owned(),
+                        dev: id_now.dev,
+                        ino: id_now.ino,
+                        action: "held_active_reader".into(),
+                        staged_path: None,
+                        receipt_id: None,
+                        detail: Some("active reader opened before local file op".into()),
+                    });
+                    report.holds.push(RemovalHoldRecord {
+                        scope: "local_recheck".into(),
+                        target: path.to_string_lossy().into_owned(),
+                        reason: "active reader opened before local file op".into(),
+                        reconciled_targets: Vec::new(),
+                    });
+                    continue;
+                }
+
+                if fail_staging_after.is_some_and(|limit| staged_count >= limit) {
+                    rollback_staged_batch(&mut staged_this_batch);
+                    return Err(MonarrError::Storage(format!(
+                        "interrupted while staging '{}'; restored {} staged file(s)",
+                        path.display(),
+                        staged_this_batch.len()
+                    )));
+                }
+
+                let recycle_root = root.join(".RecycleBin");
+                let stage_dir = recycle_root.join(".monarr-stage");
+                let receipts_dir = recycle_root.join(".monarr-receipts");
+                ensure_private_dir(&recycle_root)?;
+                ensure_private_dir(&stage_dir)?;
+                ensure_private_dir(&receipts_dir)?;
+                let canon_stage_dir = std::fs::canonicalize(&stage_dir)?;
+
+                let seq = RECEIPT_SEQ.fetch_add(1, Ordering::Relaxed);
+                let receipt_id = format!("rm-{}-{seq}", now.timestamp_millis(),);
+                let staged_name = safe_stage_filename(&receipt_id, path);
+                let receipt_path = receipts_dir.join(format!("{receipt_id}.json"));
+                let (mut receipt, staged_path, verified_id) = prepare_pending_staging_receipt(
+                    receipt_id.clone(),
+                    "safe_remove",
+                    path,
+                    &canon_stage_dir,
+                    std::ffi::OsStr::new(&staged_name),
+                    Some(root.as_path()),
+                    None,
+                )?;
+                let canon_src = PathBuf::from(&receipt.original_path);
+                if verified_id != *expected
+                    || (receipt.uid, receipt.gid, receipt.mode) != (*uid, *gid, *mode)
+                {
+                    rollback_staged_batch(&mut staged_this_batch);
+                    return Err(MonarrError::Policy(
+                        "file identity changed before staging".into(),
+                    ));
+                }
+                write_receipt_atomic(&receipt_path, &receipt)?;
+
+                let parent_id = receipt.parent_dev.zip(receipt.parent_ino);
+                match StorageEngine::recycle_file_under_parent(
+                    &canon_src,
+                    &staged_path,
+                    &verified_id,
+                    parent_id,
+                    true,
+                ) {
+                    Ok(_) => {
+                        receipt.state = StagingReceiptState::Staged;
+                        write_receipt_atomic(&receipt_path, &receipt)?;
+                        staged_count += 1;
+                        staged_this_batch.push((receipt.clone(), receipt_path));
+                        report.deleted_files += 1;
+                        report.staging_receipts.push(receipt);
+                        report.file_results.push(RemovalFileOutcome {
+                            path: path.to_string_lossy().into_owned(),
+                            dev: verified_id.dev,
+                            ino: verified_id.ino,
+                            action: "staged".into(),
+                            staged_path: Some(staged_path.to_string_lossy().into_owned()),
+                            receipt_id: Some(receipt_id),
+                            detail: None,
+                        });
+                        // Preserve original parent directories on reversible staging so
+                        // restore never needs to recreate unverified directories.
+                    }
+                    Err(error) => {
+                        receipt.state = StagingReceiptState::Failed;
+                        let _ = write_receipt_atomic(&receipt_path, &receipt);
+                        rollback_staged_batch(&mut staged_this_batch);
+                        return Err(MonarrError::Storage(format!(
+                                "failed same-mount staging for '{}': {error}; restored prior staged files",
+                                path.display()
+                            )));
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_core::{
+        AddTransferRequest, TrackerRuleEvidence, TransferAction, TransferBackendKind, TransferFile,
+        WriterLeaseEvidence,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    enum AfterRemove {
+        Absent,
+        Listed,
+        Unavailable,
+    }
+
+    struct RemovalClient {
+        row: TransferInfo,
+        replaced: AtomicBool,
+        acknowledged: AtomicBool,
+        after_remove: AfterRemove,
+        link_on_detach: Option<(PathBuf, PathBuf)>,
+    }
+
+    impl RemovalClient {
+        fn current(&self) -> TransferInfo {
+            let mut info = self.row.clone();
+            if self.replaced.load(Ordering::SeqCst) {
+                info.added_at += chrono::Duration::seconds(1);
+            }
+            info
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TransferBackend for RemovalClient {
+        fn kind(&self) -> TransferBackendKind {
+            self.row.backend
+        }
+        #[allow(clippy::misnamed_getters)]
+        fn name(&self) -> &str {
+            &self.row.instance_id
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            if self.acknowledged.load(Ordering::SeqCst) {
+                match self.after_remove {
+                    AfterRemove::Absent => return Ok(vec![]),
+                    AfterRemove::Listed => {}
+                    AfterRemove::Unavailable => {
+                        return Err(MonarrError::Policy("inventory unavailable".into()))
+                    }
+                }
+            }
+            Ok(vec![self.current()])
+        }
+        async fn remove_observed_transfer(
+            &self,
+            observed: &TransferInfo,
+            delete_policy: DeletePolicy,
+        ) -> Result<()> {
+            if observed.added_at != self.current().added_at {
+                return Err(MonarrError::Policy("generation changed".into()));
+            }
+            self.control_transfer(&observed.info_hash, TransferAction::Remove, delete_policy)
+                .await
+        }
+        async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+            unreachable!()
+        }
+        async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+            unreachable!()
+        }
+        async fn control_transfer(
+            &self,
+            hash: &str,
+            action: TransferAction,
+            policy: DeletePolicy,
+        ) -> Result<()> {
+            assert_eq!(hash, self.row.info_hash);
+            assert_eq!(action, TransferAction::Remove);
+            assert_eq!(policy, DeletePolicy::TorrentOnly);
+            assert!(!self.acknowledged.swap(true, Ordering::SeqCst));
+            if let Some((src, dst)) = &self.link_on_detach {
+                std::fs::hard_link(src, dst)?;
+            }
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_keeps_the_generation_selected_before_a_redownload() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("episode.mkv");
+        std::fs::write(&path, b"payload")?;
+        let router = TransferRouter::new(Default::default());
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "a".repeat(40),
+                instance_id: "usenet".into(),
+                backend: TransferBackendKind::Usenet,
+                save_path: root,
+                files: vec![TransferFile {
+                    path: path.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        router.register_backend(client.clone()).await;
+        for policy in [DeletePolicy::TorrentOnly, DeletePolicy::SafeHardlink] {
+            client.replaced.store(false, Ordering::SeqCst);
+            let result = router
+                .remove_transfers_checked(
+                    &storage,
+                    None,
+                    std::slice::from_ref(&client.row.info_hash),
+                    policy,
+                    false,
+                    |_| {
+                        client.replaced.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await;
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("generation changed"));
+            assert!(!client.acknowledged.load(Ordering::SeqCst));
+            assert_eq!(std::fs::read(&path)?, b"payload");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_removal_requires_confirmed_absence_for_entire_batch() -> Result<()> {
+        use AfterRemove::*;
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        for second in [Listed, Unavailable, Absent] {
+            let dir = tempfile::tempdir()?;
+            let root = dir.path().canonicalize()?;
+            let router = TransferRouter::new(Default::default());
+            let mut clients = Vec::new();
+            let mut hashes = Vec::new();
+            for (id, after_remove) in [("a", Absent), ("b", second)] {
+                let path = root.join(format!("{id}.mkv"));
+                std::fs::write(&path, b"payload")?;
+                hashes.push(id.repeat(40));
+                let client = Arc::new(RemovalClient {
+                    row: TransferInfo {
+                        info_hash: id.to_ascii_uppercase().repeat(40),
+                        instance_id: id.into(),
+                        backend: TransferBackendKind::Qbittorrent,
+                        save_path: root.clone(),
+                        files: vec![TransferFile {
+                            path,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    replaced: AtomicBool::new(false),
+                    acknowledged: AtomicBool::new(false),
+                    after_remove,
+                    link_on_detach: None,
+                });
+                router.register_backend(client.clone()).await;
+                clients.push(client);
+            }
+            let result = router
+                .remove_transfers_checked(
+                    &storage,
+                    None,
+                    &hashes,
+                    DeletePolicy::SafeHardlink,
+                    false,
+                    |_| Ok(()),
+                )
+                .await;
+            assert!(clients
+                .iter()
+                .all(|c| c.acknowledged.load(Ordering::SeqCst)));
+            match second {
+                Absent => assert_eq!(result?.deleted_files, 2),
+                Listed => assert!(result.unwrap_err().to_string().contains("still listed")),
+                Unavailable => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("inventory unavailable")),
+            }
+            for client in clients {
+                let path = &client.row.files[0].path;
+                if matches!(second, Absent) {
+                    assert!(!path.exists());
+                } else {
+                    assert_eq!(std::fs::read(path)?, b"payload");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_preview_preserves_protected_hardlink_seed_across_repeats() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let save_root = base.join("downloads");
+        let library_root = base.join("library");
+        std::fs::create_dir_all(&save_root)?;
+        std::fs::create_dir_all(&library_root)?;
+
+        let seed_path = save_root.join("seed.mkv");
+        let library_path = library_root.join("seed.mkv");
+        let bytes = b"protected-seed-bytes";
+        std::fs::write(&seed_path, bytes)?;
+        std::fs::hard_link(&seed_path, &library_path)?;
+
+        let seed_id_before = StorageEngine::inspect_file(&seed_path)?;
+        let library_id_before = StorageEngine::inspect_file(&library_path)?;
+        assert_eq!(seed_id_before.nlink, 2);
+        assert_eq!(library_id_before.nlink, 2);
+
+        let router = TransferRouter::new(Default::default());
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "c".repeat(40),
+                instance_id: "qbit-main".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                tracker_domain: Some("example.tracker".into()),
+                save_path: save_root,
+                files: vec![TransferFile {
+                    path: seed_path.clone(),
+                    size_bytes: bytes.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        router.register_backend(client.clone()).await;
+
+        let inventory_before = router.list_transfers_fresh(true).await?;
+        for policy in [DeletePolicy::SafeHardlink, DeletePolicy::ForceDelete] {
+            for _ in 0..2 {
+                let report = router
+                    .remove_transfers_checked(
+                        &storage,
+                        Some("qbit-main"),
+                        std::slice::from_ref(&client.row.info_hash),
+                        policy,
+                        true,
+                        |_| Ok(()),
+                    )
+                    .await?;
+                assert!(report.ok);
+                assert!(report.dry_run);
+                assert_eq!(report.delete_policy, policy);
+                assert_eq!(report.affected_transfers, 1);
+                assert_eq!(report.deleted_files, 0);
+                assert_eq!(report.unshared_files_to_delete, 0);
+                assert!(report.verified_files.is_empty());
+                if policy == DeletePolicy::SafeHardlink {
+                    assert_eq!(report.total_files_inspected, 1);
+                    assert_eq!(report.hardlinks_preserved, 1);
+                }
+                assert!(!client.acknowledged.load(Ordering::SeqCst));
+                assert_eq!(std::fs::read(&seed_path)?, bytes);
+                assert_eq!(std::fs::read(&library_path)?, bytes);
+                assert_eq!(StorageEngine::inspect_file(&seed_path)?, seed_id_before);
+                assert_eq!(
+                    StorageEngine::inspect_file(&library_path)?,
+                    library_id_before
+                );
+            }
+        }
+        let inventory_after = router.list_transfers_fresh(true).await?;
+        assert_eq!(inventory_after.len(), inventory_before.len());
+        assert_eq!(inventory_after[0].info_hash, inventory_before[0].info_hash);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_preview_skips_missing_mount_without_remote_or_local_action() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let missing_mount = base.join("missing-mount");
+        let missing_file = missing_mount.join("episode.mkv");
+
+        let router = TransferRouter::new(Default::default());
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "d".repeat(40),
+                instance_id: "qbit-mount".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: missing_mount.clone(),
+                files: vec![TransferFile {
+                    path: missing_file.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        router.register_backend(client.clone()).await;
+
+        for policy in [DeletePolicy::SafeHardlink, DeletePolicy::ForceDelete] {
+            for _ in 0..2 {
+                let report = router
+                    .remove_transfers_checked(
+                        &storage,
+                        Some("qbit-mount"),
+                        std::slice::from_ref(&client.row.info_hash),
+                        policy,
+                        true,
+                        |_| Ok(()),
+                    )
+                    .await?;
+                assert!(report.ok);
+                assert!(report.dry_run);
+                assert_eq!(report.delete_policy, policy);
+                assert_eq!(report.affected_transfers, 1);
+                assert_eq!(report.deleted_files, 0);
+                assert_eq!(report.unshared_files_to_delete, 0);
+                assert!(report.verified_files.is_empty());
+                if policy == DeletePolicy::SafeHardlink {
+                    assert_eq!(report.total_files_inspected, 1);
+                    assert_eq!(report.missing_or_skipped, 1);
+                }
+                assert!(!client.acknowledged.load(Ordering::SeqCst));
+                assert!(!missing_mount.exists());
+                assert!(!missing_file.exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_preview_aborts_on_rejected_tracker_guard_without_side_effects() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("guarded.mkv");
+        let bytes = b"guarded-seed-bytes";
+        std::fs::write(&path, bytes)?;
+        let id_before = StorageEngine::inspect_file(&path)?;
+
+        let router = TransferRouter::new(Default::default());
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "e".repeat(40),
+                instance_id: "qbit-guard".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                tracker_domain: Some("passthepopcorn.me".into()),
+                save_path: root,
+                files: vec![TransferFile {
+                    path: path.clone(),
+                    size_bytes: bytes.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        router.register_backend(client.clone()).await;
+
+        // This backend did not set the private flag. The known tracker
+        // still requires explicit duty evidence, even with both callbacks.
+        let err = router
+            .remove_transfers_with_authority(
+                &storage,
+                None,
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::TorrentOnly,
+                false,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires verified Guardian tracker duty evidence"),
+            "{err}"
+        );
+
+        for policy in [DeletePolicy::SafeHardlink, DeletePolicy::ForceDelete] {
+            for _ in 0..2 {
+                let err = router
+                    .remove_transfers_checked(
+                        &storage,
+                        Some("qbit-guard"),
+                        std::slice::from_ref(&client.row.info_hash),
+                        policy,
+                        true,
+                        |info| {
+                            if info.tracker_domain.as_deref() == Some("passthepopcorn.me") {
+                                return Err(MonarrError::Policy("tracker rule revoked".into()));
+                            }
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("tracker rule revoked"));
+                assert!(!client.acknowledged.load(Ordering::SeqCst));
+                assert_eq!(std::fs::read(&path)?, bytes);
+                assert_eq!(StorageEngine::inspect_file(&path)?, id_before);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn safe_removal_skips_unlink_when_hardlink_appears_between_detach_and_unlink(
+    ) -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let save_root = base.join("downloads");
+        let library_root = base.join("library");
+        std::fs::create_dir_all(&save_root)?;
+        std::fs::create_dir_all(&library_root)?;
+
+        let seed_path = save_root.join("seed.mkv");
+        let library_path = library_root.join("seed.mkv");
+        let bytes = b"late-hardlink-protected-seed";
+        std::fs::write(&seed_path, bytes)?;
+
+        let router = TransferRouter::new(Default::default());
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "f".repeat(40),
+                instance_id: "qbit-race".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: save_root,
+                files: vec![TransferFile {
+                    path: seed_path.clone(),
+                    size_bytes: bytes.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: Some((seed_path.clone(), library_path.clone())),
+        });
+        router.register_backend(client.clone()).await;
+
+        let report = router
+            .remove_transfers_with_authority(
+                &storage,
+                Some("qbit-race"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                false,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await?;
+
+        assert!(client.acknowledged.load(Ordering::SeqCst));
+        assert_eq!(report.deleted_files, 0);
+        assert_eq!(report.missing_or_skipped, 1);
+        assert_eq!(std::fs::read(&seed_path)?, bytes);
+        assert_eq!(std::fs::read(&library_path)?, bytes);
+        assert_eq!(StorageEngine::inspect_file(&seed_path)?.nlink, 2);
+        assert_eq!(StorageEngine::inspect_file(&library_path)?.nlink, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removal_with_authority_aborts_before_client_removal_on_late_revocation() -> Result<()>
+    {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("protected-seed.mkv");
+        let bytes = b"authority-protected-seed";
+        std::fs::write(&path, bytes)?;
+        let id_before = StorageEngine::inspect_file(&path)?;
+
+        let router = TransferRouter::new(Default::default());
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "1".repeat(40),
+                instance_id: "qbit-auth".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: root,
+                files: vec![TransferFile {
+                    path: path.clone(),
+                    size_bytes: bytes.len() as u64,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        router.register_backend(client.clone()).await;
+
+        for policy in [
+            DeletePolicy::TorrentOnly,
+            DeletePolicy::SafeHardlink,
+            DeletePolicy::ForceDelete,
+        ] {
+            let authority_calls = AtomicUsize::new(0);
+            let preview = router
+                .remove_transfers_with_authority(
+                    &storage,
+                    Some("qbit-auth"),
+                    std::slice::from_ref(&client.row.info_hash),
+                    policy,
+                    true,
+                    |_| Ok(()),
+                    |_| {
+                        authority_calls.fetch_add(1, Ordering::SeqCst);
+                        async { Err(MonarrError::Policy("unexpected dry-run call".into())) }
+                    },
+                )
+                .await?;
+            assert!(preview.dry_run);
+            assert_eq!(authority_calls.load(Ordering::SeqCst), 0);
+            assert!(!client.acknowledged.load(Ordering::SeqCst));
+
+            let revoked = AtomicBool::new(false);
+            let err = router
+                .remove_transfers_with_authority(
+                    &storage,
+                    Some("qbit-auth"),
+                    std::slice::from_ref(&client.row.info_hash),
+                    policy,
+                    false,
+                    |_| {
+                        revoked.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |info| {
+                        let is_revoked = revoked.load(Ordering::SeqCst);
+                        let hash = info.info_hash;
+                        async move {
+                            if is_revoked {
+                                return Err(MonarrError::Policy(format!(
+                                    "authority revoked for {hash}"
+                                )));
+                            }
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("authority revoked"));
+            assert!(!client.acknowledged.load(Ordering::SeqCst));
+            assert_eq!(std::fs::read(&path)?, bytes);
+            assert_eq!(StorageEngine::inspect_file(&path)?, id_before);
+        }
+        Ok(())
+    }
+
+    fn base_safe_facts(
+        t: &TransferInfo,
+        now: DateTime<Utc>,
+        duty_satisfied: bool,
+    ) -> SafetyEvidenceFacts {
+        SafetyEvidenceFacts {
+            instance_id: Some(t.instance_id.clone()),
+            info_hash: t.info_hash.clone(),
+            attempt_generation: Some(1),
+            delete_policy: Some(DeletePolicy::SafeHardlink),
+            policy_revision: Some("rev-1".into()),
+            files: Vec::new(),
+            file_list_present: !t.files.is_empty(),
+            total_bytes: t.total_bytes,
+            is_private_metainfo: Some(t.is_private),
+            legacy_hnr_protected: false,
+            tracker_rule: Some(TrackerRuleEvidence {
+                tracker_domain: t.tracker_domain.clone(),
+                matched_rule: Some("test-rule".into()),
+                rule_verified: true,
+                duty_satisfied,
+                remaining_seed_secs: if duty_satisfied { 0 } else { 3600 },
+                bonus_point_keep: false,
+                min_seed_hours: 24.0,
+                min_ratio: 1.0,
+                max_seed_days: None,
+            }),
+            protected_tag_or_category: false,
+            active_transfer_busy: false,
+            siblings: Vec::new(),
+            offline_siblings: 0,
+            mirrored_instance_ambiguous: false,
+            mount: ObservedMountInfo::default(),
+            active_readers: ActiveReaderEvidence {
+                check_available: true,
+                active_count: 0,
+                blocks_detach: false,
+                sources: Vec::new(),
+            },
+            writer_lease: WriterLeaseEvidence {
+                attempt_generation: Some(1),
+                ..Default::default()
+            },
+            guardian_enabled: true,
+            guardian_healthy: true,
+            caller_owns_catalog_item: false,
+            target_present: true,
+            evidence_timestamp: Some(now),
+            observation_max_age_secs: 300,
+            policy_context: "policy=test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_remove_aborts_before_first_detach_when_second_target_blocked() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let p1 = root.join("one.mkv");
+        let p2 = root.join("two.mkv");
+        std::fs::write(&p1, b"first-bytes")?;
+        std::fs::write(&p2, b"second-bytes")?;
+
+        let c1 = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "1".repeat(40),
+                instance_id: "qbit-1".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: root.clone(),
+                files: vec![TransferFile {
+                    path: p1.clone(),
+                    size_bytes: 11,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let c2 = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "2".repeat(40),
+                instance_id: "qbit-2".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                is_private: true,
+                save_path: root.clone(),
+                files: vec![TransferFile {
+                    path: p2.clone(),
+                    size_bytes: 12,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router = TransferRouter::new(Default::default());
+        router.register_backend(c1.clone()).await;
+        router.register_backend(c2.clone()).await;
+
+        let now = Utc::now();
+        let mut facts = HashMap::new();
+        facts.insert(
+            c1.row.info_hash.clone(),
+            base_safe_facts(&c1.row, now, true),
+        );
+        facts.insert(
+            c2.row.info_hash.clone(),
+            base_safe_facts(&c2.row, now, false),
+        );
+
+        for policy in [
+            DeletePolicy::TorrentOnly,
+            DeletePolicy::SafeHardlink,
+            DeletePolicy::ForceDelete,
+        ] {
+            let targets = [c1.row.info_hash.clone(), c2.row.info_hash.clone()];
+            for dry_run in [true, false] {
+                let err = router
+                    .remove_transfers_checked(&storage, None, &targets, policy, dry_run, |_| Ok(()))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("requires verified Guardian tracker duty evidence"),
+                    "{err}"
+                );
+                assert!(!c1.acknowledged.load(Ordering::SeqCst));
+                assert!(!c2.acknowledged.load(Ordering::SeqCst));
+            }
+            for facts in facts.values_mut() {
+                facts.delete_policy = Some(policy);
+            }
+            let err = router
+                .remove_transfers_reviewed(
+                    &storage,
+                    None,
+                    &targets,
+                    policy,
+                    RemovalApplyAuth::AutomatedPolicy {
+                        scheduler_owner: "test".into(),
+                        policy_digest: None,
+                    },
+                    &facts,
+                    None,
+                    true,
+                    None,
+                    |_| Ok(()),
+                    |_| async { Ok(()) },
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("HnR obligation active"), "{err}");
+            assert!(!c1.acknowledged.load(Ordering::SeqCst));
+            assert!(!c2.acknowledged.load(Ordering::SeqCst));
+            assert_eq!(std::fs::read(&p1)?, b"first-bytes");
+            assert_eq!(std::fs::read(&p2)?, b"second-bytes");
+        }
+        Ok(())
+    }
+
+    async fn reviewed_force(
+        router: &TransferRouter,
+        storage: &StorageEngine,
+        hashes: &[String],
+        facts: &HashMap<String, SafetyEvidenceFacts>,
+        preview: Option<&RemovalReport>,
+    ) -> Result<RemovalReport> {
+        router
+            .remove_transfers_for_principal(
+                storage,
+                None,
+                hashes,
+                DeletePolicy::ForceDelete,
+                preview.is_none(),
+                "bearer:alice",
+                preview.map(|p| p.review_digest.as_str()),
+                preview.map(|p| p.policy_digest.as_str()),
+                facts,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn reviewed_force_requires_matching_evidence_then_stages_and_restores() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let path = root.join("movie.mkv");
+        std::fs::write(&path, b"movie")?;
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "8".repeat(40),
+                instance_id: "qbit-main".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: root.clone(),
+                files: vec![TransferFile {
+                    path: path.clone(),
+                    size_bytes: 5,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router = TransferRouter::new(Default::default());
+        router.register_backend(client.clone()).await;
+        let hashes = std::slice::from_ref(&client.row.info_hash);
+        let mut facts = base_safe_facts(&client.row, Utc::now(), true);
+        facts.delete_policy = Some(DeletePolicy::ForceDelete);
+        let evidence = HashMap::from([(hashes[0].clone(), facts.clone())]);
+        assert!(
+            reviewed_force(&router, &storage, hashes, &HashMap::new(), None)
+                .await
+                .is_err()
+        );
+        let preview = reviewed_force(&router, &storage, hashes, &evidence, None).await?;
+        assert_eq!(preview.unshared_files_to_delete, 1);
+        assert_eq!(preview.verified_files.len(), 1);
+        assert!(
+            reviewed_force(&router, &storage, hashes, &HashMap::new(), Some(&preview))
+                .await
+                .is_err()
+        );
+        for stale in [
+            SafetyEvidenceFacts {
+                instance_id: Some("other".into()),
+                ..facts.clone()
+            },
+            SafetyEvidenceFacts {
+                attempt_generation: Some(2),
+                ..facts.clone()
+            },
+            SafetyEvidenceFacts {
+                file_list_present: false,
+                ..facts.clone()
+            },
+            SafetyEvidenceFacts {
+                target_present: false,
+                ..facts.clone()
+            },
+            SafetyEvidenceFacts {
+                guardian_healthy: false,
+                ..facts.clone()
+            },
+            SafetyEvidenceFacts {
+                tracker_rule: None,
+                ..facts.clone()
+            },
+            SafetyEvidenceFacts {
+                evidence_timestamp: Some(Utc::now() - chrono::Duration::minutes(6)),
+                ..facts.clone()
+            },
+        ] {
+            let stale = HashMap::from([(hashes[0].clone(), stale)]);
+            assert!(
+                reviewed_force(&router, &storage, hashes, &stale, Some(&preview))
+                    .await
+                    .is_err()
+            );
+        }
+        client.replaced.store(true, Ordering::SeqCst);
+        assert!(
+            reviewed_force(&router, &storage, hashes, &evidence, Some(&preview))
+                .await
+                .is_err()
+        );
+        assert!(!client.acknowledged.load(Ordering::SeqCst));
+        assert_eq!(std::fs::read(&path)?, b"movie");
+        assert!(!root.join(".RecycleBin").exists());
+
+        let preview = reviewed_force(&router, &storage, hashes, &evidence, None).await?;
+        let applied = reviewed_force(&router, &storage, hashes, &evidence, Some(&preview)).await?;
+        assert!(client.acknowledged.load(Ordering::SeqCst));
+        assert_eq!(applied.deleted_files, 1);
+        assert_eq!(applied.file_results[0].action, "staged");
+        assert_eq!(applied.staging_receipts.len(), 1);
+        let receipt = &applied.staging_receipts[0];
+        assert_eq!(std::fs::read(&receipt.staged_path)?, b"movie");
+        assert!(!path.exists());
+        let receipt_path = root
+            .join(".RecycleBin/.monarr-receipts")
+            .join(format!("{}.json", receipt.receipt_id));
+        let restored = TransferRouter::restore_staged_from_receipt(&receipt_path)?;
+        assert_eq!(restored.state, StagingReceiptState::Restored);
+        assert_eq!(std::fs::read(&path)?, b"movie");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn batch_partial_remote_failure_stops_local_staging_and_reconciles_hold() -> Result<()> {
+        struct FailRemoveSecond {
+            inner: RemovalClient,
+        }
+        #[async_trait::async_trait]
+        impl TransferBackend for FailRemoveSecond {
+            fn kind(&self) -> TransferBackendKind {
+                self.inner.row.backend
+            }
+            #[allow(clippy::misnamed_getters)]
+            fn name(&self) -> &str {
+                &self.inner.row.instance_id
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                self.inner.list_transfers().await
+            }
+            async fn remove_observed_transfer(
+                &self,
+                _observed: &TransferInfo,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                assert_eq!(delete_policy, DeletePolicy::TorrentOnly);
+                Err(MonarrError::Network(
+                    "second backend unreachable on remove".into(),
+                ))
+            }
+            async fn get_transfer(&self, _: &str) -> Result<Option<TransferInfo>> {
+                unreachable!()
+            }
+            async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _: &str,
+                _: TransferAction,
+                _: DeletePolicy,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let p1 = root.join("ok-remote.mkv");
+        let p2 = root.join("fail-remote.mkv");
+        std::fs::write(&p1, b"keep-local-1")?;
+        std::fs::write(&p2, b"keep-local-2")?;
+
+        let c1 = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "3".repeat(40),
+                instance_id: "qbit-a".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: root.clone(),
+                files: vec![TransferFile {
+                    path: p1.clone(),
+                    size_bytes: 12,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let c2 = Arc::new(FailRemoveSecond {
+            inner: RemovalClient {
+                row: TransferInfo {
+                    info_hash: "4".repeat(40),
+                    instance_id: "qbit-b".into(),
+                    backend: TransferBackendKind::Qbittorrent,
+                    save_path: root.clone(),
+                    files: vec![TransferFile {
+                        path: p2.clone(),
+                        size_bytes: 12,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                replaced: AtomicBool::new(false),
+                acknowledged: AtomicBool::new(false),
+                after_remove: AfterRemove::Listed,
+                link_on_detach: None,
+            },
+        });
+        let router = TransferRouter::new(Default::default());
+        let hashes = [c1.row.info_hash.clone(), c2.inner.row.info_hash.clone()];
+        let evidence = [&c1.row, &c2.inner.row]
+            .into_iter()
+            .map(|row| {
+                let mut facts = base_safe_facts(row, Utc::now(), true);
+                facts.delete_policy = Some(DeletePolicy::ForceDelete);
+                (row.info_hash.clone(), facts)
+            })
+            .collect();
+        router.register_backend(c1.clone()).await;
+        router.register_backend(c2).await;
+
+        for policy in [DeletePolicy::SafeHardlink, DeletePolicy::ForceDelete] {
+            c1.acknowledged.store(false, Ordering::SeqCst);
+            let err = match policy {
+                DeletePolicy::SafeHardlink => router
+                    .remove_transfers_checked(&storage, None, &hashes, policy, false, |_| Ok(()))
+                    .await
+                    .unwrap_err(),
+                _ => {
+                    let preview =
+                        reviewed_force(&router, &storage, &hashes, &evidence, None).await?;
+                    assert_eq!(preview.unshared_files_to_delete, 2);
+                    reviewed_force(&router, &storage, &hashes, &evidence, Some(&preview))
+                        .await
+                        .unwrap_err()
+                }
+            };
+            let msg = err.to_string();
+            assert!(msg.contains("remote_detach_failed"), "{msg}");
+            assert!(msg.contains("local file deletion held"), "{msg}");
+            assert!(msg.contains("reconciled="), "{msg}");
+            assert!(msg.contains("present=Some(false)"), "{msg}");
+            assert!(msg.contains("present=Some(true)"), "{msg}");
+            assert!(c1.acknowledged.load(Ordering::SeqCst));
+            assert_eq!(std::fs::read(&p1)?, b"keep-local-1");
+            assert_eq!(std::fs::read(&p2)?, b"keep-local-2");
+            assert!(!root.join(".RecycleBin").exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn review_digest_and_active_reader_and_force_delete_checks() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let dl = root.join("downloads");
+        let lib = root.join("library");
+        std::fs::create_dir_all(&dl)?;
+        std::fs::create_dir_all(&lib)?;
+        let f = dl.join("movie.mkv");
+        std::fs::write(&f, b"movie-payload")?;
+        let id_orig = StorageEngine::inspect_file(&f)?;
+
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "5".repeat(40),
+                instance_id: "qbit-main".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: dl.clone(),
+                files: vec![TransferFile {
+                    path: f.clone(),
+                    size_bytes: 13,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router = TransferRouter::new(Default::default());
+        router.register_backend(client.clone()).await;
+
+        let mut facts = base_safe_facts(&client.row, Utc::now(), true);
+        facts.delete_policy = Some(DeletePolicy::ForceDelete);
+        let mut evidence = HashMap::from([(client.row.info_hash.clone(), facts)]);
+        // 1. Active reader blocks even ForceDelete before detach.
+        let reader: super::ActiveReaderCheck = Arc::new(|_, _, _| true);
+        let reader_err = router
+            .remove_transfers_reviewed(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::ForceDelete,
+                RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "test".into(),
+                    policy_digest: None,
+                },
+                &evidence,
+                Some(reader),
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            reader_err.to_string().contains("active reader"),
+            "{reader_err}"
+        );
+        assert!(!client.acknowledged.load(Ordering::SeqCst));
+
+        evidence
+            .get_mut(&client.row.info_hash)
+            .unwrap()
+            .delete_policy = Some(DeletePolicy::SafeHardlink);
+        // 2. Preview captures principal-bound review_digest & policy_digest; new hardlink invalidates digest before detach.
+        let preview = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                true,
+                "bearer:alice",
+                None,
+                None,
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await?;
+        assert!(preview.dry_run);
+        assert!(!preview.review_digest.is_empty());
+
+        // Missing digest or wrong principal fails closed without consuming Alice's receipt.
+        assert!(router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                false,
+                "bearer:alice",
+                None,
+                None,
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .is_err());
+        let wrong_p = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                false,
+                "bearer:bob",
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(wrong_p.to_string().contains("principal"), "{wrong_p}");
+        assert!(!client.acknowledged.load(Ordering::SeqCst));
+
+        let hardlink = lib.join("movie.mkv");
+        std::fs::hard_link(&f, &hardlink)?;
+        let stale_err = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                false,
+                "bearer:alice",
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            stale_err.to_string().contains("drifted")
+                || stale_err.to_string().contains("review_digest"),
+            "{stale_err}"
+        );
+        assert!(!client.acknowledged.load(Ordering::SeqCst));
+
+        // 3. Stale/expired review timestamp is rejected even without file changes.
+        std::fs::remove_file(&hardlink)?;
+        let past = Utc::now() - chrono::Duration::seconds(600);
+        let expired_receipt =
+            TransferRouter::build_review_receipt_for_principal(&preview, "bearer:alice", past, 60);
+        let _ = router.review_store.issue(
+            ReviewScopeKind::TransferRemove,
+            "bearer:alice",
+            expired_receipt.clone(),
+            past,
+        );
+        let exp_err = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                false,
+                "bearer:alice",
+                Some(&expired_receipt.review_digest),
+                Some(&expired_receipt.policy_digest),
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(exp_err.to_string().contains("expired"), "{exp_err}");
+        assert!(!client.acknowledged.load(Ordering::SeqCst));
+
+        // 4. Re-preview -> valid fresh review_digest applies cleanly once, then rejects replay.
+        let preview2 = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                true,
+                "bearer:alice",
+                None,
+                None,
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await?;
+        let applied = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                false,
+                "bearer:alice",
+                Some(&preview2.review_digest),
+                Some(&preview2.policy_digest),
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await?;
+        assert_eq!(applied.deleted_files, 1);
+        assert!(!f.exists());
+        assert_eq!(applied.staging_receipts.len(), 1);
+        assert_eq!(
+            StorageEngine::inspect_file(Path::new(&applied.staging_receipts[0].staged_path))?.ino,
+            id_orig.ino
+        );
+        let replay_err = router
+            .remove_transfers_for_principal(
+                &storage,
+                Some("qbit-main"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                false,
+                "bearer:alice",
+                Some(&preview2.review_digest),
+                Some(&preview2.policy_digest),
+                &evidence,
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(replay_err.to_string().contains("consumed"), "{replay_err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mount_disappearing_and_interrupted_staging_restore_exactly_once() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let f1 = root.join("ep1.mkv");
+        let f2 = root.join("ep2.mkv");
+        std::fs::write(&f1, b"episode-one-bytes")?;
+        std::fs::write(&f2, b"episode-two-bytes")?;
+        let id1_before = StorageEngine::inspect_file(&f1)?;
+        let meta1_before = std::fs::symlink_metadata(&f1)?;
+
+        let client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "6".repeat(40),
+                instance_id: "qbit-stage".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: root.clone(),
+                files: vec![
+                    TransferFile {
+                        path: f1.clone(),
+                        size_bytes: 17,
+                        ..Default::default()
+                    },
+                    TransferFile {
+                        path: f2.clone(),
+                        size_bytes: 17,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router = TransferRouter::new(Default::default());
+        router.register_backend(client.clone()).await;
+
+        // Interrupt staging immediately after staging file 1 -> rollback restores f1 matching bytes, links, ownership.
+        let err = router
+            .remove_transfers_reviewed(
+                &storage,
+                Some("qbit-stage"),
+                std::slice::from_ref(&client.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "test".into(),
+                    policy_digest: None,
+                },
+                &HashMap::from([(
+                    client.row.info_hash.clone(),
+                    base_safe_facts(&client.row, Utc::now(), true),
+                )]),
+                None,
+                true,
+                Some(1),
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("interrupted while staging"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&f1)?, b"episode-one-bytes");
+        assert_eq!(std::fs::read(&f2)?, b"episode-two-bytes");
+        let id1_after = StorageEngine::inspect_file(&f1)?;
+        assert_eq!(
+            (id1_after.dev, id1_after.ino, id1_after.nlink),
+            (id1_before.dev, id1_before.ino, id1_before.nlink)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta1_after = std::fs::symlink_metadata(&f1)?;
+            assert_eq!(meta1_after.uid(), meta1_before.uid());
+            assert_eq!(meta1_after.gid(), meta1_before.gid());
+            assert_eq!(meta1_after.mode(), meta1_before.mode());
+        }
+
+        // Exact-once idempotency on explicit receipt restore.
+        let receipt_dir = root.join(".RecycleBin/.monarr-receipts");
+        let receipt_path = std::fs::read_dir(&receipt_dir)?
+            .next()
+            .expect("receipt file")?
+            .path();
+        let r1 = TransferRouter::restore_staged_from_receipt(&receipt_path)?;
+        assert_eq!(r1.state, StagingReceiptState::Restored);
+        let r2 = TransferRouter::restore_staged_from_receipt(&receipt_path)?;
+        assert_eq!(r2.state, StagingReceiptState::Restored);
+        assert_eq!(std::fs::read(&f1)?, b"episode-one-bytes");
+
+        // Mount disappearing before file op on dry_run=false is blocked before detach.
+        let ghost_root = dir.path().join("unmounted-drive");
+        let ghost_file = ghost_root.join("ghost.mkv");
+        let ghost_client = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "7".repeat(40),
+                instance_id: "qbit-ghost".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: ghost_root,
+                files: vec![TransferFile {
+                    path: ghost_file,
+                    size_bytes: 10,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router2 = TransferRouter::new(Default::default());
+        router2.register_backend(ghost_client.clone()).await;
+        let mount_err = router2
+            .remove_transfers_checked(
+                &storage,
+                Some("qbit-ghost"),
+                std::slice::from_ref(&ghost_client.row.info_hash),
+                DeletePolicy::ForceDelete,
+                false,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+        assert!(mount_err.to_string().contains("mount"), "{mount_err}");
+        assert!(!ghost_client.acknowledged.load(Ordering::SeqCst));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn w02_staging_parent_preservation_4_boundary_recovery_and_holds() -> Result<()> {
+        let storage = StorageEngine::new(monarr_db::Database::open_in_memory()?);
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+
+        // (a) Nested last-file stage preserves release folders with matching (dev, ino, uid, gid, mode) and sha256.
+        let nested_dir = root.join("Release.Folder/Sub.Dir");
+        std::fs::create_dir_all(&nested_dir)?;
+        let only_file = nested_dir.join("only.mkv");
+        std::fs::write(&only_file, b"nested-payload-bytes")?;
+        let only_id_before = StorageEngine::inspect_file(&only_file)?;
+        let parent_id_before = StorageEngine::inspect_file(&nested_dir)?;
+        #[cfg(unix)]
+        let (only_meta_before, parent_meta_before) = (
+            std::fs::symlink_metadata(&only_file)?,
+            std::fs::symlink_metadata(&nested_dir)?,
+        );
+
+        let c_nested = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "8".repeat(40),
+                instance_id: "qbit-nested".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: root.clone(),
+                files: vec![TransferFile {
+                    path: only_file.clone(),
+                    size_bytes: 20,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router = TransferRouter::new(Default::default());
+        router.register_backend(c_nested.clone()).await;
+
+        let report = router
+            .remove_transfers_reviewed(
+                &storage,
+                Some("qbit-nested"),
+                std::slice::from_ref(&c_nested.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "test".into(),
+                    policy_digest: None,
+                },
+                &HashMap::from([(
+                    c_nested.row.info_hash.clone(),
+                    base_safe_facts(&c_nested.row, Utc::now(), true),
+                )]),
+                None,
+                true,
+                None,
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await?;
+        assert_eq!(report.deleted_files, 1);
+        assert!(!only_file.exists());
+        assert!(nested_dir.is_dir(), "empty parent dir must stay preserved");
+        assert_eq!(
+            (
+                StorageEngine::inspect_file(&nested_dir)?.dev,
+                StorageEngine::inspect_file(&nested_dir)?.ino
+            ),
+            (parent_id_before.dev, parent_id_before.ino)
+        );
+        let sr = &report.staging_receipts[0];
+        assert!(sr.sha256.as_ref().is_some_and(|s| s.len() == 64));
+        assert_eq!(sr.parent_dev, Some(parent_id_before.dev));
+        assert_eq!(sr.parent_ino, Some(parent_id_before.ino));
+        assert_eq!(
+            sr.root_path.as_deref(),
+            Some(root.to_string_lossy().as_ref())
+        );
+        let receipt_path = root
+            .join(".RecycleBin/.monarr-receipts")
+            .join(format!("{}.json", sr.receipt_id));
+
+        // Restore once -> Restored (0 moves on repeat).
+        let r_once = TransferRouter::restore_staged_from_receipt(&receipt_path)?;
+        assert_eq!(r_once.state, StagingReceiptState::Restored);
+        let r_twice = TransferRouter::restore_staged_from_receipt(&receipt_path)?;
+        assert_eq!(r_twice.state, StagingReceiptState::Restored);
+        assert_eq!(std::fs::read(&only_file)?, b"nested-payload-bytes");
+        let only_id_after = StorageEngine::inspect_file(&only_file)?;
+        assert_eq!(
+            (only_id_after.dev, only_id_after.ino, only_id_after.nlink),
+            (only_id_before.dev, only_id_before.ino, only_id_before.nlink)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let only_meta_after = std::fs::symlink_metadata(&only_file)?;
+            let parent_meta_after = std::fs::symlink_metadata(&nested_dir)?;
+            assert_eq!(only_meta_after.uid(), only_meta_before.uid());
+            assert_eq!(only_meta_after.gid(), only_meta_before.gid());
+            assert_eq!(only_meta_after.mode(), only_meta_before.mode());
+            assert_eq!(parent_meta_after.uid(), parent_meta_before.uid());
+            assert_eq!(parent_meta_after.gid(), parent_meta_before.gid());
+            assert_eq!(parent_meta_after.mode(), parent_meta_before.mode());
+        }
+
+        // (b) Multi-file batch interruption after 1st subfolder empties rolls back cleanly.
+        let batch_sub1 = root.join("Multi/Sub1");
+        let batch_sub2 = root.join("Multi/Sub2");
+        std::fs::create_dir_all(&batch_sub1)?;
+        std::fs::create_dir_all(&batch_sub2)?;
+        let mf1 = batch_sub1.join("ep1.mkv");
+        let mf2 = batch_sub2.join("ep2.mkv");
+        std::fs::write(&mf1, b"multi-ep-1")?;
+        std::fs::write(&mf2, b"multi-ep-2")?;
+        let mf1_id = StorageEngine::inspect_file(&mf1)?;
+        let c_multi = Arc::new(RemovalClient {
+            row: TransferInfo {
+                info_hash: "9".repeat(40),
+                instance_id: "qbit-multi".into(),
+                backend: TransferBackendKind::Qbittorrent,
+                save_path: root.clone(),
+                files: vec![
+                    TransferFile {
+                        index: 0,
+                        path: mf1.clone(),
+                        size_bytes: 10,
+                        ..Default::default()
+                    },
+                    TransferFile {
+                        index: 1,
+                        path: mf2.clone(),
+                        size_bytes: 10,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            replaced: AtomicBool::new(false),
+            acknowledged: AtomicBool::new(false),
+            after_remove: AfterRemove::Absent,
+            link_on_detach: None,
+        });
+        let router_multi = TransferRouter::new(Default::default());
+        router_multi.register_backend(c_multi.clone()).await;
+        let err_multi = router_multi
+            .remove_transfers_reviewed(
+                &storage,
+                Some("qbit-multi"),
+                std::slice::from_ref(&c_multi.row.info_hash),
+                DeletePolicy::SafeHardlink,
+                RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "test".into(),
+                    policy_digest: None,
+                },
+                &HashMap::from([(
+                    c_multi.row.info_hash.clone(),
+                    base_safe_facts(&c_multi.row, Utc::now(), true),
+                )]),
+                None,
+                true,
+                Some(1),
+                |_| Ok(()),
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+        assert!(err_multi.to_string().contains("interrupted"), "{err_multi}");
+        assert_eq!(std::fs::read(&mf1)?, b"multi-ep-1");
+        assert_eq!(std::fs::read(&mf2)?, b"multi-ep-2");
+        assert_eq!(
+            (
+                StorageEngine::inspect_file(&mf1)?.dev,
+                StorageEngine::inspect_file(&mf1)?.ino
+            ),
+            (mf1_id.dev, mf1_id.ino)
+        );
+
+        // (c) 4-boundary crash recovery: Pending pre-move, Pending post-move, Staged post-move, Restored.
+        let stage_dir = root.join(".RecycleBin/.monarr-stage");
+        let rdir = root.join(".RecycleBin/.monarr-receipts");
+        ensure_private_dir(&stage_dir)?;
+        ensure_private_dir(&rdir)?;
+        let canon_stage = std::fs::canonicalize(&stage_dir)?;
+
+        // Boundary 1: Pending pre-move (original still at original_path, staged absent)
+        let f_pre = nested_dir.join("crash-pre.mkv");
+        std::fs::write(&f_pre, b"crash-pre-bytes")?;
+        let (rec_pre, _, _) = prepare_pending_staging_receipt(
+            "rm-crash-pre".into(),
+            "safe_remove",
+            &f_pre,
+            &canon_stage,
+            std::ffi::OsStr::new("rm-crash-pre-crash-pre.mkv"),
+            Some(&root),
+            None,
+        )?;
+        let rp_pre = rdir.join("rm-crash-pre.json");
+        write_receipt_atomic(&rp_pre, &rec_pre)?;
+        let res_pre = TransferRouter::restore_staged_from_receipt(&rp_pre)?;
+        assert_eq!(res_pre.state, StagingReceiptState::Restored);
+        assert_eq!(std::fs::read(&f_pre)?, b"crash-pre-bytes");
+        assert_eq!(
+            TransferRouter::restore_staged_from_receipt(&rp_pre)?.state,
+            StagingReceiptState::Restored
+        );
+
+        // Boundary 2: Pending post-move (moved to staged_path, receipt still Pending)
+        let f_post = nested_dir.join("crash-post.mkv");
+        std::fs::write(&f_post, b"crash-post-bytes")?;
+        let (rec_post, dest_post, id_post) = prepare_pending_staging_receipt(
+            "rm-crash-post".into(),
+            "safe_remove",
+            &f_post,
+            &canon_stage,
+            std::ffi::OsStr::new("rm-crash-post-crash-post.mkv"),
+            Some(&root),
+            None,
+        )?;
+        let rp_post = rdir.join("rm-crash-post.json");
+        write_receipt_atomic(&rp_post, &rec_post)?;
+        StorageEngine::recycle_file_under_parent(
+            Path::new(&rec_post.original_path),
+            &dest_post,
+            &id_post,
+            rec_post.parent_dev.zip(rec_post.parent_ino),
+            true,
+        )?;
+        assert!(!f_post.exists() && dest_post.exists());
+        let res_post = TransferRouter::restore_staged_from_receipt(&rp_post)?;
+        assert_eq!(res_post.state, StagingReceiptState::Restored);
+        assert_eq!(std::fs::read(&f_post)?, b"crash-post-bytes");
+        assert!(!dest_post.exists());
+
+        // Boundary 3: Staged post-restore-move (already back at original_path, receipt still Staged)
+        let f_back = nested_dir.join("crash-back.mkv");
+        std::fs::write(&f_back, b"crash-back-bytes")?;
+        let (mut rec_back, _, _) = prepare_pending_staging_receipt(
+            "rm-crash-back".into(),
+            "safe_remove",
+            &f_back,
+            &canon_stage,
+            std::ffi::OsStr::new("rm-crash-back-crash-back.mkv"),
+            Some(&root),
+            None,
+        )?;
+        rec_back.state = StagingReceiptState::Staged;
+        let rp_back = rdir.join("rm-crash-back.json");
+        write_receipt_atomic(&rp_back, &rec_back)?;
+        let res_back = TransferRouter::restore_staged_from_receipt(&rp_back)?;
+        assert_eq!(res_back.state, StagingReceiptState::Restored);
+        assert_eq!(std::fs::read(&f_back)?, b"crash-back-bytes");
+
+        // (d) Holds: simulated mount loss & replaced parent persist StagingReceiptState::Held and never move.
+        let hold_parent = root.join("Hold.Parent");
+        std::fs::create_dir_all(&hold_parent)?;
+        let f_hold = hold_parent.join("hold.mkv");
+        std::fs::write(&f_hold, b"hold-bytes")?;
+        let (mut rec_hold, dest_hold, id_hold) = prepare_pending_staging_receipt(
+            "rm-hold-test".into(),
+            "safe_remove",
+            &f_hold,
+            &canon_stage,
+            std::ffi::OsStr::new("rm-hold-test-hold.mkv"),
+            Some(&root),
+            None,
+        )?;
+        StorageEngine::recycle_file_under_parent(
+            Path::new(&rec_hold.original_path),
+            &dest_hold,
+            &id_hold,
+            rec_hold.parent_dev.zip(rec_hold.parent_ino),
+            true,
+        )?;
+        rec_hold.state = StagingReceiptState::Staged;
+        let rp_hold = rdir.join("rm-hold-test.json");
+        write_receipt_atomic(&rp_hold, &rec_hold)?;
+
+        // Simulate missing mount root -> Held persisted
+        let mut rec_mount_loss = rec_hold.clone();
+        rec_mount_loss.root_path = Some(
+            root.join("missing-mount-point")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let rp_mount = rdir.join("rm-hold-mount.json");
+        write_receipt_atomic(&rp_mount, &rec_mount_loss)?;
+        let mount_hold_err = TransferRouter::restore_staged_from_receipt(&rp_mount).unwrap_err();
+        assert!(
+            mount_hold_err.to_string().contains("held"),
+            "{mount_hold_err}"
+        );
+        let held_mount: StagingRestoreReceipt =
+            serde_json::from_slice(&std::fs::read(&rp_mount)?).unwrap();
+        assert_eq!(held_mount.state, StagingReceiptState::Held);
+        assert!(held_mount.hold_reason.is_some());
+        assert!(dest_hold.exists());
+
+        // Simulate replaced parent dir (new ino) -> Held persisted & staged file untouched
+        std::fs::remove_dir(&hold_parent)?;
+        std::fs::create_dir_all(&hold_parent)?;
+        let parent_hold_err = TransferRouter::restore_staged_from_receipt(&rp_hold).unwrap_err();
+        assert!(
+            parent_hold_err.to_string().contains("held"),
+            "{parent_hold_err}"
+        );
+        let held_parent: StagingRestoreReceipt =
+            serde_json::from_slice(&std::fs::read(&rp_hold)?).unwrap();
+        assert_eq!(held_parent.state, StagingReceiptState::Held);
+        assert!(held_parent
+            .hold_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("replaced"));
+        assert!(!f_hold.exists() && dest_hold.exists());
+
+        Ok(())
+    }
+}

@@ -1,0 +1,1228 @@
+{
+  "date": "2026-12-12",
+  "scope": "Release policy, request approval, application reconciliation, cold inventory and disposable library trials",
+  "previous": "official-library-2026-12-12.json",
+  "workers": {
+    "cli": "agy-guard",
+    "requested_model": "gemini-4-neon-medium",
+    "effort": "medium",
+    "batches": 9,
+    "returned": 38,
+    "access": {
+      "edit": 15,
+      "review": 23
+    },
+    "assignments": [
+      {
+        "batch": 25,
+        "assignment": "syncBoth",
+        "task": "P03-C",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 25,
+        "assignment": "renameProof",
+        "task": "P07-E",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 25,
+        "assignment": "sidecarSurvey",
+        "task": "P07-E",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 25,
+        "assignment": "requestRace",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 25,
+        "assignment": "approvalIdentity",
+        "task": "P08-A",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 25,
+        "assignment": "qbColdReview",
+        "task": "P04-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 25,
+        "assignment": "decisionTrace",
+        "task": "P03-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 25,
+        "assignment": "requestCompatChecks",
+        "task": "P08-E",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 26,
+        "assignment": "twoPrincipals",
+        "task": "P08-A",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 26,
+        "assignment": "delayedRecord",
+        "task": "P03-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 26,
+        "assignment": "bindingCheck",
+        "task": "P07-B",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 26,
+        "assignment": "provisionScope",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 26,
+        "assignment": "policyUi",
+        "task": "P03-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 26,
+        "assignment": "effectFit",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 27,
+        "assignment": "uiApprove",
+        "task": "P08-B",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 27,
+        "assignment": "actorWeb",
+        "task": "P08-B",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 27,
+        "assignment": "qbitConcurrency",
+        "task": "P04-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 27,
+        "assignment": "scoringReview",
+        "task": "P03-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 27,
+        "assignment": "uiBundle",
+        "task": "P07-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 28,
+        "assignment": "dispatchFence",
+        "task": "P08-B",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 28,
+        "assignment": "mcpRevision",
+        "task": "P08-B",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 28,
+        "assignment": "pendingGap",
+        "task": "P03-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 28,
+        "assignment": "recoveryFit",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 28,
+        "assignment": "migrationGuard",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 29,
+        "assignment": "rssMovieRevision",
+        "task": "P03-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 29,
+        "assignment": "rssTvRevision",
+        "task": "P03-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 29,
+        "assignment": "revocationReview",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 29,
+        "assignment": "dispatchReplay",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 30,
+        "assignment": "legacyGrants",
+        "task": "P08-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 30,
+        "assignment": "racerProof",
+        "task": "P04-E",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 30,
+        "assignment": "grantProof",
+        "task": "P06-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 30,
+        "assignment": "routeProof",
+        "task": "P03-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 31,
+        "assignment": "approvalFinal54",
+        "task": "P08-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 31,
+        "assignment": "frozenReview54",
+        "task": "P07-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 32,
+        "assignment": "historyExpiry54",
+        "task": "P06-C",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 32,
+        "assignment": "scopeAudit54",
+        "task": "P04-E",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 33,
+        "assignment": "stoppedReplay54",
+        "task": "P04-E",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 33,
+        "assignment": "makerRead54",
+        "task": "P04-E",
+        "access": "review",
+        "exit_code": 0
+      }
+    ],
+    "orchestration": "An existing private job directory prevented one launch in batch 30. The replacement ran as approvalFinal54 in batch 31. Only started CLI jobs with a response count."
+  },
+  "task_counts": {
+    "scoped_pass": 5,
+    "partial": 51,
+    "no_new_evidence": 36
+  },
+  "task_results": {
+    "P00-A": "scoped_pass",
+    "P00-B": "partial",
+    "P00-C": "partial",
+    "P00-D": "no_new_evidence",
+    "P01-A": "partial",
+    "P01-B": "partial",
+    "P01-C": "partial",
+    "P01-D": "partial",
+    "P02-A": "scoped_pass",
+    "P02-B": "partial",
+    "P02-C": "partial",
+    "P02-D": "partial",
+    "P03-A": "partial",
+    "P03-B": "partial",
+    "P03-C": "scoped_pass",
+    "P03-D": "partial",
+    "P04-A": "scoped_pass",
+    "P04-B": "partial",
+    "P04-C": "partial",
+    "P04-D": "partial",
+    "P04-E": "partial",
+    "P04-F": "partial",
+    "P05-A": "partial",
+    "P05-B": "partial",
+    "P05-C": "partial",
+    "P05-D": "partial",
+    "P05-E": "partial",
+    "P05-F": "partial",
+    "P06-A": "partial",
+    "P06-B": "scoped_pass",
+    "P06-C": "partial",
+    "P06-D": "partial",
+    "P07-A": "partial",
+    "P07-B": "partial",
+    "P07-C": "partial",
+    "P07-D": "partial",
+    "P07-E": "partial",
+    "P08-A": "partial",
+    "P08-B": "partial",
+    "P08-C": "no_new_evidence",
+    "P08-D": "partial",
+    "P08-E": "partial",
+    "P08-F": "no_new_evidence",
+    "P09-A": "partial",
+    "P09-B": "no_new_evidence",
+    "P09-C": "partial",
+    "P09-D": "no_new_evidence",
+    "P09-E": "no_new_evidence",
+    "P10-A": "partial",
+    "P10-B": "no_new_evidence",
+    "P10-C": "no_new_evidence",
+    "P10-D": "no_new_evidence",
+    "P10-E": "no_new_evidence",
+    "P11-A": "partial",
+    "P11-B": "no_new_evidence",
+    "P11-C": "no_new_evidence",
+    "P11-D": "no_new_evidence",
+    "P12-A": "partial",
+    "P12-B": "no_new_evidence",
+    "P12-C": "no_new_evidence",
+    "P12-D": "no_new_evidence",
+    "P13-A": "partial",
+    "P13-B": "no_new_evidence",
+    "P13-C": "no_new_evidence",
+    "P13-D": "no_new_evidence",
+    "P13-E": "no_new_evidence",
+    "P14-A": "partial",
+    "P14-B": "partial",
+    "P14-C": "partial",
+    "P14-D": "no_new_evidence",
+    "P14-E": "no_new_evidence",
+    "P15-A": "partial",
+    "P15-B": "partial",
+    "P15-C": "no_new_evidence",
+    "P15-D": "no_new_evidence",
+    "P15-E": "no_new_evidence",
+    "P15-F": "no_new_evidence",
+    "P16-A": "partial",
+    "P16-B": "no_new_evidence",
+    "P16-C": "partial",
+    "P16-D": "no_new_evidence",
+    "P16-E": "no_new_evidence",
+    "P17-A": "no_new_evidence",
+    "P17-B": "no_new_evidence",
+    "P17-C": "partial",
+    "P17-D": "no_new_evidence",
+    "P17-E": "no_new_evidence",
+    "P18-A": "partial",
+    "P18-B": "partial",
+    "P18-C": "no_new_evidence",
+    "P18-D": "no_new_evidence",
+    "P18-E": "no_new_evidence"
+  },
+  "newly_partial": [
+    "P04-E"
+  ],
+  "new_scoped_passes": [
+    "P03-C"
+  ],
+  "phases_fully_accepted": 0,
+  "previous_source_sha256": "cda5653cd21a9c48e23a064a3a8a547b7e86846bffc261aff456ba52c0abc131",
+  "input_sha256": {
+    "docs/arr-rebuild/evidence/fixtures.csv": "d31b22d5d94359bdd15a01fbc0507217cb433da86021ea774fde51c35c326378",
+    "docs/arr-rebuild/evidence/workflows.csv": "d9ef392107906d06ce92cca2d11275766f8b65a4aa7f19dffe99e4297e70f0d5",
+    "docs/arr-rebuild/evidence/API-matrix.csv": "dde8d9cdc05e8d3b9128a60014401c72d905cbdcedbbf59339240a54c1c31d8c",
+    "docs/arr-rebuild/evidence/specs.json": "798a2e446c877c4fc7891c13cd7742efb7d5ab42caba421859a913e7d9634f58",
+    "docs/arr-rebuild/delivery.csv": "1bced0959980a6d927d693878cf545c5f976ef5cd6cfd299c5af1d619b9f9c4b",
+    "crates/monarr-indexers/src/app_sync.rs": "25cd3ea9570e2646eb30c207b8c4bdcfcf68ebd9ff64f3f2815154660f18f2ee",
+    "crates/monarr-db/src/playlist_occurrences.rs": "288649540b5b93c8b4aead3468a2498771245abac5935d5fc42d376fa84ba416",
+    "crates/monarr-db/src/schema.rs": "5d6022afcd26feb0ad32dfad18a9009d46d53cd26e66fec1ce71f717c40bdb4c",
+    "crates/monarr-scoring/src/trash_sync.rs": "00463e91772d30254c229ae0ee7184a8ce47ddfa72fad7585d003a7a1fc6e143",
+    "crates/monarr-scoring/src/decision.rs": "2d440079b143c5502eaa396c3031962a7d70a613be4f27c37f8e4b71d910b429",
+    "crates/monarr-scoring/src/lib.rs": "b3ab7bf27e00dea96c47d9e6bc62cb0a4e26a96ad0101100dfeef65c9042af67",
+    "crates/monarr-clients/tests/qbit_531_contract.rs": "e4f783c96f2577ae6f89901c3d4d2aef6ceaf7f1d7d2fb02f96716acf58da603",
+    "crates/monarr-clients/src/lib.rs": "1774dbc812d378239a98b12232300c1e360c366029ac837467cbc35d3e40b19e",
+    "crates/monarr-clients/src/usenet_queue/tests.rs": "0984411f2b09a2d99aafc96e11ecfcd65221f53841560bf85daab2a15dbe77d8",
+    "crates/monarr-arr/src/domains/radarr.rs": "3f9b929c9d4cbd077ab24d737c1b182263f9d3dee96236df955e1f46f6d27f1c",
+    "crates/monarr-arr/src/domains/sonarr.rs": "9b6ba4768556b26bf6b0ff8994f75a8e7b5c12643da3d486e70a1ecee0f9e600",
+    "crates/monarr-arr/src/ops/seerr.rs": "7a4a564257fea7d5f3bf1f60bf39415e9ebdf41257f0aa0b609220e2405b1574",
+    "crates/monarr-arr/src/ops/seerr/reservation.rs": "40cb4a2f3472d7226ac699ac591d8e18394941347ffd0615362af71259146215",
+    "crates/monarr-arr/src/ops/seerr/reservation_tests.rs": "73a30216fd10cede27564f2a6a09e1089cd94fde91c9a429d7591f39190b5813",
+    "crates/monarr-web/src/parity_tests.rs": "8958a90d29281c2a96272149a483340de41d782986629441bb82b2f93040e2ad",
+    "crates/monarr-web/src/auth.rs": "50001f48306d7b4a50d6f315c4e6fbfda8c98cd815cc1e07d28af39107472aea",
+    "crates/monarr-web/src/seerr_compat.rs": "1512f2bdc54bda118a7f27ec092a030e7d17b58d5429cdcb49ed68903d698eb4",
+    "crates/monarr-web/src/tests.rs": "0f1817a6ea0fbd2e4c3544e5c60b29172f78938921d5f838b7c0eb11ae7a4021",
+    "crates/monarr-web/src/handlers_media.rs": "72caba975248eaf7aae17389c74530a253fbe59fc540b38e67188003c936ec23",
+    "crates/monarr-ui/src/components/modals.rs": "ebd7c53cca3d7cbe71fd364613f68c9585f49b8b9af5d920ee59ceeeb4688fe0",
+    "crates/monarr-ui/src/views/requests.rs": "72418e72274c47a99985d460e39d28e8d856da1a72681e735e78a7ad672a0e86",
+    "crates/monarr-racer/src/actions.rs": "2d70090cb40503c41b3a416b9f280c101cf5a6851c3a42a1ff4a3475a23942f3",
+    "crates/monarr-racer/src/lib.rs": "4bd40b7d1309324dc750183eb71ad0eb52ca8fe8d9a5edaf4c73ed828d747cad",
+    "crates/monarr-racer/src/filters.rs": "d37fe3b5d9ba18ef39193fbde67b2c6b6335797d636d57d4a71d83d74cead16e",
+    "crates/monarr-mcp/src/dispatch.rs": "728c04e82525348347f02b3cfe2db1cfc7ac14ba52d03bb32aab8a3b6ecab364",
+    "crates/monarr-mcp/src/tools.rs": "46f5902c6c7bc2e3257cef9c22b3fd76e6faa39485ff99412f5b262bacf2ece0",
+    "crates/monarr-media/tests/sonarr_radarr_fidelity.rs": "3fc449f11f0c8d2fd1238be356bcbf12574ffe124b5489402001daefbfcff544",
+    "crates/monarr-media/src/tv_automation.rs": "49ed5228369c60e728cb1279d88946522485fcf2c023f3f61f8ae0b86682314a",
+    "crates/monarr-media/src/pending_releases.rs": "5948e1ff0c4783cb5c770e877ccee4d3ec523a1fab99c4d5e2287b590d396c8c",
+    "crates/monarr-media/src/sonarr_radarr.rs": "d8ea78a09ac3efa63a7ea358c0bd8712c5f8e6a91a47e77c364f88767b753c69",
+    "crates/monarr-media/src/domain_automation.rs": "9d6cf209e38addfeaea1635f902825be5367ad61f669f5cba6b5cdeec48a1bce",
+    "bin/monarr/src/runtime/control.rs": "2e246c0edb4926fa427558742c4f6ff65d32bb99f9d18ef5ba44229e2917c9a1",
+    "bin/monarr/src/runtime/tests/verified_pack/first_library.rs": "75991f15ed22dd5823900d09b08b6c2d8baa44f1d5ece277c538cd3dd328d960",
+    "bin/monarr/src/runtime/control_media.rs": "262170fc674241b4cad8cc15dcc6eb7ce7aa93a4a89aab621c0b7cc454d70807",
+    "crates/monarr-arr/src/ops/seerr/reservation/approval.rs": "602c0e22116740da7a72babd1abf37c44301590b28a19d95dc14818b3c44c8cf",
+    "crates/monarr-racer/src/admission_tests.rs": "923efb4c35cedc9bd3dd33caa32a0922b5172009264188ed51dd999733dc197d",
+    "crates/monarr-db/migrations/0054_request_approvals.sql": "86cfbaf60a863cc5b568f3f2ccf45c11b43ce8096cf038a7412793e9d2a6dacc",
+    "crates/monarr-web/src/ui/dist/monarr_ui_bg.wasm": "3c0c4e7dc1836b44d7e9bd19f78b4012c6b49b42a382dc38e2f1c4cdecbc85fd",
+    "scripts/verify_first_library.py": "5de1bfd765f993d4659fcd886bc7622f0966a437d794c5236a10bab67bb0f67b"
+  },
+  "fixture_links": 437,
+  "added_links": 16,
+  "batches": [
+    {
+      "id": "s25c",
+      "command": "PATH=\"$MEDIA_TOOL_DIR:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr-indexers -p monarr-web -p monarr-media --lib --test sonarr_radarr_fidelity -- --include-ignored --test-threads=2 seerr_compat_ prowlarr_application_reconciliation_ season_pack_import_and_inode_",
+      "exit_code": 0,
+      "passed_count": 8,
+      "failed_count": 0,
+      "test_seconds": 0.83,
+      "passed": [
+        "app_sync::tests::prowlarr_application_reconciliation_sonarr_radarr_lost_effects_and_holds",
+        "season_pack_import_and_inode_hnr_safety_on_upgrade_and_rename",
+        "seerr_compat::tests::seerr_compat_create_maps_persisted_pending_and_approved_records",
+        "seerr_compat::tests::seerr_compat_auth_discover_detail_and_requests_work",
+        "seerr_compat::tests::seerr_compat_list_maps_runtime_records_consistently_with_create",
+        "seerr_compat::tests::seerr_compat_create_refuses_unmappable_records_without_inventing_fields",
+        "seerr_compat::tests::seerr_compat_unconfirmed_create_readback_and_retry_converges",
+        "seerr_compat::tests::seerr_compat_list_refuses_corrupt_records_without_inventing_fields"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_indexers-170829cfe878ca18",
+        "target/debug/deps/monarr_media-23c11313f8bd9418",
+        "target/debug/deps/sonarr_radarr_fidelity-44769e6d5d81bb28",
+        "target/debug/deps/monarr_web-4ca6d6d25d599cda"
+      ]
+    },
+    {
+      "id": "s26",
+      "command": "PATH=\"$MEDIA_TOOL_DIR:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr -p monarr-media -p monarr-scoring -p monarr-arr --lib --bin monarr --test sonarr_radarr_fidelity -- --include-ignored --test-threads=2 native_first_library_ decision::tests:: score_explanation_from_decision_bridges_ reservation_tests:: pending_releases:: interactive_search_ranks_candidates_",
+      "exit_code": 0,
+      "passed_count": 22,
+      "failed_count": 0,
+      "test_seconds": 7.7,
+      "passed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member",
+        "ops::seerr::reservation_tests::concurrent_approve_and_decline_has_one_winner_and_no_stale_overwrite",
+        "ops::seerr::reservation_tests::ambiguous_provision_failure_prevents_second_grab_after_reopen",
+        "ops::seerr::reservation_tests::decline_rejects_approved_provisioning_fulfilled_and_removed_rows",
+        "ops::seerr::reservation_tests::concurrent_manual_approval_has_one_winner_and_stays_locked_after_reopen",
+        "ops::seerr::reservation_tests::disabled_principal_and_stale_updated_at_cannot_replay_or_reserve",
+        "ops::seerr::reservation_tests::equal_display_names_with_distinct_identities_isolate_permissions_idempotency_and_quota",
+        "ops::seerr::reservation_tests::manual_approve_preserves_synthetic_record_ownership",
+        "ops::seerr::reservation_tests::final_quota_slot_race_admits_one_winner_and_replays_its_id",
+        "ops::seerr::reservation_tests::mark_request_failed_guards_pending_ambiguous_dispatch_decline_fulfilled_and_races",
+        "ops::seerr::reservation_tests::provisioner_sees_saved_row_on_auto_approve",
+        "ops::seerr::reservation_tests::same_key_with_different_input_conflicts_without_reserving",
+        "ops::seerr::reservation_tests::same_key_replays_same_id_after_reopen",
+        "ops::seerr::reservation_tests::settlement_linked_rejects_stale_revision_concurrent_decline_and_fulfilled_other_item",
+        "ops::seerr::reservation_tests::user_and_identical_label_hold_independent_keys_and_quotas",
+        "pending_releases::tests::stale_or_ambiguous_identities_do_not_collide_or_shadow_held_candidates",
+        "pending_releases::tests::delayed_candidate_survives_failed_source_query_and_policy_change",
+        "interactive_search_ranks_candidates_and_explains_rejections",
+        "decision::tests::upgradable_specification_covers_all_seven_branches",
+        "decision::tests::policy_revision_tracks_rules_across_search_modes_and_legacy_json",
+        "trash_sync::tests::score_explanation_from_decision_bridges_canonical_output"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr-822e2af6054992ef",
+        "target/debug/deps/monarr_arr-f6e9e2ceedc83fd3",
+        "target/debug/deps/monarr_media-be2b1c58d5e51b6c",
+        "target/debug/deps/sonarr_radarr_fidelity-4c984d385de173bc",
+        "target/debug/deps/monarr_scoring-d8549217cfd3b831"
+      ]
+    },
+    {
+      "id": "q27",
+      "command": "cargo test --offline --locked -p monarr-clients --test qbit_531_contract -- cold_concurrent_inventory_reads_",
+      "exit_code": 101,
+      "passed_count": 0,
+      "failed_count": 1,
+      "test_seconds": 0.03,
+      "passed": [],
+      "failed": [
+        "cold_concurrent_inventory_reads_coalesce_single_login_without_mutation_or_stale_fallback"
+      ],
+      "targets": [
+        "target/debug/deps/qbit_531_contract-c81b8b3f712f45a5"
+      ]
+    },
+    {
+      "id": "q27b",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-clients --lib --test qbit_531_contract -- cold_concurrent_inventory_reads_ qbittorrent_adapter_logs_in_ qbit_url_validation_and_login_ legacy_505_and_467_ v531_contract_ qbittorrent_reports_live_version_",
+      "exit_code": 0,
+      "passed_count": 6,
+      "failed_count": 0,
+      "test_seconds": 0.05,
+      "passed": [
+        "tests::qbit_url_validation_and_login_403_backoff_prevent_ip_ban",
+        "tests::qbittorrent_reports_live_version_and_buildinfo_and_skips_empty_login",
+        "tests::qbittorrent_adapter_logs_in_and_lists_torrents",
+        "legacy_505_and_467_fallback_and_401_backoff_and_403_add_retry",
+        "v531_contract_covers_bugfixes_split_auth_and_power_api",
+        "cold_concurrent_inventory_reads_coalesce_single_login_without_mutation_or_stale_fallback"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_clients-e42a4b7d98bec177",
+        "target/debug/deps/qbit_531_contract-c81b8b3f712f45a5"
+      ]
+    },
+    {
+      "id": "s28",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-arr -p monarr-db -p monarr-web -p monarr-mcp -p monarr-scoring --lib --test ecosystem_tests -- --test-threads=3 ops::seerr::reservation_tests:: ops::seerr::tests:: playlist_and_request_upgrade_ seerr_requests_quota_ parity_10_argon2id_ parity_mutating_tools_ parity_tool_schemas_annotations_ policy_revision_tracks_ request_approve_rich",
+      "exit_code": 101,
+      "passed_count": 28,
+      "failed_count": 2,
+      "test_seconds": 9.18,
+      "passed": [
+        "ops::seerr::reservation_tests::concurrent_approve_and_decline_has_one_winner_and_no_stale_overwrite",
+        "ops::seerr::reservation_tests::ambiguous_provision_failure_prevents_second_grab_after_reopen",
+        "ops::seerr::reservation_tests::concurrent_manual_approval_has_one_winner_and_stays_locked_after_reopen",
+        "ops::seerr::reservation_tests::decline_rejects_approved_provisioning_fulfilled_and_removed_rows",
+        "ops::seerr::reservation_tests::equal_display_names_with_distinct_identities_isolate_permissions_idempotency_and_quota",
+        "ops::seerr::reservation_tests::disabled_principal_and_stale_updated_at_cannot_replay_or_reserve",
+        "ops::seerr::reservation_tests::final_quota_slot_race_admits_one_winner_and_replays_its_id",
+        "ops::seerr::reservation_tests::mark_request_failed_guards_pending_ambiguous_dispatch_decline_fulfilled_and_races",
+        "ops::seerr::reservation_tests::p08b_claim_rejects_stale_options_or_target_and_settle_links_approval",
+        "ops::seerr::reservation_tests::provisioner_sees_saved_row_on_auto_approve",
+        "ops::seerr::reservation_tests::same_key_replays_same_id_after_reopen",
+        "ops::seerr::reservation_tests::same_key_with_different_input_conflicts_without_reserving",
+        "ops::seerr::reservation_tests::settlement_linked_rejects_stale_revision_concurrent_decline_and_fulfilled_other_item",
+        "ops::seerr::reservation_tests::user_and_identical_label_hold_independent_keys_and_quotas",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants_after_restart",
+        "ops::seerr::tests::linked_tv_requests_are_provisioned_on_manual_and_auto_approval",
+        "ops::seerr::tests::password_hashing_and_session_validation_and_revocation",
+        "ops::seerr::tests::plex_oauth_linking_vault_and_concurrent_invite_redemption",
+        "ops::seerr::tests::quotas_4k_slots_additive_seasons_availability_and_issues",
+        "ops::seerr::tests::request_filters_precede_paging_and_legacy_restricted_rows_stay_private",
+        "ops::seerr::tests::tv_nonconsecutive_seasons_reconcile_across_restart_and_missing_file",
+        "seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner",
+        "playlist_occurrences::tests::playlist_and_request_upgrade_reopens_with_prior_rows_and_no_invented_owners",
+        "dispatch::parity_tests::parity_tool_schemas_annotations_and_toolsets_are_valid",
+        "dispatch::parity_tests::parity_mutating_tools_enforce_readonly_and_two_phase_confirmation",
+        "decision::tests::policy_revision_tracks_rules_across_search_modes_and_legacy_json",
+        "parity_tests::parity_10_argon2id_rbac_sessions_requests_issues_and_notifications"
+      ],
+      "failed": [
+        "ops::seerr::reservation_tests::manual_approve_preserves_synthetic_record_ownership",
+        "ops::seerr::reservation_tests::p08b_stale_revision_manager_override_revoke_and_reopen_claim"
+      ],
+      "targets": [
+        "target/debug/deps/monarr_arr-412c4d0168d4f8dd",
+        "target/debug/deps/ecosystem_tests-8c826ef0ecd8f61e",
+        "target/debug/deps/monarr_db-031c0a030a9a9373",
+        "target/debug/deps/monarr_mcp-8fe3dc7942ba871e",
+        "target/debug/deps/monarr_scoring-d8ca54c33b5d635c",
+        "target/debug/deps/monarr_web-5c30567b26c71291"
+      ]
+    },
+    {
+      "id": "s28b",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-arr -p monarr-db -p monarr-web -p monarr-mcp -p monarr-scoring --lib --test ecosystem_tests -- --test-threads=3 ops::seerr::reservation_tests:: ops::seerr::tests:: playlist_and_request_upgrade_ seerr_requests_quota_ parity_10_argon2id_ parity_mutating_tools_ parity_tool_schemas_annotations_ policy_revision_tracks_ request_approve_rich",
+      "exit_code": 0,
+      "passed_count": 31,
+      "failed_count": 0,
+      "test_seconds": 9.53,
+      "passed": [
+        "ops::seerr::reservation_tests::concurrent_approve_and_decline_has_one_winner_and_no_stale_overwrite",
+        "ops::seerr::reservation_tests::ambiguous_provision_failure_prevents_second_grab_after_reopen",
+        "ops::seerr::reservation_tests::concurrent_manual_approval_has_one_winner_and_stays_locked_after_reopen",
+        "ops::seerr::reservation_tests::decline_rejects_approved_provisioning_fulfilled_and_removed_rows",
+        "ops::seerr::reservation_tests::disabled_principal_and_stale_updated_at_cannot_replay_or_reserve",
+        "ops::seerr::reservation_tests::equal_display_names_with_distinct_identities_isolate_permissions_idempotency_and_quota",
+        "ops::seerr::reservation_tests::final_quota_slot_race_admits_one_winner_and_replays_its_id",
+        "ops::seerr::reservation_tests::manual_approve_preserves_synthetic_record_ownership",
+        "ops::seerr::reservation_tests::mark_request_failed_guards_pending_ambiguous_dispatch_decline_fulfilled_and_races",
+        "ops::seerr::reservation_tests::p08b_claim_rejects_stale_options_or_target_and_settle_links_approval",
+        "ops::seerr::reservation_tests::provisioner_sees_saved_row_on_auto_approve",
+        "ops::seerr::reservation_tests::p08b_stale_revision_manager_override_revoke_and_reopen_claim",
+        "ops::seerr::reservation_tests::same_key_with_different_input_conflicts_without_reserving",
+        "ops::seerr::reservation_tests::same_key_replays_same_id_after_reopen",
+        "ops::seerr::reservation_tests::settlement_linked_rejects_stale_revision_concurrent_decline_and_fulfilled_other_item",
+        "ops::seerr::reservation_tests::user_and_identical_label_hold_independent_keys_and_quotas",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants_after_restart",
+        "ops::seerr::tests::linked_tv_requests_are_provisioned_on_manual_and_auto_approval",
+        "ops::seerr::tests::password_hashing_and_session_validation_and_revocation",
+        "ops::seerr::tests::plex_oauth_linking_vault_and_concurrent_invite_redemption",
+        "ops::seerr::tests::quotas_4k_slots_additive_seasons_availability_and_issues",
+        "ops::seerr::tests::request_filters_precede_paging_and_legacy_restricted_rows_stay_private",
+        "ops::seerr::tests::tv_nonconsecutive_seasons_reconcile_across_restart_and_missing_file",
+        "seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner",
+        "playlist_occurrences::tests::playlist_and_request_upgrade_reopens_with_prior_rows_and_no_invented_owners",
+        "dispatch::parity_tests::parity_tool_schemas_annotations_and_toolsets_are_valid",
+        "dispatch::parity_tests::request_approve_rich_binds_expected_revision_and_fixes_actor_mcp",
+        "dispatch::parity_tests::parity_mutating_tools_enforce_readonly_and_two_phase_confirmation",
+        "decision::tests::policy_revision_tracks_rules_across_search_modes_and_legacy_json",
+        "parity_tests::parity_10_argon2id_rbac_sessions_requests_issues_and_notifications"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_arr-412c4d0168d4f8dd",
+        "target/debug/deps/ecosystem_tests-8c826ef0ecd8f61e",
+        "target/debug/deps/monarr_db-031c0a030a9a9373",
+        "target/debug/deps/monarr_mcp-8fe3dc7942ba871e",
+        "target/debug/deps/monarr_scoring-d8ca54c33b5d635c",
+        "target/debug/deps/monarr_web-5c30567b26c71291"
+      ]
+    },
+    {
+      "id": "s29b",
+      "command": "PATH=\"$MEDIA_TOOL_DIR:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr -p monarr-media -p monarr-scoring -p monarr-arr -p monarr-web -p monarr-mcp --lib --bin monarr --test sonarr_radarr_fidelity -- --include-ignored --test-threads=2 native_first_library_ decision::tests:: score_explanation_from_decision_bridges_ pending_releases:: interactive_search_ranks_candidates_ movie_rss_delay_ tv_rss_delay_ request_approve_rich_ seerr_compat_ parity_10_argon2id_ movie_rss_sync_dry_run_",
+      "exit_code": 0,
+      "passed_count": 23,
+      "failed_count": 0,
+      "test_seconds": 9.52,
+      "passed": [
+        "runtime::tests::seerr_service::seerr_compat_shared_key_never_spends_admin_identity_or_approval",
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member",
+        "dispatch::parity_tests::request_approve_rich_binds_expected_revision_and_fixes_actor_mcp",
+        "domain_automation::tests::movie_rss_delay_age_rollover_serializes_concurrent_cycles",
+        "domain_automation::tests::movie_rss_sync_dry_run_live_canary_availability_and_mutation_policy",
+        "domain_automation::tests::movie_rss_delay_survives_reopen_and_rechecks_current_policy_and_feed",
+        "pending_releases::tests::stale_or_ambiguous_identities_do_not_collide_or_shadow_held_candidates",
+        "tv_automation::tests::tv_rss_delay_incomplete_inventory_and_partial_titles_never_claim_a_whole_season",
+        "pending_releases::tests::delayed_candidate_survives_failed_source_query_and_policy_change",
+        "tv_automation::tests::tv_rss_delay_survives_outage_but_expires_and_rejects_rotated_credentials",
+        "tv_automation::tests::tv_rss_delay_season_pack_rechecks_all_targets_before_competing_cycles",
+        "interactive_search_ranks_candidates_and_explains_rejections",
+        "decision::tests::upgradable_specification_covers_all_seven_branches",
+        "decision::tests::policy_revision_tracks_rules_across_search_modes_and_legacy_json",
+        "trash_sync::tests::score_explanation_from_decision_bridges_canonical_output",
+        "seerr_compat::tests::seerr_compat_auth_discover_detail_and_requests_work",
+        "seerr_compat::tests::seerr_compat_create_maps_persisted_pending_and_approved_records",
+        "seerr_compat::tests::seerr_compat_create_refuses_unmappable_records_without_inventing_fields",
+        "seerr_compat::tests::seerr_compat_list_maps_runtime_records_consistently_with_create",
+        "seerr_compat::tests::seerr_compat_list_refuses_corrupt_records_without_inventing_fields",
+        "seerr_compat::tests::seerr_compat_unconfirmed_create_readback_and_retry_converges",
+        "parity_tests::parity_10_argon2id_rbac_sessions_requests_issues_and_notifications"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr-822e2af6054992ef",
+        "target/debug/deps/monarr_arr-f6e9e2ceedc83fd3",
+        "target/debug/deps/monarr_mcp-4773c84e94ba6c83",
+        "target/debug/deps/monarr_media-be2b1c58d5e51b6c",
+        "target/debug/deps/sonarr_radarr_fidelity-4c984d385de173bc",
+        "target/debug/deps/monarr_scoring-d8549217cfd3b831",
+        "target/debug/deps/monarr_web-c0a8500525328356"
+      ]
+    },
+    {
+      "id": "s30",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-arr -p monarr-web --lib --test ecosystem_tests -- --test-threads=3 ops::seerr::reservation_tests:: ops::seerr::tests:: seerr_requests_quota_ w2b_portal_assets_manager_ parity_10_argon2id_",
+      "exit_code": 0,
+      "passed_count": 27,
+      "failed_count": 0,
+      "test_seconds": 9.11,
+      "passed": [
+        "ops::seerr::reservation_tests::concurrent_approve_and_decline_has_one_winner_and_no_stale_overwrite",
+        "ops::seerr::reservation_tests::ambiguous_provision_failure_prevents_second_grab_after_reopen",
+        "ops::seerr::reservation_tests::concurrent_manual_approval_has_one_winner_and_stays_locked_after_reopen",
+        "ops::seerr::reservation_tests::decline_rejects_approved_provisioning_fulfilled_and_removed_rows",
+        "ops::seerr::reservation_tests::equal_display_names_with_distinct_identities_isolate_permissions_idempotency_and_quota",
+        "ops::seerr::reservation_tests::disabled_principal_and_stale_updated_at_cannot_replay_or_reserve",
+        "ops::seerr::reservation_tests::final_quota_slot_race_admits_one_winner_and_replays_its_id",
+        "ops::seerr::reservation_tests::manual_approve_preserves_synthetic_record_ownership",
+        "ops::seerr::reservation_tests::mark_request_failed_guards_pending_ambiguous_dispatch_decline_fulfilled_and_races",
+        "ops::seerr::reservation_tests::p08b_claim_rejects_stale_options_or_target_and_settle_links_approval",
+        "ops::seerr::reservation_tests::provisioner_sees_saved_row_on_auto_approve",
+        "ops::seerr::reservation_tests::p08b_stale_revision_manager_override_revoke_and_reopen_claim",
+        "ops::seerr::reservation_tests::same_key_replays_same_id_after_reopen",
+        "ops::seerr::reservation_tests::same_key_with_different_input_conflicts_without_reserving",
+        "ops::seerr::reservation_tests::settlement_linked_rejects_stale_revision_concurrent_decline_and_fulfilled_other_item",
+        "ops::seerr::reservation_tests::user_and_identical_label_hold_independent_keys_and_quotas",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants_after_restart",
+        "ops::seerr::tests::linked_tv_requests_are_provisioned_on_manual_and_auto_approval",
+        "ops::seerr::tests::password_hashing_and_session_validation_and_revocation",
+        "ops::seerr::tests::plex_oauth_linking_vault_and_concurrent_invite_redemption",
+        "ops::seerr::tests::request_filters_precede_paging_and_legacy_restricted_rows_stay_private",
+        "ops::seerr::tests::quotas_4k_slots_additive_seasons_availability_and_issues",
+        "ops::seerr::tests::tv_nonconsecutive_seasons_reconcile_across_restart_and_missing_file",
+        "seerr_requests_quota_duplicate_delete_hot_reload_and_provisioner",
+        "tests::w2b_portal_assets_manager_rbac_and_shared_request_pii_redaction",
+        "parity_tests::parity_10_argon2id_rbac_sessions_requests_issues_and_notifications"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_arr-412c4d0168d4f8dd",
+        "target/debug/deps/ecosystem_tests-8c826ef0ecd8f61e",
+        "target/debug/deps/monarr_web-5c30567b26c71291"
+      ]
+    },
+    {
+      "id": "s31",
+      "command": "cargo test --offline --locked -p monarr-indexers --lib -- prowlarr_encrypted_routing_restart_ prowlarr_application_reconciliation_",
+      "exit_code": 101,
+      "passed_count": 1,
+      "failed_count": 1,
+      "test_seconds": 0.55,
+      "passed": [
+        "app_sync::tests::prowlarr_encrypted_routing_restart_and_ambiguous_create"
+      ],
+      "failed": [
+        "app_sync::tests::prowlarr_application_reconciliation_sonarr_radarr_lost_effects_and_holds"
+      ],
+      "targets": [
+        "target/debug/deps/monarr_indexers-78f66136d837379b"
+      ]
+    },
+    {
+      "id": "s31b",
+      "command": "cargo test --offline --locked -p monarr-indexers --lib -- prowlarr_encrypted_routing_restart_ prowlarr_application_reconciliation_",
+      "exit_code": 101,
+      "passed_count": 1,
+      "failed_count": 1,
+      "test_seconds": 0.56,
+      "passed": [
+        "app_sync::tests::prowlarr_encrypted_routing_restart_and_ambiguous_create"
+      ],
+      "failed": [
+        "app_sync::tests::prowlarr_application_reconciliation_sonarr_radarr_lost_effects_and_holds"
+      ],
+      "targets": [
+        "target/debug/deps/monarr_indexers-78f66136d837379b"
+      ]
+    },
+    {
+      "id": "s31c",
+      "command": "cargo test --offline --locked -p monarr-indexers --lib -- prowlarr_encrypted_routing_restart_ prowlarr_application_reconciliation_",
+      "exit_code": 0,
+      "passed_count": 2,
+      "failed_count": 0,
+      "test_seconds": 0.58,
+      "passed": [
+        "app_sync::tests::prowlarr_encrypted_routing_restart_and_ambiguous_create",
+        "app_sync::tests::prowlarr_application_reconciliation_sonarr_radarr_lost_effects_and_holds"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_indexers-78f66136d837379b"
+      ]
+    },
+    {
+      "id": "s31d",
+      "command": "cargo test --offline --locked -p monarr-indexers --lib -- prowlarr_encrypted_routing_restart_ prowlarr_application_reconciliation_",
+      "exit_code": 0,
+      "passed_count": 2,
+      "failed_count": 0,
+      "test_seconds": 0.6,
+      "passed": [
+        "app_sync::tests::prowlarr_encrypted_routing_restart_and_ambiguous_create",
+        "app_sync::tests::prowlarr_application_reconciliation_sonarr_radarr_lost_effects_and_holds"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_indexers-78f66136d837379b"
+      ]
+    },
+    {
+      "id": "s32b",
+      "command": "cargo test --offline --locked -p monarr-clients --features usenet --lib -- ordinary_queue_batches_final_ ordinary_submission_refuses_ verified_handoff_never_falls_back_",
+      "exit_code": 0,
+      "passed_count": 3,
+      "failed_count": 0,
+      "test_seconds": 1.56,
+      "passed": [
+        "usenet_queue::tests::verified_handoff_never_falls_back_to_a_directory_on_mode_change",
+        "usenet_queue::tests::ordinary_submission_refuses_verified_handoff_reinterpretation_on_mode_change",
+        "usenet_queue::tests::ordinary_queue_batches_final_history_and_holds_only_changed_owners"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_clients-398c84638afc5107"
+      ]
+    },
+    {
+      "id": "s33",
+      "command": "cargo test --offline --locked -p monarr-racer --lib -- admission_tests:: rate_limiter_enforces_max_grabs",
+      "exit_code": 101,
+      "passed_count": 2,
+      "failed_count": 1,
+      "test_seconds": 0.02,
+      "passed": [
+        "tests::rate_limiter_enforces_max_grabs_per_hour_when_active",
+        "admission_tests::admission_simultaneous_duplicate_arrivals_race_one_matched_intent"
+      ],
+      "failed": [
+        "admission_tests::admission_accepts_dedups_rejects_and_avoids_poisoned_rate_limit_duplicate"
+      ],
+      "targets": [
+        "target/debug/deps/monarr_racer-8530f109964fefd5"
+      ]
+    },
+    {
+      "id": "s33b",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-racer -p monarr-maker -p monarr-guardian --lib -- admission_tests:: rate_limiter_enforces_max_grabs autobrr_complex_filter_matching_ action_pipeline_runs_webhook_external_arr_ builds_valid_private_multi_file_torrent_ btn_preset_embeds_private_source_ qbit_manage_classify_preserves_ownership_and_manual_tags nohl_bidirectional_tagging_",
+      "exit_code": 0,
+      "passed_count": 9,
+      "failed_count": 0,
+      "test_seconds": 0.85,
+      "passed": [
+        "tests::qbit_manage_classify_preserves_ownership_and_manual_tags",
+        "tests::nohl_bidirectional_tagging_and_tv_nohl_cleanup_respect_hardlinks_and_locks",
+        "tests::builds_valid_private_multi_file_torrent_and_verifies_pieces",
+        "tests::btn_preset_embeds_private_source_and_random_entropy",
+        "tests::rate_limiter_enforces_max_grabs_per_hour_when_active",
+        "tests::autobrr_complex_filter_matching_works_across_all_fields",
+        "admission_tests::admission_simultaneous_duplicate_arrivals_race_one_matched_intent",
+        "admission_tests::admission_accepts_dedups_rejects_and_avoids_poisoned_rate_limit_duplicate",
+        "tests::action_pipeline_runs_webhook_external_arr_cross_seed_and_emits_events"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_guardian-de06969b074e79d0",
+        "target/debug/deps/monarr_maker-e8c29526a29540f3",
+        "target/debug/deps/monarr_racer-98981ee8a36fe812"
+      ]
+    },
+    {
+      "id": "s33c",
+      "command": "cargo test --offline --locked -p monarr-racer --lib -- saturated_action_queue_spends_",
+      "exit_code": 0,
+      "passed_count": 1,
+      "failed_count": 0,
+      "test_seconds": 0.0,
+      "passed": [
+        "admission_tests::saturated_action_queue_spends_neither_rate_slot_nor_dedup_window"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_racer-8530f109964fefd5"
+      ]
+    },
+    {
+      "id": "s34",
+      "command": "cargo test --offline --locked -p monarr-media --test sonarr_radarr_fidelity -- season_pack_import_and_inode_",
+      "exit_code": 0,
+      "passed_count": 1,
+      "failed_count": 0,
+      "test_seconds": 0.43,
+      "passed": [
+        "season_pack_import_and_inode_hnr_safety_on_upgrade_and_rename"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/sonarr_radarr_fidelity-13c6837dd2164f99"
+      ]
+    }
+  ],
+  "unique_passing_selectors": 74,
+  "selectors_new_to_delivery_registers": 35,
+  "distinct_passing_across_registers": 366,
+  "test_scope": "Focused local tests across incremental revisions. UI, Linux and Rust counts are separate. Failed builds before test execution included missing vault arguments, a moved episode ID and a misplaced test block. Those compile errors were corrected before the listed passes. q27 observed four concurrent logins. s28 exposed date-only creation stamp instability and a fixture role update targeting a missing column. The first two six-operation application trials had incorrectly scoped provider categories. Regression cases were retained and rerun after correction. The first Usenet history test command selected no tests until the usenet feature was enabled. The original Racer code suppressed a retry after a rate-limit rejection in s33. The fixed code passed s33b and the saturated queue check in s33c.",
+  "ui": {
+    "command": "CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=$PWD/target-wasm bash scripts/build_ui_wasm.sh",
+    "exit_code": 0,
+    "startup_gzip_bytes": 1045358,
+    "cap_bytes": 1048576,
+    "on_demand_globe_bytes": 26805,
+    "warning": "Startup exceeds the 900 KiB headroom threshold."
+  },
+  "linux": {
+    "command": "cargo build --release --offline --locked --target x86_64-unknown-linux-musl --no-default-features --features nas-mediacenter,usenet,transcode,mediaserver,notifications --bin monarr",
+    "toolchain": "rustc 1.88.0, rust-lld and repository zig-cc/zig-ar x86_64-musl wrappers, static PIE",
+    "isolation": "Fresh read-only root, no network or host mounts, no capabilities, no-new-privileges, nonroot, tmpfs work and data, local loopback only. Each route has a separate database, ports, credentials and queue.",
+    "references": {
+      "qbittorrent_image": "0559e046e87c95613bc5207ff9244c545a3653033361d432b4db176eaa36d046",
+      "transmission_donor_image": "3088e06bd9e45494b106e9bb923646ac919f3e315f86772294ba352af6b49b72",
+      "sab_base_image_prefix": "076be80fcab2",
+      "payload_sha256": {
+        "python.tgz": "909e57108e11d5d7da092095fc6dc00e0950d91b6e0ad2f5181d74729a9e976d",
+        "sab10.tgz": "77e108d722712d7fbac8f58e5bdf3b7da3fe18840a5649f0c381b682375d89c4",
+        "nzbget": "ad1f6777d0d10d6acdcfb00c5caa301eea33c961b633a5ce8cdaaead604d3499",
+        "7zz": "3f7e4ac8e874a9c8fc09dfd711ecc9f004eb12206f4db02ccc5f702d9b7483b9"
+      }
+    },
+    "fixture_generator": "python3 scripts/generate_first_library.py samples",
+    "generator_sha256": "7a68d35dfc057b52c4aa39e2eab1e248c8c5907565ad76a9ddf76365271c4a4c",
+    "fixture_sha256": {
+      "better.mkv": "ddc503dc17fd8a50d1496506ecb5e8d45baa401f1518d685ffeb6ed50c547800",
+      "e1.mkv": "67c306cd33d34eca9e242cee8e2d0e2b9aebf5becf3530e842f7342a68939b7b",
+      "e2.mkv": "a9d62ac11cf9123ab65d5095264a8855e2258905003b0bf758cf871951bcbb15",
+      "hd.mkv": "b46145a5b57b6dac0b31b6835887c6e68a9ee57e21cdf809cc96acaad2fcd85d",
+      "late.mkv": "6d1706b17c56f6c36081051e6926025b8881ac169be629d2c69fd1a7f4baa44a",
+      "uhd.mkv": "1bcfc3b9ee82f357c18cf10dd68efd51a1381d7d05b5ad573cb6e3e54fe5388e"
+    },
+    "restore_metric": "When reported, includes isolated copy, checks, startup and four full and range playbacks. No production restore.",
+    "binary_sha256": "03fc1d521336fbea47e8da0c66cbb4c3152c7da39d2820c1f770c853ecef4b71",
+    "checkpoint": {
+      "api": 1015,
+      "baseline_path_candidates": 196,
+      "candidate": {
+        "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+        "declared_features": {
+          "arr-ecosystem": [
+            "arr-ecosystem",
+            "collections",
+            "integrity",
+            "live-tv",
+            "media-feeds",
+            "notifications",
+            "policy-sync",
+            "requests",
+            "retention",
+            "transcode"
+          ],
+          "default": [
+            "bt-external",
+            "collections",
+            "crossseed",
+            "default",
+            "full",
+            "guardian",
+            "horizon",
+            "indexers",
+            "integrity",
+            "live-tv",
+            "maker",
+            "mcp",
+            "media-feeds",
+            "media-movies",
+            "media-subtitles",
+            "media-tv",
+            "mediaserver",
+            "notifications",
+            "plex",
+            "policy-sync",
+            "racer",
+            "requests",
+            "retention",
+            "transcode",
+            "usenet",
+            "web"
+          ],
+          "nas-mediacenter": [
+            "bt-external",
+            "collections",
+            "crossseed",
+            "guardian",
+            "horizon",
+            "indexers",
+            "live-tv",
+            "mcp",
+            "media-feeds",
+            "media-movies",
+            "media-subtitles",
+            "media-tv",
+            "nas-mediacenter",
+            "plex",
+            "policy-sync",
+            "racer",
+            "requests",
+            "retention",
+            "web"
+          ],
+          "web": [
+            "web"
+          ]
+        },
+        "dirty": true,
+        "lock_sha256": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+        "rustc": [
+          "rustc 1.88.0 (6b00bc388 2025-06-23)",
+          "binary: rustc",
+          "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+          "commit-date: 2025-06-23",
+          "host: aarch64-apple-darwin",
+          "release: 1.88.0",
+          "LLVM version: 20.1.5"
+        ],
+        "source_sha256": "e027ee00e5910b4f20b986e8218f2684d71fa554d82bfc75811a825231ccfac1"
+      },
+      "case_sensitive": 207,
+      "discovered": 25,
+      "path_candidates": 207,
+      "unmatched": 808,
+      "workflows": 95,
+      "workflows_with_tests": 52
+    },
+    "frozen_test_sha256": {
+      "crates/monarr-indexers/src/app_sync.rs": "0c34006afd31bc5113684661fdd3bb28549cda7892a2a47f1cfa7b0a491e66ea"
+    },
+    "trials": [
+      {
+        "id": "nativeLibD",
+        "profile": "Monarr NNTP",
+        "command": "python3 -Bu verify_first_library.py --native",
+        "exit_code": 1,
+        "script_sha256": {
+          "verify_first_library.py": "23f1f8f1a652818ffda51bd18bf3c578764b224826e08261892f74ae7780ccdb",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_native.py": "cf564a64de1d498190b45cde0c87b118074972e33c73215a6c4386b1e18f3107"
+        },
+        "failure": "The trial attempted a second SQLite reader during the daemon's exclusive WAL lock. The diagnostic run confirmed SQLITE_BUSY. No acquisition had started. Moved reads between boots."
+      },
+      {
+        "id": "nativeLibE",
+        "profile": "Monarr NNTP",
+        "command": "python3 -Bu verify_first_library.py --native",
+        "exit_code": 1,
+        "script_sha256": {
+          "verify_first_library.py": "c7503ab2ed2dd87e8b31fe92cef1a0ac1e6075ca64c241cbceb2507d6b7f822d",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_native.py": "cf564a64de1d498190b45cde0c87b118074972e33c73215a6c4386b1e18f3107"
+        },
+        "failure": "The trial attempted a second SQLite reader during the daemon's exclusive WAL lock. The diagnostic run confirmed SQLITE_BUSY. No acquisition had started. Moved reads between boots."
+      },
+      {
+        "id": "nativeLibF",
+        "profile": "Monarr NNTP",
+        "command": "python3 -Bu verify_first_library.py --native",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_first_library.py": "5de1bfd765f993d4659fcd886bc7622f0966a437d794c5236a10bab67bb0f67b",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_native.py": "cf564a64de1d498190b45cde0c87b118074972e33c73215a6c4386b1e18f3107"
+        },
+        "restore_seconds": {
+          "sonarr": 0.122,
+          "radarr": 0.12
+        },
+        "policy_inputs_sha256": "99f5bf970d77d437f25cc72b989f48409184a3280e764de225c1c591f41b1999"
+      },
+      {
+        "id": "qbL",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_first_library.py": "5de1bfd765f993d4659fcd886bc7622f0966a437d794c5236a10bab67bb0f67b"
+        },
+        "restore_seconds": {
+          "sonarr": 0.118,
+          "radarr": 0.118
+        },
+        "policy_inputs_sha256": "99f5bf970d77d437f25cc72b989f48409184a3280e764de225c1c591f41b1999"
+      },
+      {
+        "id": "txF",
+        "profile": "Transmission 4.0.6",
+        "command": "python3 -Bu verify_first_library.py --transmission",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_first_library.py": "5de1bfd765f993d4659fcd886bc7622f0966a437d794c5236a10bab67bb0f67b",
+          "first_library_transmission.py": "8f776a6d1ff4cdb3a6bc06771b062401e69a186979b95114299b01e369662168"
+        },
+        "restore_seconds": {
+          "sonarr": 0.12,
+          "radarr": 0.119
+        },
+        "policy_inputs_sha256": "99f5bf970d77d437f25cc72b989f48409184a3280e764de225c1c591f41b1999"
+      },
+      {
+        "id": "nzLibD",
+        "profile": "NZBGet 26.3",
+        "command": "python3 -Bu verify_first_library.py --nzbget",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_first_library.py": "5de1bfd765f993d4659fcd886bc7622f0966a437d794c5236a10bab67bb0f67b",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_nzbget.py": "b8de4a3862a92c07d0c1b1b41875ecbbb3925e4dfc15fdb481d73b0b27d5bcfc"
+        },
+        "restore_seconds": {
+          "sonarr": 0.119,
+          "radarr": 0.127
+        },
+        "policy_inputs_sha256": "99f5bf970d77d437f25cc72b989f48409184a3280e764de225c1c591f41b1999"
+      },
+      {
+        "id": "sabLibD",
+        "profile": "SABnzbd 5.1.3",
+        "command": "python3 -Bu verify_first_library.py --sabnzbd",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_first_library.py": "5de1bfd765f993d4659fcd886bc7622f0966a437d794c5236a10bab67bb0f67b",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_sab.py": "c081863a1746142f3c5dd232d0b6546c1b86bf22b875534ab0a0e9659753c45c"
+        },
+        "restore_seconds": {
+          "sonarr": 0.12,
+          "radarr": 0.119
+        },
+        "policy_inputs_sha256": "99f5bf970d77d437f25cc72b989f48409184a3280e764de225c1c591f41b1999"
+      }
+    ],
+    "passing_routes": 5,
+    "limits": "Synthetic clips, indexer and provider responses. One prelinked HD request approved through the API. Other request states seeded offline. No live provisioning of a new title or external tracker. qBittorrent still requires the trial inventory readiness check."
+  },
+  "checkpoint": {
+    "api": 1015,
+    "baseline_path_candidates": 196,
+    "candidate": {
+      "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+      "declared_features": {
+        "arr-ecosystem": [
+          "arr-ecosystem",
+          "collections",
+          "integrity",
+          "live-tv",
+          "media-feeds",
+          "notifications",
+          "policy-sync",
+          "requests",
+          "retention",
+          "transcode"
+        ],
+        "default": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "default",
+          "full",
+          "guardian",
+          "horizon",
+          "indexers",
+          "integrity",
+          "live-tv",
+          "maker",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "mediaserver",
+          "notifications",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "transcode",
+          "usenet",
+          "web"
+        ],
+        "nas-mediacenter": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "guardian",
+          "horizon",
+          "indexers",
+          "live-tv",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "nas-mediacenter",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "web"
+        ],
+        "web": [
+          "web"
+        ]
+      },
+      "dirty": true,
+      "lock_sha256": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+      "rustc": [
+        "rustc 1.88.0 (6b00bc388 2025-06-23)",
+        "binary: rustc",
+        "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+        "commit-date: 2025-06-23",
+        "host: aarch64-apple-darwin",
+        "release: 1.88.0",
+        "LLVM version: 20.1.5"
+      ],
+      "source_sha256": "4659c0369a0e1d5500436dc1291a452a56fabc6ca2efa2a0cde0b34c110c248b"
+    },
+    "case_sensitive": 207,
+    "discovered": 25,
+    "path_candidates": 207,
+    "unmatched": 808,
+    "workflows": 95,
+    "workflows_with_tests": 52
+  },
+  "evaluator": "Rust xtask and Python agreed field for field at both checkpoints. Linux source inventory was unchanged across compilation. Later changes include extra reconciliation assertions, Usenet tests, the detached TV root test, the corrected trial script, fixture links and Racer admission. The Linux binary predates the Racer change.",
+  "outcomes": {
+    "P03-C": "Separate Sonarr and Radarr loopback fixtures accepted one create, one update and one removal apiece despite reply and immediate readback failure. Reopen checked the saved pending operation, missing rows, ambiguity, drift, local write refusal, operator priority, exact plan replay and unrelated rows. No extra writes. This is a fixture pass only.",
+    "P03-D": "Digest of effective rules shared by interactive, manual and RSS scoring. Changed a delayed movie score to 150 and held a TV pack via a new release exclusion. Concurrent cycles produced one winning attempt on the eligible path. Upstream imported edition matrix and full receipt/statistics correlation remain open.",
+    "P04-D": "Four cold qBittorrent reads initially caused four logins. The fixed path performed one. Original transient HTTP 502 cause remains unproven.",
+    "P04-E": "An in-process rate rejection is retryable. Eight concurrent copies produced one event. Saturated queue did not charge quota or claim duplicates. Maker bytes and Guardian test doubles covered locally. Restart-durable replay, actual tracker accounting and stopped-copy testing remain open.",
+    "P06-C": "Loss of history during ordinary confirmation held one job without blocking its sibling. Switching an ordinary submission to verified handoff could not authorize directory contents. Physical disconnect/remount and production peer lifecycle are outside these trials.",
+    "P07-B": "Two native library tests and five disposable Linux routes compared manual approval policy with transfer bindings. Remaining backlog, paging and missing-mount trials are separate.",
+    "P07-E": "Selected episode rename survived reopen, unavailable rescan and recovery. Backup copies booted in isolation. No comprehensive rename and corrupt replacement acceptance.",
+    "P08-A": "Local and two synthetic Plex identifiers with equal display names retained separate grants, keys and quotas. No live multi-server identity mapping was validated.",
+    "P08-B": "Migration 54 retains approval audit, prior revision, actor, target digest and one-use dispatch permission. Account revocation, stale claims, reopen, exclusion rollback and duplicate suppression tested. No automatic reconciliation of already-dispatched, unacknowledged work. Linux reviewed only a prelinked HD movie.",
+    "P08-E": "Native HTTP and MCP actor binding and request revision checks, and Seerr create/list/retry fixtures. Independent requester and mobile or bot clients still required."
+  }
+}

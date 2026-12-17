@@ -1789,7 +1789,15 @@ mod tests {
         };
 
         let agy = CliCuratorBackend::for_preset("agy", &cfg).unwrap();
-        assert_eq!(agy.program, "agy");
+        assert_eq!(agy.program, "agy-guard");
+        assert!(CliCuratorBackend::for_preset(
+            "agy",
+            &HorizonCuratorConfig {
+                cli_program: Some("/usr/local/bin/agy".into()),
+                ..cfg.clone()
+            }
+        )
+        .is_err());
         assert_eq!(
             agy.args,
             vec![

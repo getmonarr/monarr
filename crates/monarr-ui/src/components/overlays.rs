@@ -1,9 +1,18 @@
-use crate::api::{api_get, api_post, api_req, arr_field, b_field, s_field, url_encode};
+use crate::api::{arr_field, b_field, s_field, spawn_req_res, url_encode};
 use crate::components::dom::{self, IconKind};
 use crate::json_lite::Value;
 use crate::state::AppState;
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
+
+fn static_method(m: &str) -> &'static str {
+    match m {
+        "DELETE" => "DELETE",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "GET" => "GET",
+        _ => "POST",
+    }
+}
 
 #[inline(never)]
 fn check_str(sig: RwSignal<bool>, label: String) -> AnyView {
@@ -18,8 +27,7 @@ fn check_str(sig: RwSignal<bool>, label: String) -> AnyView {
 
 #[inline(never)]
 fn ext_link_btn(href: String, label: &'static str) -> AnyView {
-    view! { <a class="btn xs" href=href target="_blank" rel="noopener noreferrer">{label}</a> }
-        .into_any()
+    dom::ext_link("btn xs", href, label)
 }
 
 #[inline(never)]
@@ -59,6 +67,7 @@ pub fn toast_stack() -> AnyView {
                 app.toasts
                     .get()
                     .into_iter()
+                    .rev()
                     .map(|t| {
                         let cls = crate::api::fmt_pre("toast ", &(t.kind));
                         let id = t.id;
@@ -84,16 +93,120 @@ pub fn toast_stack() -> AnyView {
 }
 
 #[inline(never)]
+fn requires_scoped_preview(endpoint: &str) -> bool {
+    matches!(
+        endpoint,
+        "/api/v1/guardian/prune"
+            | "/api/v1/guardian/orphans/stage"
+            | "/api/v1/retention/queue/execute"
+    )
+}
+
+#[inline(never)]
+fn parse_danger_preview(
+    preview: &Value,
+    preview_err: &str,
+    loading: bool,
+    needs_preview: bool,
+) -> (bool, String, String, String) {
+    if !needs_preview {
+        return (false, String::new(), String::new(), String::new());
+    }
+    if loading {
+        return (
+            true,
+            String::new(),
+            String::new(),
+            "Loading preview receipt...".into(),
+        );
+    }
+    let err = preview_err.trim();
+    if !err.is_empty() || preview.is_null() {
+        return (
+            true,
+            String::new(),
+            String::new(),
+            crate::api::fmt_pre(
+                "Safety Unknown: ",
+                &(if err.is_empty() {
+                    "preview unavailable"
+                } else {
+                    err
+                }),
+            ),
+        );
+    }
+    let rd = s_field(preview, &["review_digest"]).trim().to_string();
+    let pd = s_field(preview, &["policy_digest"]).trim().to_string();
+    let disp = s_field(preview, &["disposition", "verdict"]).trim();
+    let note = s_field(preview, &["summary", "message", "error"]);
+    let missing = rd.is_empty() || pd.is_empty();
+    let blocked = missing
+        || crate::api::is_uncertain_text(disp)
+        || crate::api::is_uncertain_text(note)
+        || preview.get("safe_to_remove").and_then(Value::as_bool) == Some(false)
+        || disp.eq_ignore_ascii_case("protected");
+    let msg = if !blocked {
+        "Preview receipt verified (review & policy digests ready)."
+    } else if missing {
+        "Safety Unknown: missing review/policy receipt"
+    } else if !note.is_empty() {
+        note
+    } else {
+        "Safety Blocked: preview denied apply"
+    };
+    (blocked, rd, pd, msg.to_string())
+}
+
+#[inline(never)]
 pub fn danger_confirm_modal() -> AnyView {
     let app = expect_context::<AppState>();
-    let ack = RwSignal::new(false);
-    let busy = RwSignal::new(false);
+    let ack = dom::sig_bool(false);
+    let busy = dom::sig_bool(false);
+    let p_load = dom::sig_bool(false);
+    let p_blk = dom::sig_bool(false);
+    let p_digests = dom::sig_str("");
+    let p_note = dom::sig_str("");
+    let action_error=dom::sig_str("");
 
     dom::dyn_v(move || {
         let Some(req) = app.danger_confirm.get() else {
             return dom::empty();
         };
         ack.set(false);
+        action_error.set(String::new());
+        let needs_preview = requires_scoped_preview(&req.endpoint);
+        let _ = p_blk.try_set(needs_preview);
+        let _ = p_digests.try_set(String::new());
+        if needs_preview {
+            let _ = p_load.try_set(true);
+            let _ = p_note.try_set("Loading preview receipt...".into());
+            let mut dry_payload = req.payload.clone();
+            if let Some(obj) = dry_payload.as_object_mut() {
+                obj.set_bool("dry_run", true);
+            }
+            spawn_req_res(
+                static_method(&req.method),
+                req.endpoint.clone(),
+                Some(dry_payload),
+                Box::new(move |res| {
+                    let (blk, rd, pd, note) = match res {
+                        Ok(v) => parse_danger_preview(&v, "", false, true),
+                        Err(e) => parse_danger_preview(&Value::Null, &e.to_string(), false, true),
+                    };
+                    let mut pair = rd;
+                    pair.push('\n');
+                    pair.push_str(&pd);
+                    let _ = p_load.try_set(false);
+                    let _ = p_blk.try_set(blk);
+                    let _ = p_digests.try_set(pair);
+                    let _ = p_note.try_set(note);
+                }),
+            );
+        } else {
+            let _ = p_load.try_set(false);
+            let _ = p_note.try_set(String::new());
+        }
         let title = req.title.clone();
         let subtitle = req.subtitle.clone();
         let blast = req.blast_summary.clone();
@@ -114,26 +227,64 @@ pub fn danger_confirm_modal() -> AnyView {
 
         let req_exec = req.clone();
         let on_exec = move || {
-            if !ack.get_untracked() || busy.get_untracked() {
+            if !ack.get_untracked()
+                || busy.get_untracked()
+                || (needs_preview && (p_load.get_untracked() || p_blk.get_untracked()))
+            {
                 return;
             }
             busy.set(true);
-            let req = req_exec.clone();
-            spawn_local(async move {
-                let res = api_req(&req.method, &req.endpoint, Some(req.payload.clone())).await;
-                busy.set(false);
-                match res {
-                    Ok(_) => {
-                        app.danger_confirm.set(None);
-                        app.toast("ok", req.on_done_msg.clone());
-                        app.trigger_refresh();
-                    }
-                    Err(e) => app.toast("danger", crate::api::fmt_pre("Action failed: ", &(e))),
+            action_error.set(String::new());
+            let mut req = req_exec.clone();
+            if needs_preview {
+                let dig = p_digests.get_untracked();
+                let (rd, pd) = dig.split_once('\n').unwrap_or(("", ""));
+                if let Some(obj) = req.payload.as_object_mut() {
+                    obj.set_str("review_digest", rd);
+                    obj.set_str("policy_digest", pd);
                 }
-            });
+            }
+            spawn_req_res(
+                static_method(&req.method),
+                req.endpoint.clone(),
+                Some(req.payload.clone()),
+                Box::new(move |res| {
+                    busy.set(false);
+                    match res {
+                        Ok(v) => {
+                            app.danger_confirm.set(None);
+                            if req.endpoint.ends_with("/grab-all") {
+                                let queued = crate::api::i_field(&v, &["queued"]);
+                                let seen = crate::api::i_field(&v, &["entries_seen"]);
+                                app.toast(
+                                    if queued > 0 { "ok" } else { "info" },
+                                    crate::api::sbuf!(
+                                        queued,
+                                        " queued from ",
+                                        seen,
+                                        " channel videos"
+                                    ),
+                                );
+                            } else {
+                                app.toast("ok", req.on_done_msg);
+                            }
+                            app.trigger_refresh();
+                        }
+                        Err(e) => {
+                            if req.endpoint.ends_with("/grab-all") {
+                                let _=action_error.try_set(e.to_string());
+                            } else {app.toast("danger", crate::api::fmt_pre("Action failed: ", &(e)))}
+                        }
+                    }
+                }),
+            );
         };
 
         let mut body_kids = Vec::<AnyView>::new();
+        body_kids.push(dom::dyn_v(move ||{
+            let msg=action_error.get();
+            if msg.is_empty(){dom::empty()} else {dom::div_t("banner danger",msg)}
+        }));
         if payload_policy.is_some() || payload_target_count.is_some() {
             let mut badges = Vec::<AnyView>::new();
             if let Some(n) = payload_target_count {
@@ -154,6 +305,21 @@ pub fn danger_confirm_modal() -> AnyView {
                 ));
             }
             body_kids.push(dom::el("flex wrap g-6", badges));
+        }
+        if needs_preview {
+            body_kids.push(dom::dyn_v(move || {
+                let cls = if p_load.get() {
+                    "subbox field-hint"
+                } else if p_blk.get() {
+                    "banner danger"
+                } else {
+                    "banner info"
+                };
+                dom::el(
+                    cls,
+                    vec![dom::span_t("mono fs-12 sensitive-text", p_note.get())],
+                )
+            }));
         }
         body_kids.push(dom::el("banner warn", vec![dom::span_t("", blast)]));
         body_kids.push(check_str(ack, ack_label));
@@ -194,7 +360,9 @@ pub fn danger_confirm_modal() -> AnyView {
                 ),
                 dom::btn_dyn(
                     || "btn danger",
-                    move || !ack.get() || busy.get(),
+                    move || {
+                        !ack.get() || busy.get() || (needs_preview && (p_load.get() || p_blk.get()))
+                    },
                     move || {
                         if busy.get() {
                             "Executing...".to_string()
@@ -228,14 +396,12 @@ pub(super) fn safe_http_url(raw: &str) -> Option<String> {
 fn alert_key(a: &Value) -> String {
     let id = s_field(a, &["id"]);
     if !id.is_empty() {
-        id.to_string()
-    } else {
-        crate::api::sbuf!(
-            s_field(a, &["title", "kind"]),
-            "\0",
-            s_field(a, &["message", "summary"])
-        )
+        return id.to_string();
     }
+    let mut k = s_field(a, &["title", "kind"]).to_string();
+    k.push('\0');
+    k.push_str(s_field(a, &["message", "summary"]));
+    k
 }
 
 #[inline(never)]
@@ -246,14 +412,19 @@ pub fn tv_nag_banner() -> AnyView {
     Effect::new(move |_| {
         let tick = app.refresh_tick.get();
         if tick > 0 && app.auth.get_untracked().is_admin {
-            spawn_local(async move {
-                if let Ok(v) = api_get("/api/v1/tv-alerts").await {
-                    if v.is_array() || v.get("alerts").is_some() || v.get("items").is_some() {
-                        app.tv_alerts
-                            .set(arr_field(&v, &["alerts", "items"]).to_vec());
+            spawn_req_res(
+                "GET",
+                "/api/v1/tv-alerts".to_string(),
+                None,
+                Box::new(move |res| {
+                    if let Ok(v) = res {
+                        if v.is_array() || v.get("alerts").is_some() || v.get("items").is_some() {
+                            app.tv_alerts
+                                .set(arr_field(&v, &["alerts", "items"]).to_vec());
+                        }
                     }
-                }
-            });
+                }),
+            );
         }
     });
 
@@ -302,13 +473,16 @@ pub fn tv_nag_banner() -> AnyView {
             }),
             dom::btn("btn xs primary", "Mark Done", move || {
                 let aid = alert_id.clone();
-                spawn_local(async move {
-                    let ep = if aid.is_empty() {
-                        "/api/v1/tv-alerts/clear-all".to_string()
-                    } else {
-                        crate::api::fmt_wrap("/api/v1/tv-alerts/", &(url_encode(&aid)), "/clear")
-                    };
-                    match api_post(&ep, crate::json_lite::json!({})).await {
+                let ep = if aid.is_empty() {
+                    "/api/v1/tv-alerts/clear-all".to_string()
+                } else {
+                    crate::api::fmt_wrap("/api/v1/tv-alerts/", &(url_encode(&aid)), "/clear")
+                };
+                spawn_req_res(
+                    "POST",
+                    ep,
+                    Some(crate::json_lite::json!({})),
+                    Box::new(move |res| match res {
                         Ok(_) => {
                             if aid.is_empty() {
                                 app.tv_alerts.set(Vec::new());
@@ -323,8 +497,8 @@ pub fn tv_nag_banner() -> AnyView {
                             "danger",
                             crate::api::fmt_pre("Failed to clear alert: ", &(e)),
                         ),
-                    }
-                });
+                    }),
+                );
             }),
         ];
         dom::el_role(
@@ -335,4 +509,48 @@ pub fn tv_nag_banner() -> AnyView {
             vec![dom::el("flex wrap mw-0", left), dom::el("flex", right)],
         )
     })
+}
+
+#[cfg(test)]
+mod danger_preview_tests {
+    use super::{parse_danger_preview, requires_scoped_preview};
+    use crate::json_lite::{json, Value};
+
+    #[test]
+    fn danger_confirm_enforces_scoped_receipts_for_guardian_and_retention() {
+        assert!(requires_scoped_preview("/api/v1/guardian/prune"));
+        assert!(requires_scoped_preview("/api/v1/guardian/orphans/stage"));
+        assert!(requires_scoped_preview("/api/v1/retention/queue/execute"));
+        assert!(!requires_scoped_preview("/api/v1/transfers/abc/blocklist"));
+
+        let (blk_err, _, _, _) = parse_danger_preview(&Value::Null, "stale", false, true);
+        assert!(blk_err);
+
+        let (blk_miss_pd, _, _, _) =
+            parse_danger_preview(&json!({ "review_digest": "rev-1" }), "", false, true);
+        assert!(blk_miss_pd);
+
+        // A Guardian receipt can describe a held selection, e.g. a new active reader.
+        // The receipt must not unlock confirmation when the backend vetoed the detach.
+        let (held, _, _, _) = parse_danger_preview(
+            &json!({
+                "dry_run": true, "safe_to_remove": false, "pruned": [],
+                "review_digest": "rev-1", "policy_digest": "pol-1"
+            }),
+            "",
+            false,
+            true,
+        );
+        assert!(held);
+
+        let (blk_ok, rd, pd, _) = parse_danger_preview(
+            &json!({ "dry_run": true, "review_digest": "rev-1234567890", "policy_digest": "pol-abcdef1234" }),
+            "",
+            false,
+            true,
+        );
+        assert!(!blk_ok);
+        assert_eq!(rd, "rev-1234567890");
+        assert_eq!(pd, "pol-abcdef1234");
+    }
 }

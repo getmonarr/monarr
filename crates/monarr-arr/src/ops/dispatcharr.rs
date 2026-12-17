@@ -46,6 +46,19 @@ impl LiveTvEngine {
     }
 
     pub async fn upsert_channel(&self, ch: LiveChannelSpec) -> Result<Vec<LiveChannelSpec>> {
+        if !is_valid_http_stream_url(&ch.source_url) {
+            return Err(MonarrError::Policy(
+                "live channel source_url must be a valid http/https stream URL without unsafe schemes, credentials, or metadata targets".into(),
+            ));
+        }
+        if contains_control_chars(&ch.id)
+            || contains_control_chars(&ch.name)
+            || ch.epg_id.as_deref().is_some_and(contains_control_chars)
+        {
+            return Err(MonarrError::Policy(
+                "live channel metadata cannot contain control characters or line breaks".into(),
+            ));
+        }
         let mut list = self.list_channels().await?;
         list.retain(|existing| existing.id != ch.id);
         list.push(ch);
@@ -59,21 +72,35 @@ impl LiveTvEngine {
         let channels = self.list_channels().await?;
         let mut out = String::from("#EXTM3U\n");
         for ch in channels {
+            if !is_valid_http_stream_url(&ch.source_url) {
+                continue;
+            }
             let tvg_id = ch.epg_id.as_deref().unwrap_or(&ch.id);
             out.push_str(&format!(
                 "#EXTINF:-1 tvg-id=\"{}\" tvg-chno=\"{}\" group-title=\"Monarr\",{}\n{}\n",
                 escape_attr(tvg_id),
                 ch.number,
-                ch.name,
-                ch.source_url
+                sanitize_m3u_display(&ch.name),
+                ch.source_url.trim()
             ));
         }
         Ok(out)
     }
 
     pub async fn generate_xmltv(&self) -> Result<String> {
-        let channels = self.list_channels().await?;
-        let items = self.db.list_catalog_items(None).await?;
+        let channels: Vec<LiveChannelSpec> = self
+            .list_channels()
+            .await?
+            .into_iter()
+            .filter(|ch| is_valid_http_stream_url(&ch.source_url))
+            .collect();
+        let items: Vec<_> = self
+            .db
+            .list_catalog_items(None)
+            .await?
+            .into_iter()
+            .filter(|i| !i.kind.is_restricted())
+            .collect();
         let now = Utc::now();
         let mut out = String::from(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<tv generator-info-name=\"Monarr\">\n",
@@ -251,6 +278,51 @@ fn parse_extinf_line(rest: &str) -> ParsedExtinf {
     parsed
 }
 
+fn contains_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+fn sanitize_m3u_display(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn is_blocked_metadata_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "metadata.google.internal" | "metadata.goog" | "metadata" | "instance-data"
+    ) {
+        return true;
+    }
+    let ip_str = lower.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local()
+                    || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+                    || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return mapped.is_link_local()
+                        || mapped == std::net::Ipv4Addr::new(100, 100, 100, 200)
+                        || mapped.is_unspecified();
+                }
+                let segs = v6.segments();
+                // fe80::/10 link-local or AWS IPv6 IMDS fd00:ec2::254
+                (segs[0] & 0xffc0) == 0xfe80
+                    || (segs[0] == 0xfd00 && segs[1] == 0x0ec2 && segs[7] == 0x0254)
+                    || v6.is_unspecified()
+            }
+        };
+    }
+    false
+}
+
 fn is_valid_http_stream_url(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -259,7 +331,16 @@ fn is_valid_http_stream_url(raw: &str) -> bool {
     let Ok(url) = Url::parse(trimmed) else {
         return false;
     };
-    matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|h| !h.is_empty())
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
+        return false;
+    }
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    !is_blocked_metadata_host(host)
 }
 
 fn unescape_attr(s: &str) -> String {
@@ -267,11 +348,21 @@ fn unescape_attr(s: &str) -> String {
 }
 
 fn escape_attr(s: &str) -> String {
-    s.replace('"', "&quot;").replace('&', "&amp;")
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&apos;")
 }
 
 fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
+    s.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
@@ -312,5 +403,116 @@ impl Module for LiveTvEngine {
         );
         cancel.cancelled().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dispatcharr_m3u_rejects_unsafe_schemes_metadata_ssrf_and_crlf_injection() {
+        let playlist = "\
+#EXTM3U
+#EXTINF:-1 tvg-id=\"ok\" tvg-logo=\"javascript:alert(1)\" tvg-chno=\"1\",Valid LAN
+http://192.168.1.50:5004/auto/v1
+#EXTINF:-1 tvg-id=\"file\",Local File
+file:///etc/passwd
+#EXTINF:-1 tvg-id=\"pipe\",Pipe Exec
+pipe:///bin/sh -c id
+#EXTINF:-1 tvg-id=\"js\",XSS
+javascript:alert(1)
+#EXTINF:-1 tvg-id=\"imds\",Cloud Metadata
+http://169.254.169.254/latest/meta-data/
+#EXTINF:-1 tvg-id=\"imds6\",Cloud Metadata V6
+http://[fd00:ec2::254]/latest/meta-data/
+#EXTINF:-1 tvg-id=\"creds\",Cred Leak
+http://user:pass@stream.example.com/live.ts
+#EXTINF:-1 tvg-id=\"ok2\" tvg-logo=\"https://cdn.example.com/logo.png\",Public HLS
+https://cdn.example.com/live/index.m3u8
+";
+        let entries = parse_m3u_playlist(playlist);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].tvg_id.as_deref(), Some("ok"));
+        assert!(entries[0].tvg_logo.is_none());
+        assert_eq!(entries[1].tvg_id.as_deref(), Some("ok2"));
+        assert_eq!(
+            entries[1].tvg_logo.as_deref(),
+            Some("https://cdn.example.com/logo.png")
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let engine = LiveTvEngine::new(LiveTvModuleConfig::default(), db);
+
+        // Unsafe scheme & CRLF injection must be rejected fail-closed on upsert.
+        assert!(engine
+            .upsert_channel(LiveChannelSpec {
+                id: "bad-scheme".into(),
+                number: 1,
+                name: "Bad".into(),
+                source_url: "file:///etc/passwd".into(),
+                epg_id: None,
+            })
+            .await
+            .is_err());
+        assert!(engine
+            .upsert_channel(LiveChannelSpec {
+                id: "bad-imds".into(),
+                number: 2,
+                name: "IMDS".into(),
+                source_url: "http://169.254.169.254/latest/meta-data/".into(),
+                epg_id: None,
+            })
+            .await
+            .is_err());
+        assert!(engine
+            .upsert_channel(LiveChannelSpec {
+                id: "bad-crlf".into(),
+                number: 3,
+                name: "News\n#EXTINF:-1,Injected".into(),
+                source_url: "https://cdn.example.com/ch3.m3u8".into(),
+                epg_id: None,
+            })
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn dispatcharr_xmltv_filters_restricted_catalog_titles_and_escapes_xml_attrs() {
+        let db = Database::open_in_memory().unwrap();
+        let now_str = Utc::now().to_rfc3339();
+        // Seed a legacy restricted row directly via SQL (upsert_catalog_item fails closed on Adult)
+        // and verify XMLTV never leaks its title.
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items
+                 (id, kind, title, year, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                 VALUES (?1, 'adult', 'SECRET_RESTRICTED_TITLE_999', 2025, 0, 'hd', '/tmp/restricted', 'available', '{}', ?2, ?2)",
+                monarr_db::rusqlite::params!["restricted-epg-1", now_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let engine = LiveTvEngine::new(LiveTvModuleConfig::default(), db);
+        engine
+            .upsert_channel(LiveChannelSpec {
+                id: "ch-1".into(),
+                number: 10,
+                name: "News & \"Live\"".into(),
+                source_url: "https://cdn.example.com/news.m3u8".into(),
+                epg_id: Some("id&\"1\"".into()),
+            })
+            .await
+            .unwrap();
+
+        let xmltv = engine.generate_xmltv().await.unwrap();
+        assert!(!xmltv.contains("SECRET_RESTRICTED_TITLE_999"));
+        assert!(xmltv.contains("id=\"id&amp;&quot;1&quot;\""));
+        assert!(!xmltv.contains("&amp;quot;"));
+        let m3u = engine.generate_m3u().await.unwrap();
+        assert!(m3u.contains("tvg-id=\"id&amp;&quot;1&quot;\""));
     }
 }

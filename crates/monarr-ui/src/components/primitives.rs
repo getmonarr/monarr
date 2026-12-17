@@ -637,16 +637,6 @@ pub fn score_breakdown(value: Value) -> AnyView {
     let profile = s_field(&value, &["profile", "profile_name"]).to_string();
     let base_score = i_field(&value, &["base_quality_score", "base_score"]);
     let cf_score = i_field(&value, &["custom_format_score", "cf_score"]);
-    let total_score = i_field(&value, &["total_score", "score", "cf_score"]);
-
-    let (cutoff_tone, cutoff_label, cutoff_icon) = if accepted && meets_cutoff {
-        ("ok", "Meets Cutoff".to_string(), IconKind::Check)
-    } else if accepted {
-        ("warn", "Upgradeable".to_string(), IconKind::Play)
-    } else {
-        ("info", "Cutoff Not Met".to_string(), IconKind::Info)
-    };
-
     let cf_cls = if cf_score > 0 {
         "badge ok mono"
     } else if cf_score < 0 {
@@ -670,8 +660,14 @@ pub fn score_breakdown(value: Value) -> AnyView {
             if accepted { "ok" } else { "danger" },
             if accepted { "Accepted" } else { "Rejected" }.to_string(),
         ),
-        badge_icon(cutoff_tone, cutoff_label, cutoff_icon),
     ];
+    if accepted {
+        left_badges.push(if meets_cutoff {
+            badge_icon("ok", "Meets upgrade cutoff".to_string(), IconKind::Check)
+        } else {
+            badge_icon("warn", "Eligible for upgrades".to_string(), IconKind::Play)
+        });
+    }
     if !profile.is_empty() {
         left_badges.push(dom::span_t(
             "badge accent",
@@ -684,15 +680,11 @@ pub fn score_breakdown(value: Value) -> AnyView {
         vec![
             dom::span_t(
                 cf_cls,
-                crate::api::fmt_pre("CF Score: ", &(crate::api::SignedVal(&(cf_score)))),
+                crate::api::fmt_pre("Format points: ", &(crate::api::SignedVal(&(cf_score)))),
             ),
             dom::span_t(
                 "badge mono",
                 crate::api::fmt_pre("Base Quality: ", &(base_score)),
-            ),
-            dom::span_t(
-                "badge info mono",
-                crate::api::fmt_pre("Total: ", &(crate::api::SignedVal(&(total_score)))),
             ),
         ],
     );
@@ -701,6 +693,17 @@ pub fn score_breakdown(value: Value) -> AnyView {
         "subbox flex wrap jc-sb g-8",
         vec![dom::el("flex wrap", left_badges), right_badges],
     )];
+
+    if let Some(sim) = value.get("simulation") {
+        let name = s_field(sim, &["profile"]);
+        let kind = s_field(sim, &["kind"]).to_uppercase();
+        let action = if accepted {"accepts"} else {"skips"};
+        let quality = value.get("parsed").map(|v|s_field(v,&["resolution","quality"])).unwrap_or("");
+        let size = i_field(sim,&["size_bytes"]);
+        let size = if size>0 {format!("{:.2} GiB",size as f64/1_073_741_824.)} else {"size unknown".to_string()};
+        sections.insert(0, dom::div_t("sensitive-text",format!("{kind} profile {name} ({}) {action} {}.",s_field(sim,&["source"]),if quality.is_empty() {"this release"} else {quality})));
+        sections.push(dom::div_t("overview-detail",format!("Simulation · {} min · {size} · 10 seeders and 10 peers · assumed available with no library or queue conflicts. No search or download.", i_field(sim,&["runtime_minutes"]))));
+    }
 
     if !reject_reasons.is_empty() {
         let cnt = reject_reasons.len();

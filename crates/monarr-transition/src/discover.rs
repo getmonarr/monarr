@@ -1,6 +1,6 @@
 use crate::types::{
-    AuthHarvestStatus, DiscoverRequest, DiscoveredApp, DiscoverySource, ManualRemoteApp,
-    MountMapping, UpstreamAppKind,
+    AuthHarvestStatus, ClientEvidence, DiscoverRequest, DiscoveredApp, DiscoverySource,
+    ManualRemoteApp, MountMapping, PreservedDownloadClient, UpstreamAppKind,
 };
 use monarr_core::{MonarrError, Result};
 use monarr_kernel::{
@@ -75,6 +75,7 @@ pub struct RawDiscoveredStack {
     pub docker_available: bool,
     pub docker_error: Option<String>,
     pub apps: Vec<DiscoveredApp>,
+    pub preserved_download_clients: Vec<PreservedDownloadClient>,
     pub warnings: Vec<String>,
 }
 
@@ -128,10 +129,12 @@ pub fn infer_app_kind(hint: &str) -> Option<UpstreamAppKind> {
 
 pub async fn discover_raw_stack(req: &DiscoverRequest) -> RawDiscoveredStack {
     let mut raw_apps: Vec<DiscoveredApp> = Vec::new();
+    let mut preserved_download_clients = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
     // 1. Docker Engine Socket / DOCKER_HOST (read-only GETs)
-    let (docker_available, docker_error, docker_apps) = discover_docker(req).await;
+    let (docker_available, docker_error, docker_apps) =
+        discover_docker(req, &mut preserved_download_clients).await;
     raw_apps.extend(docker_apps);
 
     // 2. Docker Compose + Unraid Templates + Local Filesystem config scan (blocking WalkDir/IO off Tokio workers)
@@ -145,20 +148,28 @@ pub async fn discover_raw_stack(req: &DiscoverRequest) -> RawDiscoveredStack {
     match tokio::task::spawn_blocking(move || {
         let mut fs_warnings = Vec::new();
         let search_roots = collect_search_roots(&req_for_fs);
+        let (local_apps, mut preserved) = discover_local_filesystem(&search_roots);
+        crate::client_inventory::inventory_exports(
+            &req_for_fs.search_roots,
+            &mut preserved,
+            &mut fs_warnings,
+        );
         let mut apps = discover_compose_and_unraid_with_env(
             &req_for_fs,
             &search_roots,
             &mut fs_warnings,
             in_container,
             default_gw.as_deref(),
+            &mut preserved,
         );
-        apps.extend(discover_local_filesystem(&search_roots));
-        (apps, fs_warnings)
+        apps.extend(local_apps);
+        (apps, preserved, fs_warnings)
     })
     .await
     {
-        Ok((fs_apps, fs_warnings)) => {
+        Ok((fs_apps, preserved, fs_warnings)) => {
             raw_apps.extend(fs_apps);
+            preserved_download_clients.extend(preserved);
             warnings.extend(fs_warnings);
         }
         Err(e) => warnings.push(format!("filesystem discovery task failed: {e}")),
@@ -189,6 +200,7 @@ pub async fn discover_raw_stack(req: &DiscoverRequest) -> RawDiscoveredStack {
         docker_available,
         docker_error,
         apps: merged,
+        preserved_download_clients,
         warnings,
     }
 }
@@ -298,7 +310,7 @@ fn slug_for(kind: UpstreamAppKind, name: &str) -> String {
 fn collect_search_roots(req: &DiscoverRequest) -> Vec<PathBuf> {
     let mut set = BTreeSet::new();
     for r in &req.search_roots {
-        if r.exists() {
+        if !crate::client_inventory::is_export(r) && r.exists() {
             set.insert(r.clone());
         }
     }
@@ -329,7 +341,10 @@ fn collect_search_roots(req: &DiscoverRequest) -> Vec<PathBuf> {
 
 // ---- Docker Engine Socket / HTTP Client ----
 
-async fn discover_docker(req: &DiscoverRequest) -> (bool, Option<String>, Vec<DiscoveredApp>) {
+async fn discover_docker(
+    req: &DiscoverRequest,
+    preserved: &mut Vec<PreservedDownloadClient>,
+) -> (bool, Option<String>, Vec<DiscoveredApp>) {
     let docker_host = req
         .docker_host
         .clone()
@@ -343,15 +358,15 @@ async fn discover_docker(req: &DiscoverRequest) -> (bool, Option<String>, Vec<Di
             } else {
                 trimmed.to_string()
             };
-            return discover_docker_http(&base).await;
+            return discover_docker_http(&base, preserved).await;
         }
         if let Some(sock_path) = trimmed.strip_prefix("unix://") {
-            return discover_docker_unix(Path::new(sock_path)).await;
+            return discover_docker_unix(Path::new(sock_path), preserved).await;
         }
     }
 
     if let Some(ref sock) = req.docker_socket {
-        return discover_docker_unix(sock).await;
+        return discover_docker_unix(sock, preserved).await;
     }
 
     if !req.use_default_paths {
@@ -364,13 +379,16 @@ async fn discover_docker(req: &DiscoverRequest) -> (bool, Option<String>, Vec<Di
     ];
     for sock in default_socks {
         if sock.exists() {
-            return discover_docker_unix(&sock).await;
+            return discover_docker_unix(&sock, preserved).await;
         }
     }
     (false, None, Vec::new())
 }
 
-async fn discover_docker_http(base_url: &str) -> (bool, Option<String>, Vec<DiscoveredApp>) {
+async fn discover_docker_http(
+    base_url: &str,
+    preserved: &mut Vec<PreservedDownloadClient>,
+) -> (bool, Option<String>, Vec<DiscoveredApp>) {
     if let Err(reason) = validate_probe_url(base_url) {
         return (false, Some(reason), Vec::new());
     }
@@ -422,7 +440,7 @@ async fn discover_docker_http(base_url: &str) -> (bool, Option<String>, Vec<Disc
         } else {
             None
         };
-        if let Some(app) = parse_docker_container(&c, inspect.as_ref()) {
+        if let Some(app) = parse_docker_container(&c, inspect.as_ref(), preserved) {
             apps.push(app);
         }
     }
@@ -430,7 +448,10 @@ async fn discover_docker_http(base_url: &str) -> (bool, Option<String>, Vec<Disc
 }
 
 #[cfg(unix)]
-async fn discover_docker_unix(sock_path: &Path) -> (bool, Option<String>, Vec<DiscoveredApp>) {
+async fn discover_docker_unix(
+    sock_path: &Path,
+    preserved: &mut Vec<PreservedDownloadClient>,
+) -> (bool, Option<String>, Vec<DiscoveredApp>) {
     let list_json = match docker_unix_get_json(sock_path, "/containers/json?all=1").await {
         Ok(v) => v,
         Err(e) => return (false, Some(e.to_string()), Vec::new()),
@@ -450,7 +471,7 @@ async fn discover_docker_unix(sock_path: &Path) -> (bool, Option<String>, Vec<Di
         let inspect = docker_unix_get_json(sock_path, &format!("/containers/{cid}/json"))
             .await
             .ok();
-        if let Some(app) = parse_docker_container(c, inspect.as_ref()) {
+        if let Some(app) = parse_docker_container(c, inspect.as_ref(), preserved) {
             apps.push(app);
         }
     }
@@ -458,7 +479,10 @@ async fn discover_docker_unix(sock_path: &Path) -> (bool, Option<String>, Vec<Di
 }
 
 #[cfg(not(unix))]
-async fn discover_docker_unix(_sock_path: &Path) -> (bool, Option<String>, Vec<DiscoveredApp>) {
+async fn discover_docker_unix(
+    _sock_path: &Path,
+    _preserved: &mut Vec<PreservedDownloadClient>,
+) -> (bool, Option<String>, Vec<DiscoveredApp>) {
     (
         false,
         Some("Unix domain socket Docker discovery is only supported on Unix hosts".into()),
@@ -570,14 +594,24 @@ fn decode_http_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn parse_docker_container(summary: &Value, inspect: Option<&Value>) -> Option<DiscoveredApp> {
+fn parse_docker_container(
+    summary: &Value,
+    inspect: Option<&Value>,
+    preserved: &mut Vec<PreservedDownloadClient>,
+) -> Option<DiscoveredApp> {
     let in_container = is_running_in_container();
     let default_gw = if in_container {
         detect_container_default_gateway()
     } else {
         None
     };
-    parse_docker_container_with_env(summary, inspect, in_container, default_gw.as_deref())
+    parse_docker_container_with_env(
+        summary,
+        inspect,
+        in_container,
+        default_gw.as_deref(),
+        preserved,
+    )
 }
 
 fn parse_docker_container_with_env(
@@ -585,6 +619,7 @@ fn parse_docker_container_with_env(
     inspect: Option<&Value>,
     in_container: bool,
     default_gw: Option<&str>,
+    preserved: &mut Vec<PreservedDownloadClient>,
 ) -> Option<DiscoveredApp> {
     let image = summary
         .get("Image")
@@ -595,6 +630,21 @@ fn parse_docker_container_with_env(
                 .and_then(Value::as_str)
         })
         .unwrap_or("");
+    let cid = summary
+        .get("Id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let inspect_image = inspect.and_then(|v| v.pointer("/Config/Image")?.as_str());
+    for reference in [Some(image), inspect_image].into_iter().flatten() {
+        if let Some(source) = crate::client_inventory::deployment(
+            reference,
+            cid.as_bytes(),
+            ClientEvidence::DockerImage,
+        ) {
+            preserved.push(source);
+            return None;
+        }
+    }
     let raw_name = summary
         .get("Names")
         .and_then(Value::as_array)
@@ -948,13 +998,14 @@ fn discover_compose_and_unraid_with_env(
     warnings: &mut Vec<String>,
     in_container: bool,
     default_gw: Option<&str>,
+    preserved: &mut Vec<PreservedDownloadClient>,
 ) -> Vec<DiscoveredApp> {
     let mut apps = Vec::new();
     let mut seen_compose = BTreeSet::new();
 
     for cf in &req.compose_files {
         if cf.exists() && seen_compose.insert(cf.clone()) {
-            match parse_compose_file_with_env(cf, in_container, default_gw) {
+            match parse_compose_file_with_env(cf, in_container, default_gw, preserved) {
                 Ok(parsed) => apps.extend(parsed),
                 Err(e) => warnings.push(format!("failed parsing compose '{}': {e}", cf.display())),
             }
@@ -979,7 +1030,7 @@ fn discover_compose_and_unraid_with_env(
             ) {
                 let pb = path.to_path_buf();
                 if seen_compose.insert(pb.clone()) {
-                    match parse_compose_file_with_env(&pb, in_container, default_gw) {
+                    match parse_compose_file_with_env(&pb, in_container, default_gw, preserved) {
                         Ok(parsed) => apps.extend(parsed),
                         Err(e) => {
                             warnings.push(format!("failed parsing compose '{}': {e}", pb.display()))
@@ -987,7 +1038,7 @@ fn discover_compose_and_unraid_with_env(
                     }
                 }
             } else if fname.starts_with("my-") && fname.ends_with(".xml") {
-                if let Some(app) = parse_unraid_template(path) {
+                if let Some(app) = parse_unraid_with_inventory(path, preserved) {
                     apps.push(app);
                 }
             }
@@ -1047,13 +1098,14 @@ pub fn parse_compose_file(path: &Path) -> Result<Vec<DiscoveredApp>> {
     } else {
         None
     };
-    parse_compose_file_with_env(path, in_container, default_gw.as_deref())
+    parse_compose_file_with_env(path, in_container, default_gw.as_deref(), &mut Vec::new())
 }
 
 fn parse_compose_file_with_env(
     path: &Path,
     in_container: bool,
     default_gw: Option<&str>,
+    preserved: &mut Vec<PreservedDownloadClient>,
 ) -> Result<Vec<DiscoveredApp>> {
     let raw = std::fs::read_to_string(path)?;
     let env_map = load_sibling_dotenv(path);
@@ -1198,6 +1250,14 @@ fn parse_compose_file_with_env(
 
     let mut out = Vec::new();
     for svc in services {
+        if let Some(source) = crate::client_inventory::deployment(
+            svc.image.as_deref().unwrap_or_default(),
+            format!("{}\0{}", path.display(), svc.name).as_bytes(),
+            ClientEvidence::ComposeService,
+        ) {
+            preserved.push(source);
+            continue;
+        }
         let kind = svc
             .image
             .as_deref()
@@ -1349,9 +1409,24 @@ fn parse_compose_volume(spec: &str, compose_dir: &Path) -> Option<MountMapping> 
 }
 
 pub fn parse_unraid_template(path: &Path) -> Option<DiscoveredApp> {
+    parse_unraid_with_inventory(path, &mut Vec::new())
+}
+
+fn parse_unraid_with_inventory(
+    path: &Path,
+    preserved: &mut Vec<PreservedDownloadClient>,
+) -> Option<DiscoveredApp> {
     let raw = std::fs::read_to_string(path).ok()?;
     let name = extract_xml_tag(&raw, "Name").unwrap_or_default();
     let repo = extract_xml_tag(&raw, "Repository").unwrap_or_default();
+    if let Some(source) = crate::client_inventory::deployment(
+        &repo,
+        path.as_os_str().as_encoded_bytes(),
+        ClientEvidence::UnraidTemplate,
+    ) {
+        preserved.push(source);
+        return None;
+    }
     let kind = infer_app_kind(&repo).or_else(|| infer_app_kind(&name))?;
 
     let display = if name.trim().is_empty() {
@@ -1527,9 +1602,12 @@ fn derive_fs_instance_hint(
     (id, display_name, xml_port)
 }
 
-fn discover_local_filesystem(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
+pub(crate) fn discover_local_filesystem(
+    roots: &[PathBuf],
+) -> (Vec<DiscoveredApp>, Vec<PreservedDownloadClient>) {
     let mut found = Vec::new();
     let mut seen_dirs = BTreeSet::new();
+    let mut preserved = BTreeMap::new();
 
     for root in roots {
         for entry in WalkDir::new(root)
@@ -1542,6 +1620,10 @@ fn discover_local_filesystem(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
                 continue;
             }
             let path = entry.path();
+            if let Some(source) = crate::client_inventory::local_config(path) {
+                preserved.insert(path.to_path_buf(), source);
+                continue;
+            }
             let fname = entry.file_name().to_string_lossy();
             let Some(dir) = path.parent() else {
                 continue;
@@ -1623,7 +1705,7 @@ fn discover_local_filesystem(roots: &[PathBuf]) -> Vec<DiscoveredApp> {
             }
         }
     }
-    found
+    (found, preserved.into_values().collect())
 }
 
 fn detect_servarr_dir(config_xml: &Path, dir: &Path) -> Option<(UpstreamAppKind, PathBuf)> {
@@ -1870,6 +1952,34 @@ fn merge_discovered_apps(raw: Vec<DiscoveredApp>) -> Vec<DiscoveredApp> {
     merged
 }
 
+fn is_retired_probe_kind(kind: UpstreamAppKind) -> bool {
+    matches!(
+        kind,
+        UpstreamAppKind::Sabnzbd
+            | UpstreamAppKind::Nzbget
+            | UpstreamAppKind::Sonarr
+            | UpstreamAppKind::Radarr
+    )
+}
+
+fn default_port_probe_targets(apps: &[DiscoveredApp]) -> Vec<(UpstreamAppKind, u16)> {
+    let mut probed_ports: BTreeSet<u16> = apps.iter().filter_map(|a| a.port).collect();
+    let mut targets: Vec<(UpstreamAppKind, u16)> = Vec::new();
+    for kind in UpstreamAppKind::ALL {
+        if is_retired_probe_kind(*kind) {
+            continue;
+        }
+        let port = kind.default_port();
+        if port == 0 || probed_ports.contains(&port) {
+            continue;
+        }
+        // Only probe distinct default ports once; Overseerr/Jellyseerr/Seerr share 5055.
+        probed_ports.insert(port);
+        targets.push((*kind, port));
+    }
+    targets
+}
+
 async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
     let client = HttpClientPool::shared().no_redirect_lan_safe();
     let in_container = is_running_in_container();
@@ -1880,6 +1990,9 @@ async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
     };
 
     for app in apps.iter_mut() {
+        if is_retired_probe_kind(app.kind) {
+            continue;
+        }
         let mut bases: Vec<String> = Vec::new();
         if let Some(ref u) = app.url {
             append_unique_url(&mut bases, u.clone());
@@ -1935,7 +2048,6 @@ async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
     let client = HttpClientPool::shared().no_redirect_lan_safe();
     probe_existing_apps(apps).await;
 
-    let mut probed_ports: BTreeSet<u16> = apps.iter().filter_map(|a| a.port).collect();
     let mut probe_hosts: Vec<String> = vec!["127.0.0.1".to_string()];
     if is_running_in_container() {
         probe_hosts.push("host.docker.internal".to_string());
@@ -1946,16 +2058,7 @@ async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
         }
     }
 
-    let mut targets: Vec<(UpstreamAppKind, u16)> = Vec::new();
-    for kind in UpstreamAppKind::ALL {
-        let port = kind.default_port();
-        if port == 0 || probed_ports.contains(&port) {
-            continue;
-        }
-        // Only probe distinct default ports once; Overseerr/Jellyseerr/Seerr share 5055.
-        probed_ports.insert(port);
-        targets.push((*kind, port));
-    }
+    let targets = default_port_probe_targets(apps);
 
     let mut set = JoinSet::new();
     for (kind, port) in targets {
@@ -2005,6 +2108,66 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn preserved_clients_image_precedes_misleading_deployment_names() {
+        let root = tempfile::tempdir().unwrap();
+        let compose = root.path().join("compose.yml");
+        std::fs::write(
+            &compose,
+            r#"services:
+  qbittorrent:
+    image: lscr.io/linuxserver/deluge:latest
+    environment:
+      - PASSWORD=sensitive
+  deluge:
+    image: lscr.io/linuxserver/transmission:latest
+"#,
+        )
+        .unwrap();
+        let unraid = root.path().join("my-transmission.xml");
+        std::fs::write(&unraid, "<Container><Name>Transmission</Name><Repository>local/aria2-pro:1</Repository><Config>sensitive</Config></Container>").unwrap();
+        let mut preserved = Vec::new();
+        let mut warnings = Vec::new();
+        let apps = discover_compose_and_unraid_with_env(
+            &DiscoverRequest::default(),
+            &[root.path().to_owned()],
+            &mut warnings,
+            false,
+            None,
+            &mut preserved,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].kind, UpstreamAppKind::Transmission);
+        assert_eq!(parse_compose_file(&compose).unwrap().len(), 1);
+        assert!(parse_unraid_template(&unraid).is_none());
+        let summary =
+            json!({"Id":"sensitive", "Names":["/qbittorrent"], "Image":"sha256:deadbeef"});
+        let inspect =
+            json!({"Config":{"Image":"local/rtorrent@sha256:deadbeef","Env":["PASS=sensitive"]}});
+        assert!(parse_docker_container_with_env(
+            &summary,
+            Some(&inspect),
+            false,
+            None,
+            &mut preserved
+        )
+        .is_none());
+        assert_eq!(preserved.len(), 3);
+        assert!(preserved
+            .iter()
+            .any(|s| s.evidence == ClientEvidence::ComposeService));
+        assert!(preserved
+            .iter()
+            .any(|s| s.evidence == ClientEvidence::UnraidTemplate));
+        assert!(preserved
+            .iter()
+            .any(|s| s.evidence == ClientEvidence::DockerImage));
+        assert!(!serde_json::to_string(&preserved)
+            .unwrap()
+            .contains("sensitive"));
+    }
+
+    #[test]
     fn container_docker_bridge_and_proc_route_parsing() {
         assert_eq!(
             parse_proc_net_route_gateway(
@@ -2042,9 +2205,14 @@ mod tests {
             "Mounts": []
         });
 
-        let app_in_container =
-            parse_docker_container_with_env(&summary, Some(&inspect), true, Some("172.17.0.1"))
-                .expect("bridge-only container without PublicPort discovered");
+        let app_in_container = parse_docker_container_with_env(
+            &summary,
+            Some(&inspect),
+            true,
+            Some("172.17.0.1"),
+            &mut Vec::new(),
+        )
+        .expect("bridge-only container without PublicPort discovered");
         assert_eq!(
             app_in_container.url.as_deref(),
             Some("http://sonarr-4k:8989")
@@ -2124,11 +2292,237 @@ mod tests {
             }
         });
 
-        let (ok, err, apps) = discover_docker_http(&format!("http://{addr}")).await;
+        let (ok, err, apps) =
+            discover_docker_http(&format!("http://{addr}"), &mut Vec::new()).await;
         assert!(!ok);
         assert!(err.is_some());
         assert!(apps.is_empty());
         assert_eq!(trap_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
         srv.abort();
+    }
+
+    async fn spawn_loopback_recorder() -> (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let hits = std::sync::Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    #[tokio::test]
+    async fn retired_discovery_skips_live_probes_for_retired_services_and_probes_qbit() {
+        let (sab_addr, sab_hits, sab_srv) = spawn_loopback_recorder().await;
+        let (nzb_addr, nzb_hits, nzb_srv) = spawn_loopback_recorder().await;
+        let (sonarr_addr, sonarr_hits, sonarr_srv) = spawn_loopback_recorder().await;
+        let (radarr_addr, radarr_hits, radarr_srv) = spawn_loopback_recorder().await;
+        let (qbit_addr, qbit_hits, qbit_srv) = spawn_loopback_recorder().await;
+
+        let req = DiscoverRequest {
+            probe_localhost: false,
+            use_default_paths: false,
+            remote_apps: vec![
+                ManualRemoteApp {
+                    kind: UpstreamAppKind::Sabnzbd,
+                    url: format!("http://{sab_addr}"),
+                    name: None,
+                    config_dir: None,
+                },
+                ManualRemoteApp {
+                    kind: UpstreamAppKind::Nzbget,
+                    url: format!("http://{nzb_addr}"),
+                    name: None,
+                    config_dir: None,
+                },
+                ManualRemoteApp {
+                    kind: UpstreamAppKind::Sonarr,
+                    url: format!("http://{sonarr_addr}"),
+                    name: None,
+                    config_dir: None,
+                },
+                ManualRemoteApp {
+                    kind: UpstreamAppKind::Radarr,
+                    url: format!("http://{radarr_addr}"),
+                    name: None,
+                    config_dir: None,
+                },
+                ManualRemoteApp {
+                    kind: UpstreamAppKind::Qbittorrent,
+                    url: format!("http://{qbit_addr}"),
+                    name: None,
+                    config_dir: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let stack = discover_raw_stack(&req).await;
+
+        for kind in [
+            UpstreamAppKind::Sabnzbd,
+            UpstreamAppKind::Nzbget,
+            UpstreamAppKind::Sonarr,
+            UpstreamAppKind::Radarr,
+        ] {
+            let app = stack
+                .apps
+                .iter()
+                .find(|a| a.kind == kind)
+                .expect("retired app offline inventory must be preserved");
+            assert!(
+                !app.reachable,
+                "retired app {kind:?} must not be marked reachable"
+            );
+        }
+
+        assert_eq!(sab_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(nzb_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(sonarr_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(radarr_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let qbit = stack
+            .apps
+            .iter()
+            .find(|a| a.kind == UpstreamAppKind::Qbittorrent)
+            .expect("qBittorrent must be discovered");
+        assert!(qbit.reachable, "explicitly configured qBit must be probed");
+        assert_eq!(
+            qbit.url.as_deref(),
+            Some(format!("http://{qbit_addr}").as_str())
+        );
+        assert!(qbit_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        // Also verify direct probe_existing_apps with candidate_urls populated.
+        let mut direct_apps = vec![
+            {
+                let mut a = new_app_skeleton(
+                    "sabnzbd".into(),
+                    UpstreamAppKind::Sabnzbd,
+                    "SABnzbd".into(),
+                    DiscoverySource::DockerCompose,
+                );
+                a.port = Some(sab_addr.port());
+                a.url = Some(format!("http://{sab_addr}"));
+                a.candidate_urls = vec![format!("http://{sab_addr}")];
+                a
+            },
+            {
+                let mut a = new_app_skeleton(
+                    "nzbget".into(),
+                    UpstreamAppKind::Nzbget,
+                    "NZBGet".into(),
+                    DiscoverySource::DockerCompose,
+                );
+                a.port = Some(nzb_addr.port());
+                a.url = Some(format!("http://{nzb_addr}"));
+                a.candidate_urls = vec![format!("http://{nzb_addr}")];
+                a
+            },
+            {
+                let mut a = new_app_skeleton(
+                    "sonarr".into(),
+                    UpstreamAppKind::Sonarr,
+                    "Sonarr".into(),
+                    DiscoverySource::DockerCompose,
+                );
+                a.port = Some(sonarr_addr.port());
+                a.url = Some(format!("http://{sonarr_addr}"));
+                a.candidate_urls = vec![format!("http://{sonarr_addr}")];
+                a
+            },
+            {
+                let mut a = new_app_skeleton(
+                    "radarr".into(),
+                    UpstreamAppKind::Radarr,
+                    "Radarr".into(),
+                    DiscoverySource::DockerCompose,
+                );
+                a.port = Some(radarr_addr.port());
+                a.url = Some(format!("http://{radarr_addr}"));
+                a.candidate_urls = vec![format!("http://{radarr_addr}")];
+                a
+            },
+        ];
+        probe_existing_apps(&mut direct_apps).await;
+        assert!(direct_apps.iter().all(|a| !a.reachable));
+        assert_eq!(sab_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(nzb_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(sonarr_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(radarr_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        sab_srv.abort();
+        nzb_srv.abort();
+        sonarr_srv.abort();
+        radarr_srv.abort();
+        qbit_srv.abort();
+    }
+
+    #[test]
+    fn retired_discovery_default_port_targets_exclude_retired_services() {
+        let targets = default_port_probe_targets(&[]);
+        for retired in [
+            UpstreamAppKind::Sabnzbd,
+            UpstreamAppKind::Nzbget,
+            UpstreamAppKind::Sonarr,
+            UpstreamAppKind::Radarr,
+        ] {
+            assert!(
+                !targets.iter().any(|(kind, _)| *kind == retired),
+                "retired kind {retired:?} must not be in default port probe targets"
+            );
+            assert!(
+                !targets
+                    .iter()
+                    .any(|(_, port)| *port == retired.default_port()),
+                "retired default port {} must not be in default port probe targets",
+                retired.default_port()
+            );
+        }
+
+        for active in [
+            UpstreamAppKind::Qbittorrent,
+            UpstreamAppKind::Prowlarr,
+            UpstreamAppKind::Transmission,
+            UpstreamAppKind::Plex,
+        ] {
+            assert!(
+                targets.contains(&(active, active.default_port())),
+                "active kind {active:?} must remain in default port probe targets"
+            );
+        }
+
+        let mut existing_qbit = new_app_skeleton(
+            "qbittorrent".into(),
+            UpstreamAppKind::Qbittorrent,
+            "qBittorrent".into(),
+            DiscoverySource::ManualRemote,
+        );
+        existing_qbit.port = Some(UpstreamAppKind::Qbittorrent.default_port());
+        let deduped = default_port_probe_targets(&[existing_qbit]);
+        assert!(!deduped
+            .iter()
+            .any(|(kind, _)| *kind == UpstreamAppKind::Qbittorrent));
+        assert!(deduped.contains(&(
+            UpstreamAppKind::Prowlarr,
+            UpstreamAppKind::Prowlarr.default_port()
+        )));
     }
 }

@@ -1,0 +1,96 @@
+key,phase,owner,disposition,precondition,required_result,negative_case
+sonarr.monitor,07,media,native,Monitored series with specials,Import all mapped aired episodes,Partial season never marks missing episodes available
+sonarr.v3.command.backup,07,media,native,Snapshot request,Restorable database and configuration,Failed artifact must not return success
+sonarr.v3.command.renameseries,07,media,native,Selected series and verified roots,Renamed files and sidecars visible after restart,Missing target leaves all paths untouched
+sonarr.v3.command.rescanseries,07,media,native,Remounted series root,Rescan reconciles exact node coverage,Unavailable mount preserves mappings
+radarr.upgrade,07,media,native,Monitored HD and UHD editions,Keep verified editions separately playable,Delayed downgrade leaves approved version intact
+radarr.v3.command.backup,07,media,native,Snapshot request,Restorable database and configuration,Missing artifact must not report success
+radarr.v3.command.renamemovie,07,media,native,Movie with subtitles,Rename file and sidecars together,Collision preserves both files
+prowlarr.sync,03,indexers,native,Tagged proxy and application,Saved revision survives reload and controls routing,Timed out remote write cannot duplicate configuration
+jackett.search,03,indexers,native,Tracker definition and mapped categories,Page search results and resolve selected download,Unmapped category never broadens search silently
+lidarr.album,10,media,uncovered,Two release editions,Preserve selected track and disc coverage,Wrong edition cannot complete album
+bazarr.upgrade,09,postprocess,native,Low-score track in required language,Replace with verified higher score,Provider failure preserves old track
+qbittorrent.transfer,04,clients,adapter,Same hash on two instances,Only selected instance receives the mutation,Ambiguous owner holds every mutation
+transmission.transfer,04,clients,adapter,Restart with changed session ID,Reconcile correct torrent by identity,Stale numeric ID cannot remove another torrent
+sabnzbd.transfer,06,usenet,native,Protected NZB and a retired SABnzbd job,Deliver once with native Usenet while preserving historical ownership,Refuse old routes and prevent repeated provider requests or publication
+nzbget.transfer,06,usenet,native,Native provider and a retired NZBGet job,Resume verified articles and import each selected file once,Reject stale owners and keep corrupt archives unpublished
+sabnzbd.native,05,usenet,native,Native NNTP with both clients absent,Repair and verify the complete manifest,Insufficient parity cannot advance to import
+nzbget.native,05,usenet,native,Alternate releases with duplicate keys,Select backup according to policy,Stale generation never publishes
+plex.refresh,15,plex,adapter,Authorized server and mapped library,Refresh scoped file and verify visibility,Server outage preserves previous visibility evidence
+jellyfin.playback,15,mediaserver,native,Two users and mounted libraries,Seek and resume correct edition,Unauthorized user cannot fetch segments
+overseerr.migrate,08,requests,native,Legacy user and request snapshot,Import identities and request statuses twice without duplication,Name collision cannot inherit permission
+jellyseerr.migrate,08,requests,native,Two server instances,Reconcile requests by source identity,Missing library permission prevents grant
+seerr.fulfillment,08,requests,native,Approved UHD and declined HD requests,Only verified requested version advances,Declined request stays declined after replay
+autobrr.announce,04,racer,native,IRC announcement and concurrent RSS match,One policy-approved dispatch,Reconnect cannot duplicate submission
+cross_seed.inject,04,crossseed,native,Verified matching payload,Preserve seeds and inject verified links,Mismatch leaves pre-existing links unchanged
+recyclarr.policy,03,policy_sync,native,Versioned bundle with overrides,Reload equivalent profile and scores,Missing include leaves prior revision active
+readarr.migrate,11,media,uncovered,Legacy book inventory,Retain source IDs and edition monitoring,Homonyms cannot merge
+chaptarr.acquire,11,media,uncovered,Narration and ebook for one work,Monitor and fulfill both editions independently,Missing audio part blocks completion
+whisparr.isolate,13,media,uncovered,Separate restricted library,Authorized view isolated by scope,Ordinary search cannot reveal item existence
+kapowarr.coverage,12,media,uncovered,Collected volume and single issue,Keep unrelated issues covered,Unverified trade cannot complete issues
+maintainerr.retention,01,retention,native,Due eligible file with fresh policy,Stage uniquely and leave recoverable evidence,Preview or failed staging preserves original
+tautulli.history,16,telemetry,native,Overlapping user sessions,Preserve ordered source-qualified history,Truncated sync cannot imply unwatched
+dispatcharr.dvr,15,live_tv,native,Series rule and mapped guide,Record and register one playable file,Remux failure preserves original capture
+suwayomi.archive,12,media,uncovered,Two chapter languages,Map every verified page to its source revision,Missing page blocks publication
+sportarr.calendar,13,media,uncovered,Two fixtures and a postponement,Update schedule by event ID,Cancelled event cannot consume adjacent fixture
+unpackerr.extract,09,postprocess,uncovered,Complete torrent archive,Stage selected members under owned scratch,Extraction never removes seeds
+tdarr.convert,09,postprocess,native,Hardlinked library file,Produce verified private output,Decode error preserves source
+checkrr.inspect,09,integrity,native,Unreadable and corrupt fixtures,Reacquire only confirmed corruption,Missing mount cannot trigger replacement
+kometa.overlay,16,collections,native,Original artwork retained,Reconcile owned fields only,User changes prevent blind restoration
+maker.create,04,maker,native,Generated single and multifile fixtures,Verify generated torrent identity and pieces,Unexpected source change halts publication
+guardian.cleanup,04,guardian,native,Protected tracker and orphan proposal,Recheck eligible client before removing,Unknown sibling blocks cleanup
+podgrab.archive,14,feeds,native,More than 500 subscriptions,Poll every enabled feed fairly,Truncated scan cannot imply deletion
+pinchflat.archive,14,feeds,native,More than 1000 channels,Resume without omitting later subscriptions,Duplicate playlist occurrences remain distinct
+tunarr.playout,15,live_tv,uncovered,Published channel schedule,Match program and offset after restart,Missing asset never exposes private metadata
+notifiarr.delivery,16,notifications,native,Redelivered event,Track one delivery per intended recipient,Unknown response stays uncertain
+wizarr.invitation,16,requests,native,Expiring invitation,Reconcile only owned grants,Revocation preserves independent access
+deployment.restore,17,runtime,native,Consistent snapshot and vault key,Restore independent copy and verify files,Wrong vault key never replaced
+transition.apply,18,transition,native,Scoped verified migration,Transfer ownership while preserving unrelated settings,Zero inventory evidence cannot authorize shutdown
+nzbhydra2.group,03,indexers,adapter,Two matching results with different GUIDs,Keep source identity per result,Outage remains distinct from empty
+profilarr.policy,03,policy_sync,native,Versioned template,Preview exact profile changes,Unresolved format blocks activation
+configarr.policy,03,policy_sync,native,Read-only references,Render desired configuration,Local edits require review
+trash.quality,03,policy_sync,retained,Pinned quality definitions,Preserve cutoff and ordered groups,Changed upstream digest invalidates approval
+deluge.transfer,04,clients,uncovered,Selected external instance,Resume the intended job,Ambiguous instance leaves both jobs intact
+rtorrent.transfer,04,clients,uncovered,Selected external instance,Verify chosen files and state,Unknown remote identity blocks writes
+aria2.transfer,04,clients,uncovered,Selected external instance,Verify payload manifest,Unsupported operation reports failure
+monarr_bt.migrate,04,transition,retained,Historical state,Preserve paused status during import,No source writer during handoff
+qbit_manage.classify,04,guardian,native,Matching category,Apply selected tags idempotently,Manual tags remain
+cleanuparr.stalled,04,guardian,native,Timed out transfer,Report cause and safe recovery,Unknown seed obligations hold deletion
+decluttarr.duplicates,04,guardian,native,Two copies,Identify redundant output,Distinct quality tiers remain
+swaparr.queue,04,guardian,native,Stalled job with replacement,Validate alternate before switching,Failed alternate preserves source
+huntarr.backlog,07,media,native,Monitored missing item,Retry under quota,Unmonitored item skipped
+ombi.request,08,requests,uncovered,Imported account,Preserve moderation and user,Unmapped principal receives no grants
+unmanic.convert,09,postprocess,uncovered,Conversion profile,Verify output streams,Corrupt output leaves original intact
+fileflows.recipe,09,postprocess,uncovered,Branched recipe,Persist step outcomes,Failed step stops dependent effects
+soularr.match,10,media,uncovered,Missing track,Resolve recording and edition,Duplicate titles held
+slskd.transfer,10,clients,retained,Explicit source,Retain job identity across polling,Ambiguous output cannot import
+listenarr.narration,11,media,uncovered,Selected narrator,Map every required part,Different narration remains separate
+shelfmark.search,11,media,uncovered,Edition identifier,Choose requested medium,Wrong language held
+calibre.handoff,11,media,retained,Externally owned book,Read back edition after handoff,No direct edits to managed files
+audiobookshelf.playback,11,mediaserver,retained,Multipart book,Preserve part order and resume point,Missing part prevents completion
+mylar3.issue,12,media,uncovered,Decimal issue and annual,Resolve distinct occurrences,Collection cannot mask missing issue
+kaizoku.chapter,12,media,uncovered,Two translations,Keep scoped chapter revisions,Failed revision preserves prior file
+komga.refresh,12,media,retained,New verified collection,Refresh reader once,Unchanged archive produces no refresh
+ytdl_sub.archive,14,feeds,native,Overlapping subscriptions,Keep source IDs and archive state,Transient failure does not prune
+emby.playback,15,mediaserver,adapter,Remote library mapping,Resolve user and played item,Unmapped user remains isolated
+janitorr.retention,16,retention,uncovered,Watched media eligible for removal,Stage and verify restoration,New watch invalidates proposal
+tracearr.history,16,telemetry,uncovered,Duplicate watch updates,Merge within the original identity,Other user history never combined
+pulsarr.watchlist,16,requests,uncovered,Authorized watchlist,Submit one request for approved identity,Revocation blocks new submissions
+suggestarr.recommend,16,requests,uncovered,Watch history available,Preview personalized suggestions,Opt-out suppresses dispatch
+homarr.dashboard,16,web_consumer,retained,Read-only token,Report scoped health,No mutation under read access
+exportarr.metrics,16,telemetry,retained,Metrics endpoint,Report active and held jobs,Unknown samples remain unknown
+mobile.compatibility,08,web_consumer,retained,Versioned client,Verify login and paging,Expired token denied
+bots.actions,08,web_consumer,retained,Principal linked to a bot,Deliver one authorized action,Replay does not duplicate action
+runtime.helpers,17,runtime,retained,Required binaries and devices configured,Verify versions and capabilities,Unavailable tool disables dependent work
+runtime.storage,17,runtime,retained,Mounted roots and SQLite backup,Verify restore and file identities,Offline mount blocks reconciliation
+runtime.ingress,17,runtime,retained,Proxy and DNS configured,Reach intended versioned API,Wrong base path rejected
+runtime.credentials,17,runtime,retained,Restored vault key,Decrypt authorized settings,Wrong key holds writes
+runtime.schedules,17,runtime,retained,Imported cron and local scripts,Establish one owner per action,Shadow mode prevents overlapping work
+torrent.receipt,02,db,native,Pending submission with immutable owner,Commit a single receipt and history entry,Wrong owner or stale token cannot claim the job
+usenet.recovery,02,media,native,Verified pack with one blocked target,Recover missing mapped outputs after restart,An unrelated file in the same directory stays unclaimed
+prowlarr.config,03,indexers,native,Applications and tags with private credentials,Reopen encrypted settings and preserve masked fields,Wrong vault key cannot overwrite settings
+requests.scope,08,requests,native,Older matching request with newer unrelated rows,Filter authorized rows before pagination,Restricted rows are invisible
+catalog.tracks,10,media,native,Two mapped tracks on different discs,Verify the complete monitored track set,Deleting one active file reopens only its nodes
+catalog.editions,11,media,native,Book and narration under sibling folders,Keep each medium and part independent,Wrong medium cannot fill a missing part
+catalog.collection,12,media,native,Collection spanning two issues,Count each explicitly mapped occurrence,Cross-language mapping is held
+catalog.translation,12,media,native,Two chapter translations,Preserve separate translated occurrences,Unmapped chapter cannot imply availability

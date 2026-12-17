@@ -22,6 +22,12 @@ soak-run/
 
 # Local runtime state, databases & operator configs (secrets)
 **/monarr-data/
+/config/
+/data/
+.env
+.env.*
+**/vault.key
+**/bootstrap.token
 *.db
 *.db-wal
 *.db-shm
@@ -39,3 +45,5 @@ docs/private-trackers/
 brand/
 site/
 deploy/website/
+
+/usenet-work/

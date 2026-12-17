@@ -264,11 +264,11 @@ pub async fn should_fetch_candidate(
         ),
     };
 
-    let size_hits = store::find_inodes_by_size_range(db, min_sz, max_sz, 32).await?;
-    if !size_hits.is_empty() {
+    let size_hits = store::count_size_candidates(db, min_sz, max_sz, 32).await?;
+    if size_hits > 0 {
         return Ok(PreFetchDecision {
             should_fetch: true,
-            reason: format!("pre-fetch hit: {} inode size candidate(s)", size_hits.len()),
+            reason: format!("pre-fetch hit: {size_hits} inode size candidate(s)"),
         });
     }
 
@@ -420,8 +420,18 @@ pub fn match_torrent_files(
 
     // Two-pass co-location anchoring: anchor unique/media files first to learn parent dirs,
     // then score all files preferring siblings in the same parent directory.
+    let allow_missing = if meta.protocol_version != monarr_metainfo::metainfo::TorrentVersion::V1
+        || meta.files.iter().any(|f| f.is_padding)
+    {
+        false
+    } else {
+        allow_missing
+    };
     let mut anchor_dirs: HashSet<PathBuf> = HashSet::new();
     for mf in &meta.files {
+        if mf.is_padding {
+            continue;
+        }
         let cands = candidates_by_size
             .get(&mf.length)
             .map(Vec::as_slice)
@@ -451,6 +461,12 @@ pub fn match_torrent_files(
     let mut primary_source_path: Option<PathBuf> = None;
 
     for (idx, mf) in meta.files.iter().enumerate() {
+        if mf.is_padding {
+            // BEP-47 padding entries are virtual zero-filled slots and must never match disk files.
+            matched_paths.push(None);
+            per_file_ranked.push(Vec::new());
+            continue;
+        }
         let cands = candidates_by_size
             .get(&mf.length)
             .map(Vec::as_slice)
@@ -536,6 +552,11 @@ pub fn verify_partial_pieces_with_stats(
     let mut spans = Vec::with_capacity(meta.files.len());
     let mut cursor = 0u64;
     for (mf, path_opt) in meta.files.iter().zip(matched_paths.iter()) {
+        if mf.is_padding && path_opt.is_some() {
+            return Err(MonarrError::Policy(
+                "BEP-47 padding file must not map to a physical disk source".into(),
+            ));
+        }
         if let Some(p) = path_opt {
             let fs_meta = std::fs::metadata(p)?;
             if fs_meta.len() != mf.length {
@@ -543,10 +564,11 @@ pub fn verify_partial_pieces_with_stats(
             }
         }
         let end = cursor.saturating_add(mf.length);
-        spans.push((cursor, end, path_opt.as_ref()));
+        spans.push((cursor, end, mf.is_padding, path_opt.as_ref()));
         cursor = end;
     }
 
+    static ZERO_BUF: [u8; 64 * 1024] = [0u8; 64 * 1024];
     let mut open_files: Vec<Option<File>> = (0..meta.files.len()).map(|_| None).collect();
     let mut open_count = 0usize;
     let mut ok = 0usize;
@@ -563,13 +585,13 @@ pub fn verify_partial_pieces_with_stats(
             continue;
         }
 
-        // Check without allocating per piece if all overlapping files are present.
+        // Check without allocating per piece if all non-padding overlapping files are present.
         let mut any_overlap = false;
         let mut has_missing = false;
-        for (f_start, f_end, path_opt) in &spans {
+        for (f_start, f_end, is_padding, path_opt) in &spans {
             if *f_end > p_start && *f_start < p_end {
                 any_overlap = true;
-                if path_opt.is_none() {
+                if !*is_padding && path_opt.is_none() {
                     has_missing = true;
                     break;
                 }
@@ -582,12 +604,23 @@ pub fn verify_partial_pieces_with_stats(
         }
 
         hasher.reset();
-        for (file_idx, (f_start, f_end, path_opt)) in spans.iter().enumerate() {
+        for (file_idx, (f_start, f_end, is_padding, path_opt)) in spans.iter().enumerate() {
             if *f_end <= p_start {
                 continue;
             }
             if *f_start >= p_end {
                 break;
+            }
+            let o_start = p_start.max(*f_start);
+            let o_end = p_end.min(*f_end);
+            let mut remaining = usize::try_from(o_end - o_start).unwrap_or(0);
+            if *is_padding {
+                while remaining > 0 {
+                    let to_feed = remaining.min(ZERO_BUF.len());
+                    hasher.update(&ZERO_BUF[..to_feed]);
+                    remaining -= to_feed;
+                }
+                continue;
             }
             let Some(path) = path_opt else {
                 continue;
@@ -599,10 +632,7 @@ pub fn verify_partial_pieces_with_stats(
             let f = open_files[file_idx]
                 .as_mut()
                 .ok_or_else(|| MonarrError::Internal("cached file handle missing".into()))?;
-            let o_start = p_start.max(*f_start);
-            let o_end = p_end.min(*f_end);
             f.seek(SeekFrom::Start(o_start - *f_start))?;
-            let mut remaining = usize::try_from(o_end - o_start).unwrap_or(0);
             while remaining > 0 {
                 let to_read = remaining.min(buf.len());
                 f.read_exact(&mut buf[..to_read])?;
@@ -642,6 +672,136 @@ pub fn build_partial_file_priorities(
         }
     }
     map
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LinkedFileSet {
+    pub created: Vec<PathBuf>,
+    pub preexisting: Vec<PathBuf>,
+}
+
+/// Link matched files into `link_root`, preserving pre-existing matching links on disk and
+/// recording only links newly created by this attempt so rollback never deletes pre-existing links.
+pub(crate) fn link_matched_files_preserving_existing(
+    link_root: &Path,
+    matched_paths: &[Option<PathBuf>],
+    target_paths: &[(PathBuf, u64)],
+    link_type: CrossSeedLinkType,
+) -> Result<LinkedFileSet> {
+    if matched_paths.len() != target_paths.len() {
+        return Err(MonarrError::Storage(format!(
+            "matched path count ({}) != target path count ({})",
+            matched_paths.len(),
+            target_paths.len()
+        )));
+    }
+
+    let root_existed = link_root.try_exists()?;
+    if root_existed {
+        let root_meta = std::fs::symlink_metadata(link_root)?;
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return Err(MonarrError::Storage(format!(
+                "link root '{}' is a symlink or non-directory",
+                link_root.display()
+            )));
+        }
+    }
+
+    if matches!(
+        link_type,
+        CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
+    ) {
+        for src in matched_paths.iter().flatten() {
+            if !StorageEngine::same_filesystem(src, link_root)? {
+                return Err(MonarrError::Storage(format!(
+                    "cross-filesystem {} refused (EXDEV guard): '{}' and '{}' are on different mounts — configure same-FS link_dir or explicit link_type='symlink'",
+                    link_type_as_str(link_type),
+                    src.display(),
+                    link_root.display()
+                )));
+            }
+        }
+    }
+
+    let mut out = LinkedFileSet::default();
+    for (src_opt, (dest, expected_len)) in matched_paths.iter().zip(target_paths.iter()) {
+        let Some(src) = src_opt else {
+            if dest.try_exists()? {
+                rollback_links(
+                    &out.created,
+                    link_root,
+                    !root_existed && out.preexisting.is_empty(),
+                );
+                return Err(MonarrError::Storage(format!(
+                    "unexpected file exists in skipped/padding slot '{}'",
+                    dest.display()
+                )));
+            }
+            continue;
+        };
+        let src_id = StorageEngine::inspect_file(src)?;
+        if src_id.size_bytes != *expected_len {
+            rollback_links(
+                &out.created,
+                link_root,
+                !root_existed && out.preexisting.is_empty(),
+            );
+            return Err(MonarrError::Storage(format!(
+                "source size mismatch for '{}': expected {expected_len}, got {}",
+                src.display(),
+                src_id.size_bytes
+            )));
+        }
+        if dest.try_exists()? {
+            let dest_sym = std::fs::symlink_metadata(dest)?;
+            if dest_sym.file_type().is_symlink() || !dest_sym.file_type().is_file() {
+                rollback_links(
+                    &out.created,
+                    link_root,
+                    !root_existed && out.preexisting.is_empty(),
+                );
+                return Err(MonarrError::Storage(format!(
+                    "existing destination '{}' is unsafe",
+                    dest.display()
+                )));
+            }
+            let dest_id = StorageEngine::inspect_file(dest)?;
+            let matches_existing = dest_id.size_bytes == *expected_len
+                && match link_type {
+                    CrossSeedLinkType::HardlinkStrict => {
+                        dest_id.dev == src_id.dev && dest_id.ino == src_id.ino && dest_id.nlink >= 2
+                    }
+                    CrossSeedLinkType::Reflink => {
+                        dest_id.dev == src_id.dev && dest_id.ino == src_id.ino
+                    }
+                    CrossSeedLinkType::Symlink => false,
+                };
+            if matches_existing {
+                out.preexisting.push(dest.clone());
+                continue;
+            }
+            rollback_links(
+                &out.created,
+                link_root,
+                !root_existed && out.preexisting.is_empty(),
+            );
+            return Err(MonarrError::Storage(format!(
+                "existing destination link identity mismatch for '{}'",
+                dest.display()
+            )));
+        }
+
+        if let Err(err) = StorageEngine::link_file_strict(src, dest, link_type) {
+            rollback_links(
+                &out.created,
+                link_root,
+                !root_existed && out.preexisting.is_empty(),
+            );
+            return Err(err);
+        }
+        out.created.push(dest.clone());
+    }
+    Ok(out)
 }
 
 /// Link matched files into `link_root` using `StorageEngine::link_file_strict` with
@@ -691,12 +851,12 @@ pub fn link_matched_files(
     Ok(created)
 }
 
-fn rollback_links(created: &[PathBuf], link_root: &Path, remove_root: bool) {
+pub(crate) fn rollback_links(created: &[PathBuf], link_root: &Path, remove_root: bool) {
     for dest in created.iter().rev() {
         let _ = std::fs::remove_file(dest);
         let mut cur = dest.parent();
         while let Some(dir) = cur {
-            if dir == link_root {
+            if dir == link_root || !dir.starts_with(link_root) {
                 break;
             }
             if std::fs::remove_dir(dir).is_err() {
@@ -705,8 +865,9 @@ fn rollback_links(created: &[PathBuf], link_root: &Path, remove_root: bool) {
             cur = dir.parent();
         }
     }
-    if remove_root && link_root.exists() {
-        let _ = std::fs::remove_dir_all(link_root);
+    if remove_root {
+        // A concurrent writer may have populated the root after our preflight.
+        let _ = std::fs::remove_dir(link_root);
     }
 }
 

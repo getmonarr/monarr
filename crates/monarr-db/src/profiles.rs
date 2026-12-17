@@ -11,45 +11,52 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 impl Database {
+    pub fn upsert_policy_bundle_tx(
+        conn: &Connection,
+        bundle: &PolicyBundleSpec,
+        bundle_json: &serde_json::Value,
+    ) -> Result<()> {
+        let bj =
+            serde_json::to_string(bundle_json).map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO policy_bundles (
+                id, name, source, target_kind, profile_name,
+                custom_format_count, revision, bundle_json, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               source = excluded.source,
+               target_kind = excluded.target_kind,
+               profile_name = excluded.profile_name,
+               custom_format_count = excluded.custom_format_count,
+               revision = excluded.revision,
+               bundle_json = excluded.bundle_json,
+               updated_at = excluded.updated_at",
+            params![
+                bundle.id,
+                bundle.name,
+                bundle.source,
+                bundle.target_kind.as_str(),
+                bundle.profile_name,
+                i64::try_from(bundle.custom_format_count).unwrap_or(0),
+                bundle.revision,
+                bj,
+                Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub async fn upsert_policy_bundle(
         &self,
         bundle: &PolicyBundleSpec,
         bundle_json: &serde_json::Value,
     ) -> Result<()> {
         let b = bundle.clone();
-        let bj =
-            serde_json::to_string(bundle_json).map_err(|e| MonarrError::Database(e.to_string()))?;
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO policy_bundles (
-                    id, name, source, target_kind, profile_name,
-                    custom_format_count, revision, bundle_json, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                   name = excluded.name,
-                   source = excluded.source,
-                   target_kind = excluded.target_kind,
-                   profile_name = excluded.profile_name,
-                   custom_format_count = excluded.custom_format_count,
-                   revision = excluded.revision,
-                   bundle_json = excluded.bundle_json,
-                   updated_at = excluded.updated_at",
-                params![
-                    b.id,
-                    b.name,
-                    b.source,
-                    b.target_kind.as_str(),
-                    b.profile_name,
-                    i64::try_from(b.custom_format_count).unwrap_or(0),
-                    b.revision,
-                    bj,
-                    Utc::now().to_rfc3339(),
-                ],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
+        let bj = bundle_json.clone();
+        self.with_conn(move |conn| Self::upsert_policy_bundle_tx(conn, &b, &bj))
+            .await
     }
 
     pub async fn list_policy_bundles(&self) -> Result<Vec<PolicyBundleSpec>> {
@@ -448,6 +455,11 @@ impl Database {
         Ok(())
     }
 
+    pub fn upsert_delay_profile_tx(conn: &Connection, row: &DelayProfileRow) -> Result<()> {
+        let prepared = Self::prepare_delay_profile_write(row)?;
+        Self::exec_upsert_delay_profile(conn, &prepared)
+    }
+
     pub async fn upsert_delay_profile(&self, row: &DelayProfileRow) -> Result<()> {
         let prepared = Self::prepare_delay_profile_write(row)?;
         self.with_conn(move |conn| Self::exec_upsert_delay_profile(conn, &prepared))
@@ -558,6 +570,11 @@ impl Database {
         stmt.execute(params![r.0, r.1, r.2, r.3, r.4, r.5])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
+    }
+
+    pub fn upsert_release_profile_tx(conn: &Connection, row: &ReleaseProfileRow) -> Result<()> {
+        let prepared = Self::prepare_release_profile_write(row)?;
+        Self::exec_upsert_release_profile(conn, &prepared)
     }
 
     pub async fn upsert_release_profile(&self, row: &ReleaseProfileRow) -> Result<()> {
@@ -1116,6 +1133,77 @@ impl Database {
             .await
     }
 
+    fn normalize_failed_blocklist_row(
+        row: &BlocklistEntryRow,
+    ) -> Result<(String, String, BlocklistEntryRow)> {
+        let Some(catalog_item_id) = row
+            .catalog_item_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(ToOwned::to_owned)
+        else {
+            return Err(MonarrError::Policy(
+                "automatic failed blocklist entry requires nonblank catalog_item_id".into(),
+            ));
+        };
+        let Some(normalized_hash) = row
+            .info_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_ascii_lowercase)
+        else {
+            return Err(MonarrError::Policy(
+                "automatic failed blocklist entry requires nonblank info_hash".into(),
+            ));
+        };
+
+        let mut normalized = row.clone();
+        normalized.info_hash = Some(normalized_hash.clone());
+        Ok((catalog_item_id, normalized_hash, normalized))
+    }
+
+    pub(crate) fn insert_failed_blocklist_once_tx(
+        tx: &rusqlite::Transaction<'_>,
+        row: &BlocklistEntryRow,
+    ) -> Result<bool> {
+        let (catalog_item_id, normalized_hash, normalized) =
+            Self::normalize_failed_blocklist_row(row)?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1
+                 FROM blocklist_entries
+                 WHERE catalog_item_id = ?1
+                   AND protocol = ?2
+                   AND lower(trim(info_hash)) = ?3
+                 LIMIT 1",
+                params![catalog_item_id, normalized.protocol, normalized_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if exists.is_some() {
+            return Ok(false);
+        }
+
+        Self::exec_insert_blocklist_entry(tx, &normalized)?;
+        Ok(tx.changes() > 0)
+    }
+
+    pub async fn insert_failed_blocklist_once(&self, row: &BlocklistEntryRow) -> Result<bool> {
+        let (_, _, normalized) = Self::normalize_failed_blocklist_row(row)?;
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let inserted = Self::insert_failed_blocklist_once_tx(&tx, &normalized)?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(inserted)
+        })
+        .await
+    }
+
     pub async fn insert_blocklist_entries_batch(&self, rows: &[BlocklistEntryRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -1138,9 +1226,15 @@ impl Database {
         let id_s = id.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
-                        protocol, indexer, quality_json, languages_json, message, created_at
-                 FROM blocklist_entries WHERE id = ?1",
+                "SELECT b.id, b.catalog_item_id, b.node_ids_json, b.source_title, b.info_hash,
+                        b.protocol, b.indexer, b.quality_json, b.languages_json, b.message, b.created_at
+                 FROM blocklist_entries b
+                 WHERE b.id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM catalog_items c
+                       WHERE c.id = b.catalog_item_id
+                         AND monarr_restricted_kind(c.kind)
+                   )",
                 params![id_s],
                 |row| {
                     let nj: String = row.get(2)?;
@@ -1191,17 +1285,36 @@ impl Database {
             move |conn| {
                 let lim = limit.map(|l| i64::try_from(l.max(1)).unwrap_or(i64::MAX));
                 let sql = if filter.is_some() {
-                    "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
-                            protocol, indexer, quality_json, languages_json, message, created_at
-                     FROM blocklist_entries WHERE catalog_item_id = ?1 ORDER BY created_at DESC"
+                    "SELECT b.id, b.catalog_item_id, b.node_ids_json, b.source_title, b.info_hash,
+                            b.protocol, b.indexer, b.quality_json, b.languages_json, b.message, b.created_at
+                     FROM blocklist_entries b
+                     WHERE b.catalog_item_id = ?1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM catalog_items c
+                           WHERE c.id = b.catalog_item_id
+                             AND monarr_restricted_kind(c.kind)
+                       )
+                     ORDER BY b.created_at DESC"
                 } else if lim.is_some() {
-                    "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
-                            protocol, indexer, quality_json, languages_json, message, created_at
-                     FROM blocklist_entries ORDER BY created_at DESC LIMIT ?1"
+                    "SELECT b.id, b.catalog_item_id, b.node_ids_json, b.source_title, b.info_hash,
+                            b.protocol, b.indexer, b.quality_json, b.languages_json, b.message, b.created_at
+                     FROM blocklist_entries b
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM catalog_items c
+                         WHERE c.id = b.catalog_item_id
+                           AND monarr_restricted_kind(c.kind)
+                     )
+                     ORDER BY b.created_at DESC LIMIT ?1"
                 } else {
-                    "SELECT id, catalog_item_id, node_ids_json, source_title, info_hash,
-                            protocol, indexer, quality_json, languages_json, message, created_at
-                     FROM blocklist_entries ORDER BY created_at DESC"
+                    "SELECT b.id, b.catalog_item_id, b.node_ids_json, b.source_title, b.info_hash,
+                            b.protocol, b.indexer, b.quality_json, b.languages_json, b.message, b.created_at
+                     FROM blocklist_entries b
+                     WHERE NOT EXISTS (
+                         SELECT 1 FROM catalog_items c
+                         WHERE c.id = b.catalog_item_id
+                           AND monarr_restricted_kind(c.kind)
+                     )
+                     ORDER BY b.created_at DESC"
                 };
                 let mut stmt = conn
                     .prepare_cached(sql)
@@ -1254,8 +1367,17 @@ impl Database {
     pub async fn delete_blocklist_entry(&self, id: &str) -> Result<usize> {
         let id = id.to_string();
         self.with_conn(move |conn| {
-            conn.execute("DELETE FROM blocklist_entries WHERE id = ?1", params![id])
-                .map_err(|e| MonarrError::Database(e.to_string()))
+            conn.execute(
+                "DELETE FROM blocklist_entries
+                 WHERE id = ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM catalog_items c
+                       WHERE c.id = blocklist_entries.catalog_item_id
+                         AND monarr_restricted_kind(c.kind)
+                   )",
+                params![id],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
     }
@@ -1539,39 +1661,47 @@ impl Database {
         .await
     }
 
+    pub fn list_item_tags_conn(conn: &Connection, item_id: &str) -> Result<Vec<String>> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT t.label FROM tags t
+                 INNER JOIN catalog_tags ct ON ct.tag_id = t.id
+                 WHERE ct.catalog_item_id = ?1 ORDER BY t.label ASC",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![item_id], |r| r.get::<_, String>(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
     pub async fn list_item_tags(&self, item_id: &str) -> Result<Vec<String>> {
         let iid = item_id.to_string();
-        self.with_conn(move |conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT t.label FROM tags t
-                     INNER JOIN catalog_tags ct ON ct.tag_id = t.id
-                     WHERE ct.catalog_item_id = ?1 ORDER BY t.label ASC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map(params![iid], |r| r.get::<_, String>(0))
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
-            }
-            Ok(out)
-        })
-        .await
+        self.with_conn(move |conn| Self::list_item_tags_conn(conn, &iid))
+            .await
     }
 
     pub async fn list_all_item_tags(&self) -> Result<HashMap<String, Vec<String>>> {
+        self.list_item_tags_by_kind(None).await
+    }
+
+    pub async fn list_item_tags_by_kind(&self, kind: Option<MediaKind>) -> Result<HashMap<String, Vec<String>>> {
         self.with_conn_map(
-            |conn| {
+            move |conn| {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT ct.catalog_item_id, t.label FROM tags t
                          INNER JOIN catalog_tags ct ON ct.tag_id = t.id
+                         WHERE (?1 IS NULL OR EXISTS (
+                             SELECT 1 FROM catalog_items c WHERE c.id=ct.catalog_item_id AND c.kind=?1))
                          ORDER BY ct.catalog_item_id ASC, t.label ASC",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                collect_rows(&mut stmt, [], |r| {
+                collect_rows(&mut stmt, params![kind.map(|k| k.as_str())], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
             },
@@ -1586,34 +1716,107 @@ impl Database {
         .await
     }
 
+    /// Keep the read and delta under the same write lock. A failed read must
+    /// never be interpreted as permission to replace the current labels.
+    pub async fn edit_video_tags(
+        &self, kind: MediaKind, item_id: &str, add: &[String], remove: &[String], expected: Option<&Vec<String>>,
+    ) -> Result<Vec<String>> {
+        if !matches!(kind, MediaKind::Tv | MediaKind::Movie) {
+            return Err(MonarrError::Policy("Only TV and movie tags can be edited here.".into()));
+        }
+        let (id, add, remove, expected) = (item_id.to_owned(), add.to_vec(), remove.to_vec(), expected.cloned());
+        self.with_conn(move |conn| {
+            let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM catalog_items WHERE id=?1 AND kind=?2)",
+                params![id, kind.as_str()], |r| r.get(0),
+            ).map_err(db_err)?;
+            if !present {
+                return Err(MonarrError::NotFound("Title is no longer in this library".into()));
+            }
+            let mut labels = Self::list_item_tags_conn(&tx, &id)?;
+            if expected.as_ref().is_some_and(|seen| *seen != labels) {
+                return Err(MonarrError::Policy("Tags changed. Refresh before editing this title.".into()));
+            }
+            for name in add.iter().chain(&remove) {
+                if name.trim().is_empty() || name.chars().any(char::is_control) || name.len() > 256 {
+                    return Err(MonarrError::Parse("Enter a tag of 1 to 256 bytes without control characters.".into()));
+                }
+            }
+            for name in &add {
+                if !labels.iter().any(|label| label.eq_ignore_ascii_case(name.trim())) {
+                    let canonical = tx.query_row(
+                        "SELECT label FROM tags WHERE label = ?1 COLLATE NOCASE ORDER BY label LIMIT 1",
+                        [name.trim()], |r| r.get::<_, String>(0),
+                    ).optional().map_err(db_err)?.unwrap_or_else(|| name.trim().to_owned());
+                    labels.push(canonical);
+                }
+            }
+            labels.retain(|label| !remove.iter().any(|name| name.trim().eq_ignore_ascii_case(label)));
+            Self::exec_set_item_tags(&tx, &id, &labels)?;
+            let saved = Self::list_item_tags_conn(&tx, &id)?;
+            if kind == MediaKind::Movie {
+                // Movie settings also expose a copy in RadarrMovieMeta. Update
+                // only that field and never leave a removed label in the copy.
+                let tags = serde_json::to_string(&saved)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "UPDATE catalog_items SET metadata_json=json_set(metadata_json, '$.tags', json(?2)),
+                        updated_at=?3 WHERE id=?1 AND kind='movie' AND json_type(metadata_json)='object'",
+                    params![id, tags, Utc::now().to_rfc3339()],
+                ).map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)?;
+            Ok(saved)
+        }).await
+    }
+
+    pub fn upsert_policy_sync_state_tx(conn: &Connection, row: &PolicySyncStateRow) -> Result<()> {
+        let diff_s = serde_json::to_string(&row.last_diff_json)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO policy_sync_state (
+                bundle_id, etag, upstream_sha, last_checked_at, last_applied_at, last_diff_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(bundle_id) DO UPDATE SET
+               etag = excluded.etag,
+               upstream_sha = excluded.upstream_sha,
+               last_checked_at = excluded.last_checked_at,
+               last_applied_at = COALESCE(excluded.last_applied_at, policy_sync_state.last_applied_at),
+               last_diff_json = excluded.last_diff_json",
+            params![
+                row.bundle_id,
+                row.etag,
+                row.upstream_sha,
+                row.last_checked_at.to_rfc3339(),
+                row.last_applied_at.map(|d| d.to_rfc3339()),
+                diff_s,
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub async fn upsert_policy_sync_state(&self, row: &PolicySyncStateRow) -> Result<()> {
         let r = row.clone();
-        let diff_s = serde_json::to_string(&r.last_diff_json)
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO policy_sync_state (
-                    bundle_id, etag, upstream_sha, last_checked_at, last_applied_at, last_diff_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(bundle_id) DO UPDATE SET
-                   etag = excluded.etag,
-                   upstream_sha = excluded.upstream_sha,
-                   last_checked_at = excluded.last_checked_at,
-                   last_applied_at = COALESCE(excluded.last_applied_at, policy_sync_state.last_applied_at),
-                   last_diff_json = excluded.last_diff_json",
-                params![
-                    r.bundle_id,
-                    r.etag,
-                    r.upstream_sha,
-                    r.last_checked_at.to_rfc3339(),
-                    r.last_applied_at.map(|d| d.to_rfc3339()),
-                    diff_s,
-                ],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
+        self.with_conn(move |conn| Self::upsert_policy_sync_state_tx(conn, &r))
+            .await
+    }
+
+    pub fn get_policy_sync_state_conn(
+        conn: &Connection,
+        bundle_id: &str,
+    ) -> Result<Option<PolicySyncStateRow>> {
+        conn.query_row(
+            "SELECT bundle_id, etag, upstream_sha, last_checked_at, last_applied_at, last_diff_json
+             FROM policy_sync_state WHERE bundle_id = ?1",
+            params![bundle_id],
+            map_policy_sync_state_row,
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))
     }
 
     pub async fn get_policy_sync_state(
@@ -1621,17 +1824,265 @@ impl Database {
         bundle_id: &str,
     ) -> Result<Option<PolicySyncStateRow>> {
         let id = bundle_id.to_string();
-        self.with_conn(move |conn| {
-            conn.query_row(
-                "SELECT bundle_id, etag, upstream_sha, last_checked_at, last_applied_at, last_diff_json
-                 FROM policy_sync_state WHERE bundle_id = ?1",
-                params![id],
-                map_policy_sync_state_row,
+        self.with_conn(move |conn| Self::get_policy_sync_state_conn(conn, &id))
+            .await
+    }
+
+    /// Persist or update a pinned upstream policy snapshot separate from active policy tables.
+    pub fn upsert_policy_sync_pin_tx(conn: &Connection, pin: &serde_json::Value) -> Result<()> {
+        let req_str = |k: &str| -> Result<String> {
+            pin.get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| MonarrError::Policy(format!("policy pin missing '{k}'")))
+        };
+        let opt_str = |k: &str| -> Option<String> {
+            pin.get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        let scope_key = req_str("scope_key")?;
+        let source = req_str("source")?;
+        let kind = req_str("kind")?;
+        let upstream_revision = req_str("upstream_revision")?;
+        let content_digest = req_str("content_digest")?;
+        let local_preview_revision = req_str("local_preview_revision")?;
+        let snapshot_val = pin
+            .get("snapshot_json")
+            .ok_or_else(|| MonarrError::Policy("policy pin missing 'snapshot_json'".into()))?;
+        let snapshot_json = serde_json::to_string(snapshot_val)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let pinned_at = opt_str("pinned_at").unwrap_or_else(|| Utc::now().to_rfc3339());
+        let etag = opt_str("etag");
+        let tree_sha = opt_str("tree_sha");
+        let applied_revision = opt_str("applied_revision");
+        let applied_digest = opt_str("applied_digest");
+        let applied_at = opt_str("applied_at");
+
+        conn.execute(
+            "INSERT INTO policy_sync_pins (
+                scope_key, source, kind, etag, tree_sha, upstream_revision,
+                content_digest, local_preview_revision, snapshot_json,
+                applied_revision, applied_digest, pinned_at, applied_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(scope_key) DO UPDATE SET
+                source = excluded.source,
+                kind = excluded.kind,
+                etag = excluded.etag,
+                tree_sha = excluded.tree_sha,
+                upstream_revision = excluded.upstream_revision,
+                content_digest = excluded.content_digest,
+                local_preview_revision = excluded.local_preview_revision,
+                snapshot_json = excluded.snapshot_json,
+                applied_revision = excluded.applied_revision,
+                applied_digest = excluded.applied_digest,
+                pinned_at = excluded.pinned_at,
+                applied_at = excluded.applied_at",
+            params![
+                scope_key,
+                source,
+                kind,
+                etag,
+                tree_sha,
+                upstream_revision,
+                content_digest,
+                local_preview_revision,
+                snapshot_json,
+                applied_revision,
+                applied_digest,
+                pinned_at,
+                applied_at,
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    pub async fn upsert_policy_sync_pin(&self, pin: &serde_json::Value) -> Result<()> {
+        let cloned = pin.clone();
+        self.with_conn(move |conn| Self::upsert_policy_sync_pin_tx(conn, &cloned))
+            .await
+    }
+
+    pub fn get_policy_sync_pin_conn(
+        conn: &Connection,
+        scope_key: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        conn.query_row(
+            "SELECT scope_key, source, kind, etag, tree_sha, upstream_revision,
+                    content_digest, local_preview_revision, snapshot_json,
+                    applied_revision, applied_digest, pinned_at, applied_at
+             FROM policy_sync_pins WHERE scope_key = ?1",
+            params![scope_key],
+            map_policy_sync_pin_row,
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))
+    }
+
+    pub async fn get_policy_sync_pin(&self, scope_key: &str) -> Result<Option<serde_json::Value>> {
+        let key = scope_key.to_string();
+        self.with_conn(move |conn| Self::get_policy_sync_pin_conn(conn, &key))
+            .await
+    }
+
+    pub fn mark_policy_sync_pin_applied_tx(
+        conn: &Connection,
+        scope_key: &str,
+        applied_revision: &str,
+        applied_digest: &str,
+        applied_at: DateTime<Utc>,
+    ) -> Result<()> {
+        conn.execute(
+            "UPDATE policy_sync_pins
+             SET applied_revision = ?2, applied_digest = ?3, applied_at = ?4
+             WHERE scope_key = ?1",
+            params![
+                scope_key,
+                applied_revision,
+                applied_digest,
+                applied_at.to_rfc3339()
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Record prior active policy state before commit and keep bounded history per `scope_key`.
+    pub fn record_policy_revision_history_tx(
+        conn: &Connection,
+        entry: &serde_json::Value,
+        max_keep: usize,
+    ) -> Result<()> {
+        let req_str = |k: &str| -> Result<String> {
+            entry
+                .get(k)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| MonarrError::Policy(format!("policy history entry missing '{k}'")))
+        };
+        let id = entry
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let scope_key = req_str("scope_key")?;
+        let kind = req_str("kind")?;
+        let policy_revision = req_str("policy_revision")?;
+        let content_digest = req_str("content_digest")?;
+        let source = req_str("source")?;
+        let superseded_by_revision = req_str("superseded_by_revision")?;
+        let snap = entry.get("prior_snapshot_json").ok_or_else(|| {
+            MonarrError::Policy("policy history missing 'prior_snapshot_json'".into())
+        })?;
+        let prior_snapshot_json =
+            serde_json::to_string(snap).map_err(|e| MonarrError::Database(e.to_string()))?;
+        let created_at = entry
+            .get("created_at")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+
+        conn.execute(
+            "INSERT INTO policy_revision_history (
+                id, scope_key, kind, policy_revision, content_digest,
+                source, prior_snapshot_json, superseded_by_revision, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                scope_key,
+                kind,
+                policy_revision,
+                content_digest,
+                source,
+                prior_snapshot_json,
+                superseded_by_revision,
+                created_at,
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        if max_keep > 0 {
+            let keep = i64::try_from(max_keep).unwrap_or(10).max(1);
+            conn.execute(
+                "DELETE FROM policy_revision_history
+                 WHERE scope_key = ?1
+                   AND id NOT IN (
+                       SELECT id FROM policy_revision_history
+                       WHERE scope_key = ?1
+                       ORDER BY rowid DESC
+                       LIMIT ?2
+                   )",
+                params![scope_key, keep],
             )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
-        .await
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub fn list_policy_revision_history_conn(
+        conn: &Connection,
+        scope_key: &str,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        let lim = i64::try_from(limit.max(1)).unwrap_or(20);
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, scope_key, kind, policy_revision, content_digest,
+                        source, prior_snapshot_json, superseded_by_revision, created_at
+                 FROM policy_revision_history
+                 WHERE scope_key = ?1
+                 ORDER BY rowid DESC
+                 LIMIT ?2",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![scope_key, lim], map_policy_revision_history_row)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub async fn list_policy_revision_history(
+        &self,
+        scope_key: &str,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        let key = scope_key.to_string();
+        self.with_conn(move |conn| Self::list_policy_revision_history_conn(conn, &key, limit))
+            .await
+    }
+
+    pub fn get_policy_revision_history_by_revision_conn(
+        conn: &Connection,
+        scope_key: &str,
+        policy_revision: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        conn.query_row(
+            "SELECT id, scope_key, kind, policy_revision, content_digest,
+                    source, prior_snapshot_json, superseded_by_revision, created_at
+             FROM policy_revision_history
+             WHERE scope_key = ?1 AND policy_revision = ?2
+             ORDER BY rowid DESC
+             LIMIT 1",
+            params![scope_key, policy_revision],
+            map_policy_revision_history_row,
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))
     }
 
     pub async fn list_policy_sync_states(&self) -> Result<Vec<PolicySyncStateRow>> {
@@ -1654,41 +2105,46 @@ impl Database {
         .await
     }
 
+    pub fn upsert_retention_rule_tx(
+        conn: &rusqlite::Connection,
+        row: &RetentionRuleRow,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO retention_rules (
+                id, name, media_kind, min_unwatched_days, grace_days,
+                respect_hnr_lock, respect_hardlinks, dry_run, enabled, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               media_kind = excluded.media_kind,
+               min_unwatched_days = excluded.min_unwatched_days,
+               grace_days = excluded.grace_days,
+               respect_hnr_lock = excluded.respect_hnr_lock,
+               respect_hardlinks = excluded.respect_hardlinks,
+               dry_run = excluded.dry_run,
+               enabled = excluded.enabled,
+               updated_at = excluded.updated_at",
+            params![
+                row.id,
+                row.name,
+                row.media_kind.as_str(),
+                i64::from(row.min_unwatched_days),
+                i64::from(row.grace_days),
+                i64::from(row.respect_hnr_lock),
+                i64::from(row.respect_hardlinks),
+                i64::from(row.dry_run),
+                i64::from(row.enabled),
+                row.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub async fn upsert_retention_rule(&self, row: &RetentionRuleRow) -> Result<()> {
         let r = row.clone();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO retention_rules (
-                    id, name, media_kind, min_unwatched_days, grace_days,
-                    respect_hnr_lock, respect_hardlinks, dry_run, enabled, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(id) DO UPDATE SET
-                   name = excluded.name,
-                   media_kind = excluded.media_kind,
-                   min_unwatched_days = excluded.min_unwatched_days,
-                   grace_days = excluded.grace_days,
-                   respect_hnr_lock = excluded.respect_hnr_lock,
-                   respect_hardlinks = excluded.respect_hardlinks,
-                   dry_run = excluded.dry_run,
-                   enabled = excluded.enabled,
-                   updated_at = excluded.updated_at",
-                params![
-                    r.id,
-                    r.name,
-                    r.media_kind.as_str(),
-                    i64::from(r.min_unwatched_days),
-                    i64::from(r.grace_days),
-                    i64::from(r.respect_hnr_lock),
-                    i64::from(r.respect_hardlinks),
-                    i64::from(r.dry_run),
-                    i64::from(r.enabled),
-                    r.updated_at.to_rfc3339(),
-                ],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
+        self.with_conn(move |conn| Self::upsert_retention_rule_tx(conn, &r))
+            .await
     }
 
     pub async fn list_retention_rules(&self) -> Result<Vec<RetentionRuleRow>> {
@@ -1826,6 +2282,46 @@ impl Database {
     }
 }
 
+fn map_policy_sync_pin_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    let snap_raw: String = row.get(8)?;
+    let snapshot_json: serde_json::Value = serde_json::from_str(&snap_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(serde_json::json!({
+        "scope_key": row.get::<_, String>(0)?,
+        "source": row.get::<_, String>(1)?,
+        "kind": row.get::<_, String>(2)?,
+        "etag": row.get::<_, Option<String>>(3)?,
+        "tree_sha": row.get::<_, Option<String>>(4)?,
+        "upstream_revision": row.get::<_, String>(5)?,
+        "content_digest": row.get::<_, String>(6)?,
+        "local_preview_revision": row.get::<_, String>(7)?,
+        "snapshot_json": snapshot_json,
+        "applied_revision": row.get::<_, Option<String>>(9)?,
+        "applied_digest": row.get::<_, Option<String>>(10)?,
+        "pinned_at": row.get::<_, String>(11)?,
+        "applied_at": row.get::<_, Option<String>>(12)?,
+    }))
+}
+
+fn map_policy_revision_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Value> {
+    let snap_raw: String = row.get(6)?;
+    let prior_snapshot_json: serde_json::Value = serde_json::from_str(&snap_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(serde_json::json!({
+        "id": row.get::<_, String>(0)?,
+        "scope_key": row.get::<_, String>(1)?,
+        "kind": row.get::<_, String>(2)?,
+        "policy_revision": row.get::<_, String>(3)?,
+        "content_digest": row.get::<_, String>(4)?,
+        "source": row.get::<_, String>(5)?,
+        "prior_snapshot_json": prior_snapshot_json,
+        "superseded_by_revision": row.get::<_, String>(7)?,
+        "created_at": row.get::<_, String>(8)?,
+    }))
+}
+
 fn map_policy_sync_state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PolicySyncStateRow> {
     let checked_s: String = row.get(3)?;
     let applied_s: Option<String> = row.get(4)?;
@@ -1885,4 +2381,264 @@ fn map_retention_queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Retentio
         verdict_json: serde_json::from_str(&v_s).unwrap_or_else(|_| serde_json::json!({})),
         updated_at: parse_dt(&u_s),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_blocklist_row(
+        id: String,
+        catalog_item_id: Option<&str>,
+        info_hash: Option<&str>,
+    ) -> BlocklistEntryRow {
+        BlocklistEntryRow {
+            id,
+            catalog_item_id: catalog_item_id.map(str::to_string),
+            node_ids: vec![],
+            source_title: "Sample.Release.1080p".to_string(),
+            info_hash: info_hash.map(str::to_string),
+            protocol: "torrent".to_string(),
+            indexer: Some("test-indexer".to_string()),
+            quality_json: serde_json::json!({}),
+            languages_json: serde_json::json!([]),
+            message: Some("transfer failed".to_string()),
+            created_at: Utc::now(),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_blocklist_once_dedupes_concurrent_inserts_and_preserves_independent_item() {
+        let db = Database::open_in_memory().unwrap();
+        let hash_variants = [
+            "  DeAdBeEf0123  ",
+            "deadbeef0123",
+            "DEADBEEF0123",
+            "\tdeadBEEF0123\n",
+            "DeadBeef0123 ",
+            " DEADBEEF0123",
+        ];
+
+        let mut handles = Vec::with_capacity(hash_variants.len());
+        for variant in hash_variants {
+            let db = db.clone();
+            let row =
+                sample_blocklist_row(Uuid::new_v4().to_string(), Some("item-1"), Some(variant));
+            handles.push(tokio::spawn(async move {
+                db.insert_failed_blocklist_once(&row).await.unwrap()
+            }));
+        }
+
+        let mut true_count = 0usize;
+        for handle in handles {
+            if handle.await.unwrap() {
+                true_count += 1;
+            }
+        }
+        assert_eq!(true_count, 1);
+
+        let item1_rows = db.list_blocklist_entries(Some("item-1")).await.unwrap();
+        assert_eq!(item1_rows.len(), 1);
+        assert_eq!(item1_rows[0].info_hash.as_deref(), Some("deadbeef0123"));
+
+        let independent_id = Uuid::new_v4().to_string();
+        let independent =
+            sample_blocklist_row(independent_id.clone(), Some("item-2"), Some("DEADBEEF0123"));
+        assert!(db.insert_failed_blocklist_once(&independent).await.unwrap());
+        assert_eq!(
+            db.list_blocklist_entries(Some("item-2"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_blocklist_entries(Some("item-1"))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let id_collision =
+            sample_blocklist_row(independent_id, Some("item-3"), Some("cafebabe0000"));
+        assert!(!db
+            .insert_failed_blocklist_once(&id_collision)
+            .await
+            .unwrap());
+        assert!(db
+            .list_blocklist_entries(Some("item-3"))
+            .await
+            .unwrap()
+            .is_empty());
+
+        let blank_hash =
+            sample_blocklist_row(Uuid::new_v4().to_string(), Some("item-1"), Some("  "));
+        assert!(db.insert_failed_blocklist_once(&blank_hash).await.is_err());
+
+        let blank_item =
+            sample_blocklist_row(Uuid::new_v4().to_string(), Some(" "), Some("cafebabe0000"));
+        assert!(db.insert_failed_blocklist_once(&blank_item).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn upsert_retention_rule_tx_commits_and_rolls_back_in_immediate_tx() {
+        let db = Database::open_in_memory().unwrap();
+        let rule = RetentionRuleRow {
+            id: "tx-rule-1".into(),
+            name: "TX Retention".into(),
+            media_kind: MediaKind::Movie,
+            min_unwatched_days: 30,
+            grace_days: 7,
+            respect_hnr_lock: true,
+            respect_hardlinks: true,
+            dry_run: false,
+            enabled: true,
+            updated_at: Utc::now(),
+        };
+
+        let abort_rule = rule.clone();
+        let err = db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Database::upsert_retention_rule_tx(&tx, &abort_rule)?;
+                Err::<(), _>(MonarrError::Database("injected retention abort".into()))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected retention abort"));
+        assert!(db.list_retention_rules().await.unwrap().is_empty());
+
+        let commit_rule = rule.clone();
+        db.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Database::upsert_retention_rule_tx(&tx, &commit_rule)?;
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let rules = db.list_retention_rules().await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].id, "tx-rule-1");
+        assert_eq!(rules[0].name, "TX Retention");
+    }
+
+    #[tokio::test]
+    async fn w08_policy_pin_and_bounded_history_abort_and_commit_cleanly() {
+        let db = Database::open_in_memory().unwrap();
+        let abort_pin = serde_json::json!({
+            "scope_key": "bundle:trash-uhd-remux",
+            "source": "trash",
+            "kind": "movie",
+            "etag": "\"v2\"",
+            "upstream_revision": "2026.12.99",
+            "content_digest": "digest-v2",
+            "local_preview_revision": "prev-2",
+            "snapshot_json": {"name": "DV Boost"}
+        });
+        let err = db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Database::upsert_policy_sync_pin_tx(&tx, &abort_pin)?;
+                Err::<(), _>(MonarrError::Database("injected pin abort".into()))
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("injected pin abort"));
+        assert!(db
+            .get_policy_sync_pin("bundle:trash-uhd-remux")
+            .await
+            .unwrap()
+            .is_none());
+
+        db.upsert_policy_sync_pin(&serde_json::json!({
+            "scope_key": "bundle:trash-uhd-remux",
+            "source": "trash",
+            "kind": "movie",
+            "etag": "\"v2\"",
+            "upstream_revision": "2026.12.99",
+            "content_digest": "digest-v2",
+            "local_preview_revision": "prev-2",
+            "snapshot_json": {"name": "DV Boost"}
+        }))
+        .await
+        .unwrap();
+        let loaded = db
+            .get_policy_sync_pin("bundle:trash-uhd-remux")
+            .await
+            .unwrap()
+            .expect("pinned snapshot");
+        assert_eq!(loaded["upstream_revision"], "2026.12.99");
+        assert_eq!(loaded["applied_revision"], serde_json::Value::Null);
+
+        // Marking pin applied then storing a new preview must reset applied_revision to NULL.
+        db.with_conn(|conn| {
+            Database::mark_policy_sync_pin_applied_tx(
+                conn,
+                "bundle:trash-uhd-remux",
+                "2026.12.99",
+                "digest-v2",
+                chrono::Utc::now(),
+            )
+        })
+        .await
+        .unwrap();
+        let after_apply = db
+            .get_policy_sync_pin("bundle:trash-uhd-remux")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_apply["applied_revision"], "2026.12.99");
+        db.upsert_policy_sync_pin(&serde_json::json!({
+            "scope_key": "bundle:trash-uhd-remux",
+            "source": "trash",
+            "kind": "movie",
+            "etag": "\"v3\"",
+            "upstream_revision": "2026.13.00",
+            "content_digest": "digest-v3",
+            "local_preview_revision": "prev-3",
+            "snapshot_json": {"name": "DV Boost v3"}
+        }))
+        .await
+        .unwrap();
+        let after_repreview = db
+            .get_policy_sync_pin("bundle:trash-uhd-remux")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_repreview["upstream_revision"], "2026.13.00");
+        assert_eq!(after_repreview["applied_revision"], serde_json::Value::Null);
+        assert_eq!(after_repreview["applied_digest"], serde_json::Value::Null);
+        assert_eq!(after_repreview["applied_at"], serde_json::Value::Null);
+
+        for i in 1..=5 {
+            let entry = serde_json::json!({
+                "id": format!("hist-{i}"),
+                "scope_key": "bundle:trash-uhd-remux",
+                "kind": "movie",
+                "policy_revision": format!("rev-{i}"),
+                "content_digest": format!("dig-{i}"),
+                "source": "trash",
+                "prior_snapshot_json": {"step": i},
+                "superseded_by_revision": format!("rev-{}", i + 1),
+            });
+            db.with_conn(move |conn| Database::record_policy_revision_history_tx(conn, &entry, 3))
+                .await
+                .unwrap();
+        }
+        let hist = db
+            .list_policy_revision_history("bundle:trash-uhd-remux", 10)
+            .await
+            .unwrap();
+        assert_eq!(hist.len(), 3);
+        assert_eq!(hist[0]["policy_revision"], "rev-5");
+        assert_eq!(hist[2]["policy_revision"], "rev-3");
+    }
 }

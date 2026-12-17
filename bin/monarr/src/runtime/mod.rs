@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use monarr_core::config::ArrAppKind;
 #[cfg(any(
-    feature = "media-tv",
-    feature = "media-movies",
+    feature = "media-library",
+    feature = "requests",
     all(feature = "collections", feature = "plex")
 ))]
 use monarr_core::CatalogItem;
@@ -24,8 +24,10 @@ use monarr_core::{
     feature = "bt-external",
     feature = "usenet",
     feature = "crossseed",
-    feature = "guardian"
+    feature = "guardian",
+    feature = "media-library"
 ))]
+#[allow(unused_imports)]
 use monarr_core::{
     AddTransferRequest, TransferAction, TransferBackend, TransferBackendKind, TransferFilePriority,
     TransferInfo, TransferMigrationRequest, TransferTuningPatch,
@@ -48,9 +50,7 @@ use monarr_arr::ops::notifiarr::{
     EmailDeliveryAdapter, EmailNotificationRequest, NotificationsEngine,
 };
 #[cfg(feature = "requests")]
-use monarr_arr::ops::seerr::{
-    auth::AuthService, RequestCatalogProvisioner, RequestsEngine, SubmitRequestInput,
-};
+use monarr_arr::ops::seerr::{auth::AuthService, RequestCatalogProvisioner, RequestsEngine};
 #[cfg(feature = "policy-sync")]
 use monarr_arr::policy::recyclarr::PolicySyncEngine;
 #[cfg(feature = "integrity")]
@@ -61,7 +61,12 @@ use monarr_arr::postops::kometa::CollectionsEngine;
 use monarr_arr::postops::tdarr::TranscodeEngine;
 #[cfg(all(
     not(feature = "bt-external"),
-    any(feature = "usenet", feature = "crossseed", feature = "guardian")
+    any(
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian",
+        feature = "media-library"
+    )
 ))]
 use monarr_clients::TransferRouter;
 #[cfg(feature = "bt-external")]
@@ -74,23 +79,29 @@ use monarr_crossseed::CrossSeedEngine;
 use monarr_guardian::{CleanuperrRunner, GuardianEngine};
 #[cfg(feature = "horizon")]
 use monarr_horizon::{HorizonEngine, ResolveConflictInput};
-#[cfg(feature = "indexers")]
+#[cfg(any(feature = "indexers", feature = "media-library"))]
 use monarr_indexers::IndexerHub;
 #[cfg(feature = "live-tv")]
 use monarr_livetv::LiveTvEngine;
 #[cfg(feature = "mcp")]
 use monarr_mcp::McpServer;
 #[cfg(any(feature = "media-tv", feature = "media-movies"))]
-use monarr_media::{AddCatalogRequest, AddItemMetadataHints, DiscoverLibraryRequest, MediaManager};
+use monarr_media::DiscoverLibraryRequest;
+#[cfg(feature = "media-library")]
+use monarr_media::{AddCatalogRequest, AddItemMetadataHints, MediaManager};
 #[cfg(feature = "mediaserver")]
 use monarr_mediaserver::MediaServerEngine;
+#[cfg(any(feature = "plex", feature = "requests"))]
+use monarr_plex::PlexAuthClient;
 #[cfg(feature = "plex")]
-use monarr_plex::{PlexAuthClient, PlexEngine};
+use monarr_plex::PlexEngine;
 #[cfg(any(
     feature = "mediaserver",
     feature = "media-subtitles",
     feature = "media-feeds",
-    feature = "collections"
+    feature = "collections",
+    feature = "transcode",
+    feature = "integrity"
 ))]
 use monarr_postprocess::PostProcessWorker;
 #[cfg(feature = "media-subtitles")]
@@ -98,23 +109,58 @@ use monarr_postprocess::SubtitleModule;
 #[cfg(feature = "racer")]
 use monarr_racer::{RacerEngine, RacerNetworkSupervisor, RacerStore};
 #[cfg(feature = "usenet")]
-use monarr_usenet::UsenetEngine;
+mod usenet;
 #[cfg(feature = "web")]
 use monarr_web::{WebAppState, WebServerModule};
 
 mod adapters;
 mod bootstrap;
+mod checked;
 mod control;
 mod control_buckets_search;
 mod control_core;
 mod control_ecosystem;
 mod control_media;
+#[cfg(all(feature = "indexers", any(feature = "bt-external", feature = "usenet")))]
+mod control_prowlarr;
 mod control_transfers;
 mod helpers;
+#[cfg(feature = "web")]
+mod incidents;
+#[cfg(feature = "media-music")]
+mod lidarr;
+#[cfg(feature = "bt-external")]
+mod retained;
 mod shutdown;
+mod subtitle_checks;
+mod vault_checks;
 mod tasks;
 #[cfg(all(test, feature = "indexers"))]
 mod tests;
+#[cfg(test)]
+mod w03_capability_tests;
+#[cfg(all(
+    test,
+    feature = "requests",
+    feature = "crossseed",
+    feature = "policy-sync"
+))]
+mod w05_admission_overlap_tests;
+#[cfg(all(
+    test,
+    feature = "indexers",
+    feature = "racer",
+    feature = "bt-external",
+    feature = "media-movies"
+))]
+mod w07_exit_tests;
+#[cfg(all(
+    test,
+    feature = "crossseed",
+    feature = "bt-external",
+    any(feature = "guardian", feature = "retention", feature = "policy-sync")
+))]
+mod w10_crossseed_recovery_tests;
 
 #[allow(unused_imports)]
 use self::adapters::*;
@@ -143,8 +189,9 @@ pub(crate) use self::bootstrap::init_persistent_vault;
 pub(crate) use self::helpers::validate_and_resolve_transfer_location;
 #[allow(unused_imports)]
 pub(crate) use self::helpers::{
-    merge_json_overlay, prepare_overlay_for_apply, sanitize_config_patch_for_overlay,
-    validate_config_patch_policy,
+    merge_json_overlay, prepare_overlay_for_apply, primary_transmission_binding,
+    sanitize_config_patch_for_overlay, validate_config_patch_policy,
+    PRIMARY_TRANSMISSION_BINDING_KEY, PRIMARY_TRANSMISSION_PASSWORD_SLOT,
 };
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -330,6 +377,8 @@ struct WantedSubtitleRecord {
     season: Option<i32>,
     episode: Option<i32>,
     profile_id: String,
+    quality_label: String,
+    language_flags: Vec<monarr_postprocess::subtitle_coverage::LanguageFlag>,
     missing_slots: Vec<monarr_postprocess::WantedLanguageSlot>,
     unsynced_track_ids: Vec<String>,
 }
@@ -348,6 +397,8 @@ impl WantedSubtitleRecord {
             "season": self.season,
             "episode": self.episode,
             "profile_id": self.profile_id,
+            "quality_label": self.quality_label,
+            "language_flags": self.language_flags,
             "missing_slots": self.missing_slots,
             "unsynced_track_ids": self.unsynced_track_ids,
         })
@@ -425,6 +476,7 @@ pub struct MonarrRuntime {
     pub db: Database,
     pub telemetry_db: monarr_db::TelemetryDb,
     pub vault: SecretVault,
+    vault_checks: tokio::sync::Mutex<Option<Value>>,
     pub vault_persistent: bool,
     pub vault_key_source: &'static str,
     pub storage: StorageEngine,
@@ -439,15 +491,19 @@ pub struct MonarrRuntime {
     pub admission: SharedAdmissionController,
     #[allow(dead_code)]
     pub http_pool: HttpClientPool,
+    #[allow(dead_code)]
     pub root_cancel: CancellationToken,
     pub core_cancel: CancellationToken,
+    #[cfg(feature = "web")]
+    incidents: incidents::NativeIncidents,
     pub core_tasks: tokio::sync::Mutex<Vec<(&'static str, tokio::task::JoinHandle<()>)>>,
+    pub(crate) transition_mutation_gate: Arc<RwLock<()>>,
     artwork_enrichment_cache: Arc<ArtworkEnrichmentCache>,
     globe_inputs_cache: Arc<GlobeInputsCache>,
     #[cfg(feature = "media-subtitles")]
     wanted_subtitles_cache: Arc<WantedSubtitlesCache>,
 
-    #[cfg(feature = "indexers")]
+    #[cfg(any(feature = "indexers", feature = "media-library"))]
     pub indexers: IndexerHub,
     #[cfg(feature = "indexers")]
     pub btn_rpc: Arc<RwLock<Option<Arc<monarr_indexers::btn_rpc::BtnJsonRpcClient>>>>,
@@ -455,7 +511,8 @@ pub struct MonarrRuntime {
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
-        feature = "guardian"
+        feature = "guardian",
+        feature = "media-library"
     ))]
     pub transfers: TransferRouter,
     #[cfg(feature = "bt-external")]
@@ -472,8 +529,8 @@ pub struct MonarrRuntime {
         >,
     >,
     #[cfg(feature = "usenet")]
-    pub usenet: Arc<UsenetEngine>,
-    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    usenet: Arc<usenet::UsenetModule>,
+    #[cfg(feature = "media-library")]
     pub media: Arc<MediaManager>,
     #[cfg(feature = "crossseed")]
     pub crossseed: CrossSeedEngine,
@@ -487,7 +544,9 @@ pub struct MonarrRuntime {
         feature = "mediaserver",
         feature = "media-subtitles",
         feature = "media-feeds",
-        feature = "collections"
+        feature = "collections",
+        feature = "transcode",
+        feature = "integrity"
     ))]
     pub postprocess_worker: Arc<PostProcessWorker>,
     #[cfg(feature = "plex")]
@@ -506,6 +565,9 @@ pub struct MonarrRuntime {
     pub seerr: RequestsEngine,
     #[cfg(feature = "requests")]
     pub auth_service: AuthService,
+    // Strong lifetime anchor for the Weak<dyn WatchlistSubmitter> held by `media` (avoids Arc cycle).
+    #[cfg(all(feature = "requests", feature = "media-library"))]
+    _watchlist_submitter: Arc<dyn monarr_media::WatchlistSubmitter>,
     #[cfg(feature = "retention")]
     pub maintainerr: RetentionEngine,
     #[cfg(feature = "notifications")]
@@ -524,4 +586,33 @@ pub struct MonarrRuntime {
     pub youtube: monarr_arr::domains::youtube::YouTubeEngine,
     #[cfg(feature = "media-feeds")]
     pub rss_feeds: monarr_arr::domains::feeds::RssFeedEngine,
+}
+
+/// Returns whether native isolated archive extraction (`monarr-archive`) is compiled
+/// and supported on this host platform.
+#[allow(dead_code)]
+pub(crate) fn archive_extraction_available() -> bool {
+    cfg!(all(unix, feature = "archive"))
+}
+
+/// Canonical error message reported when torrent archive extraction is requested in a
+/// build without native `monarr-archive` support.
+#[allow(dead_code)]
+pub(crate) fn missing_archive_capability_reason() -> &'static str {
+    "torrent archive extraction refused: missing native monarr-archive capability"
+}
+
+#[cfg(test)]
+mod archive_capability_tests {
+    use super::*;
+
+    #[test]
+    fn runtime_reports_native_archive_extraction_capability_accurately() {
+        assert_eq!(
+            archive_extraction_available(),
+            cfg!(all(unix, feature = "archive"))
+        );
+        #[cfg(not(all(unix, feature = "archive")))]
+        assert!(missing_archive_capability_reason().contains("missing native monarr-archive"));
+    }
 }

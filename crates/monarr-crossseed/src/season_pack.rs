@@ -3,9 +3,9 @@ use monarr_clients::TransferRouter;
 use monarr_core::config::CrossSeedConfig;
 use monarr_core::{
     GuardianClassification, Result, SafetyVerdict, SeasonPackMigrationMode, TransferBackend,
-    TransferInfo, TransferSafetyAssessment, TransferTuningPatch,
+    TransferFilePriority, TransferInfo, TransferSafetyAssessment, TransferTuningPatch,
 };
-use monarr_metainfo::metainfo::TorrentMetainfo;
+use monarr_metainfo::metainfo::{TorrentMetainfo, TorrentVersion};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -182,15 +182,6 @@ pub fn plan_season_pack_migration_with_safety(
     now: DateTime<Utc>,
     eval_safety: impl Fn(&TransferInfo, DateTime<Utc>) -> TransferSafetyAssessment,
 ) -> SeasonPackMigrationPlan {
-    let pack_entries: HashSet<(String, u64)> = pack_meta
-        .files
-        .iter()
-        .filter_map(|f| {
-            f.relative_path
-                .file_name()
-                .map(|n| (n.to_string_lossy().to_ascii_lowercase(), f.length))
-        })
-        .collect();
     let pack_tracker = pack_meta.tracker_domain();
     let pack_hash = pack_meta.info_hash_v1_hex.to_ascii_lowercase();
 
@@ -202,21 +193,56 @@ pub fn plan_season_pack_migration_with_safety(
         ..Default::default()
     };
 
+    if pack_meta.protocol_version != TorrentVersion::V1
+        || pack_meta.files.is_empty()
+        || pack_meta.files.iter().any(|f| f.is_padding)
+    {
+        return plan;
+    }
+
+    let pack_entries: HashSet<(String, u64)> = pack_meta
+        .files
+        .iter()
+        .filter_map(|f| {
+            f.relative_path
+                .file_name()
+                .map(|n| (n.to_string_lossy().to_ascii_lowercase(), f.length))
+        })
+        .collect();
+
+    let mut seen_hashes = HashSet::new();
+    let mut ambiguous_hashes = HashSet::new();
     for t in episode_transfers {
-        if t.files.is_empty() || t.info_hash.eq_ignore_ascii_case(&pack_hash) {
+        let h = t.info_hash.trim().to_ascii_lowercase();
+        if !h.is_empty() && !seen_hashes.insert(h.clone()) {
+            ambiguous_hashes.insert(h);
+        }
+    }
+
+    for t in episode_transfers {
+        let hash_low = t.info_hash.trim().to_ascii_lowercase();
+        if t.files.is_empty()
+            || hash_low.is_empty()
+            || hash_low == pack_hash
+            || ambiguous_hashes.contains(&hash_low)
+            || t.progress < 0.9999
+        {
             continue;
         }
         if !trackers_compatible(pack_tracker.as_deref(), t.tracker_domain.as_deref()) {
             continue;
         }
         let wholly_covered = t.files.iter().all(|tf| {
-            tf.path
-                .file_name()
-                .map(|n| {
-                    pack_entries
-                        .contains(&(n.to_string_lossy().to_ascii_lowercase(), tf.size_bytes))
-                })
-                .unwrap_or(false)
+            tf.priority != TransferFilePriority::DoNotDownload
+                && tf.size_bytes > 0
+                && tf
+                    .path
+                    .file_name()
+                    .map(|n| {
+                        pack_entries
+                            .contains(&(n.to_string_lossy().to_ascii_lowercase(), tf.size_bytes))
+                    })
+                    .unwrap_or(false)
         });
         if !wholly_covered {
             continue;
@@ -279,14 +305,27 @@ pub async fn execute_season_pack_migration(
         return Ok(plan);
     }
 
-    let existing_tags_by_hash: std::collections::HashMap<String, Vec<String>> = active
-        .into_iter()
-        .map(|t| (t.info_hash.to_ascii_lowercase(), t.tags))
-        .collect();
+    let mut existing_tags_by_hash: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut protected_hashes: HashSet<String> = HashSet::new();
+    let mut ambiguous_hashes: HashSet<String> = HashSet::new();
+    for t in active {
+        let h = t.info_hash.trim().to_ascii_lowercase();
+        if has_protected_tag(&t).is_some() {
+            protected_hashes.insert(h.clone());
+        }
+        if existing_tags_by_hash.insert(h.clone(), t.tags).is_some() {
+            ambiguous_hashes.insert(h);
+        }
+    }
 
     for ep in &mut plan.safe_to_replace {
+        let h = ep.info_hash.trim().to_ascii_lowercase();
+        if ambiguous_hashes.contains(&h) || protected_hashes.contains(&h) {
+            continue;
+        }
         let already_tagged = existing_tags_by_hash
-            .get(&ep.info_hash.to_ascii_lowercase())
+            .get(&h)
             .is_some_and(|tags| tags.iter().any(|t| t == SEASON_PACK_SUPERSEDED_TAG));
         if already_tagged {
             ep.tagged_for_guardian = true;
@@ -303,8 +342,12 @@ pub async fn execute_season_pack_migration(
     }
 
     for ep in &mut plan.deferred_hnr_risk {
+        let h = ep.info_hash.trim().to_ascii_lowercase();
+        if ambiguous_hashes.contains(&h) || protected_hashes.contains(&h) {
+            continue;
+        }
         let already_tagged = existing_tags_by_hash
-            .get(&ep.info_hash.to_ascii_lowercase())
+            .get(&h)
             .is_some_and(|tags| tags.iter().any(|t| t == SEASON_PACK_SUPERSEDED_TAG));
         if already_tagged {
             ep.tagged_for_guardian = true;

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/monarr-archive",
+    "crates/monarr-probe",
+    "bin/xtask",
     "crates/monarr-core",
     "crates/monarr-db",
     "crates/monarr-storage",
@@ -48,6 +51,8 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 # Internal workspace crates
+monarr-archive = { path = "crates/monarr-archive" }
+monarr-probe = { path = "crates/monarr-probe" }
 monarr-core = { path = "crates/monarr-core" }
 monarr-db = { path = "crates/monarr-db" }
 monarr-storage = { path = "crates/monarr-storage" }
@@ -107,6 +112,7 @@ reflink-copy = "0.1"
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+zopfli = "0.8.4"
 
 # Imaging & typography
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
@@ -152,4 +158,11 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.flate2]
+opt-level = 3
+
+# Keep the UI build script and bundle checker fast in both profiles.
+[profile.dev.package.zopfli]
+opt-level = 3
+
+[profile.release.package.zopfli]
 opt-level = 3

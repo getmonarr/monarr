@@ -2,7 +2,7 @@
 //! adaptive backoff calculation, and BTN repeat-snatch ledger guards.
 
 use chrono::{DateTime, Utc};
-use monarr_core::{MonarrError, Result};
+use monarr_core::{IndexerSearchIntent, MonarrError, Result};
 use monarr_db::rusqlite::{params, OptionalExtension};
 use monarr_db::Database;
 use monarr_kernel::CircuitBreaker;
@@ -164,6 +164,21 @@ pub fn hydrate_circuit_breaker(breaker: &CircuitBreaker, row: &IndexerHealthTele
     let _ = breaker.record_permanent_failure_transition(err, remaining_secs);
 }
 
+/// Hydrate a clock-aware `ClockCircuitBreaker` from persisted SQLite `indexer_health` state.
+pub(crate) fn hydrate_clock_circuit_breaker(
+    breaker: &crate::gate::ClockCircuitBreaker,
+    row: &IndexerHealthTelemetry,
+) {
+    let Some(until) = row.backoff_until else {
+        return;
+    };
+    let err = row
+        .last_error
+        .clone()
+        .unwrap_or_else(|| "persisted circuit backoff active".to_string());
+    breaker.hydrate_from_until(row.consecutive_failures, until, err);
+}
+
 fn parse_rfc3339(raw: Option<String>) -> Option<DateTime<Utc>> {
     raw.and_then(|s| {
         DateTime::parse_from_rfc3339(&s)
@@ -181,12 +196,63 @@ pub async fn record_indexer_search_telemetry(
     err_msg: Option<String>,
     backoff_until: Option<DateTime<Utc>>,
 ) -> Result<()> {
+    record_activity(
+        db,
+        indexer_id,
+        ok,
+        latency_ms,
+        err_msg,
+        backoff_until,
+        Activity::Search {
+            intent: IndexerSearchIntent::Interactive,
+            results: None,
+        },
+    )
+    .await
+}
+
+pub(crate) enum Activity {
+    Probe,
+    Search {
+        intent: IndexerSearchIntent,
+        results: Option<usize>,
+    },
+}
+
+/// Update the health counters and append a redacted observation atomically.
+pub(crate) async fn record_activity(
+    db: &Database,
+    indexer_id: &str,
+    ok: bool,
+    latency_ms: Option<u32>,
+    err_msg: Option<String>,
+    backoff_until: Option<DateTime<Utc>>,
+    activity: Activity,
+) -> Result<()> {
+    let (event_type, result_count) = match activity {
+        _ if !ok
+            && err_msg
+                .as_deref()
+                .is_some_and(crate::is_permanent_auth_error) =>
+        {
+            (4, None)
+        }
+        Activity::Probe => (5, None),
+        Activity::Search {
+            intent: IndexerSearchIntent::RssSync,
+            results,
+        } => (3, results),
+        Activity::Search { results, .. } => (2, results),
+    };
     let id = indexer_id.to_string();
     let lat = latency_ms.map(i64::from);
     db.with_conn(move |conn| {
+        let tx = conn
+            .transaction()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         let now = Utc::now().to_rfc3339();
         if ok {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO indexer_health (
                     indexer_id, consecutive_failures, total_requests, total_errors,
                     backoff_until, last_error, last_success_at, updated_at,
@@ -213,7 +279,7 @@ pub async fn record_indexer_search_telemetry(
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         } else {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO indexer_health (
                     indexer_id, consecutive_failures, total_requests, total_errors,
                     backoff_until, last_error, last_success_at, updated_at,
@@ -240,7 +306,9 @@ pub async fn record_indexer_search_telemetry(
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
-        Ok(())
+        Database::record_indexer_event(&tx, &id, event_type, ok, latency_ms, result_count)?;
+        tx.commit()
+            .map_err(|e| MonarrError::Database(e.to_string()))
     })
     .await
 }
@@ -301,24 +369,63 @@ pub async fn record_indexer_download_telemetry(
     .await
 }
 
-/// Increment `total_grabs` and set `last_grab_at` in `indexer_health` (`0029`).
-pub async fn record_indexer_grab_telemetry(db: &Database, indexer_id: &str) -> Result<()> {
-    let id = indexer_id.to_string();
-    db.with_conn(move |conn| {
-        let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "INSERT INTO indexer_health (
+const RECORD_GRAB: &str = "INSERT INTO indexer_health (
                 indexer_id, consecutive_failures, total_requests, total_errors,
                 total_grabs, last_grab_at, updated_at
              ) VALUES (?1, 0, 0, 0, 1, ?2, ?2)
              ON CONFLICT(indexer_id) DO UPDATE SET
                total_grabs = indexer_health.total_grabs + 1,
                last_grab_at = excluded.last_grab_at,
-               updated_at = excluded.updated_at",
-            params![id, now],
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
+               updated_at = excluded.updated_at";
+
+/// Increment `total_grabs` and set `last_grab_at` in `indexer_health` (0029).
+pub async fn record_indexer_grab_telemetry(db: &Database, indexer_id: &str) -> Result<()> {
+    let id = indexer_id.to_string();
+    db.with_conn(move |conn| {
+        conn.execute(RECORD_GRAB, params![id, Utc::now().to_rfc3339()])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
+    })
+    .await
+}
+
+/// Record the accepted instance and generation exactly once even if an NZB
+/// retry returns the original job. The empty item has no catalog owner.
+pub async fn record_standalone_grab(
+    db: &Database,
+    indexer: &str,
+    title: &str,
+    info: &monarr_core::TransferInfo,
+) -> Result<()> {
+    let id = format!(
+        "prowlarr:{}:{}:{}:{}",
+        info.backend,
+        info.instance_id,
+        info.info_hash,
+        info.added_at.to_rfc3339()
+    );
+    let indexer = indexer.to_owned();
+    let title = monarr_core::redact_embedded_urls(title);
+    let hash = info.info_hash.to_ascii_lowercase();
+    db.with_conn(move |conn| {
+        let error = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+        let tx = conn.unchecked_transaction().map_err(error)?;
+        let now = Utc::now().to_rfc3339();
+        if tx
+            .execute(
+                "INSERT INTO grab_history
+                (id, indexer_id, catalog_item_id, info_hash, release_title, outcome, created_at)
+             VALUES (?1, ?2, '', ?3, ?4, 'standalone', ?5)
+             ON CONFLICT(id) DO NOTHING",
+                params![id, indexer, hash, title, now],
+            )
+            .map_err(error)?
+            == 1
+        {
+            tx.execute(RECORD_GRAB, params![indexer, now])
+                .map_err(error)?;
+        }
+        tx.commit().map_err(error)
     })
     .await
 }

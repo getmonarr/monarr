@@ -14,6 +14,9 @@
     'media-movies',
     'media-subtitles',
     'media-feeds',
+    'media-music',
+    'media-books',
+    'media-illustrated',
     'crossseed',
     'guardian',
     'racer',
@@ -42,6 +45,9 @@
       'media-movies',
       'media-subtitles',
       'media-feeds',
+      'media-music',
+      'media-books',
+      'media-illustrated',
       'crossseed',
       'guardian',
       'racer',
@@ -49,6 +55,7 @@
       'policy-sync',
       'requests',
       'retention',
+      'live-tv',
       'plex',
       'horizon',
       'web',
@@ -192,6 +199,12 @@
       });
     });
 
+    document.addEventListener('focusin', ({target}) => {
+      if (isOpen && !drawer.contains(target) && !toggles.some(btn => btn.contains(target))) {
+        setDrawerState(false, false);
+      }
+    });
+
     drawer.addEventListener('click', (event) => {
       const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
       if (link) {
@@ -216,7 +229,7 @@
     });
 
     if (typeof window.matchMedia === 'function') {
-      const desktopMq = window.matchMedia('(min-width: 769px)');
+      const desktopMq = window.matchMedia('(min-width: 901px)');
       const onMediaChange = (e) => {
         if (e.matches && isOpen) {
           setDrawerState(false, false);
@@ -231,6 +244,7 @@
   }
 
   function fallbackCopyText(text) {
+    const previous = document.activeElement;
     const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', '');
@@ -244,6 +258,7 @@
       ok = false;
     }
     document.body.removeChild(ta);
+    previous?.focus({ preventScroll: true });
     return ok;
   }
 
@@ -262,6 +277,7 @@
 
   function initCopyButtons() {
     const resetTimers = new WeakMap();
+    const attempts = new WeakMap();
 
     document.addEventListener('click', async (event) => {
       const btn =
@@ -282,7 +298,14 @@
       }
 
       if (!text) return;
-      await writeClipboard(text);
+      const attempt = {};
+      attempts.set(btn, attempt);
+      window.clearTimeout(resetTimers.get(btn));
+      btn.classList.remove('copied', 'is-copied');
+      delete btn.dataset.copied;
+      const copied = await writeClipboard(text);
+      if (attempts.get(btn) !== attempt) return;
+      const feedback = copied ? 'Copied' : 'Copy failed';
 
       let labelNode =
         btn.querySelector('[data-copy-label]') ||
@@ -301,21 +324,28 @@
         if (!btn.dataset.copyOriginal) {
           btn.dataset.copyOriginal = labelNode.textContent || 'Copy';
         }
-        labelNode.textContent = 'Copied';
+        labelNode.textContent = feedback;
       } else if (textChild) {
         if (!btn.dataset.copyOriginal) {
           btn.dataset.copyOriginal = textChild.nodeValue;
         }
-        textChild.nodeValue = ' Copied';
+        textChild.nodeValue = ' ' + feedback;
       }
 
-      btn.dataset.copied = 'true';
-      btn.classList.add('copied', 'is-copied');
-      announce('Copied to clipboard.');
-
-      const prevTimer = resetTimers.get(btn);
-      if (prevTimer) {
-        window.clearTimeout(prevTimer);
+      if (copied) {
+        btn.dataset.copied = 'true';
+        btn.classList.add('copied', 'is-copied');
+        announce('Copied to clipboard.');
+      } else {
+        const source = targetId && document.getElementById(targetId);
+        if (source) {
+          const range = document.createRange();
+          range.selectNodeContents(source);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        announce('Copy failed. Select and copy the text manually.');
       }
 
       const timer = window.setTimeout(() => {

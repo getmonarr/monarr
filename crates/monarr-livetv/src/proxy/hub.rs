@@ -174,6 +174,7 @@ struct ChannelSession {
     failovers_total: AtomicU64,
     started_at: DateTime<Utc>,
     drain_notify: Notify,
+    shutdown: CancellationToken,
     ctrl_tx: tokio::sync::mpsc::UnboundedSender<SessionControlCmd>,
 }
 
@@ -311,6 +312,35 @@ impl StreamHub {
         grant.exp > Utc::now().timestamp()
             && grant.sc == expected_scope
             && grant.id == expected_resource_id
+    }
+
+    pub(crate) async fn has_active_session(&self, channel_id: &str, profile_id: &str) -> bool {
+        let session = {
+            let map = self.sessions.read().await;
+            let Some(sess) = map.get(&(channel_id.to_string(), profile_id.to_string())) else {
+                return false;
+            };
+            Arc::clone(sess)
+        };
+
+        if session.ctrl_tx.is_closed()
+            || session.shutdown.is_cancelled()
+            || session.client_count.load(Ordering::SeqCst) == 0
+        {
+            return false;
+        }
+
+        let st = *session.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(st, FailoverState::Draining | FailoverState::Exhausted) {
+            return false;
+        }
+
+        let clients = self.active_clients.read().await;
+        clients.values().any(|c| {
+            c.info.channel_id == channel_id
+                && c.info.profile_id == profile_id
+                && !c.kick.is_cancelled()
+        })
     }
 
     pub fn has_available_provider_slot(&self, source_id: &str, max_connections: usize) -> bool {
@@ -652,49 +682,20 @@ impl StreamHub {
             None
         };
 
-        // Global total client cap + requested_session_id uniqueness precheck
+        let bytes_sent = Arc::new(AtomicU64::new(0));
+        let lag_events = Arc::new(AtomicU64::new(0));
+        let kick = CancellationToken::new();
+
+        // Reserve the global client slot + requested_session_id under the `active_clients` write
+        // lock BEFORE spawning or joining a `ChannelSession` so competing `subscribe_channel` and
+        // `acquire_passthrough_guard` calls cannot race past `max_total_clients` or leak sessions.
         {
-            let clients_guard = self.active_clients.read().await;
+            let mut clients_guard = self.active_clients.write().await;
             if clients_guard.len() >= self.cfg.max_total_clients.max(1) {
                 return Err(MonarrError::RateLimited {
                     retry_after_ms: 5_000,
                 });
             }
-            if clients_guard.contains_key(&client_session_id) {
-                return Err(MonarrError::Policy(
-                    "client session id already active".into(),
-                ));
-            }
-        }
-
-        let key = (channel.id.clone(), profile.id.clone());
-        let session = {
-            let mut map = self.sessions.write().await;
-            if let Some(existing) = map.get(&key) {
-                let st = *existing.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st != FailoverState::Exhausted {
-                    Arc::clone(existing)
-                } else {
-                    map.remove(&key);
-                    self.spawn_channel_session_locked(&mut map, channel, profile, pressure)?
-                }
-            } else {
-                self.spawn_channel_session_locked(&mut map, channel, profile, pressure)?
-            }
-        };
-
-        let rx = session.tx.subscribe();
-        let prebuffer_chunks: VecDeque<Bytes> = {
-            let pb = session.prebuffer.lock().unwrap_or_else(|e| e.into_inner());
-            pb.snapshot_for_join().into()
-        };
-
-        let bytes_sent = Arc::new(AtomicU64::new(0));
-        let lag_events = Arc::new(AtomicU64::new(0));
-        let kick = CancellationToken::new();
-
-        {
-            let mut clients_guard = self.active_clients.write().await;
             if clients_guard.contains_key(&client_session_id) {
                 return Err(MonarrError::Policy(
                     "client session id already active".into(),
@@ -726,8 +727,46 @@ impl StreamHub {
             );
         }
 
+        let mut client_reservation = ActiveClientReservationGuard {
+            hub: self,
+            client_session_id: &client_session_id,
+            armed: true,
+        };
+
+        let key = (channel.id.clone(), profile.id.clone());
+        let session_res = {
+            let mut map = self.sessions.write().await;
+            if let Some(existing) = map.get(&key) {
+                let st = *existing.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st != FailoverState::Exhausted && !existing.shutdown.is_cancelled() {
+                    Ok(Arc::clone(existing))
+                } else {
+                    map.remove(&key);
+                    self.spawn_channel_session_locked(&mut map, channel, profile, pressure)
+                }
+            } else {
+                self.spawn_channel_session_locked(&mut map, channel, profile, pressure)
+            }
+        };
+        let session = match session_res {
+            Ok(s) => s,
+            Err(err) => {
+                client_reservation.armed = false;
+                self.active_clients.write().await.remove(&client_session_id);
+                return Err(err);
+            }
+        };
+
+        let rx = session.tx.subscribe();
+        let prebuffer_chunks: VecDeque<Bytes> = {
+            let pb = session.prebuffer.lock().unwrap_or_else(|e| e.into_inner());
+            pb.snapshot_for_join().into()
+        };
+
         let new_count = session.client_count.fetch_add(1, Ordering::SeqCst) + 1;
         session.drain_notify.notify_waiters();
+        client_reservation.armed = false;
+        drop(client_reservation);
 
         self.events.publish(MonarrEvent::LiveTvSessionChanged {
             channel_id: channel.id.clone(),
@@ -791,6 +830,7 @@ impl StreamHub {
             failovers_total: AtomicU64::new(0),
             started_at: Utc::now(),
             drain_notify: Notify::new(),
+            shutdown: CancellationToken::new(),
             ctrl_tx,
         });
 
@@ -1259,7 +1299,8 @@ impl StreamHub {
             }
         }
 
-        // Teardown: remove from active sessions map and drop broadcast sender.
+        // Teardown: remove from active sessions map and signal shutdown so any remaining
+        // `ClientStreamHandle`s (which hold `Arc<ChannelSession>`) close `next_chunk()` promptly.
         {
             let mut map = self.sessions.write().await;
             let key = (session.channel_id.clone(), session.profile_id.clone());
@@ -1267,6 +1308,7 @@ impl StreamHub {
                 map.remove(&key);
             }
         }
+        session.shutdown.cancel();
         debug!(channel = %session.channel_id, profile = %session.profile_id, "channel session torn down");
     }
 
@@ -1563,6 +1605,29 @@ impl Drop for ClientSlotGuard {
     }
 }
 
+struct ActiveClientReservationGuard<'a> {
+    hub: &'a StreamHub,
+    client_session_id: &'a str,
+    armed: bool,
+}
+
+impl Drop for ActiveClientReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut guard) = self.hub.active_clients.try_write() {
+            guard.remove(self.client_session_id);
+        } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let hub = self.hub.clone();
+            let cid = self.client_session_id.to_string();
+            rt.spawn(async move {
+                hub.active_clients.write().await.remove(&cid);
+            });
+        }
+    }
+}
+
 /// Guard for passthrough HTTP streams (`proxy_passthrough_http` VOD/timeshift) holding provider
 /// semaphore, per-token stream cap, `active_clients` telemetry registration, and `kick` cancel.
 pub struct PassthroughGuard {
@@ -1625,7 +1690,7 @@ impl ClientStreamHandle {
 
     /// Receive the next aligned MPEG-TS chunk for this client, or `None` when closed/evicted/kicked.
     pub async fn next_chunk(&mut self) -> Option<Bytes> {
-        if self.closed || self.kick.is_cancelled() {
+        if self.closed || self.kick.is_cancelled() || self.session.shutdown.is_cancelled() {
             self.closed = true;
             return None;
         }
@@ -1638,6 +1703,10 @@ impl ClientStreamHandle {
         loop {
             tokio::select! {
                 _ = self.kick.cancelled() => {
+                    self.closed = true;
+                    return None;
+                }
+                _ = self.session.shutdown.cancelled() => {
                     self.closed = true;
                     return None;
                 }
@@ -1730,4 +1799,451 @@ fn _assert_send<T: Send>(_: &T) {}
 #[allow(dead_code)]
 fn _dummy_poll(_: &mut Context<'_>) -> Poll<()> {
     Poll::Ready(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_kernel::{ContainerMemoryBudget, MIB};
+    use std::path::Path;
+    use tempfile::tempdir;
+    use tokio::sync::Barrier;
+
+    fn test_hub(cfg: LiveTvModuleConfig, dir: &Path) -> StreamHub {
+        let db = Database::open(&dir.join("monarr.db")).unwrap();
+        let vault = SecretVault::from_raw_key([0x42; 32]);
+        let http = HttpClientPool::new().unwrap();
+        let budget = ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB));
+        let admission = SharedAdmissionController::new(&budget);
+        let memory = Arc::new(MemoryPressureMonitor::new(budget));
+        let events = EventBus::default();
+        StreamHub::new(
+            cfg,
+            dir.to_path_buf(),
+            db,
+            vault,
+            http,
+            admission,
+            memory,
+            events,
+        )
+    }
+
+    fn test_channel(id: &str) -> LiveTvChannelRow {
+        let now = Utc::now().to_rfc3339();
+        LiveTvChannelRow {
+            id: id.to_string(),
+            xc_stream_id: None,
+            channel_number: Some(1.0),
+            name: format!("Channel {id}"),
+            slug: id.to_string(),
+            group_id: None,
+            logo_url_hint: None,
+            logo_cache_key: None,
+            epg_channel_id: None,
+            epg_match_mode: "none".into(),
+            dummy_epg_block_mins: 60,
+            timeshift_mins: 0,
+            stream_profile_id: Some("prof-1".into()),
+            is_hd: true,
+            is_favorite: false,
+            catchup_mode: None,
+            catchup_days: 0,
+            catchup_source_template: None,
+            enabled: true,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    fn test_profile(id: &str) -> LiveTvStreamProfileRow {
+        let now = Utc::now().to_rfc3339();
+        LiveTvStreamProfileRow {
+            id: id.to_string(),
+            name: format!("Profile {id}"),
+            kind: "ts".into(),
+            output_format: "ts".into(),
+            audio_codec: "copy".into(),
+            hw_accel_override: None,
+            ffmpeg_args_json: "[]".into(),
+            user_agent_override: None,
+            startup_timeout_secs: 10,
+            read_timeout_secs: 10,
+            allow_redirect_expose: false,
+            is_default: true,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn subscribe_channel_enforces_max_total_clients_under_concurrency_without_leaks() {
+        let dir = tempdir().unwrap();
+        let cfg = LiveTvModuleConfig {
+            max_total_clients: 3,
+            max_active_channels: 16,
+            drain_grace_secs: 60,
+            ..Default::default()
+        };
+        let hub = test_hub(cfg, dir.path());
+        let profile = test_profile("prof-1");
+
+        let tasks = 24usize;
+        let barrier = Arc::new(Barrier::new(tasks));
+        let mut joins = Vec::with_capacity(tasks);
+        for i in 0..tasks {
+            let hub_c = hub.clone();
+            let ch = test_channel(&format!("ch-race-{i}"));
+            let prof = profile.clone();
+            let bar = Arc::clone(&barrier);
+            joins.push(tokio::spawn(async move {
+                bar.wait().await;
+                hub_c
+                    .subscribe_channel(
+                        &ch,
+                        &prof,
+                        ClientConnectMeta {
+                            token_id: Some("tok-race".into()),
+                            max_concurrent_streams: 32,
+                            client_name: format!("client-{i}"),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }));
+        }
+
+        let mut handles = Vec::new();
+        let mut rate_limited = 0usize;
+        for j in joins {
+            match j.await.unwrap() {
+                Ok(SubscribeOutcome::Stream(h)) => handles.push(h),
+                Ok(SubscribeOutcome::Redirect(_)) => panic!("unexpected redirect"),
+                Err(MonarrError::RateLimited { .. }) => rate_limited += 1,
+                Err(e) => panic!("unexpected error: {e}"),
+            }
+        }
+
+        assert_eq!(handles.len(), 3, "must admit exact max_total_clients");
+        assert_eq!(rate_limited, tasks - 3);
+        let snap = hub.telemetry_snapshot().await;
+        assert_eq!(snap.active_clients, 3, "must not overcommit active_clients");
+        assert_eq!(snap.active_channels, 3, "must not leak ChannelSessions");
+        assert_eq!(
+            hub.active_connections_for_token("tok-race"),
+            3,
+            "must not leak per-token permits"
+        );
+
+        drop(handles);
+        tokio::task::yield_now().await;
+        assert_eq!(hub.active_connections_for_token("tok-race"), 0);
+        hub.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_channel_and_passthrough_do_not_overcommit_last_slot() {
+        let dir = tempdir().unwrap();
+        let cfg = LiveTvModuleConfig {
+            max_total_clients: 1,
+            max_active_channels: 8,
+            drain_grace_secs: 60,
+            ..Default::default()
+        };
+        let hub = test_hub(cfg, dir.path());
+        let profile = test_profile("prof-1");
+
+        let sub_tasks = 8usize;
+        let pt_tasks = 8usize;
+        let barrier = Arc::new(Barrier::new(sub_tasks + pt_tasks));
+        let mut sub_joins = Vec::with_capacity(sub_tasks);
+        let mut pt_joins = Vec::with_capacity(pt_tasks);
+
+        for i in 0..sub_tasks {
+            let hub_c = hub.clone();
+            let ch = test_channel(&format!("ch-mix-{i}"));
+            let prof = profile.clone();
+            let bar = Arc::clone(&barrier);
+            sub_joins.push(tokio::spawn(async move {
+                bar.wait().await;
+                hub_c
+                    .subscribe_channel(
+                        &ch,
+                        &prof,
+                        ClientConnectMeta {
+                            token_id: Some("tok-mix".into()),
+                            max_concurrent_streams: 16,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }));
+        }
+
+        for i in 0..pt_tasks {
+            let hub_c = hub.clone();
+            let bar = Arc::clone(&barrier);
+            pt_joins.push(tokio::spawn(async move {
+                bar.wait().await;
+                hub_c
+                    .acquire_passthrough_guard(
+                        "src-mix",
+                        16,
+                        &format!("pt-ch-{i}"),
+                        "Passthrough",
+                        ClientConnectMeta {
+                            token_id: Some("tok-mix".into()),
+                            max_concurrent_streams: 16,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            }));
+        }
+
+        let mut sub_handles = Vec::new();
+        let mut pt_guards = Vec::new();
+        let mut rate_limited = 0usize;
+
+        for j in sub_joins {
+            match j.await.unwrap() {
+                Ok(SubscribeOutcome::Stream(h)) => sub_handles.push(h),
+                Ok(SubscribeOutcome::Redirect(_)) => panic!("unexpected redirect"),
+                Err(MonarrError::RateLimited { .. }) => rate_limited += 1,
+                Err(e) => panic!("unexpected subscribe error: {e}"),
+            }
+        }
+        for j in pt_joins {
+            match j.await.unwrap() {
+                Ok(g) => pt_guards.push(g),
+                Err(MonarrError::RateLimited { .. }) => rate_limited += 1,
+                Err(e) => panic!("unexpected passthrough error: {e}"),
+            }
+        }
+
+        assert_eq!(sub_handles.len() + pt_guards.len(), 1);
+        assert_eq!(rate_limited, sub_tasks + pt_tasks - 1);
+        let snap = hub.telemetry_snapshot().await;
+        assert_eq!(snap.active_clients, 1);
+        assert_eq!(hub.active_connections_for_token("tok-mix"), 1);
+
+        drop(sub_handles);
+        drop(pt_guards);
+        tokio::task::yield_now().await;
+        assert_eq!(hub.active_connections_for_token("tok-mix"), 0);
+        hub.shutdown_all().await;
+
+        // Also verify channel-cap rejection cleans up active_clients and per-token permits.
+        let dir2 = tempdir().unwrap();
+        let hub2 = test_hub(
+            LiveTvModuleConfig {
+                max_total_clients: 4,
+                max_active_channels: 1,
+                drain_grace_secs: 60,
+                ..Default::default()
+            },
+            dir2.path(),
+        );
+        let ch_a = test_channel("ch-cap-a");
+        let ch_b = test_channel("ch-cap-b");
+        let h_a = match hub2
+            .subscribe_channel(
+                &ch_a,
+                &profile,
+                ClientConnectMeta {
+                    token_id: Some("tok-cap".into()),
+                    max_concurrent_streams: 4,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        {
+            SubscribeOutcome::Stream(h) => h,
+            SubscribeOutcome::Redirect(_) => panic!("unexpected redirect"),
+        };
+        let err_b = hub2
+            .subscribe_channel(
+                &ch_b,
+                &profile,
+                ClientConnectMeta {
+                    token_id: Some("tok-cap".into()),
+                    max_concurrent_streams: 4,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(err_b, Err(MonarrError::RateLimited { .. })));
+        let snap2 = hub2.telemetry_snapshot().await;
+        assert_eq!(snap2.active_clients, 1);
+        assert_eq!(snap2.active_channels, 1);
+        assert_eq!(hub2.active_connections_for_token("tok-cap"), 1);
+        drop(h_a);
+        hub2.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn has_active_session_reflects_healthy_shareable_sessions_only() {
+        let dir = tempdir().unwrap();
+        let hub = test_hub(
+            LiveTvModuleConfig {
+                max_total_clients: 8,
+                max_active_channels: 8,
+                drain_grace_secs: 60,
+                ..Default::default()
+            },
+            dir.path(),
+        );
+        let ch = test_channel("ch-active-1");
+        let prof = test_profile("prof-1");
+
+        assert!(!hub.has_active_session(&ch.id, &prof.id).await);
+
+        let handle = match hub
+            .subscribe_channel(&ch, &prof, ClientConnectMeta::default())
+            .await
+            .unwrap()
+        {
+            SubscribeOutcome::Stream(h) => h,
+            SubscribeOutcome::Redirect(_) => panic!("unexpected redirect"),
+        };
+
+        assert!(hub.has_active_session(&ch.id, &prof.id).await);
+        assert!(!hub.has_active_session(&ch.id, "other-prof").await);
+
+        // Draining session must not be reported active.
+        {
+            let map = hub.sessions.read().await;
+            let sess = map.get(&(ch.id.clone(), prof.id.clone())).unwrap();
+            *sess.state.lock().unwrap() = FailoverState::Draining;
+        }
+        assert!(!hub.has_active_session(&ch.id, &prof.id).await);
+
+        // Exhausted session must not be reported active.
+        {
+            let map = hub.sessions.read().await;
+            let sess = map.get(&(ch.id.clone(), prof.id.clone())).unwrap();
+            *sess.state.lock().unwrap() = FailoverState::Exhausted;
+        }
+        assert!(!hub.has_active_session(&ch.id, &prof.id).await);
+
+        // Restore to Streaming, then cancel the only client: must return false.
+        {
+            let map = hub.sessions.read().await;
+            let sess = map.get(&(ch.id.clone(), prof.id.clone())).unwrap();
+            *sess.state.lock().unwrap() = FailoverState::Streaming;
+        }
+        assert!(hub.has_active_session(&ch.id, &prof.id).await);
+        assert!(hub.kick_client(handle.client_session_id()).await.unwrap());
+        assert!(!hub.has_active_session(&ch.id, &prof.id).await);
+
+        drop(handle);
+        hub.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_channel_cancellation_while_waiting_on_sessions_cleans_up_reservation() {
+        let dir = tempdir().unwrap();
+        let hub = test_hub(
+            LiveTvModuleConfig {
+                max_total_clients: 1,
+                max_active_channels: 8,
+                drain_grace_secs: 60,
+                ..Default::default()
+            },
+            dir.path(),
+        );
+        let ch = test_channel("ch-cancel-1");
+        let prof = test_profile("prof-1");
+
+        let sessions_lock = hub.sessions.write().await;
+        {
+            let fut = hub.subscribe_channel(
+                &ch,
+                &prof,
+                ClientConnectMeta {
+                    token_id: Some("tok-cancel".into()),
+                    max_concurrent_streams: 1,
+                    requested_session_id: Some("cli-cancel-1".into()),
+                    ..Default::default()
+                },
+            );
+            tokio::pin!(fut);
+            tokio::select! {
+                biased;
+                _ = &mut fut => panic!("subscribe_channel should block while sessions write lock is held"),
+                _ = tokio::task::yield_now() => {}
+            }
+        }
+        drop(sessions_lock);
+
+        let snap = hub.telemetry_snapshot().await;
+        assert_eq!(
+            snap.active_clients, 0,
+            "cancelled subscribe must release active_clients slot"
+        );
+        assert_eq!(
+            hub.active_connections_for_token("tok-cancel"),
+            0,
+            "cancelled subscribe must release per-token permit"
+        );
+
+        let handle = match hub
+            .subscribe_channel(
+                &ch,
+                &prof,
+                ClientConnectMeta {
+                    token_id: Some("tok-cancel".into()),
+                    max_concurrent_streams: 1,
+                    requested_session_id: Some("cli-cancel-1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        {
+            SubscribeOutcome::Stream(h) => h,
+            SubscribeOutcome::Redirect(_) => panic!("unexpected redirect"),
+        };
+        assert_eq!(handle.client_session_id(), "cli-cancel-1");
+        drop(handle);
+        hub.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn next_chunk_closes_promptly_when_session_tears_down_before_handle_drop() {
+        let dir = tempdir().unwrap();
+        let hub = test_hub(
+            LiveTvModuleConfig {
+                max_total_clients: 4,
+                max_active_channels: 4,
+                drain_grace_secs: 60,
+                ..Default::default()
+            },
+            dir.path(),
+        );
+        let ch = test_channel("ch-teardown-1");
+        let prof = test_profile("prof-1");
+
+        let mut handle = match hub
+            .subscribe_channel(&ch, &prof, ClientConnectMeta::default())
+            .await
+            .unwrap()
+        {
+            SubscribeOutcome::Stream(h) => h,
+            SubscribeOutcome::Redirect(_) => panic!("unexpected redirect"),
+        };
+
+        let res = tokio::time::timeout(Duration::from_secs(2), handle.next_chunk())
+            .await
+            .expect("next_chunk must not hang when supervisor tears down session");
+        assert!(res.is_none(), "exhausted/torn-down session must yield None");
+
+        drop(handle);
+        tokio::task::yield_now().await;
+        let snap = hub.telemetry_snapshot().await;
+        assert_eq!(snap.active_channels, 0);
+        assert_eq!(snap.active_clients, 0);
+        hub.shutdown_all().await;
+    }
 }

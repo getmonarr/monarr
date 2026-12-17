@@ -1,8 +1,15 @@
+mod alternate_custody;
 pub mod cleanuperr;
+mod custody;
+mod duplicates;
 pub mod orphans;
+mod pack_custody;
+mod removal_custody;
 pub mod share_limits;
 pub mod store;
 pub mod tagging;
+mod withdrawal;
+mod withdrawal_proof;
 
 pub use cleanuperr::{
     CleanuperrActionOutcome, CleanuperrExecutionSummary, CleanuperrPolicyConfig, CleanuperrRunner,
@@ -14,8 +21,11 @@ pub use orphans::{
     OrphanPurgeReport, OrphanScanReport, MAX_ORPHAN_REPORT_ROWS,
 };
 pub use share_limits::{
-    compute_safety_verdict, evaluate_share_limit_for_transfer, evaluate_transfer_safety_with_rules,
-    is_hnr_satisfied_with_rules, match_share_limit_rule, CleanupDisposition, ShareLimitEvaluation,
+    compute_safety_verdict, evaluate_share_limit_for_transfer,
+    evaluate_transfer_decision_with_context, evaluate_transfer_safety_with_rules,
+    is_dormant_tracker_status, is_hnr_satisfied_with_rules, is_transient_tracker_outage_status,
+    is_unsafe_client_share_limit_action, match_share_limit_rule, CleanupDisposition,
+    ShareLimitEvaluation, TransferSafetyContext,
 };
 pub use store::{
     builtin_tracker_presets, nas_tv_nohl_cleanup_preset, AutomationAction, AutomationMatcher,
@@ -24,7 +34,8 @@ pub use store::{
 };
 pub use tagging::{
     is_transfer_linked, plan_transfer_tags_and_category, remove_transfer_with_verified_cleanup,
-    AutomationReport, AutomationTransferDiff, TransferAutomation, TransferTagPlan,
+    remove_transfer_with_verified_cleanup_checked, ActiveReaderCheck, AutomationReport,
+    AutomationTransferDiff, TransferAutomation, TransferTagPlan,
 };
 
 use async_trait::async_trait;
@@ -33,7 +44,7 @@ use monarr_clients::TransferRouter;
 use monarr_core::config::{GuardianConfig, MutationPolicy};
 use monarr_core::{
     DeletePolicy, EventBus, GuardianAuditEntry, GuardianClassification, Module, ModuleId,
-    MonarrError, MonarrEvent, Result, TransferAction, TransferBackend, TransferInfo, TransferState,
+    MonarrError, MonarrEvent, Result, TransferBackend, TransferInfo, TransferState,
 };
 use monarr_db::{Database, TrackerAccountStateRecord, TrackerSnatchRecord};
 use monarr_indexers::btn_rpc::{parse_btn_snatch_time, BtnJsonRpcClient};
@@ -93,11 +104,20 @@ pub struct GuardianPruneItem {
 #[derive(Debug, Clone, Serialize)]
 pub struct GuardianPruneResult {
     pub dry_run: bool,
+    /// Whether the entire visible selection passed the current detach checks.
+    /// The receipt alone is not permission to remove protected or missing rows.
+    pub safe_to_remove: bool,
     pub policy_used: DeletePolicy,
     pub evaluated: usize,
     pub pruned: Vec<String>,
     pub skipped: Vec<String>,
     pub items: Vec<GuardianPruneItem>,
+    #[serde(default)]
+    pub review_digest: String,
+    #[serde(default)]
+    pub policy_digest: String,
+    #[serde(default)]
+    pub decisions: Vec<monarr_core::SafetyDecision>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +134,9 @@ pub struct BtnSyncReport {
 
 type TrackerStatusCache = Arc<StdRwLock<HashMap<String, (Option<String>, DateTime<Utc>)>>>;
 
+/// Live protected directories shared by orphan discovery and staging rechecks.
+pub type OrphanExclusions = Arc<dyn Fn() -> Result<Vec<PathBuf>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct GuardianEngine {
     cfg: Arc<StdRwLock<GuardianConfig>>,
@@ -122,16 +145,27 @@ pub struct GuardianEngine {
     unregistered_first_seen: Arc<StdRwLock<BTreeMap<String, DateTime<Utc>>>>,
     tracker_status_cache: TrackerStatusCache,
     download_roots: Vec<PathBuf>,
+    orphan_exclusions: Option<OrphanExclusions>,
+    playback_hold: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     db: Database,
     transfers: TransferRouter,
     events: EventBus,
     audit_lock: Arc<Mutex<()>>,
+    duplicate_review_lock: Arc<Mutex<()>>,
     refreshing: Arc<AtomicBool>,
     last_report: Arc<RwLock<Option<GuardianAuditReport>>>,
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
     cleanuperr: Arc<StdRwLock<Option<CleanuperrRunner>>>,
+    active_reader_check: Arc<StdRwLock<Option<ActiveReaderCheck>>>,
+    scheduled_write_gate: Arc<StdRwLock<Option<Arc<dyn monarr_core::ScheduledWriteGate>>>>,
+    review_store: monarr_core::ReviewReceiptStore,
     hydrate_timeout: Duration,
 }
+
+/// Optional async pre-detach authority gate (e.g., W04 production writer fence recheck).
+pub type GuardianPreDetachGate<'a> = &'a (dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>
+         + Send
+         + Sync);
 
 impl GuardianEngine {
     pub fn new(
@@ -148,16 +182,86 @@ impl GuardianEngine {
             unregistered_first_seen: Arc::new(StdRwLock::new(BTreeMap::new())),
             tracker_status_cache: Arc::new(StdRwLock::new(HashMap::new())),
             download_roots,
+            orphan_exclusions: None,
+            playback_hold: None,
             db,
             transfers,
             events,
             audit_lock: Arc::new(Mutex::new(())),
+            duplicate_review_lock: Arc::new(Mutex::new(())),
             refreshing: Arc::new(AtomicBool::new(false)),
             last_report: Arc::new(RwLock::new(None)),
             btn_rpc: Arc::new(RwLock::new(None)),
             cleanuperr: Arc::new(StdRwLock::new(None)),
+            active_reader_check: Arc::new(StdRwLock::new(None)),
+            scheduled_write_gate: Arc::new(StdRwLock::new(None)),
+            review_store: monarr_core::ReviewReceiptStore::default(),
             hydrate_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// The same live playback evidence applies to transfer removal and file staging.
+    pub fn with_playback_hold(mut self, check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        self.playback_hold = Some(check.clone());
+        self.set_active_reader_check(Some(Arc::new(move |_| check())));
+        self
+    }
+
+    pub fn playback_hold(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.playback_hold.clone()
+    }
+
+    pub fn with_orphan_exclusions(mut self, exclusions: OrphanExclusions) -> Self {
+        self.orphan_exclusions = Some(exclusions);
+        self
+    }
+
+    pub fn with_scheduled_write_gate(
+        self,
+        gate: Option<Arc<dyn monarr_core::ScheduledWriteGate>>,
+    ) -> Self {
+        self.set_scheduled_write_gate(gate);
+        self
+    }
+
+    pub fn set_scheduled_write_gate(&self, gate: Option<Arc<dyn monarr_core::ScheduledWriteGate>>) {
+        *self
+            .scheduled_write_gate
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = gate.clone();
+        if let Some(runner) = self.cleanuperr() {
+            runner.set_scheduled_write_gate(gate);
+        }
+    }
+
+    pub fn scheduled_write_gate(&self) -> Option<Arc<dyn monarr_core::ScheduledWriteGate>> {
+        self.scheduled_write_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn with_active_reader_check(self, check: ActiveReaderCheck) -> Self {
+        self.set_active_reader_check(Some(check));
+        self
+    }
+
+    pub fn set_active_reader_check(&self, check: Option<ActiveReaderCheck>) {
+        *self
+            .active_reader_check
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = check;
+    }
+
+    pub fn active_reader_check(&self) -> Option<ActiveReaderCheck> {
+        self.active_reader_check
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_transfer_actively_read(&self, t: &TransferInfo) -> bool {
+        self.active_reader_check().is_some_and(|check| check(t))
     }
 
     #[cfg(test)]
@@ -235,6 +339,27 @@ impl GuardianEngine {
         evaluate_transfer_safety_with_rules(t, &cfg, &rules, now)
     }
 
+    /// Evaluates the unified W02 `SafetyDecision` plus legacy assessment under live Guardian state.
+    pub fn evaluate_transfer_decision(
+        &self,
+        t: &TransferInfo,
+        now: DateTime<Utc>,
+    ) -> (monarr_core::SafetyDecision, TransferSafetyAssessment, usize) {
+        let cfg = self.config();
+        let rules = self.rule_set();
+        let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx.instance_id = (!t.instance_id.is_empty()).then(|| t.instance_id.clone());
+        let active_reader = self.is_transfer_actively_read(t);
+        if active_reader {
+            ctx.active_readers.active_count = 1;
+            ctx.active_readers.blocks_detach = true;
+            ctx.active_readers
+                .sources
+                .push("guardian_active_reader".into());
+        }
+        evaluate_transfer_decision_with_context(t, &ctx, now)
+    }
+
     pub fn is_hnr_satisfied(&self, t: &TransferInfo, now: DateTime<Utc>) -> bool {
         let cfg = self.config();
         let rules = self.rule_set();
@@ -260,8 +385,12 @@ impl GuardianEngine {
             )
         })?;
 
-        let info = client.user_info().await?;
-        let snatch = client.get_user_snatchlist(250, 0).await?;
+        let info = client
+            .user_info_with_intent(monarr_core::IndexerSearchIntent::BacklogHunt)
+            .await?;
+        let snatch = client
+            .get_user_snatchlist_with_intent(250, 0, monarr_core::IndexerSearchIntent::BacklogHunt)
+            .await?;
         let now = Utc::now();
 
         let existing_account = self.db.get_tracker_account_state("broadcasthe.net").await?;
@@ -558,26 +687,16 @@ impl GuardianEngine {
         self.run_audit_fresh_locked(true).await
     }
 
-    async fn audit_for_prune(&self, dry_run: bool) -> Result<GuardianAuditReport> {
-        if dry_run {
-            if let Some(cached) = self.last_report.read().await.clone() {
-                if (Utc::now() - cached.generated_at).num_seconds() < 120 {
-                    return Ok(cached);
-                }
-            }
-        }
-        let _guard = self.audit_lock.lock().await;
-        if dry_run {
-            if let Some(cached) = self.last_report.read().await.clone() {
-                if (Utc::now() - cached.generated_at).num_seconds() < 120 {
-                    return Ok(cached);
-                }
-            }
-        }
-        self.run_audit_fresh_locked(false).await
+    async fn run_audit_fresh_locked(&self, include_orphans: bool) -> Result<GuardianAuditReport> {
+        Ok(self.audit_with_policies(include_orphans).await?.0)
     }
 
-    async fn run_audit_fresh_locked(&self, include_orphans: bool) -> Result<GuardianAuditReport> {
+    // Preserve the exact tracker rule and instance used to classify each row.
+    // Prune previews and commits both use a fresh snapshot with the same inputs.
+    async fn audit_with_policies(
+        &self,
+        include_orphans: bool,
+    ) -> Result<(GuardianAuditReport, Vec<(TransferInfo, DeletePolicy)>)> {
         let started = Instant::now();
         let now = Utc::now();
 
@@ -585,8 +704,13 @@ impl GuardianEngine {
         let cfg = self.config();
         let rules = self.rule_set();
         let store = self.store();
+        let restricted_hashes = self.db.restricted_transfer_hashes().await?;
 
-        let mut transfers = self.transfers.list_transfers().await?;
+        let mut transfers = if include_orphans {
+            self.transfers.list_transfers().await?
+        } else {
+            self.transfers.list_transfers_for_prune(false).await?
+        };
         let hydration_degraded = if cfg.exhaustive_client_audit {
             // Prefer single-RPC `torrents/info?includeTrackers=true` (`v5.1+`, >= 2.11.4) per
             // qBittorrent backend to eliminate per-hash `/torrents/trackers` N+1 storms.
@@ -764,6 +888,9 @@ impl GuardianEngine {
             let mut current_unreg_hashes = HashSet::new();
             for t in &transfers {
                 let hash_low = t.info_hash.trim().to_ascii_lowercase();
+                if restricted_hashes.contains(&hash_low) {
+                    continue;
+                }
                 let is_unreg = cfg.prune_unregistered
                     && t.tracker_status
                         .as_deref()
@@ -810,17 +937,7 @@ impl GuardianEngine {
         }
 
         let engine = self.clone();
-        let (mut entries, orphan_files) = tokio::task::spawn_blocking(move || {
-            let entries: Vec<GuardianAuditEntry> = transfers
-                .iter()
-                .map(|t| {
-                    let fs_ts = first_seen_map
-                        .get(&t.info_hash.trim().to_ascii_lowercase())
-                        .copied();
-                    share_limits::classify_transfer_with_rules(t, &cfg, &rules, fs_ts, now).entry
-                })
-                .collect();
-
+        let (mut entries, orphan_files, decisions) = tokio::task::spawn_blocking(move || {
             let orphan_files = if include_orphans && !hydration_degraded {
                 let active_paths: HashSet<PathBuf> = transfers
                     .iter()
@@ -830,7 +947,19 @@ impl GuardianEngine {
             } else {
                 Vec::new()
             };
-            (entries, orphan_files)
+            let (entries, decisions): (Vec<_>, Vec<_>) = transfers
+                .into_iter()
+                .filter(|t| !restricted_hashes.contains(&t.info_hash.trim().to_ascii_lowercase()))
+                .map(|t| {
+                    let fs_ts = first_seen_map
+                        .get(&t.info_hash.trim().to_ascii_lowercase())
+                        .copied();
+                    let classified =
+                        share_limits::classify_transfer_with_rules(&t, &cfg, &rules, fs_ts, now);
+                    (classified.entry, (t, classified.effective_delete_policy))
+                })
+                .unzip();
+            (entries, orphan_files, decisions)
         })
         .await
         .map_err(|e| MonarrError::Internal(format!("guardian audit blocking task failed: {e}")))?;
@@ -926,7 +1055,7 @@ impl GuardianEngine {
         }
 
         let report = GuardianAuditReport {
-            dry_run_default: self.config().dry_run,
+            dry_run_default: self.config().dry_run || self.config().general_cleanup_locked(),
             auto_prune_enabled: self.config().effective_auto_prune(),
             hydration_degraded,
             total_transfers,
@@ -950,7 +1079,7 @@ impl GuardianEngine {
         if include_orphans && !report.hydration_degraded {
             *self.last_report.write().await = Some(report.clone());
         }
-        Ok(report)
+        Ok((report, decisions))
     }
 
     pub fn scan_orphans(&self, active_paths: &HashSet<PathBuf>) -> Vec<PathBuf> {
@@ -959,6 +1088,12 @@ impl GuardianEngine {
         }
         let cfg = self.config();
         let mut extra_skips = Vec::new();
+        if let Some(exclusions) = &self.orphan_exclusions {
+            let Ok(roots) = exclusions() else {
+                return Vec::new();
+            };
+            extra_skips.extend(roots);
+        }
         if let Some(ref r) = cfg.orphan_recycle_dir {
             extra_skips.push(r.clone());
         }
@@ -1030,7 +1165,7 @@ impl GuardianEngine {
                 "With torrent_only, approving removes only the client entry and leaves files on disk untouched.".to_string()
             }
             DeletePolicy::ForceDelete => {
-                "With force_delete, approving removes the client entry and deletes all associated download data from disk.".to_string()
+                "With force_delete, approving detaches the transfer and stages verified files for recovery. Protected files block the operation.".to_string()
             }
         };
         format!("{why} {disk_effect}")
@@ -1058,45 +1193,223 @@ impl GuardianEngine {
         policy_override: Option<DeletePolicy>,
         info_hashes: Option<&[String]>,
     ) -> Result<GuardianPruneResult> {
+        self.prune_selected_reviewed(dry_run_override, policy_override, info_hashes, None, None)
+            .await
+    }
+
+    pub async fn prune_selected_reviewed(
+        &self,
+        dry_run_override: Option<bool>,
+        policy_override: Option<DeletePolicy>,
+        info_hashes: Option<&[String]>,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+    ) -> Result<GuardianPruneResult> {
+        self.prune_selected_for_principal(
+            dry_run_override,
+            policy_override,
+            info_hashes,
+            "local-default",
+            review_digest,
+            policy_digest,
+            None,
+        )
+        .await
+    }
+
+    /// Preview (`dry_run=true`/omitted) or manual reviewed apply (`dry_run=Some(false)`) bound to a
+    /// current, runtime-scoped, principal-bound single-use preview receipt plus optional pre-detach gate.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prune_selected_for_principal(
+        &self,
+        dry_run_override: Option<bool>,
+        policy_override: Option<DeletePolicy>,
+        info_hashes: Option<&[String]>,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+        pre_detach_gate: Option<GuardianPreDetachGate<'_>>,
+    ) -> Result<GuardianPruneResult> {
         let cfg = self.config();
         let mutation_policy = self.mutation_policy();
-        if cfg.lock_dry_run && dry_run_override == Some(false) {
+        let principal_norm = monarr_core::normalize_principal(principal);
+        if cfg.general_cleanup_locked() && dry_run_override == Some(false) {
             return Err(MonarrError::Policy(
                 "guardian dry_run is locked in config; live prune refused".into(),
             ));
         }
-        let dry_run = if cfg.lock_dry_run || mutation_policy.lock_runtime_mutations {
+        if mutation_policy.lock_runtime_mutations && dry_run_override == Some(false) {
+            return Err(MonarrError::Policy(
+                "runtime mutations are locked in config; live prune refused".into(),
+            ));
+        }
+        // Omitted dry_run defaults to preview (`true`) across Guardian manual actions.
+        let dry_run = if cfg.general_cleanup_locked() || mutation_policy.lock_runtime_mutations {
             true
         } else {
-            dry_run_override.unwrap_or(cfg.dry_run)
+            dry_run_override.unwrap_or(true)
         };
-        let default_policy = policy_override.unwrap_or(cfg.default_delete_policy);
-        let report = self.audit_for_prune(dry_run).await?;
+        let auth = if dry_run {
+            monarr_core::RemovalApplyAuth::Preview {
+                principal: principal_norm,
+            }
+        } else {
+            let rd = review_digest
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MonarrError::Policy(
+                        "live guardian prune requires review_digest from a current preview".into(),
+                    )
+                })?;
+            let pd = policy_digest
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    MonarrError::Policy(
+                        "live guardian prune requires policy_digest from a current preview".into(),
+                    )
+                })?;
+            let receipt = self.review_store.peek_for_apply(
+                monarr_core::ReviewScopeKind::GuardianPrune,
+                &principal_norm,
+                rd,
+                Utc::now(),
+            )?;
+            monarr_core::RemovalApplyAuth::ManualReviewed {
+                principal: principal_norm,
+                review_digest: rd.to_string(),
+                policy_digest: pd.to_string(),
+                receipt,
+            }
+        };
+        self.prune_selected_with_auth_and_gate(auth, policy_override, info_hashes, pre_detach_gate)
+            .await
+    }
+
+    pub async fn prune_with_auth(
+        &self,
+        auth: monarr_core::RemovalApplyAuth,
+        policy_override: Option<DeletePolicy>,
+    ) -> Result<GuardianPruneResult> {
+        self.prune_selected_with_auth_and_gate(auth, policy_override, None, None)
+            .await
+    }
+
+    pub async fn prune_selected_with_auth(
+        &self,
+        auth: monarr_core::RemovalApplyAuth,
+        policy_override: Option<DeletePolicy>,
+        info_hashes: Option<&[String]>,
+    ) -> Result<GuardianPruneResult> {
+        self.prune_selected_with_auth_and_gate(auth, policy_override, info_hashes, None)
+            .await
+    }
+
+    pub async fn prune_selected_with_auth_and_gate(
+        &self,
+        auth: monarr_core::RemovalApplyAuth,
+        policy_override: Option<DeletePolicy>,
+        info_hashes: Option<&[String]>,
+        pre_detach_gate: Option<GuardianPreDetachGate<'_>>,
+    ) -> Result<GuardianPruneResult> {
+        let cfg = self.config();
+        let rules = self.rule_set();
+        let mutation_policy = self.mutation_policy();
+        let dry_run = auth.is_preview();
+        if !dry_run && cfg.general_cleanup_locked() {
+            return Err(MonarrError::Policy(
+                "guardian dry_run is locked or cleanup is restricted to verified replacements; live prune refused".into(),
+            ));
+        }
+        if !dry_run && mutation_policy.lock_runtime_mutations {
+            return Err(MonarrError::Policy(
+                "runtime mutations are locked in config; live prune refused".into(),
+            ));
+        }
+        let now = Utc::now();
+        let (report, mut decisions) = {
+            let _guard = self.audit_lock.lock().await;
+            self.audit_with_policies(false).await?
+        };
         if !dry_run && report.hydration_degraded {
             return Err(MonarrError::Policy(
                 "guardian transfer hydration timed out (hydration_degraded); refusing live prune with incomplete tracker/file metadata — retry once client responsiveness recovers or run with dry_run=true".into(),
             ));
         }
-        let rules = self.rule_set();
-        let live_transfers: HashMap<String, TransferInfo> = if !dry_run {
-            self.transfers
-                .list_transfers()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|t| (t.info_hash.to_ascii_lowercase(), t))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        // Approval is currently by hash only. Duplicates across instances have no
+        // unambiguous target, even if only one row is presently eligible for removal.
+        let ambiguous =
+            duplicate_hashes(report.entries.iter().map(|entry| entry.info_hash.as_str()));
+        let restricted_hashes = self.db.restricted_transfer_hashes().await?;
+        let explicit_selection = info_hashes.is_some();
         let selected: Option<HashSet<String>> = info_hashes.map(|hashes| {
             hashes
                 .iter()
                 .map(|h| h.trim().to_ascii_lowercase())
-                .filter(|h| !h.is_empty())
+                .filter(|h| !h.is_empty() && !restricted_hashes.contains(h))
                 .collect()
         });
+        if !dry_run {
+            let mut need_files: Vec<TransferInfo> = report
+                .entries
+                .iter()
+                .zip(decisions.iter())
+                .filter_map(|(entry, (tr, _))| {
+                    let hash_low = entry.info_hash.to_ascii_lowercase();
+                    let is_sel = selected.as_ref().is_none_or(|sel| sel.contains(&hash_low));
+                    let should = matches!(
+                        entry.classification,
+                        GuardianClassification::Unregistered
+                            | GuardianClassification::EligibleForPrune
+                    );
+                    if is_sel
+                        && should
+                        && !ambiguous.contains(&hash_low)
+                        && !restricted_hashes.contains(&hash_low)
+                        && tr.files.is_empty()
+                        && tr.total_bytes > 0
+                    {
+                        Some(tr.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !need_files.is_empty() {
+                match tokio::time::timeout(
+                    self.hydrate_timeout,
+                    self.transfers.hydrate_transfers(&mut need_files),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {
+                        for hydrated in need_files {
+                            for (tr, _) in &mut decisions {
+                                if tr.info_hash.eq_ignore_ascii_case(&hydrated.info_hash)
+                                    && tr.instance_id.eq_ignore_ascii_case(&hydrated.instance_id)
+                                {
+                                    tr.files = hydrated.files.clone();
+                                    if tr.save_path.as_os_str().is_empty()
+                                        && !hydrated.save_path.as_os_str().is_empty()
+                                    {
+                                        tr.save_path = hydrated.save_path.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(MonarrError::Policy(
+                            "guardian file hydration timed out before live prune".into(),
+                        ));
+                    }
+                }
+            }
+        }
 
+        let mut evaluated = report.entries.len();
         let mut pruned = Vec::new();
         let mut skipped = Vec::new();
         let mut items = Vec::new();
@@ -1104,22 +1417,66 @@ impl GuardianEngine {
         let mut unregistered_pruned = 0usize;
         let unreg_cap = cfg.max_unregistered_per_pass.max(1);
 
-        for entry in &report.entries {
+        let inode_ctx = self.store().load_protected_inode_context().await?;
+        let lib_paths: Vec<PathBuf> = inode_ctx.library_paths.iter().cloned().collect();
+        let lib_inodes: Vec<(u64, u64)> = inode_ctx.library_inodes.iter().copied().collect();
+        let mut candidates = Vec::new();
+        let mut candidate_decisions = Vec::new();
+
+        for (entry, (tr, rule_policy)) in report.entries.iter().zip(decisions) {
+            if self.db.transfer_hash_is_restricted(&tr.info_hash).await? {
+                evaluated = evaluated.saturating_sub(1);
+                continue;
+            }
+            let hash_low = entry.info_hash.to_ascii_lowercase();
+            let is_selected = selected.as_ref().is_none_or(|sel| sel.contains(&hash_low));
+            if let Some(ref sel) = selected {
+                if !sel.contains(&hash_low) {
+                    skipped.push(format!("{}: not selected for approval", entry.info_hash));
+                    continue;
+                }
+            }
+            if ambiguous.contains(&hash_low) {
+                if !dry_run && explicit_selection && is_selected {
+                    return Err(MonarrError::Policy(format!(
+                        "batch prune blocked: '{}' is ambiguous across instances",
+                        entry.info_hash
+                    )));
+                }
+                skipped.push(format!(
+                    "{}: ambiguous transfer across instances",
+                    entry.info_hash
+                ));
+                continue;
+            }
             let should_remove = matches!(
                 entry.classification,
                 GuardianClassification::Unregistered | GuardianClassification::EligibleForPrune
             );
             if !should_remove {
+                if !dry_run && explicit_selection && is_selected {
+                    return Err(MonarrError::Policy(format!(
+                        "batch prune blocked for '{}': {}",
+                        entry.info_hash, entry.reason
+                    )));
+                }
                 skipped.push(format!("{}: {}", entry.info_hash, entry.reason));
                 continue;
             }
-            if let Some(ref sel) = selected {
-                if !sel.contains(&entry.info_hash.to_ascii_lowercase()) {
-                    skipped.push(format!("{}: not selected for approval", entry.info_hash));
-                    continue;
-                }
-            }
 
+            if self.store().verify_transfer(&tr).await.is_err() {
+                if !dry_run && explicit_selection && is_selected {
+                    return Err(MonarrError::Policy(format!(
+                        "batch prune blocked for '{}': ambiguous or stale transfer owner",
+                        entry.info_hash
+                    )));
+                }
+                skipped.push(format!(
+                    "{}: ambiguous or stale transfer owner",
+                    entry.info_hash
+                ));
+                continue;
+            }
             if entry.classification == GuardianClassification::Unregistered {
                 if unregistered_pruned >= unreg_cap {
                     skipped.push(format!(
@@ -1131,53 +1488,275 @@ impl GuardianEngine {
                 unregistered_pruned += 1;
             }
 
-            // Compute effective DeletePolicy: honor per-rule delete_policy, only overridden by
-            // stricter caller policy (never weaker).
-            let mut effective_policy = default_policy;
-            if let Some(tr) = live_transfers.get(&entry.info_hash.to_ascii_lowercase()) {
-                let resolved = share_limits::resolve_tracker_policy(tr, &cfg, &rules);
-                effective_policy = match policy_override {
-                    Some(caller_p) => stricter_delete_policy(resolved.delete_policy, caller_p),
-                    None => resolved.delete_policy,
-                };
+            let effective_policy = policy_override
+                .map(|caller| stricter_delete_policy(rule_policy, caller))
+                .unwrap_or(rule_policy);
+
+            let active_reader = self.is_transfer_actively_read(&tr);
+            let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
+            ctx.instance_id = (!tr.instance_id.is_empty()).then(|| tr.instance_id.clone());
+            ctx.delete_policy = Some(effective_policy);
+            ctx.policy_revision = entry.tracker_domain.clone();
+            ctx.guardian_healthy = !report.hydration_degraded;
+            ctx.enforce_active_state_guard = false;
+            ctx.library_owned_paths = lib_paths.clone();
+            ctx.library_owned_inodes = lib_inodes.clone();
+            ctx.active_readers.active_count = usize::from(active_reader);
+            ctx.active_readers.blocks_detach = true;
+            if active_reader {
+                ctx.active_readers
+                    .sources
+                    .push("guardian_active_reader".into());
+            }
+            let (decision, _, _) = evaluate_transfer_decision_with_context(&tr, &ctx, now);
+
+            let dry_run_unhydrated_preview = dry_run
+                && tr.files.is_empty()
+                && decision.disposition == monarr_core::SafetyDisposition::Unknown
+                && decision.facts.guardian_enabled
+                && decision.facts.guardian_healthy
+                && decision.facts.offline_siblings == 0
+                && !decision.facts.mirrored_instance_ambiguous
+                && !decision.facts.protected_tag_or_category
+                && !decision.facts.active_transfer_busy
+                && decision.facts.active_readers.active_count == 0
+                && !decision.facts.writer_lease.lease_active
+                && !decision.facts.legacy_hnr_protected
+                && decision
+                    .facts
+                    .tracker_rule
+                    .as_ref()
+                    .is_some_and(|r| r.rule_verified && r.duty_satisfied);
+            if active_reader
+                || (!dry_run_unhydrated_preview && !decision.permissions.detach.is_known_safe())
+                || (dry_run_unhydrated_preview
+                    && !matches!(
+                        decision.permissions.detach,
+                        monarr_core::SafetyDisposition::KnownSafe
+                            | monarr_core::SafetyDisposition::Unknown
+                    ))
+            {
+                if !dry_run && explicit_selection && is_selected {
+                    return Err(MonarrError::Policy(format!(
+                        "batch prune blocked for '{}': {}",
+                        entry.info_hash,
+                        decision.reasons.join("; ")
+                    )));
+                }
+                if active_reader {
+                    skipped.push(format!(
+                        "{}: active media reader holds transfer file",
+                        entry.info_hash
+                    ));
+                } else {
+                    skipped.push(format!(
+                        "{}: {}",
+                        entry.info_hash,
+                        decision.reasons.join("; ")
+                    ));
+                }
+                continue;
+            }
+            if !dry_run
+                && effective_policy != DeletePolicy::TorrentOnly
+                && tr.files.is_empty()
+                && tr.total_bytes > 0
+            {
+                if explicit_selection && is_selected {
+                    return Err(MonarrError::Policy(format!(
+                        "batch prune blocked for '{}': missing file list",
+                        entry.info_hash
+                    )));
+                }
+                skipped.push(format!(
+                    "{}: missing file list; refusing live prune",
+                    entry.info_hash
+                ));
+                continue;
             }
 
-            if !dry_run {
-                let remove_res =
-                    if let Some(tr) = live_transfers.get(&entry.info_hash.to_ascii_lowercase()) {
-                        tagging::remove_transfer_with_verified_cleanup(
-                            &self.transfers,
-                            &self.db,
-                            tr,
-                            effective_policy,
-                        )
-                        .await
-                        .map(|_| ())
-                    } else {
-                        self.transfers
-                            .control_transfer(
-                                &entry.info_hash,
-                                TransferAction::Remove,
-                                effective_policy,
-                            )
-                            .await
-                    };
-                if let Err(e) = remove_res {
-                    warn!(hash = %entry.info_hash, error = %e, "guardian prune failed");
-                    skipped.push(format!("{}: error {e}", entry.info_hash));
-                    continue;
+            candidate_decisions.push(decision);
+            candidates.push((entry, tr, effective_policy));
+        }
+
+        if !dry_run && explicit_selection {
+            if let Some(ref sel) = selected {
+                let present: HashSet<String> = candidates
+                    .iter()
+                    .map(|(e, _, _)| e.info_hash.to_ascii_lowercase())
+                    .collect();
+                for req_hash in sel {
+                    if !present.contains(req_hash) {
+                        return Err(MonarrError::Policy(format!(
+                            "batch prune blocked: selected target '{req_hash}' missing or ineligible"
+                        )));
+                    }
                 }
             }
+        }
 
+        let policy_ctx = format!(
+            "guardian_prune:override={:?};default={:?};enforce_hnr={}",
+            policy_override, cfg.default_delete_policy, cfg.enforce_hnr
+        );
+        let batch_policy_digest = monarr_core::compute_policy_digest(&policy_ctx, None);
+        let review_receipt = match auth {
+            monarr_core::RemovalApplyAuth::Preview { ref principal } => {
+                let issued = monarr_core::BatchReviewReceipt::from_decisions_for_principal(
+                    &batch_policy_digest,
+                    principal,
+                    &candidate_decisions,
+                    now,
+                    300,
+                );
+                self.review_store.issue(
+                    monarr_core::ReviewScopeKind::GuardianPrune,
+                    principal,
+                    issued,
+                    now,
+                )
+            }
+            monarr_core::RemovalApplyAuth::ManualReviewed {
+                ref principal,
+                ref review_digest,
+                ref policy_digest,
+                ref receipt,
+            } => {
+                let consumed = self.review_store.validate_and_consume(
+                    monarr_core::ReviewScopeKind::GuardianPrune,
+                    principal,
+                    review_digest,
+                    policy_digest,
+                    &candidate_decisions,
+                    &batch_policy_digest,
+                    now,
+                )?;
+                if &consumed != receipt {
+                    return Err(MonarrError::Policy(
+                        "guardian review_digest receipt mismatch; re-preview required".into(),
+                    ));
+                }
+                consumed
+            }
+            monarr_core::RemovalApplyAuth::AutomatedPolicy {
+                ref scheduler_owner,
+                ref policy_digest,
+            } => {
+                if let Some(expected_pd) = policy_digest {
+                    if expected_pd.trim() != batch_policy_digest {
+                        return Err(MonarrError::Policy(
+                            "automated guardian policy_digest mismatch; re-evaluation required"
+                                .into(),
+                        ));
+                    }
+                }
+                monarr_core::BatchReviewReceipt::from_decisions_for_principal(
+                    &batch_policy_digest,
+                    &format!("scheduler:{}", scheduler_owner.trim()),
+                    &candidate_decisions,
+                    now,
+                    300,
+                )
+            }
+        };
+
+        let is_automated = matches!(auth, monarr_core::RemovalApplyAuth::AutomatedPolicy { .. });
+        for ((entry, tr, effective_policy), decision) in
+            candidates.into_iter().zip(&candidate_decisions)
+        {
             let action = if dry_run { "would_prune" } else { "pruned" };
-            let explanation = Self::explain_prune_candidate(entry, effective_policy);
-            batch_rows.push((
+            let audit = (
                 entry.info_hash.clone(),
                 format!("{:?}", entry.classification),
                 action.to_string(),
                 dry_run,
                 entry.reason.clone(),
-            ));
+            );
+            let mut audited_inline = false;
+            if !dry_run {
+                let scheduled_gate = self.scheduled_write_gate();
+                let gate_res = async {
+                    let permit = monarr_core::ScheduledWritePermit::acquire(
+                        scheduled_gate.as_deref(),
+                        "guardian_scheduled_prune",
+                        None,
+                    )
+                    .await?;
+                    if let Some(gate) = pre_detach_gate {
+                        gate().await?;
+                    }
+                    Ok::<_, MonarrError>(permit)
+                }
+                .await;
+                let _permit = match gate_res {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        if !is_automated && pruned.is_empty() {
+                            return Err(err);
+                        }
+                        warn!(
+                            hash = %entry.info_hash,
+                            error = %err,
+                            "guardian prune halted by writer fence"
+                        );
+                        skipped.push(format!("{}: held_writer_fence ({err})", entry.info_hash));
+                        batch_rows.push((
+                            entry.info_hash.clone(),
+                            format!("{:?}", entry.classification),
+                            "held_writer_fence".to_string(),
+                            true,
+                            format!("held_writer_fence: {err}"),
+                        ));
+                        break;
+                    }
+                };
+                let custody = if entry.classification == GuardianClassification::Unregistered
+                    && effective_policy == DeletePolicy::TorrentOnly
+                {
+                    removal_custody::capture(self, &tr).await
+                } else {
+                    None
+                };
+                let remove_res = tagging::remove_transfer_with_guardian_evidence(
+                    &self.transfers,
+                    &self.db,
+                    &tr,
+                    effective_policy,
+                    self.active_reader_check(),
+                    Some(decision.facts.clone()),
+                )
+                .await;
+                if let Err(e) = remove_res {
+                    warn!(hash = %entry.info_hash, error = %e, "guardian prune failed");
+                    skipped.push(format!("{}: error {e}", entry.info_hash));
+                    continue;
+                }
+                // Retain the write permit across the durable audit and the absence check.
+                // A missing confirmation must never replay a successful client action.
+                if let (Some(custody), Ok(0)) = (custody, remove_res) {
+                    audited_inline = true;
+                    match self
+                        .db
+                        .record_guardian_audit_batch(vec![audit.clone()], cfg.audit_retention_days)
+                        .await
+                    {
+                        Ok(1) => {
+                            if let Err(error) = custody.confirm(self, &tr, &entry.reason).await {
+                                warn!(hash = %entry.info_hash, %error, "Guardian binding needs review after removal");
+                            }
+                        }
+                        _ => warn!(
+                            hash = %entry.info_hash,
+                            "Guardian custody deferred, audit not confirmed"
+                        ),
+                    }
+                }
+            }
+
+            let explanation = Self::explain_prune_candidate(entry, effective_policy);
+            if !audited_inline {
+                batch_rows.push(audit);
+            }
             self.events.publish(MonarrEvent::GuardianAction {
                 info_hash: entry.info_hash.clone(),
                 action: action.into(),
@@ -1217,18 +1796,35 @@ impl GuardianEngine {
 
         info!(
             dry_run,
-            evaluated = report.entries.len(),
+            evaluated,
             pruned = pruned.len(),
             "guardian prune pass completed"
         );
 
+        let safe_to_remove = !cfg.general_cleanup_locked()
+            && !mutation_policy.lock_runtime_mutations
+            && !report.hydration_degraded
+            && !pruned.is_empty()
+            && selected
+                .as_ref()
+                .is_none_or(|scope| scope.len() == pruned.len())
+            && pruned.len() == candidate_decisions.len()
+            && candidate_decisions
+                .iter()
+                .all(|decision| decision.permissions.detach.is_known_safe());
         Ok(GuardianPruneResult {
             dry_run,
-            policy_used: default_policy,
-            evaluated: report.entries.len(),
+            safe_to_remove,
+            policy_used: policy_override
+                .map(|p| stricter_delete_policy(cfg.default_delete_policy, p))
+                .unwrap_or(cfg.default_delete_policy),
+            evaluated,
             pruned,
             skipped,
             items,
+            review_digest: review_receipt.review_digest,
+            policy_digest: review_receipt.policy_digest,
+            decisions: candidate_decisions,
         })
     }
 
@@ -1237,7 +1833,9 @@ impl GuardianEngine {
         let cfg = self.config();
         let mutation_policy = self.mutation_policy();
         let runner =
-            TransferAutomation::new(self.store(), self.transfers.clone(), self.events.clone());
+            TransferAutomation::new(self.store(), self.transfers.clone(), self.events.clone())
+                .with_active_reader_check(self.active_reader_check())
+                .with_scheduled_write_gate(self.scheduled_write_gate());
         runner
             .run_pass(&cfg, &rules, &mutation_policy, dry_run_override)
             .await
@@ -1249,6 +1847,11 @@ impl GuardianEngine {
             self.transfers.clone(),
             self.download_roots.clone(),
         )
+        .with_active_reader_check(self.playback_hold().map(|check| {
+            Arc::new(move |_: &std::path::Path, _, _| check()) as orphans::OrphanActiveReaderCheck
+        }))
+        .with_exclusions(self.orphan_exclusions.clone())
+        .with_scheduled_write_gate(self.scheduled_write_gate())
     }
 
     /// Lists persisted orphan and RecycleBin records from SQLite without touching disk or backends.
@@ -1305,6 +1908,61 @@ impl GuardianEngine {
             .await
     }
 
+    /// Interactive staging must never widen to an unselected file or reuse
+    /// another principal's review, even when the requested paths coincide.
+    pub async fn stage_orphans_reviewed(
+        &self,
+        ids: &[String],
+        dry_run: bool,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+    ) -> Result<OrphanCleanReport> {
+        if principal.trim().is_empty()
+            || !(1..=MAX_ORPHAN_REPORT_ROWS).contains(&ids.len())
+            || ids
+                .iter()
+                .any(|id| !monarr_core::is_valid_staging_receipt_id(id))
+            || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+        {
+            return Err(MonarrError::Parse(
+                "orphan staging requires a principal and distinct orphan IDs".into(),
+            ));
+        }
+        if !dry_run {
+            let receipt = self.review_store.peek_for_apply(
+                monarr_core::ReviewScopeKind::OrphanStage,
+                principal,
+                review_digest.unwrap_or_default(),
+                Utc::now(),
+            )?;
+            if policy_digest != Some(receipt.policy_digest.as_str()) {
+                return Err(MonarrError::Policy(
+                    "orphan staging requires the policy_digest from the same preview".into(),
+                ));
+            }
+        }
+        let report = self
+            .orphan_manager()
+            .with_review_scope(self.review_store.clone(), principal)
+            .stage_orphans_reviewed(
+                &self.config(),
+                &self.mutation_policy(),
+                Some(ids),
+                Some(dry_run),
+                review_digest,
+                policy_digest,
+                None,
+            )
+            .await?;
+        if report.dry_run != dry_run || report.review_digest.is_empty() {
+            return Err(MonarrError::Policy(
+                "orphan staging held by policy or unavailable inventory".into(),
+            ));
+        }
+        Ok(report)
+    }
+
     pub async fn purge_expired_orphans(
         &self,
         dry_run_override: Option<bool>,
@@ -1330,6 +1988,14 @@ fn normalize_orphan_state(state: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
+}
+
+fn duplicate_hashes<'a>(hashes: impl Iterator<Item = &'a str>) -> HashSet<String> {
+    let mut seen = HashSet::new();
+    hashes
+        .map(|hash| hash.trim().to_ascii_lowercase())
+        .filter(|hash| hash.is_empty() || !seen.insert(hash.clone()))
+        .collect()
 }
 
 fn stricter_delete_policy(a: DeletePolicy, b: DeletePolicy) -> DeletePolicy {
@@ -1599,12 +2265,32 @@ impl Module for GuardianEngine {
         let cfg_snap = self.config();
         let mut_policy = self.mutation_policy();
         if cfg_snap.disable_qbt_default_share_limits
+            && !cfg_snap.auto_replace_unregistered
             && !cfg_snap.dry_run
             && !cfg_snap.lock_dry_run
             && !mut_policy.lock_runtime_mutations
         {
-            if let Err(err) = self.transfers.disable_default_share_limits().await {
-                warn!(error = %err, "failed disabling default client share limits at guardian startup");
+            let gate_res = monarr_core::ScheduledWritePermit::acquire(
+                self.scheduled_write_gate().as_deref(),
+                "guardian_disable_share_limits",
+                None,
+            )
+            .await;
+            match gate_res {
+                Ok(_permit) => {
+                    if let Err(err) = self.transfers.disable_default_share_limits().await {
+                        warn!(
+                            error = %err,
+                            "failed disabling default client share limits at guardian startup"
+                        );
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "guardian startup disable_default_share_limits held by writer fence"
+                    );
+                }
             }
         }
 
@@ -1638,6 +2324,11 @@ impl Module for GuardianEngine {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
+                    if let Err(e) = self.review_custody().await {
+                        warn!(error = %e, "scheduled ownership review incomplete");
+                        // Keep protective holds in place and skip cleanup without a current review.
+                        continue;
+                    }
                     if self.config().automation_enabled {
                         if let Err(e) = self.run_automation(None).await {
                             warn!(error = %e, "scheduled guardian automation pass failed");
@@ -1647,7 +2338,31 @@ impl Module for GuardianEngine {
                     // unless the operator explicitly enables `auto_prune = true` with `dry_run = false`
                     // and `lock_dry_run = false`.
                     let scheduled_dry_run = !self.config().effective_auto_prune();
-                    if let Err(e) = self.prune(Some(scheduled_dry_run), None).await {
+                    if self.config().effective_withdrawal_repair() {
+                        if let Err(error) = self.replace_withdrawals().await {
+                            warn!(%error, "withdrawal review stopped, remaining transfers protected");
+                        }
+                        continue;
+                    }
+                    let sched_res = if scheduled_dry_run {
+                        self.prune_with_auth(
+                            monarr_core::RemovalApplyAuth::Preview {
+                                principal: "scheduler:guardian".into(),
+                            },
+                            None,
+                        )
+                        .await
+                    } else {
+                        self.prune_with_auth(
+                            monarr_core::RemovalApplyAuth::AutomatedPolicy {
+                                scheduler_owner: "guardian_scheduler".into(),
+                                policy_digest: None,
+                            },
+                            None,
+                        )
+                        .await
+                    };
+                    if let Err(e) = sched_res {
                         warn!(error = %e, "scheduled guardian pass failed");
                     }
                 }
@@ -1692,8 +2407,13 @@ impl Module for GuardianEngine {
 mod tests {
     use super::*;
     use monarr_core::config::{ExternalClientsConfig, TrackerGuardianRule};
-    use monarr_core::{AddTransferRequest, MediaKind, TransferBackendKind, TransferFile};
+    use monarr_core::{
+        AddTransferRequest, MediaKind, TransferAction, TransferBackendKind, TransferFile,
+    };
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    mod swaparr;
 
     fn sample_transfer(seed_hours: u64, ratio: f64, tracker_status: Option<&str>) -> TransferInfo {
         TransferInfo {
@@ -1789,8 +2509,19 @@ mod tests {
 
         let mut old_unreg = sample_transfer(2, 0.0, Some("Unregistered torrent"));
         old_unreg.added_at = Utc::now() - chrono::Duration::seconds(3700);
+        assert_eq!(
+            g.classify_transfer(&old_unreg).classification,
+            GuardianClassification::ProtectedHnR
+        );
+        old_unreg.seed_time_secs = 96 * 3600;
+        old_unreg.ratio = 2.0;
         let unreg = g.classify_transfer(&old_unreg);
         assert_eq!(unreg.classification, GuardianClassification::Unregistered);
+        old_unreg.category = Some("tv.cross-seed".into());
+        assert_eq!(
+            g.classify_transfer(&old_unreg).classification,
+            GuardianClassification::ProtectedTag
+        );
 
         let ok = g.classify_transfer(&sample_transfer(96, 1.5, None));
         assert_eq!(ok.classification, GuardianClassification::EligibleForPrune);
@@ -1854,6 +2585,12 @@ mod tests {
         );
         assert_eq!(tagged_entry.recommended_action, "keep_tag");
         assert_eq!(tagged_entry.tags, vec!["CROSS-SEED".to_string()]);
+        tagged.tracker_status = Some("Unregistered torrent".into());
+        tagged.added_at = Utc::now() - chrono::Duration::days(1);
+        assert_eq!(
+            g.classify_transfer(&tagged).classification,
+            GuardianClassification::ProtectedTag
+        );
 
         // Protected by category (case-insensitive)
         let mut cat_protected = sample_transfer(96, 2.0, None);
@@ -2229,6 +2966,101 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn w07_exit_guardian_btn_sync_respects_interactive_reserve() {
+        use axum::{routing::post, Json, Router};
+        use monarr_core::config::IndexerKind;
+        use monarr_core::{IndexerSearchIntent, MediaKind, SearchQuery, SecretString};
+        use monarr_indexers::IndexerHub;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_r = Arc::clone(&rpc_calls);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let calls = Arc::clone(&rpc_r);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let method = body.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                    match method {
+                        "getTorrents" => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": { "results": "0", "torrents": {} },
+                            "error": null
+                        })),
+                        _ => Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {},
+                            "error": null
+                        })),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let events = EventBus::default();
+        let g = GuardianEngine::new(
+            GuardianConfig::default(),
+            vec![],
+            db.clone(),
+            router,
+            events.clone(),
+        );
+        let cfg = monarr_core::config::IndexerConfig {
+            id: "btn-rpc".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("http://{addr}/"),
+            api_key: Some(SecretString::new("btn_key_0123456789abcdef")),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            priority: 10,
+            categories: vec![5000],
+            max_queries_per_hour: Some(3),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+            ..Default::default()
+        };
+        let hub = IndexerHub::from_configs(&[cfg], db.clone(), events).unwrap();
+        // Warm 1 slot via RssSync -> remaining = 2 == interactive_reserve.
+        let warmup = hub
+            .search_with_intent(
+                &SearchQuery {
+                    text: Some("Warmup".into()),
+                    kind: Some(MediaKind::Tv),
+                    categories: vec![5000],
+                    ..Default::default()
+                },
+                IndexerSearchIntent::RssSync,
+            )
+            .await;
+        assert!(warmup.errors.is_empty());
+        assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(2));
+
+        let client = hub.btn_rpc_client().unwrap();
+        g.set_btn_rpc_client(Some(client)).await;
+
+        let calls_before = rpc_calls.load(Ordering::SeqCst);
+        let err = g.sync_btn_account_state().await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("yielded") || msg.contains("interactive_reserve"),
+            "guardian BTN sync must yield with BacklogHunt on reserve, got {msg}"
+        );
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(hub.remaining_hourly_quota("btn-rpc").await, Some(2));
+    }
+
     #[test]
     fn btn_heartbeat_does_not_false_positive_on_actively_seeding_torrents() {
         // Healthy season pack seeding for 15.0h out of 15.4h age -> zero heartbeat alerts.
@@ -2401,6 +3233,8 @@ mod tests {
         transfers: StdRwLock<Vec<TransferInfo>>,
         removed: StdRwLock<Vec<(String, DeletePolicy)>>,
         tuned: StdRwLock<Vec<(String, monarr_core::TransferTuningPatch)>>,
+        controlled: StdRwLock<Vec<(String, TransferAction)>>,
+        reannounced: StdRwLock<Vec<String>>,
         disabled_default_limits: AtomicBool,
     }
 
@@ -2437,6 +3271,10 @@ mod tests {
             action: TransferAction,
             delete_policy: DeletePolicy,
         ) -> Result<()> {
+            self.controlled
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((info_hash.to_string(), action));
             if action == TransferAction::Remove {
                 self.removed
                     .write()
@@ -2447,6 +3285,13 @@ mod tests {
                     .unwrap_or_else(|e| e.into_inner())
                     .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
             }
+            Ok(())
+        }
+        async fn reannounce_transfer(&self, info_hash: &str) -> Result<()> {
+            self.reannounced
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(info_hash.to_string());
             Ok(())
         }
         async fn health_check(&self) -> Result<()> {
@@ -2575,6 +3420,352 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn qbit_manage_classify_preserves_ownership_and_manual_tags() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let store = GuardianStore::new(db.clone());
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                    VALUES ('series','tv','Show','/media','now','now');
+                 INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation)
+                    VALUES ('owner','qbittorrent','recording-qbit','show','{}','show','now','now',1);
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,created_at,updated_at)
+                    VALUES ('binding','show','series','owner','Show','now','now');",
+            ).map_err(|e| MonarrError::Database(e.to_string()))
+        }).await?;
+        let mut show = sample_transfer(100, 2.0, None);
+        show.id = "show".into();
+        show.info_hash = show.id.clone();
+        show.instance_id = "recording-qbit".into();
+        show.category = Some("tv-sonarr".into());
+        show.tags = vec!["manual".into(), "monarr-owner".into()];
+        db.upsert_transfer(&show).await?;
+        let mut movie = sample_transfer(100, 2.0, None);
+        movie.instance_id = "recording-qbit".into();
+        movie.tags = vec![
+            "cinema".into(),
+            "  MONARR-Existing  ".into(),
+            "other, Monarr-embedded".into(),
+        ];
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![show.clone(), movie.clone()]),
+            ..Default::default()
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+        for (n, (category, tag)) in [
+            ("TV-SONARR", "Series"),
+            ("tv-sonarr", "Selected"),
+            ("tv-sonarr", "selected"),
+            ("tv-sonarr", "monarr-forged"),
+            ("tv-sonarr", "  MONARR-fake  "),
+            ("tv-sonarr", "bonus, MoNaRr-injected, another"),
+            ("never", "  MoNaRr-OWNER  "),
+            ("never", "monarr-existing"),
+            ("never", "other, Monarr-embedded"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .upsert_automation_rule(&AutomationRuleRecord {
+                    id: format!("classify-{n}"),
+                    name: format!("classify-{n}"),
+                    rule_kind: "category_map".into(),
+                    enabled: true,
+                    priority: n as i32,
+                    matcher: AutomationMatcher {
+                        categories: vec![category.into()],
+                        ..Default::default()
+                    },
+                    action: AutomationAction {
+                        add_tag: Some(tag.into()),
+                        remove_tag_when_unmatched: true,
+                        ..Default::default()
+                    },
+                    updated_at: Utc::now(),
+                })
+                .await?;
+        }
+        let rules = store.load_rule_set().await?;
+        let runner = TransferAutomation::new(store.clone(), router.clone(), EventBus::default());
+        let cfg = GuardianConfig::default();
+        let policy = MutationPolicy::default();
+        let preview = runner.run_pass(&cfg, &rules, &policy, Some(true)).await?;
+        assert!(preview.dry_run);
+        assert_eq!(preview.evaluated, 2);
+        assert_eq!(preview.diffs.len(), 1);
+        assert_eq!(preview.diffs[0].info_hash, show.info_hash);
+        assert_eq!(preview.diffs[0].add_tags, ["Series", "Selected"]);
+        assert!(preview.diffs[0].remove_tags.is_empty());
+        assert!(backend.tuned.read().unwrap().is_empty());
+        assert!(backend.removed.read().unwrap().is_empty());
+        assert!(!backend.disabled_default_limits.load(Ordering::SeqCst));
+        assert_eq!(backend.get_transfer("show").await?.unwrap().tags, show.tags);
+
+        // Other Guardian callers must respect the same boundary even when
+        // a patch arrives without going through the classification planner.
+        for patch in [
+            monarr_core::TransferTuningPatch {
+                add_tags: vec!["series, MONARR-forged".into()],
+                ..Default::default()
+            },
+            monarr_core::TransferTuningPatch {
+                remove_tags: vec!["  monarr-owner  ".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(tagging::tune_observed(&router, &store, &show, &patch)
+                .await
+                .is_err());
+        }
+        assert!(backend.tuned.read().unwrap().is_empty());
+        let live = runner.run_pass(&cfg, &rules, &policy, Some(false)).await?;
+        assert!(!live.dry_run);
+        assert_eq!(
+            (live.tags_added, live.tags_removed, live.categories_updated),
+            (2, 0, 0)
+        );
+        let again = runner.run_pass(&cfg, &rules, &policy, Some(false)).await?;
+        assert_eq!(again.evaluated, 2);
+        assert!(again.diffs.is_empty());
+        let updated = backend.get_transfer("show").await?.unwrap();
+        assert_eq!(updated.category, show.category);
+        assert_eq!(
+            updated.tags,
+            ["manual", "monarr-owner", "Series", "Selected"]
+        );
+        store.verify_transfer(&updated).await?;
+        let untouched = backend.get_transfer(&movie.info_hash).await?.unwrap();
+        assert_eq!(untouched.category, movie.category);
+        assert_eq!(untouched.tags, movie.tags);
+        assert!(backend.removed.read().unwrap().is_empty());
+        let calls = backend.tuned.read().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "show");
+        assert_eq!(calls[0].1.add_tags, ["Series", "Selected"]);
+        assert!(calls[0].1.remove_tags.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_copy_category_and_tag_policy_preserves_manual_and_ownership() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let store = GuardianStore::new(db.clone());
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                    VALUES ('series','tv','Show','/media','now','now');
+                 INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation)
+                    VALUES ('owner','qbittorrent','recording-qbit','stopped-copy','{}','stopped-copy','now','now',1);
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,created_at,updated_at)
+                    VALUES ('binding','stopped-copy','series','owner','Show','now','now');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+
+        let mut stopped = sample_transfer(100, 2.5, None);
+        stopped.id = "stopped-copy".into();
+        stopped.info_hash = "stopped-copy".into();
+        stopped.instance_id = "recording-qbit".into();
+        stopped.state = TransferState::Paused;
+        stopped.category = Some("tv-inbox".into());
+        stopped.tags = vec!["manual-keep".into(), "monarr-owner".into()];
+        stopped.save_path = PathBuf::from("/dl/manual-stop");
+        stopped.downloaded_bytes = 1_000_000;
+        stopped.uploaded_bytes = 2_500_000;
+        stopped.ratio = 2.5;
+        stopped.seed_time_secs = 100 * 3600;
+        stopped.ratio_limit = Some(3.5);
+        stopped.seeding_time_limit_mins = Some(1440);
+        stopped.inactive_seeding_time_limit_mins = Some(720);
+        db.upsert_transfer(&stopped).await?;
+
+        let mut unrelated = sample_transfer(50, 1.2, None);
+        unrelated.id = "unrelated-movie".into();
+        unrelated.info_hash = "unrelated-movie".into();
+        unrelated.instance_id = "recording-qbit".into();
+        unrelated.state = TransferState::Paused;
+        unrelated.category = Some("radarr-movies".into());
+        unrelated.tags = vec!["cinema".into(), "monarr-existing".into()];
+        unrelated.ratio_limit = Some(4.0);
+
+        let tracker_acct = TrackerAccountStateRecord {
+            tracker_domain: "passthepopcorn.me".into(),
+            hnr_count: 0,
+            bonus_points: 1234.5,
+            lumens: 0.0,
+            user_class: "Power User".into(),
+            last_web_login_at: None,
+            synced_at: Utc::now(),
+        };
+        db.upsert_tracker_account_state(&tracker_acct).await?;
+
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![stopped.clone(), unrelated.clone()]),
+            ..Default::default()
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        for (n, (rule_kind, categories, add_tag, set_category)) in [
+            (
+                "category_map",
+                vec!["TV-INBOX".to_string(), "tv-sonarr".to_string()],
+                Some("Series".to_string()),
+                Some("tv-sonarr".to_string()),
+            ),
+            (
+                "paused_tag",
+                vec!["tv-inbox".to_string(), "tv-sonarr".to_string()],
+                Some("PausedCopy".to_string()),
+                None,
+            ),
+            (
+                "category_map",
+                vec!["tv-inbox".to_string(), "tv-sonarr".to_string()],
+                Some("monarr-forged".to_string()),
+                None,
+            ),
+            (
+                "category_map",
+                vec!["never".to_string()],
+                Some("monarr-owner".to_string()),
+                None,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store
+                .upsert_automation_rule(&AutomationRuleRecord {
+                    id: format!("stopped-rule-{n}"),
+                    name: format!("stopped-rule-{n}"),
+                    rule_kind: rule_kind.into(),
+                    enabled: true,
+                    priority: n as i32,
+                    matcher: AutomationMatcher {
+                        categories,
+                        ..Default::default()
+                    },
+                    action: AutomationAction {
+                        add_tag,
+                        remove_tag_when_unmatched: true,
+                        set_category,
+                    },
+                    updated_at: Utc::now(),
+                })
+                .await?;
+        }
+
+        let rules = store.load_rule_set().await?;
+        let runner = TransferAutomation::new(store.clone(), router, EventBus::default());
+        let cfg = GuardianConfig::default();
+        let policy = MutationPolicy::default();
+
+        // 1. Dry-run preview
+        let preview = runner.run_pass(&cfg, &rules, &policy, Some(true)).await?;
+        assert!(preview.dry_run);
+        assert_eq!(preview.evaluated, 2);
+        assert_eq!(preview.diffs.len(), 1);
+        assert_eq!(preview.diffs[0].info_hash, stopped.info_hash);
+        assert_eq!(
+            preview.diffs[0].category_before.as_deref(),
+            Some("tv-inbox")
+        );
+        assert_eq!(
+            preview.diffs[0].category_after.as_deref(),
+            Some("tv-sonarr")
+        );
+        assert_eq!(preview.diffs[0].add_tags, ["Series", "PausedCopy"]);
+        assert!(preview.diffs[0].remove_tags.is_empty());
+        assert!(backend.tuned.read().unwrap().is_empty());
+        assert!(backend.removed.read().unwrap().is_empty());
+        assert!(backend.controlled.read().unwrap().is_empty());
+        assert!(backend.reannounced.read().unwrap().is_empty());
+        let preview_stopped = backend.get_transfer(&stopped.info_hash).await?.unwrap();
+        assert_eq!(preview_stopped.state, TransferState::Paused);
+        assert_eq!(preview_stopped.category, stopped.category);
+        assert_eq!(preview_stopped.tags, stopped.tags);
+
+        // 2. Explicit allowed pass
+        let live = runner.run_pass(&cfg, &rules, &policy, Some(false)).await?;
+        assert!(!live.dry_run);
+        assert_eq!(
+            (live.tags_added, live.tags_removed, live.categories_updated),
+            (2, 0, 1)
+        );
+
+        // 3. Second idempotent pass
+        let again = runner.run_pass(&cfg, &rules, &policy, Some(false)).await?;
+        assert!(!again.dry_run);
+        assert_eq!(again.evaluated, 2);
+        assert!(again.diffs.is_empty());
+        assert_eq!(
+            (
+                again.tags_added,
+                again.tags_removed,
+                again.categories_updated
+            ),
+            (0, 0, 0)
+        );
+
+        let updated = backend.get_transfer(&stopped.info_hash).await?.unwrap();
+        assert_eq!(updated.state, TransferState::Paused);
+        assert_eq!(updated.category.as_deref(), Some("tv-sonarr"));
+        assert_eq!(
+            updated.tags,
+            ["manual-keep", "monarr-owner", "Series", "PausedCopy"]
+        );
+        assert_eq!(updated.ratio_limit, stopped.ratio_limit);
+        assert_eq!(
+            updated.seeding_time_limit_mins,
+            stopped.seeding_time_limit_mins
+        );
+        assert_eq!(
+            updated.inactive_seeding_time_limit_mins,
+            stopped.inactive_seeding_time_limit_mins
+        );
+        assert_eq!(updated.save_path, stopped.save_path);
+        assert_eq!(updated.downloaded_bytes, stopped.downloaded_bytes);
+        assert_eq!(updated.uploaded_bytes, stopped.uploaded_bytes);
+        assert_eq!(updated.ratio, stopped.ratio);
+        assert_eq!(updated.seed_time_secs, stopped.seed_time_secs);
+        assert_eq!(updated.tracker_domain, stopped.tracker_domain);
+        store.verify_transfer(&updated).await?;
+
+        let acct_after = db
+            .get_tracker_account_state("passthepopcorn.me")
+            .await?
+            .unwrap();
+        assert_eq!(acct_after.hnr_count, tracker_acct.hnr_count);
+        assert_eq!(acct_after.bonus_points, tracker_acct.bonus_points);
+        assert_eq!(acct_after.user_class, tracker_acct.user_class);
+
+        let untouched = backend.get_transfer(&unrelated.info_hash).await?.unwrap();
+        assert_eq!(untouched.state, TransferState::Paused);
+        assert_eq!(untouched.category, unrelated.category);
+        assert_eq!(untouched.tags, unrelated.tags);
+        assert_eq!(untouched.ratio_limit, unrelated.ratio_limit);
+
+        assert!(backend.controlled.read().unwrap().is_empty());
+        assert!(backend.reannounced.read().unwrap().is_empty());
+        assert!(backend.removed.read().unwrap().is_empty());
+        assert!(!backend.disabled_default_limits.load(Ordering::SeqCst));
+        let calls = backend.tuned.read().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, stopped.info_hash);
+        assert_eq!(calls[0].1.category.as_deref(), Some("tv-sonarr"));
+        assert_eq!(calls[0].1.add_tags, ["Series", "PausedCopy"]);
+        assert!(calls[0].1.remove_tags.is_empty());
+        assert!(calls[0].1.ratio_limit.is_none());
+        assert!(calls[0].1.seeding_time_limit_mins.is_none());
+        assert!(calls[0].1.inactive_seeding_time_limit_mins.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn nohl_bidirectional_tagging_and_tv_nohl_cleanup_respect_hardlinks_and_locks() {
         let dir = tempdir().unwrap();
         let unlinked_path = dir.path().join("ep1.mkv");
@@ -2595,6 +3786,7 @@ mod tests {
 
         // 1. Unlinked tv-sonarr transfer (6d seeded) + 2. Linked tv-sonarr + 3. Protected cross-seed
         let mut t_unlinked = sample_transfer(144, 0.2, None);
+        t_unlinked.save_path = dir.path().to_path_buf();
         t_unlinked.id = "h-unlinked".into();
         t_unlinked.info_hash = "h-unlinked".into();
         t_unlinked.category = Some("tv-sonarr".into());
@@ -2699,9 +3891,18 @@ mod tests {
         assert_eq!(locked_rep.cleaned_up, 0);
         assert!(unlinked_path.exists());
 
-        // Unlock mutations and run live: tags noHL, removes noHL from linked, tunes share limit,
-        // cleans up h-unlinked (unlinking ep1.mkv), leaves linked_lib and xseed untouched!
+        // An unknown sibling file list must block cleanup until the client can supply it.
         g.set_mutation_policy(MutationPolicy::default());
+        let incomplete = g.run_automation(Some(false)).await.unwrap();
+        assert_eq!(incomplete.cleaned_up, 0);
+        assert!(unlinked_path.exists());
+        backend
+            .transfers
+            .write()
+            .unwrap()
+            .retain(|t| t.info_hash != "h-unhydrated");
+
+        // With complete metadata cleanup leaves linked_lib and xseed untouched.
         let live_rep = g.run_automation(Some(false)).await.unwrap();
         assert!(!live_rep.dry_run);
         assert_eq!(live_rep.cleaned_up, 1);
@@ -2748,7 +3949,8 @@ mod tests {
         let mut fs_map = BTreeMap::new();
         for i in 0..25 {
             let hash = format!("unreg-{i:02}");
-            let mut t = sample_transfer(2, 0.0, Some("Unregistered torrent"));
+            let mut t = sample_transfer(100, 2.0, Some("Unregistered torrent"));
+            t.save_path = dir.path().to_path_buf();
             t.id = hash.clone();
             t.info_hash = hash.clone();
             t.tracker_domain = Some(format!("tracker-{i}.example"));
@@ -2768,6 +3970,16 @@ mod tests {
                     priority: Default::default(),
                     ..Default::default()
                 }];
+            }
+            if t.files.is_empty() {
+                let path = dir.path().join(format!("{hash}.mkv"));
+                std::fs::write(&path, b"x").unwrap();
+                t.files.push(TransferFile {
+                    path,
+                    size_bytes: 1,
+                    progress: 1.0,
+                    ..Default::default()
+                });
             }
             fs_map.insert(hash, now - chrono::Duration::seconds(4000));
             transfers.push(t);
@@ -2790,7 +4002,17 @@ mod tests {
             ..Default::default()
         };
         let g = GuardianEngine::new(cfg, vec![], db.clone(), router, EventBus::default());
-        let res = g.prune(Some(false), None).await.unwrap();
+        let prev = g.prune(Some(true), None).await.unwrap();
+        let res = g
+            .prune_selected_reviewed(
+                Some(false),
+                None,
+                None,
+                Some(&prev.review_digest),
+                Some(&prev.policy_digest),
+            )
+            .await
+            .unwrap();
         assert_eq!(res.pruned.len(), 20);
         assert_eq!(
             res.skipped
@@ -2808,6 +4030,12 @@ mod tests {
     async fn orphan_recycle_quarantine_restore_and_grace_purge() {
         let root_dir = tempdir().unwrap();
         let lib_dir = tempdir().unwrap();
+        let nested = root_dir.path().join("nested-library");
+        std::fs::create_dir_all(&nested).unwrap();
+        let nested_media = nested.join("movie.mkv");
+        std::fs::write(&nested_media, b"library").unwrap();
+        let protected = Arc::new(StdRwLock::new(vec![nested]));
+        let current = protected.clone();
         let recycle_dir = root_dir.path().join(".RecycleBin/.monarr-orphans");
         std::fs::create_dir_all(&recycle_dir).unwrap();
 
@@ -2856,7 +4084,8 @@ mod tests {
             db.clone(),
             router,
             EventBus::default(),
-        );
+        )
+        .with_orphan_exclusions(Arc::new(move || Ok(current.read().unwrap().clone())));
 
         // 1. Fail-closed check when hydration incomplete
         let aborted = g
@@ -2874,6 +4103,16 @@ mod tests {
         assert_eq!(scan.candidates[0].path, orphan_file);
         let orphan_id = scan.candidates[0].id.clone();
 
+        // A historical detection cannot authorize staging after the grace period changes.
+        g.update_config(GuardianConfig {
+            orphan_grace_hours: 12,
+            ..cfg.clone()
+        });
+        let too_recent = g.stage_orphans(None, Some(false)).await.unwrap();
+        assert!(too_recent.staged.is_empty());
+        assert!(orphan_file.exists());
+        g.update_config(cfg.clone());
+
         // 3. Shadow lock forces dry-run even when dry_run_override = Some(false)
         g.set_mutation_policy(MutationPolicy {
             lock_runtime_mutations: true,
@@ -2884,9 +4123,111 @@ mod tests {
         assert!(dry_stage.dry_run);
         assert!(orphan_file.exists());
 
-        // 4. Live stage moves orphan into RecycleBin atomically
+        // 4. Interactive staging requires an explicit selection and a current, scoped review.
+        let selected = std::slice::from_ref(&orphan_id);
+        let locked = g
+            .stage_orphans_reviewed(selected, true, "mcp:owner", None, None)
+            .await
+            .unwrap();
+        assert!(g
+            .stage_orphans_reviewed(
+                selected,
+                false,
+                "mcp:owner",
+                Some(&locked.review_digest),
+                Some(&locked.policy_digest),
+            )
+            .await
+            .is_err());
         g.set_mutation_policy(MutationPolicy::default());
-        let staged = g.stage_orphans(None, Some(false)).await.unwrap();
+        for invalid in [
+            vec![],
+            vec![" ".into()],
+            vec!["../unsafe".into()],
+            vec![orphan_id.clone(), orphan_id.clone()],
+            vec![orphan_id.clone(), "orp-missing".into()],
+        ] {
+            assert!(g
+                .stage_orphans_reviewed(&invalid, true, "mcp:owner", None, None)
+                .await
+                .is_err());
+        }
+        let untouched = root_dir.path().join("unrelated");
+        std::fs::create_dir(&untouched).unwrap();
+        let preview = g
+            .stage_orphans_reviewed(selected, true, "mcp:owner", None, None)
+            .await
+            .unwrap();
+        assert_eq!(preview.staged, vec![orphan_file.clone()]);
+        assert!(preview.empty_dirs_removed.is_empty());
+        let rd = Some(preview.review_digest.as_str());
+        let pd = Some(preview.policy_digest.as_str());
+        // A new library root added after review protects all of its files.
+        protected.write().unwrap().push(root_dir.path().to_owned());
+        assert!(g
+            .stage_orphans_reviewed(selected, false, "mcp:owner", rd, pd)
+            .await
+            .is_err());
+        protected.write().unwrap().pop();
+        assert!(orphan_file.exists());
+        assert_eq!(std::fs::read(&nested_media).unwrap(), b"library");
+        for (principal, review, policy) in [
+            ("mcp:owner", None, pd),
+            ("mcp:owner", rd, None),
+            ("mcp:other", rd, pd),
+            ("mcp:owner", rd, Some("wrong")),
+        ] {
+            assert!(g
+                .stage_orphans_reviewed(selected, false, principal, review, policy)
+                .await
+                .is_err());
+        }
+        g.update_config(GuardianConfig {
+            orphan_recycle_ttl_days: 8,
+            ..cfg.clone()
+        });
+        assert!(g
+            .stage_orphans_reviewed(selected, false, "mcp:owner", rd, pd)
+            .await
+            .is_err());
+        g.update_config(cfg.clone());
+        let stale = g
+            .stage_orphans_reviewed(selected, true, "mcp:owner", None, None)
+            .await
+            .unwrap();
+        // Same path, inode and size, but the reviewed file has changed.
+        std::fs::File::options()
+            .write(true)
+            .open(&orphan_file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        assert!(g
+            .stage_orphans_reviewed(
+                selected,
+                false,
+                "mcp:owner",
+                Some(&stale.review_digest),
+                Some(&stale.policy_digest),
+            )
+            .await
+            .is_err());
+        assert!(orphan_file.exists());
+        let current = g
+            .stage_orphans_reviewed(selected, true, "mcp:owner", None, None)
+            .await
+            .unwrap();
+        let rd = Some(current.review_digest.as_str());
+        let pd = Some(current.policy_digest.as_str());
+        let staged = g
+            .stage_orphans_reviewed(selected, false, "mcp:owner", rd, pd)
+            .await
+            .unwrap();
+        assert!(untouched.is_dir());
+        assert!(g
+            .stage_orphans_reviewed(selected, false, "mcp:owner", rd, pd)
+            .await
+            .is_err());
         assert!(!staged.dry_run);
         assert_eq!(staged.staged.len(), 1);
         assert!(!orphan_file.exists());
@@ -2925,8 +4266,11 @@ mod tests {
             .unwrap();
 
         let purged = g.purge_expired_orphans(Some(false)).await.unwrap();
-        assert_eq!(purged.purged.len(), 1);
-        assert!(!restaged.staged[0].exists());
+        assert!(purged.dry_run);
+        assert!(purged.purge_disabled);
+        assert!(purged.purged.is_empty());
+        assert_eq!(purged.skipped.len(), 1);
+        assert!(restaged.staged[0].exists());
         assert!(hardlinked_dl.exists());
         assert!(lib_file.exists());
     }
@@ -2955,7 +4299,7 @@ mod tests {
             updated_at: Utc::now(),
         };
         db.upsert_catalog_item(&cat_item).await.unwrap();
-        db.upsert_transfer_binding(&monarr_core::TransferBinding {
+        let mut binding = monarr_core::TransferBinding {
             id: "tb-mal".into(),
             info_hash: "h-mal".into(),
             catalog_item_id: "tv-item-1".into(),
@@ -2971,11 +4315,10 @@ mod tests {
             blocklist_reason: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
-        })
-        .await
-        .unwrap();
+        };
 
         let mut mal_tr = sample_transfer(0, 0.0, None);
+        mal_tr.save_path = dir.path().to_path_buf();
         mal_tr.id = "h-mal".into();
         mal_tr.info_hash = "h-mal".into();
         mal_tr.name = "Test.Show.S01E01".into();
@@ -2994,6 +4337,10 @@ mod tests {
 
         // Private HnR-locked stalled torrent on BTN -> must NOT be removed; tagged issue+hnr-locked
         let mut hnr_stalled = sample_transfer(5, 0.0, None);
+        hnr_stalled.files = vec![TransferFile {
+            path: dir.path().join("stalled.mkv"),
+            ..Default::default()
+        }];
         hnr_stalled.id = "h-hnr-stalled".into();
         hnr_stalled.info_hash = "h-hnr-stalled".into();
         hnr_stalled.name = "Private.Show.S01E02".into();
@@ -3006,8 +4353,21 @@ mod tests {
         hnr_stalled.downloaded_bytes = 400_000;
         hnr_stalled.added_at = Utc::now() - chrono::Duration::hours(3);
 
+        for (idx, tr) in [&mut mal_tr, &mut hnr_stalled].into_iter().enumerate() {
+            tr.instance_id = "recording-qbit".into();
+            binding.id = format!("tb-{}", tr.info_hash);
+            binding.info_hash = tr.info_hash.clone();
+            binding.node_ids = vec![format!("ep-{}", idx + 1)];
+            binding.release_title = tr.name.clone();
+            let attempt = db
+                .reserve_torrent(tr.backend, &tr.instance_id, tr.category.clone(), &binding)
+                .await
+                .unwrap();
+            tr.tags.push(attempt.marker());
+            db.accept_torrent(&attempt.job_id, tr).await.unwrap();
+        }
         let backend = Arc::new(RecordingBackend {
-            transfers: StdRwLock::new(vec![mal_tr, hnr_stalled]),
+            transfers: StdRwLock::new(vec![mal_tr]),
             ..Default::default()
         });
         let router = TransferRouter::new(ExternalClientsConfig::default());
@@ -3049,6 +4409,27 @@ mod tests {
             ..Default::default()
         });
 
+        // A protected link allows neither a quarantine nor its downstream effects.
+        let protected = dir.path().join("shared-link");
+        std::fs::hard_link(&bad_file, &protected).unwrap();
+        let held = runner.run_once(Some(false)).await.unwrap();
+        assert_eq!(held.outcomes[0].action_taken, "quarantine_safety_hold");
+        assert!(!held.outcomes[0].retry_emitted);
+        assert!(!held.outcomes[0].blocklisted);
+        assert_eq!(held.quarantined_count, 0);
+        assert!(db.list_all_blocklist_entries().await.unwrap().is_empty());
+        assert!(db.torrent_attempt("h-mal").await.unwrap().is_some());
+        assert_eq!(std::fs::read(&bad_file).unwrap(), b"malware");
+        assert_eq!(std::fs::read(&protected).unwrap(), b"malware");
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(
+                event,
+                MonarrEvent::TransferFailed { .. } | MonarrEvent::ReleaseBlocklisted { .. }
+            ));
+        }
+        std::fs::remove_file(protected).unwrap();
+        backend.transfers.write().unwrap().push(hnr_stalled);
+
         // Pass 1: malware quarantined immediately; hnr_stalled gets strike 1/2 (not flagged yet)
         let s1 = runner.run_once(Some(false)).await.unwrap();
         assert_eq!(s1.quarantined_count, 1);
@@ -3061,8 +4442,18 @@ mod tests {
         let bl_rows = db.list_all_blocklist_entries().await.unwrap();
         assert_eq!(bl_rows.len(), 1);
         assert_eq!(bl_rows[0].info_hash.as_deref(), Some("h-mal"));
-        let bindings = db.find_transfer_bindings_by_hash("h-mal").await.unwrap();
-        assert!(bindings[0].blocklisted);
+        let bindings = db
+            .list_transfer_bindings_for_item("tv-item-1")
+            .await
+            .unwrap();
+        assert!(
+            bindings
+                .iter()
+                .find(|b| b.info_hash == "h-mal")
+                .unwrap()
+                .blocklisted
+        );
+        assert!(db.torrent_attempt("h-mal").await.unwrap().is_none());
 
         let mut saw_transfer_failed = false;
         let mut saw_auto_completed = false;
@@ -3162,6 +4553,345 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guardian_owner_rejects_collisions_tombstones_and_stale_remote_receipts() -> Result<()>
+    {
+        let db = Database::open_in_memory()?;
+        let store = GuardianStore::new(db.clone());
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                    VALUES ('movie','movie','Movie','/media','now','now');
+                 INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation,ended_at)
+                    VALUES ('ok','qbittorrent','recording-qbit','ok','{}','ok','now','now',1,NULL),
+                           ('one','qbittorrent','recording-qbit','dup','{}','dup','now','now',1,NULL),
+                           ('two','qbittorrent','B','DUP','{}','dup','now','now',1,NULL),
+                           ('old','qbittorrent','recording-qbit','dead','{}','dead','now','now',1,'removed'),
+                           ('readd','qbittorrent','recording-qbit','dead','{}','dead','now','now',2,NULL);
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,created_at,updated_at)
+                    SELECT job_id,info_hash,'movie',job_id,'Movie','now','now' FROM torrent_attempts;",
+            ).map_err(|e| MonarrError::Database(e.to_string()))
+        }).await?;
+        let sample = |hash: &str| {
+            let mut t = sample_transfer(100, 2.0, None);
+            t.instance_id = "recording-qbit".into();
+            t.info_hash = hash.into();
+            t.id = hash.into();
+            t
+        };
+        let req = |hash: &str| store::AtomicBlocklistRequest {
+            info_hash: hash.to_string(),
+            release_title: "Movie".into(),
+            reason: "test".into(),
+            catalog_item_id: Some("movie".into()),
+            node_ids: vec![],
+            indexer: None,
+        };
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mut good = sample("ok");
+        assert!(store
+            .atomic_blocklist_observed(&req("ok"), Some(&good))
+            .await
+            .is_err());
+        good.tags = vec!["monarr-ok".into()];
+        let dup = sample("dup");
+        let dead = sample("dead");
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![good.clone(), dup.clone(), dead.clone()]),
+            ..Default::default()
+        });
+        router.register_backend(backend.clone()).await;
+        db.upsert_transfer(&good).await?;
+        for t in [&dup, &dead] {
+            assert!(store
+                .resolve_transfer_catalog_context(&t.info_hash)
+                .await
+                .is_err());
+            assert!(store
+                .atomic_blocklist_observed(&req(&t.info_hash), Some(t))
+                .await
+                .is_err());
+            assert!(remove_transfer_with_verified_cleanup(
+                &router,
+                &db,
+                t,
+                DeletePolicy::TorrentOnly
+            )
+            .await
+            .is_err());
+            assert!(
+                tagging::tune_observed(&router, &store, t, &Default::default())
+                    .await
+                    .is_err()
+            );
+        }
+        let mut changed = good.clone();
+        changed.id = "new".into();
+        assert!(store
+            .atomic_blocklist_observed(&req("ok"), Some(&changed))
+            .await
+            .is_err());
+        assert!(store.atomic_blocklist_transfer(&req("ok")).await.is_err());
+        assert!(backend.removed.read().unwrap().is_empty());
+        assert!(backend.tuned.read().unwrap().is_empty());
+        let writes: i64 = db
+            .with_conn(|c| {
+                c.query_row(
+            "SELECT (SELECT count(*) FROM blocklist_entries)+(SELECT count(*) FROM grab_history)
+              +(SELECT count(*) FROM transfer_bindings WHERE blocklisted=1)", [], |r| r.get(0)
+        ).map_err(|e|MonarrError::Database(e.to_string()))
+            })
+            .await?;
+        assert_eq!(writes, 0);
+        let applied = store
+            .atomic_blocklist_observed(&req("ok"), Some(&good))
+            .await?;
+        assert!(applied.inserted_grab_history && applied.inserted_blocklist_entry);
+        assert_eq!(applied.bindings_updated, 1);
+        let repeated = store
+            .atomic_blocklist_observed(&req("ok"), Some(&good))
+            .await?;
+        assert!(!repeated.inserted_grab_history && !repeated.inserted_blocklist_entry);
+        let now = Utc::now();
+        let cfg = GuardianConfig::default();
+        let rules = store.load_rule_set().await?;
+        let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx.delete_policy = Some(DeletePolicy::TorrentOnly);
+        let (approved, _, _) = evaluate_transfer_decision_with_context(&good, &ctx, now);
+        tagging::remove_transfer_with_guardian_evidence(
+            &router,
+            &db,
+            &good,
+            DeletePolicy::TorrentOnly,
+            None,
+            Some(approved.facts),
+        )
+        .await?;
+        assert!(db.torrent_attempt("ok").await?.is_none());
+        assert!(store.verify_transfer(&good).await.is_err());
+        assert_eq!(backend.removed.read().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_preview_and_commit_use_the_same_tracker_policy_and_reject_duplicate_hashes() {
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mut t = sample_transfer(100, 2.0, None);
+        t.tracker_domain = Some("rule.example".into());
+        let mut duplicate = t.clone();
+        duplicate.info_hash = "duplicate".into();
+        let db = Database::open_in_memory().unwrap();
+        let mut transfers = vec![t.clone(), duplicate.clone()];
+        for (kind, hash) in [("handoff", "ABC123"), ("crossseed", "DEF456")] {
+            db.set_kv(
+                &format!("bt.{kind}.v1.{}", hash.to_ascii_lowercase()),
+                &serde_json::json!({"stage": "submitting"}),
+            )
+            .await
+            .unwrap();
+            let mut held = t.clone();
+            held.info_hash = hash.into();
+            held.id = hash.into();
+            transfers.push(held);
+        }
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(transfers),
+            ..Default::default()
+        });
+        router.register_backend(backend.clone()).await;
+        router
+            .register_backend(Arc::new(MockBackend {
+                transfers: vec![duplicate],
+            }))
+            .await;
+        let cfg = GuardianConfig {
+            dry_run: false,
+            lock_dry_run: false,
+            default_delete_policy: DeletePolicy::ForceDelete,
+            tracker_rules: vec![TrackerGuardianRule {
+                tracker_domain: "rule.example".into(),
+                min_seed_hours: 24.0,
+                min_ratio: 1.0,
+                max_seed_days: None,
+                bonus_point_keep: false,
+                delete_policy: Some(DeletePolicy::TorrentOnly),
+                categories: vec![],
+            }],
+            ..Default::default()
+        };
+        let g = GuardianEngine::new(cfg, vec![], db, router, EventBus::default());
+        let preview = g
+            .prune(Some(true), Some(DeletePolicy::ForceDelete))
+            .await
+            .unwrap();
+        assert!(backend.removed.read().unwrap().is_empty());
+        let live = g
+            .prune_selected_reviewed(
+                Some(false),
+                Some(DeletePolicy::ForceDelete),
+                None,
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.removed.read().unwrap().len(), 1);
+        for (dry, report) in [(true, preview), (false, live)] {
+            assert_eq!(report.dry_run, dry);
+            assert_eq!(report.pruned, vec!["hash1"]);
+            assert_eq!(report.items[0].policy_used, DeletePolicy::TorrentOnly);
+            assert!(report.skipped.iter().all(|s| s.contains("ambiguous")));
+            assert_eq!(report.skipped.len(), 4);
+            for hash in ["ABC123", "DEF456"] {
+                assert!(report.skipped.iter().any(|s| s.starts_with(hash)));
+            }
+        }
+        assert_eq!(
+            backend.removed.read().unwrap()[0].1,
+            DeletePolicy::TorrentOnly
+        );
+    }
+
+    async fn legacy_seed() -> (
+        GuardianEngine,
+        Arc<RecordingBackend>,
+        TransferInfo,
+        tempfile::TempDir,
+    ) {
+        let dir = tempdir().unwrap();
+        let mut t = sample_transfer(100, 2.0, Some("Unregistered torrent"));
+        t.id = "a".repeat(40);
+        t.info_hash = t.id.clone();
+        t.instance_id = "recording-qbit".into();
+        t.added_at = Utc::now() - chrono::Duration::hours(101);
+        t.save_path = dir.path().to_path_buf();
+        let path = t.save_path.join(&t.name);
+        std::fs::write(&path, b"movie").unwrap();
+        t.total_bytes = 5;
+        t.downloaded_bytes = 5;
+        t.files.push(TransferFile {
+            path,
+            size_bytes: 5,
+            progress: 1.0,
+            ..Default::default()
+        });
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![t.clone()]),
+            ..Default::default()
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_transfer(&t).await.unwrap();
+        let hash = t.info_hash.clone();
+        db.with_conn(move |c| {
+            c.execute(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES ('legacy-movie','movie','Movie.2024','/media','now','now')",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,release_title,state,
+                     hnr_protected,created_at,updated_at)
+                 VALUES ('legacy-owner',?1,'legacy-movie','Movie.2024','seeding',1,'now','now')",
+                [hash],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: true,
+                lock_dry_run: false,
+                ..GuardianConfig::default()
+            },
+            vec![],
+            db,
+            router,
+            EventBus::default(),
+        );
+        let mut first_seen = std::collections::BTreeMap::new();
+        first_seen.insert(
+            t.info_hash.clone(),
+            Utc::now() - chrono::Duration::seconds(4000),
+        );
+        g.store()
+            .save_kv_timestamps("guardian.unregistered_first_seen", &first_seen)
+            .await
+            .unwrap();
+        (g, backend, t, dir)
+    }
+
+    #[tokio::test]
+    async fn removal_custody_only_after_reviewed_live_detach_with_audit() {
+        let (g, backend, t, _dir) = legacy_seed().await;
+        let selected = vec![t.info_hash.clone()];
+        let policy = Some(DeletePolicy::TorrentOnly);
+        let preview = g
+            .prune_selected(Some(true), policy, Some(&selected))
+            .await
+            .unwrap();
+        assert!(backend.removed.read().unwrap().is_empty());
+        assert!(removal_custody::capture(&g, &t).await.is_some());
+        let result = g
+            .prune_selected_reviewed(
+                Some(false),
+                policy,
+                Some(&selected),
+                Some(&preview.review_digest),
+                Some(&preview.policy_digest),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.pruned, selected);
+        assert_eq!(backend.removed.read().unwrap().len(), 1);
+        assert_eq!(std::fs::read(&t.files[0].path).unwrap(), b"movie");
+        assert!(removal_custody::capture(&g, &t).await.is_none());
+        g.db.with_conn(|c| {
+            let count: i64 = c.query_row(
+                "SELECT count(*) FROM transfer_bindings b
+                 JOIN transfer_resolution_holds h ON h.row_key=b.id AND h.source='binding'
+                 JOIN guardian_audit_log a ON a.info_hash=b.info_hash AND instr(h.reason,a.id)>0
+                 WHERE b.state='held' AND b.hnr_protected=1 AND b.catalog_item_id='legacy-movie'
+                   AND a.classification='Unregistered' AND a.action='pruned' AND a.dry_run=0",
+                [], |r| r.get(0)
+            ).unwrap();
+            assert_eq!(count, 1);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_custody_rejects_missing_audit_reappearance_and_binding_change() {
+        let (g, backend, t, _dir) = legacy_seed().await;
+        let candidate = removal_custody::capture(&g, &t).await.unwrap();
+        backend.transfers.write().unwrap().clear();
+        assert!(candidate.confirm(&g, &t, "test").await.is_err());
+        g.db.record_guardian_audit(&t.info_hash, "Unregistered", "pruned", false, "test")
+            .await
+            .unwrap();
+        backend.transfers.write().unwrap().push(t.clone());
+        assert!(candidate.confirm(&g, &t, "test").await.is_err());
+        backend.transfers.write().unwrap().clear();
+        g.db.with_conn(|c| {
+            c.execute("UPDATE transfer_bindings SET updated_at='changed'", []).unwrap();
+            Ok(())
+        }).await.unwrap();
+        assert!(candidate.confirm(&g, &t, "test").await.is_err());
+        g.db.with_conn(|c| {
+            let count: i64 = c.query_row(
+                "SELECT count(*) FROM transfer_bindings WHERE state='seeding'
+                   AND NOT EXISTS(SELECT 1 FROM transfer_resolution_holds)",
+                [], |r| r.get(0)
+            ).unwrap();
+            assert_eq!(count, 1);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn prune_selected_only_removes_approved_hashes_explains_and_clears_cache() {
         let db = Database::open_in_memory().unwrap();
         let router = TransferRouter::new(ExternalClientsConfig::default());
@@ -3169,17 +4899,29 @@ mod tests {
         t1.id = "hash_a".into();
         t1.info_hash = "hash_a".into();
         t1.name = "Movie.A.2025".into();
-        let mut t2 = sample_transfer(10, 0.1, Some("Unregistered torrent"));
+        let mut t2 = sample_transfer(100, 2.0, Some("Unregistered torrent"));
         t2.id = "hash_b".into();
         t2.info_hash = "hash_b".into();
         t2.name = "Movie.B.2025".into();
         t2.added_at = Utc::now() - chrono::Duration::hours(2);
+        let dir = tempdir().unwrap();
+        for t in [&mut t1, &mut t2] {
+            t.save_path = dir.path().to_path_buf();
+            let path = t.save_path.join(&t.name);
+            std::fs::write(&path, b"movie").unwrap();
+            t.files.push(TransferFile {
+                path,
+                size_bytes: 5,
+                progress: 1.0,
+                ..Default::default()
+            });
+        }
 
-        router
-            .register_backend(Arc::new(MockBackend {
-                transfers: vec![t1, t2],
-            }))
-            .await;
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![t1, t2]),
+            ..Default::default()
+        });
+        router.register_backend(backend.clone()).await;
 
         let g = GuardianEngine::new(
             GuardianConfig {
@@ -3208,15 +4950,28 @@ mod tests {
         assert!(g.last_report().await.is_some());
 
         let selected = vec!["HASH_B".to_string()];
-        let res = g
+        let sel_prev = g
             .prune_selected(
-                Some(false),
+                Some(true),
                 Some(DeletePolicy::SafeHardlink),
                 Some(&selected),
             )
             .await
             .unwrap();
+        let res = g
+            .prune_selected_reviewed(
+                Some(false),
+                Some(DeletePolicy::SafeHardlink),
+                Some(&selected),
+                Some(&sel_prev.review_digest),
+                Some(&sel_prev.policy_digest),
+            )
+            .await
+            .unwrap();
         assert!(!res.dry_run);
+        assert_eq!(backend.list_transfers().await.unwrap().len(), 1);
+        assert!(dir.path().join("Movie.A.2025").is_file());
+        assert!(!dir.path().join("Movie.B.2025").exists());
         assert_eq!(res.pruned, vec!["hash_b".to_string()]);
         assert_eq!(res.items.len(), 1);
         assert_eq!(res.items[0].name, "Movie.B.2025");
@@ -3229,9 +4984,220 @@ mod tests {
         assert!(g.last_report().await.is_none());
 
         let history = g.recent_audit_log(10).await.unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].info_hash, "hash_b");
-        assert_eq!(history[0].action, "pruned");
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|h| h.info_hash == "hash_b"));
+        assert!(history
+            .iter()
+            .any(|h| h.action == "would_prune" && h.dry_run));
+        assert!(history.iter().any(|h| h.action == "pruned" && !h.dry_run));
+    }
+
+    #[tokio::test]
+    async fn prune_selected_excludes_hidden_identity_in_mixed_binding_and_fails_closed_on_db_uncertainty(
+    ) {
+        let db = Database::open_in_memory().unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let mut t1 = sample_transfer(100, 2.0, None);
+        t1.id = "hash_a".into();
+        t1.info_hash = "hash_a".into();
+        t1.instance_id = "recording-qbit".into();
+        t1.name = "Movie.A.2025".into();
+
+        let mut t2 = sample_transfer(100, 2.0, Some("Unregistered torrent"));
+        t2.id = "hash_b".into();
+        t2.info_hash = "hash_b".into();
+        t2.instance_id = "recording-qbit".into();
+        t2.name = "Movie.B.2025".into();
+        t2.tags = vec!["monarr-job_b".into()];
+        t2.added_at = Utc::now() - chrono::Duration::hours(2);
+
+        let mut t_hidden = sample_transfer(100, 2.0, Some("Unregistered torrent"));
+        t_hidden.id = "hash_hidden".into();
+        t_hidden.info_hash = "hash_hidden".into();
+        t_hidden.instance_id = "recording-qbit".into();
+        t_hidden.name = "Hidden.2025".into();
+        t_hidden.tags = vec!["monarr-job_hidden".into()];
+        t_hidden.added_at = Utc::now() - chrono::Duration::hours(2);
+
+        let dir = tempdir().unwrap();
+        for t in [&mut t1, &mut t2, &mut t_hidden] {
+            t.save_path = dir.path().to_path_buf();
+            let path = t.save_path.join(&t.name);
+            std::fs::write(&path, b"movie").unwrap();
+            t.files.push(TransferFile {
+                path,
+                size_bytes: 5,
+                progress: 1.0,
+                ..Default::default()
+            });
+        }
+
+        db.with_conn(|c| {
+            c.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                    VALUES ('movie-b','movie','Movie B','/media','now','now'),
+                           ('adult-hidden','adult','Hidden','/restricted','now','now');
+                 INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation,ended_at)
+                    VALUES ('job_b','qbittorrent','recording-qbit','hash_b','{}','hash_b','now','now',1,NULL),
+                           ('job_hidden','qbittorrent','recording-qbit','hash_hidden','{}','hash_hidden','now','now',1,NULL);
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,created_at,updated_at)
+                    VALUES ('bind_b','hash_b','movie-b','job_b','Movie.B.2025','now','now'),
+                           ('bind_hidden','hash_hidden','adult-hidden','job_hidden','Hidden.2025','now','now');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        db.upsert_transfer(&t2).await.unwrap();
+        db.upsert_transfer(&t_hidden).await.unwrap();
+
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![t1, t2, t_hidden]),
+            ..Default::default()
+        });
+        router.register_backend(backend.clone()).await;
+
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: true,
+                lock_dry_run: false,
+                ..GuardianConfig::default()
+            },
+            vec![],
+            db.clone(),
+            router,
+            events,
+        );
+
+        let mut fs_map = std::collections::BTreeMap::new();
+        fs_map.insert(
+            "hash_b".to_string(),
+            Utc::now() - chrono::Duration::seconds(4000),
+        );
+        fs_map.insert(
+            "hash_hidden".to_string(),
+            Utc::now() - chrono::Duration::seconds(4000),
+        );
+        g.store()
+            .save_kv_timestamps("guardian.unregistered_first_seen", &fs_map)
+            .await
+            .unwrap();
+
+        let audit = g.audit().await.unwrap();
+        assert_eq!(audit.total_transfers, 2);
+        assert_eq!(audit.unregistered_count, 1);
+        assert!(audit.entries.iter().all(|e| e.info_hash != "hash_hidden"));
+
+        // Selecting only the hidden identity must not broaden the empty selection.
+        let only_hidden = g
+            .prune_selected(
+                Some(true),
+                Some(DeletePolicy::SafeHardlink),
+                Some(&["HASH_HIDDEN".to_string()]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(only_hidden.evaluated, 2);
+        assert!(only_hidden.pruned.is_empty());
+        assert!(only_hidden.items.is_empty());
+        assert!(only_hidden
+            .skipped
+            .iter()
+            .all(|s| !s.contains("hash_hidden")));
+        assert!(only_hidden
+            .skipped
+            .iter()
+            .any(|s| s == "hash_a: not selected for approval"));
+        assert!(only_hidden
+            .skipped
+            .iter()
+            .any(|s| s == "hash_b: not selected for approval"));
+        assert!(rx.try_recv().is_err());
+        assert!(g.recent_audit_log(10).await.unwrap().is_empty());
+        assert!(backend.removed.read().unwrap().is_empty());
+
+        // Mixed selection removes only the non-restricted approved hash.
+        let mixed_sel = vec!["HASH_B".to_string(), "HASH_HIDDEN".to_string()];
+        let mixed_prev = g
+            .prune_selected(
+                Some(true),
+                Some(DeletePolicy::SafeHardlink),
+                Some(&mixed_sel),
+            )
+            .await
+            .unwrap();
+        let mixed_live = g
+            .prune_selected_reviewed(
+                Some(false),
+                Some(DeletePolicy::SafeHardlink),
+                Some(&mixed_sel),
+                Some(&mixed_prev.review_digest),
+                Some(&mixed_prev.policy_digest),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mixed_live.evaluated, 2);
+        assert_eq!(mixed_live.pruned, vec!["hash_b".to_string()]);
+        assert_eq!(mixed_live.items.len(), 1);
+        assert!(mixed_live
+            .skipped
+            .iter()
+            .all(|s| !s.contains("hash_hidden")));
+        assert!(!dir.path().join("Movie.B.2025").exists());
+        assert!(dir.path().join("Hidden.2025").is_file());
+        assert_eq!(backend.removed.read().unwrap().len(), 1);
+        assert_eq!(backend.removed.read().unwrap()[0].0, "hash_b");
+        while let Ok(ev) = rx.try_recv() {
+            if let MonarrEvent::GuardianAction { info_hash, .. } = ev {
+                assert_ne!(info_hash, "hash_hidden");
+            }
+        }
+        let history = g.recent_audit_log(10).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|h| h.info_hash == "hash_b"));
+        assert!(history
+            .iter()
+            .any(|h| h.action == "would_prune" && h.dry_run));
+        assert!(history.iter().any(|h| h.action == "pruned" && !h.dry_run));
+
+        // Full prune (info_hashes = None) also leaves the hidden identity untouched.
+        let full_prev = g
+            .prune(Some(true), Some(DeletePolicy::SafeHardlink))
+            .await
+            .unwrap();
+        let full_live = g
+            .prune_selected_reviewed(
+                Some(false),
+                Some(DeletePolicy::SafeHardlink),
+                None,
+                Some(&full_prev.review_digest),
+                Some(&full_prev.policy_digest),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full_live.evaluated, 1);
+        assert_eq!(full_live.pruned, vec!["hash_a".to_string()]);
+        assert!(full_live.skipped.iter().all(|s| !s.contains("hash_hidden")));
+        assert!(dir.path().join("Hidden.2025").is_file());
+        assert_eq!(backend.removed.read().unwrap().len(), 2);
+
+        // DB uncertainty must fail closed without counting or mutating.
+        db.with_conn(|c| {
+            c.execute_batch("DROP TABLE transfer_bindings;")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(g.audit_fresh().await.is_err());
+        assert!(g
+            .prune_selected(Some(false), Some(DeletePolicy::TorrentOnly), None)
+            .await
+            .is_err());
+        assert_eq!(backend.removed.read().unwrap().len(), 2);
+        assert!(dir.path().join("Hidden.2025").is_file());
     }
 
     #[tokio::test]
@@ -3521,7 +5487,14 @@ mod tests {
 
         // 2. Live prune_selected fails closed with Policy error and performs zero deletions.
         let prune_err = g
-            .prune_selected(Some(false), Some(DeletePolicy::SafeHardlink), None)
+            .prune_selected_with_auth(
+                monarr_core::RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "test".into(),
+                    policy_digest: None,
+                },
+                Some(DeletePolicy::SafeHardlink),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(prune_err, MonarrError::Policy(_)));
@@ -3676,5 +5649,724 @@ mod tests {
             vec!["errored_sync_hash".to_string()],
             "healthy sync/maindata transfer must skip N+1 per-hash hydration while errored transfer hydrates immediately"
         );
+    }
+
+    #[tokio::test]
+    async fn w02_guardian_scoped_preview_receipt_rejects_missing_wrong_principal_replay_and_drift()
+    {
+        let dir = tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let f = root.join("unreg.mkv");
+        std::fs::write(&f, b"unregistered-bytes").unwrap();
+
+        let mut tr = sample_transfer(96, 2.0, Some("Unregistered torrent"));
+        tr.id = "hash_scoped_1".into();
+        tr.info_hash = "hash_scoped_1".into();
+        tr.save_path = root.clone();
+        tr.files = vec![TransferFile {
+            path: f.clone(),
+            size_bytes: 18,
+            progress: 1.0,
+            ..Default::default()
+        }];
+        let now = Utc::now();
+        let mut fs_map = BTreeMap::new();
+        fs_map.insert(
+            "hash_scoped_1".into(),
+            now - chrono::Duration::seconds(4000),
+        );
+
+        let db = Database::open_in_memory().unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![tr]),
+            ..Default::default()
+        });
+        router.register_backend(backend.clone()).await;
+        let g = GuardianEngine::new(
+            GuardianConfig {
+                dry_run: false,
+                lock_dry_run: false,
+                ..Default::default()
+            },
+            vec![],
+            db,
+            router,
+            EventBus::default(),
+        );
+        g.store()
+            .save_kv_timestamps("guardian.unregistered_first_seen", &fs_map)
+            .await
+            .unwrap();
+
+        // 1. Unreviewed live prune fails closed.
+        assert!(g.prune(Some(false), None).await.is_err());
+        assert!(backend.removed.read().unwrap().is_empty());
+
+        // 2. Preview issued to alice; bob cannot consume alice's receipt.
+        let alice_prev = g
+            .prune_selected_for_principal(
+                Some(true),
+                Some(DeletePolicy::SafeHardlink),
+                None,
+                "bearer:alice",
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let bob_err = g
+            .prune_selected_for_principal(
+                Some(false),
+                Some(DeletePolicy::SafeHardlink),
+                None,
+                "bearer:bob",
+                Some(&alice_prev.review_digest),
+                Some(&alice_prev.policy_digest),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(bob_err.to_string().contains("principal"), "{bob_err}");
+        assert!(backend.removed.read().unwrap().is_empty());
+
+        // 3. Alice's single-use receipt succeeds once and fails replay.
+        let gate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate_calls_ref = Arc::clone(&gate_calls);
+        let gate_fn = move || {
+            let gc = Arc::clone(&gate_calls_ref);
+            Box::pin(async move {
+                gc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        };
+        let applied = g
+            .prune_selected_for_principal(
+                Some(false),
+                Some(DeletePolicy::SafeHardlink),
+                None,
+                "bearer:alice",
+                Some(&alice_prev.review_digest),
+                Some(&alice_prev.policy_digest),
+                Some(&gate_fn),
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.pruned, vec!["hash_scoped_1".to_string()]);
+        assert_eq!(gate_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let replay_err = g
+            .prune_selected_for_principal(
+                Some(false),
+                Some(DeletePolicy::SafeHardlink),
+                None,
+                "bearer:alice",
+                Some(&alice_prev.review_digest),
+                Some(&alice_prev.policy_digest),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(replay_err.to_string().contains("consumed"), "{replay_err}");
+    }
+
+    #[tokio::test]
+    async fn w10_guardian_seeded_pack_preview_duty_hardlinks_stalled_duplicates_quarantine_and_legacy_detached(
+    ) -> Result<()> {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("w10-guardian.sqlite");
+        let dl_root = dir.path().join("downloads");
+        let tv_root = dir.path().join("tv");
+        let recycle_dir = dl_root.join(".RecycleBin/.monarr-orphans");
+        let quarantine_dir = dl_root.join(".RecycleBin/.monarr-quarantine");
+        std::fs::create_dir_all(dl_root.join("pack")).unwrap();
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&recycle_dir).unwrap();
+
+        // 1. Seeded BTN season pack (4 files => SeasonPack 120h duty) with hardlinks (`nlink == 2`)
+        let pack_ep1 = dl_root.join("pack/Show.S01E01.mkv");
+        let pack_ep2 = dl_root.join("pack/Show.S01E02.mkv");
+        let pack_ep3 = dl_root.join("pack/Show.S01E03.mkv");
+        let pack_ep4 = dl_root.join("pack/Show.S01E04.mkv");
+        std::fs::write(&pack_ep1, b"ep1-pack-payload").unwrap();
+        std::fs::write(&pack_ep2, b"ep2-pack-payload").unwrap();
+        std::fs::write(&pack_ep3, b"ep3-pack-payload").unwrap();
+        std::fs::write(&pack_ep4, b"ep4-pack-payload").unwrap();
+        let lib_ep1 = tv_root.join("Show - S01E01 [1080p].mkv");
+        let lib_ep2 = tv_root.join("Show - S01E02 [1080p].mkv");
+        std::fs::hard_link(&pack_ep1, &lib_ep1).unwrap();
+        std::fs::hard_link(&pack_ep2, &lib_ep2).unwrap();
+        assert_eq!(StorageEngine::inspect_file(&pack_ep1)?.nlink, 2);
+        assert_eq!(StorageEngine::inspect_file(&pack_ep2)?.nlink, 2);
+
+        let mal_file = dl_root.join("bad_pack_payload.exe");
+        std::fs::write(&mal_file, b"malware-payload").unwrap();
+        let orphan_file = dl_root.join("stale_orphan.mkv");
+        std::fs::write(&orphan_file, b"orphan-video-bytes").unwrap();
+
+        let db = Database::open(&db_path)?;
+        let now = Utc::now();
+        let tv_item = monarr_core::CatalogItem {
+            id: "tv-w10-show".into(),
+            kind: MediaKind::Tv,
+            title: "W10 Show".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: tv_root.clone(),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&tv_item).await?;
+        for (ep_num, ep_id) in [
+            (1_i32, "ep-1"),
+            (2_i32, "ep-2"),
+            (3_i32, "ep-3"),
+            (4_i32, "ep-4"),
+            (5_i32, "ep-5"),
+        ] {
+            db.upsert_catalog_node(&monarr_core::CatalogNode {
+                id: ep_id.into(),
+                catalog_item_id: tv_item.id.clone(),
+                parent_node_id: None,
+                node_kind: monarr_core::CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(ep_num),
+                title: format!("Ep {ep_num}"),
+                monitored: true,
+                air_or_release_at: None,
+                status: monarr_core::NodeStatus::Available,
+                cutoff_met: true,
+                domain_meta: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        }
+        // Seed two matching-quality pack entries covering ["ep-1", "ep-2"] + distinct UHD entry
+        let dup_a = tv_root.join("Show.S01.1080p.copyA.mkv");
+        let dup_b = tv_root.join("Show.S01.1080p.copyB.mkv");
+        let uhd_copy = tv_root.join("Show.S01.2160p.mkv");
+        std::fs::write(&dup_a, b"same video").unwrap();
+        std::fs::write(&dup_b, b"same video").unwrap();
+        std::fs::write(&uhd_copy, b"same video").unwrap();
+        for (mf_id, path, qual, nodes) in [
+            ("mf-1080a", &dup_a, "webdl1080p", vec!["ep-1", "ep-2"]),
+            ("mf-1080b", &dup_b, "webdl1080p", vec!["ep-2", "ep-1"]),
+            ("mf-2160", &uhd_copy, "webdl2160p", vec!["ep-1", "ep-2"]),
+        ] {
+            let ident = StorageEngine::inspect_file(path)?;
+            db.insert_media_file(&monarr_db::MediaFileEntry {
+                id: mf_id.into(),
+                catalog_item_id: tv_item.id.clone(),
+                path: path.clone(),
+                size_bytes: ident.size_bytes,
+                dev: ident.dev,
+                ino: ident.ino,
+                quality_label: qual.into(),
+                score: 100,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await?;
+            db.upsert_media_file_details(&monarr_db::MediaFileDetailsRow {
+                media_file_id: mf_id.into(),
+                node_ids: nodes.into_iter().map(str::to_string).collect(),
+                quality_json: serde_json::json!({
+                    "quality": qual,
+                    "revision": {"version": 1, "real": 0, "is_repack": false}
+                }),
+                custom_formats_json: serde_json::json!([]),
+                release_group: None,
+                scene_name: None,
+                edition: None,
+                languages_json: serde_json::json!(["English"]),
+                original_file_path: None,
+                updated_at: now,
+            })
+            .await?;
+        }
+
+        // Protected seeded BTN pack (50h < 120h season-pack duty + nlink == 2 hardlinks)
+        let mut pack_tr = sample_transfer(50, 0.4, Some("working"));
+        pack_tr.id = "h-w10-pack".into();
+        pack_tr.info_hash = "h-w10-pack".into();
+        pack_tr.instance_id = "recording-qbit".into();
+        pack_tr.name = "Show.S01.1080p.WEB-DL-GRP".into();
+        pack_tr.tracker_domain = Some("broadcasthe.net".into());
+        pack_tr.category = Some("tv-sonarr".into());
+        pack_tr.save_path = dl_root.join("pack");
+        pack_tr.files = vec![
+            TransferFile {
+                path: pack_ep1.clone(),
+                size_bytes: 16,
+                progress: 1.0,
+                ..Default::default()
+            },
+            TransferFile {
+                path: pack_ep2.clone(),
+                size_bytes: 16,
+                progress: 1.0,
+                ..Default::default()
+            },
+            TransferFile {
+                path: pack_ep3.clone(),
+                size_bytes: 16,
+                progress: 1.0,
+                ..Default::default()
+            },
+            TransferFile {
+                path: pack_ep4.clone(),
+                size_bytes: 16,
+                progress: 1.0,
+                ..Default::default()
+            },
+        ];
+
+        let paused_file = dl_root.join("paused/Paused.Show.S01E03.1080p.mkv");
+        let stalled_file = dl_root.join("stalled_ep4.mkv");
+        let legacy_file = dl_root.join("legacy/Legacy.Handoff.Show.mkv");
+        std::fs::create_dir_all(paused_file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(legacy_file.parent().unwrap()).unwrap();
+        std::fs::write(&paused_file, b"paused-sibling-bytes").unwrap();
+        std::fs::write(&stalled_file, b"stalled-partial-bytes").unwrap();
+        std::fs::write(&legacy_file, b"legacy-handoff-bytes").unwrap();
+
+        // Paused private BTN sibling whose paused state must remain preserved
+        let mut paused_tr = sample_transfer(150, 1.5, Some("working"));
+        paused_tr.id = "h-w10-paused".into();
+        paused_tr.info_hash = "h-w10-paused".into();
+        paused_tr.instance_id = "recording-qbit".into();
+        paused_tr.name = "Paused.Show.S01E03.1080p".into();
+        paused_tr.state = TransferState::Paused;
+        paused_tr.tracker_domain = Some("broadcasthe.net".into());
+        paused_tr.category = Some("tv-inbox".into());
+        paused_tr.save_path = dl_root.join("paused");
+        paused_tr.ratio_limit = Some(2.0);
+        paused_tr.files = vec![TransferFile {
+            path: paused_file.clone(),
+            size_bytes: 20,
+            progress: 1.0,
+            ..Default::default()
+        }];
+
+        // Stalled private BTN transfer (HnR-protected against cleanuperr deletion)
+        let mut stalled_tr = sample_transfer(4, 0.0, None);
+        stalled_tr.id = "h-w10-stalled".into();
+        stalled_tr.info_hash = "h-w10-stalled".into();
+        stalled_tr.instance_id = "recording-qbit".into();
+        stalled_tr.name = "Show.S01E04.Stalled".into();
+        stalled_tr.state = TransferState::Downloading;
+        stalled_tr.client_state = Some("stalledDL".into());
+        stalled_tr.tracker_domain = Some("broadcasthe.net".into());
+        stalled_tr.category = Some("tv-sonarr".into());
+        stalled_tr.progress = 0.35;
+        stalled_tr.downloaded_bytes = 350_000;
+        stalled_tr.added_at = now - chrono::Duration::hours(3);
+        stalled_tr.files = vec![TransferFile {
+            path: stalled_file.clone(),
+            size_bytes: 21,
+            progress: 0.35,
+            ..Default::default()
+        }];
+
+        // Public malware candidate for quarantine + receipt restore verification
+        let mut mal_tr = sample_transfer(0, 0.0, None);
+        mal_tr.id = "h-w10-mal".into();
+        mal_tr.info_hash = "h-w10-mal".into();
+        mal_tr.instance_id = "recording-qbit".into();
+        mal_tr.name = "Bad.Show.S01E05".into();
+        mal_tr.is_private = false;
+        mal_tr.tracker_domain = None;
+        mal_tr.state = TransferState::Downloading;
+        mal_tr.category = Some("tv-sonarr".into());
+        mal_tr.save_path = dl_root.clone();
+        mal_tr.progress = 0.5;
+        mal_tr.files = vec![TransferFile {
+            path: mal_file.clone(),
+            size_bytes: 15,
+            progress: 1.0,
+            ..Default::default()
+        }];
+
+        // Legacy MonarrBT migration handoff entry (must remain detached and unpruned)
+        let mut legacy_tr = sample_transfer(300, 3.0, Some("Unregistered Torrent"));
+        legacy_tr.id = "h-w10-legacy".into();
+        legacy_tr.info_hash = "h-w10-legacy".into();
+        legacy_tr.instance_id = "recording-qbit".into();
+        legacy_tr.name = "Legacy.Handoff.Show".into();
+        legacy_tr.save_path = dl_root.join("legacy");
+        legacy_tr.files = vec![TransferFile {
+            path: legacy_file.clone(),
+            size_bytes: 20,
+            progress: 1.0,
+            ..Default::default()
+        }];
+        legacy_tr.added_at = now - chrono::Duration::hours(48);
+        db.set_kv(
+            "bt.handoff.v1.h-w10-legacy",
+            &serde_json::json!({"stage": "submitting", "source": "monarr-bt"}),
+        )
+        .await?;
+
+        // Bind owned transfers so cleanuperr / automation verify single-owner receipts
+        for (idx, tr) in [&mut paused_tr, &mut stalled_tr, &mut mal_tr]
+            .into_iter()
+            .enumerate()
+        {
+            let binding = monarr_core::TransferBinding {
+                id: format!("tb-w10-{}", tr.info_hash),
+                info_hash: tr.info_hash.clone(),
+                catalog_item_id: tv_item.id.clone(),
+                node_ids: vec![format!("ep-{}", idx + 3)],
+                indexer_id: Some("btn".into()),
+                release_title: tr.name.clone(),
+                grab_score: Some(100),
+                grab_cf_score: 0,
+                grab_explanation: serde_json::json!({}),
+                state: if tr.state == TransferState::Paused {
+                    monarr_core::TransferBindingState::Seeding
+                } else {
+                    monarr_core::TransferBindingState::Downloading
+                },
+                hnr_protected: tr.is_private,
+                blocklisted: false,
+                blocklist_reason: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let attempt = db
+                .reserve_torrent(tr.backend, &tr.instance_id, tr.category.clone(), &binding)
+                .await?;
+            tr.tags.push(attempt.marker());
+            db.accept_torrent(&attempt.job_id, tr).await?;
+        }
+
+        let backend = Arc::new(RecordingBackend {
+            transfers: StdRwLock::new(vec![
+                pack_tr.clone(),
+                paused_tr.clone(),
+                stalled_tr.clone(),
+                mal_tr.clone(),
+                legacy_tr.clone(),
+            ]),
+            ..Default::default()
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+        let events = EventBus::default();
+
+        // Preview-locked Guardian configuration (`effective_auto_prune() == false`)
+        let preview_cfg = GuardianConfig {
+            dry_run: true,
+            lock_dry_run: true,
+            auto_prune: true,
+            tag_nohardlinks_enabled: true,
+            disable_qbt_default_share_limits: true,
+            orphan_cleanup_enabled: true,
+            orphan_grace_hours: 0,
+            orphan_recycle_ttl_days: 7,
+            orphan_recycle_dir: Some(recycle_dir.clone()),
+            unregistered_grace_secs: 0,
+            cleanuperr: monarr_core::config::CleanuperrConfig {
+                enabled: true,
+                dry_run: true,
+                stalled_threshold_minutes: 60,
+                quarantine_malware: true,
+                quarantine_dir: Some(quarantine_dir.clone()),
+                blocklist_on_remove: true,
+                auto_retry_on_remove: true,
+                allowed_categories: vec!["tv-sonarr".into()],
+                max_removals_per_pass: 10,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!preview_cfg.effective_auto_prune());
+        assert!(!(GuardianConfig {
+            dry_run: false,
+            lock_dry_run: true,
+            auto_prune: true,
+            ..Default::default()
+        })
+        .effective_auto_prune());
+
+        let g = GuardianEngine::new(
+            preview_cfg.clone(),
+            vec![dl_root.clone()],
+            db.clone(),
+            router.clone(),
+            events.clone(),
+        );
+        let store = g.store();
+        store
+            .upsert_automation_rule(&AutomationRuleRecord {
+                id: "w10-paused-tag".into(),
+                name: "Tag paused inbox".into(),
+                rule_kind: "paused_tag".into(),
+                enabled: true,
+                priority: 1,
+                matcher: AutomationMatcher {
+                    categories: vec!["tv-inbox".into(), "tv-sonarr".into()],
+                    ..Default::default()
+                },
+                action: AutomationAction {
+                    add_tag: Some("PausedSeed".into()),
+                    remove_tag_when_unmatched: false,
+                    set_category: Some("tv-sonarr".into()),
+                },
+                updated_at: now,
+            })
+            .await?;
+
+        // 2. Preview automation stays dry-run and refuses live execution under lock_dry_run
+        let preview_auto = g.run_automation(None).await?;
+        assert!(preview_auto.dry_run);
+        assert!(backend.tuned.read().unwrap().is_empty());
+        assert!(backend.removed.read().unwrap().is_empty());
+        assert!(g.run_automation(Some(false)).await.is_err());
+        assert!(g.prune(Some(false), None).await.is_err());
+
+        // 3. Tracker duty, ratio & hardlinks checks on BTN season pack vs satisfied peer
+        let pack_safety = g.evaluate_transfer_safety(&pack_tr, now);
+        assert!(!pack_safety.hnr_satisfied);
+        assert!(pack_safety.safety.hnr_locked);
+        assert!(pack_safety.remaining_seed_secs >= 69 * 3600);
+        assert!(!pack_safety.safety.safe_to_delete_file);
+
+        let mut fulfilled_pack = pack_tr.clone();
+        fulfilled_pack.seed_time_secs = 121 * 3600;
+        fulfilled_pack.ratio = 1.25;
+        let rules = GuardianRuleSet::default();
+        let mut hardlink_ctx = TransferSafetyContext::for_guardian(&preview_cfg, &rules, now);
+        hardlink_ctx.library_owned_paths = vec![lib_ep1.clone(), lib_ep2.clone()];
+        let (fulfilled_dec, fulfilled_assess, _) =
+            evaluate_transfer_decision_with_context(&fulfilled_pack, &hardlink_ctx, now);
+        assert!(fulfilled_assess.hnr_satisfied);
+        assert!(!fulfilled_assess.safety.safe_to_delete_file);
+        assert_eq!(
+            fulfilled_dec.disposition,
+            monarr_core::SafetyDisposition::Protected
+        );
+
+        let audit = g.audit_fresh().await?;
+        assert!(!audit.auto_prune_enabled);
+        assert!(audit.dry_run_default);
+        assert_eq!(audit.total_transfers, 5);
+        assert!(audit.protected_hnr_count >= 1);
+        let pack_entry = audit
+            .entries
+            .iter()
+            .find(|e| e.info_hash == "h-w10-pack")
+            .expect("pack audit entry present");
+        assert_eq!(
+            pack_entry.classification,
+            GuardianClassification::ProtectedHnR
+        );
+        assert_eq!(pack_entry.shared_hardlinks, 2);
+
+        // 4. Legacy MonarrBT remains detached; bt.handoff.v1 skips pruning & verification
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>("\"monarr-bt\"").unwrap(),
+            TransferBackendKind::Qbittorrent
+        );
+        assert!(store.verify_transfer(&legacy_tr).await.is_err());
+        let mut legacy_ctx = TransferSafetyContext::for_guardian(&preview_cfg, &rules, now);
+        legacy_ctx.legacy_hnr_protected = true;
+        legacy_ctx.tracker_rule_verified_override = Some(false);
+        let (legacy_dec, _, _) =
+            evaluate_transfer_decision_with_context(&legacy_tr, &legacy_ctx, now);
+        assert_eq!(
+            legacy_dec.disposition,
+            monarr_core::SafetyDisposition::Protected
+        );
+        assert!(!legacy_dec.permissions.detach.is_known_safe());
+
+        // Paused tag automation preserves TransferState::Paused + ratio_limit
+        let loaded_rules = store.load_rule_set().await?;
+        let auto_live = TransferAutomation::new(store.clone(), router.clone(), events.clone())
+            .run_pass(
+                &GuardianConfig {
+                    dry_run: false,
+                    lock_dry_run: false,
+                    ..preview_cfg.clone()
+                },
+                &loaded_rules,
+                &MutationPolicy::default(),
+                Some(false),
+            )
+            .await?;
+        assert!(!auto_live.dry_run);
+        let paused_after = backend.get_transfer(&paused_tr.info_hash).await?.unwrap();
+        assert_eq!(paused_after.state, TransferState::Paused);
+        assert_eq!(paused_after.ratio_limit, Some(2.0));
+        assert!(paused_after.tags.iter().any(|t| t == "PausedSeed"));
+
+        // 5. Duplicate classification (review_only, matching 1080p pack copies vs distinct UHD copy)
+        let dup_page = g.review_duplicates(Some(&tv_item.id), 10, None).await?;
+        assert_eq!(dup_page["review_only"], true);
+        let groups = dup_page["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["quality_label"], "webdl1080p");
+        assert_eq!(groups[0]["can_delete"], false);
+        assert_eq!(groups[0]["copies"].as_array().unwrap().len(), 2);
+
+        // 6. Cleanuperr: preview pass mutates nothing; live pass quarantines malware & strikes HnR stall
+        let cleanuperr_preview = CleanuperrRunner::new(
+            g.clone(),
+            db.clone(),
+            router.clone(),
+            events.clone(),
+            preview_cfg.cleanuperr.clone(),
+            MutationPolicy::default(),
+        );
+        let c_dry = cleanuperr_preview.run_once(None).await?;
+        assert!(c_dry.dry_run);
+        assert_eq!(c_dry.quarantined_count, 0);
+        assert_eq!(c_dry.hnr_locked_count, 0);
+        assert!(mal_file.exists());
+
+        // Check lock_dry_run refuses live cleanuperr before running manual live pass
+        assert!(CleanuperrRunner::new(
+            g.clone(),
+            db.clone(),
+            router.clone(),
+            events.clone(),
+            monarr_core::config::CleanuperrConfig {
+                dry_run: false,
+                ..preview_cfg.cleanuperr.clone()
+            },
+            MutationPolicy::default(),
+        )
+        .run_once(Some(false))
+        .await
+        .is_err());
+
+        // Unlock lock_dry_run while keeping `auto_prune: false, dry_run: true` so
+        // `effective_auto_prune()` stays false while permitting explicit manual actions.
+        let manual_cfg = GuardianConfig {
+            lock_dry_run: false,
+            auto_prune: false,
+            ..preview_cfg.clone()
+        };
+        assert!(!manual_cfg.effective_auto_prune());
+        let g_manual = GuardianEngine::new(
+            manual_cfg.clone(),
+            vec![dl_root.clone()],
+            db.clone(),
+            router.clone(),
+            events.clone(),
+        );
+        let cleanuperr_live = CleanuperrRunner::new(
+            g_manual.clone(),
+            db.clone(),
+            router.clone(),
+            events.clone(),
+            monarr_core::config::CleanuperrConfig {
+                dry_run: false,
+                ..preview_cfg.cleanuperr.clone()
+            },
+            MutationPolicy::default(),
+        );
+        cleanuperr_live.update_policy_config(CleanuperrPolicyConfig {
+            stalled_max_strikes: 3,
+            ..Default::default()
+        });
+        let c1 = cleanuperr_live.run_once(Some(false)).await?;
+        assert_eq!(c1.quarantined_count, 1);
+        assert_eq!(c1.hnr_locked_count, 0);
+        assert!(!mal_file.exists());
+        assert!(quarantine_dir
+            .join("h-w10-mal/bad_pack_payload.exe")
+            .exists());
+        let c2 = cleanuperr_live.run_once(Some(false)).await?;
+        assert_eq!(c2.hnr_locked_count, 1);
+        assert_eq!(c2.removed_count, 0);
+        let stalled_after = backend.get_transfer(&stalled_tr.info_hash).await?.unwrap();
+        assert!(stalled_after.tags.iter().any(|t| t == "hnr-locked"));
+
+        let receipt_path = std::fs::read_dir(quarantine_dir.join(".receipts"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .expect("quarantine receipt present");
+        let mal_restored = cleanuperr::restore_quarantine_from_receipt(&receipt_path)?;
+        assert_eq!(
+            mal_restored.state,
+            monarr_core::StagingReceiptState::Restored
+        );
+        assert_eq!(std::fs::read(&mal_file).unwrap(), b"malware-payload");
+        let mal_replay = cleanuperr::restore_quarantine_from_receipt(&receipt_path)?;
+        assert_eq!(mal_replay.state, monarr_core::StagingReceiptState::Restored);
+
+        // 7. Fail-closed aborted inventory + fresh-inventory orphan stage, DB reopen & restore
+        let aborted = g_manual
+            .orphan_manager()
+            .scan_and_record_with_transfers(&manual_cfg, &[], false, &[])
+            .await?;
+        assert!(aborted.aborted);
+        let scan = g_manual.scan_orphans_full(&[]).await?;
+        assert!(!scan.aborted);
+        assert_eq!(scan.candidates.len(), 2);
+        let orphan_id = scan
+            .candidates
+            .iter()
+            .find(|c| c.path == orphan_file)
+            .expect("stale_orphan candidate detected")
+            .id
+            .clone();
+        assert!(scan.candidates.iter().any(|c| c.path == mal_file));
+
+        let locked_stage = g
+            .stage_orphans(Some(std::slice::from_ref(&orphan_id)), Some(false))
+            .await?;
+        assert!(locked_stage.dry_run);
+        assert!(locked_stage.staging_receipts.is_empty());
+        assert!(g.list_orphans(Some("staged"), 10, 0).await?.is_empty());
+        assert_eq!(std::fs::read(&orphan_file).unwrap(), b"orphan-video-bytes");
+        let staged = g_manual
+            .stage_orphans(Some(std::slice::from_ref(&orphan_id)), Some(false))
+            .await?;
+        assert_eq!(staged.staged.len(), 1);
+        assert!(!orphan_file.exists());
+        assert!(staged.staged[0].exists());
+
+        drop(cleanuperr_preview);
+        drop(cleanuperr_live);
+        drop(store);
+        drop(g_manual);
+        drop(g);
+        drop(db);
+
+        let reopened_db = Database::open(&db_path)?;
+        let g_reopened = GuardianEngine::new(
+            manual_cfg.clone(),
+            vec![dl_root.clone()],
+            reopened_db,
+            router,
+            events,
+        );
+        let restored = g_reopened.restore_orphan(&orphan_id).await?;
+        assert_eq!(restored.state, "restored");
+        assert_eq!(std::fs::read(&orphan_file).unwrap(), b"orphan-video-bytes");
+
+        // Protected seeded pack, its library hardlinks, legacy handoff, and paused sibling remain intact
+        let removed_hashes: Vec<String> = backend
+            .removed
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(h, _)| h.clone())
+            .collect();
+        assert!(!removed_hashes.contains(&pack_tr.info_hash));
+        assert!(!removed_hashes.contains(&paused_tr.info_hash));
+        assert!(!removed_hashes.contains(&legacy_tr.info_hash));
+        assert_eq!(std::fs::read(&lib_ep1).unwrap(), b"ep1-pack-payload");
+        assert_eq!(std::fs::read(&lib_ep2).unwrap(), b"ep2-pack-payload");
+        Ok(())
     }
 }

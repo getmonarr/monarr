@@ -18,6 +18,23 @@ bt_external = true
 usenet = false
 media_tv = true
 media_movies = true
+# Enable Subtitles and open a title in Library → Subtitles. Choose one video
+# or use Generate for entire show → Preview videos to review all seasons.
+# Confirm to queue eligible files. Whisper processes one video at a time
+# and skips existing full subtitles in the selected language.
+# Optional tools run in the server process environment. In containers, mount
+# trusted executables, their libraries and model files inside the container.
+# The defaults look for yt-dlp, ffmpeg and whisper-cli in /usr/local/bin,
+# /usr/bin and /bin. Override with absolute paths in MONARR_CAPTION_YTDLP,
+# MONARR_CAPTION_FFMPEG and MONARR_WHISPER_CLI. For local speech recognition
+# set MONARR_WHISPER_MODELS to a read-only directory containing one or more
+# multilingual whisper.cpp models named ggml-base.bin, ggml-small.bin,
+# ggml-large-v3-turbo-q5_0.bin, ggml-large-v3-q5_0.bin or ggml-large-v3.bin.
+# No model is downloaded automatically. Start with Base on a short video.
+# Transcription uses one audio track, up to four CPU threads and a temporary
+# WAV under 512 MiB. Choose the spoken language. This does not translate audio.
+# Keep the library and the server's temporary directory writable. The task
+# creates a new language-specific file beside the video and keeps existing files.
 media_subtitles = false
 media_feeds = false
 crossseed = true
@@ -49,16 +66,37 @@ auth_bypass_local_lan = false
 # Number of trusted loopback reverse-proxy hops for X-Forwarded-For (0 = ignore proxy headers):
 # trusted_proxy_hops = 0
 # auth_token = "set-a-long-random-token-if-binding-lan"
-# Autonomous AGY incident research & root-cause remediation for live warnings/faults:
+# Assistant diagnostics and local repair are separate options. Repair also needs sidecar opt-in.
+# Optional direct, read-only diagnostics through an installed local Ollama model.
+# assistant_ollama = { address = "127.0.0.1:11434", model = "your-local-model" }
+# Restart for assistant URL, model, address or incident mode changes.
+# Local incidents require assistant_ollama and assistant_auto_repair = false.
+# assistant_native_incidents = true
 assistant_auto_triage = true
-assistant_auto_repair = true
+assistant_auto_repair = false
 assistant_triage_cooldown_secs = 1800
 assistant_triage_max_per_hour = 6
 assistant_allow_ui_merge = false
 
+# Optional inbound SABnzbd/NZBGet HTTP compatibility targeting the native Usenet
+# engine. Use a dedicated credential. Empty categories grant no visibility.
+# See docs/USENET_AND_RUNTIME_PLAN.md.
+[web.usenet_compat]
+enabled = false
+writable = false
+verified_handoff = false # Monarr peers only. Exposes verified relative media names for matching jobs.
+categories = []
+# api_key = "${secret:web.usenet_compat.api_key}"
+# Optional dedicated inbound NZBGet mode for a trusted external client.
+# This mode disables inbound SABnzbd commands for the key.
+# Set writable = true, grant a named category and keep verified_handoff = false.
+# Pre-create a private, empty export volume. The client sees only its mount alias.
+# nzbget_export = { directory = "/srv/monarr/export", client_root = "/imports" }
+
 [mcp]
 enable_stdio = true
 enable_http = true
+# Use a literal path outside built-in routes. Path changes take effect on restart.
 http_path = "/mcp"
 # When true, all mutating MCP tools fail closed with a policy error.
 read_only = false
@@ -151,6 +189,70 @@ reannounce_grace_secs = 300
 # username = "transmission"
 # password = "change-me"
 
+# Optional native Usenet delivery for standalone Monarr TV/movie searches,
+# automation, and Prowlarr compatibility. Enable modules.usenet and restart after editing.
+[usenet]
+# Use "/data/downloads/usenet" inside the standard Docker container.
+download_dir = "./monarr-data/downloads/usenet"
+verify_par2 = true
+# Native network jobs, 1–16. The engine admits up to 16 articles in total.
+max_active_downloads = 4
+# Optional daily native NNTP BODY allowance in bytes across all providers.
+# Counts encoded lines including CRLF, dot stuffing and the terminating dot.
+# Requires SQLite. Each request reserves 16 MiB before dispatch and returns
+# unused credit on completion. A crash can consume the full reservation.
+# Jobs wait when less than 16 MiB remains. The allowance resets at 00:00 UTC.
+# daily_quota_bytes = 107374182400
+# Native pacing serializes BODY requests across all providers. A single
+# article can burst up to 16 MiB. SQLite retains the next admission time.
+# speed_limit_bytes_per_second = 5242880
+# Optional Unix disk reserve per device, at least 16 MiB. Include space for
+# processing.max_output_bytes on the download and scratch filesystems.
+# min_free_space_bytes = 1073741824
+# Wait after the newest post, using intake time for absent or future dates.
+# propagation_delay_secs = 600
+# Absolute UTC admission hold. Manual pauses remain in effect after expiry.
+# pause_until = "2027-01-01T00:00:00Z"
+# Optional native Usenet inbox. On Unix use a dedicated, pre-existing absolute
+# directory with no symlink components, group or world writes, or overlap with output roots.
+# Producers must close a temporary file and rename it atomically into place
+# as *.nzb. Monarr checks two stable scans and leaves the inbox untouched.
+# Remove receipted inputs yourself. Keep at most 1,024 directory entries.
+# watch_dir = "/data/incoming-nzb"
+# watch_category = "movies"
+# Require a separate file named *.nzb.sha256 containing just the hex digest.
+# watch_require_sha256 = true
+# Native Usenet engine instance (default and only supported value: "usenet").
+default_instance = "usenet"
+
+[usenet.processing]
+enabled = false
+repair = false
+max_output_bytes = 68719476736
+max_files = 1024
+timeout_secs = 1800
+# For docker-compose.usenet.yml use the private socket worker.
+# worker_dir = "/jobs"
+# Local processing requires sandbox-exec or Linux bubblewrap.
+# Defaults use bsdtar and par2. To opt into the bounded Rust helpers for
+# supported sets, uncomment either selector. Failed jobs keep their inputs.
+# archive_bin = "monarr-archive"
+# Optional WinZip AES requires the native selector and a vault entry named
+# usenet.archive.<native info_hash> for each encrypted job.
+encrypted_zip = false
+# par2_bin = "monarr-par2"
+
+# Safe copyable NNTP provider placeholder with TLS and Vault secret lookup:
+# [[usenet.servers]]
+# name = "primary"
+# host = "news.example.org"
+# port = 563
+# use_tls = true
+# username = "account"
+# password = "${secret:usenet.primary.password}"
+# connections = 2
+# priority = 0
+
 # [[indexers]]
 # id = "example-torznab"
 # name = "Example Tracker"
@@ -172,7 +274,8 @@ book_root = "./monarr-data/media/books"
 subtitle_languages = ["en"]
 rss_sync_interval_secs = 900
 auto_import_on_complete = true
-# Standardized per-domain automation & download categories:
+# Standardized standalone Monarr TV/movie automation & download categories
+# (routes NZBs to native [usenet] when enabled, or torrents to [clients]):
 tv_automation_enabled = false
 tv_automation_dry_run = true
 tv_download_category = "tv"
@@ -189,36 +292,11 @@ artwork_sidecar_write = false
 metadata_backfill_enabled = true
 metadata_refresh_interval_secs = 86400
 
-# Optional read-only shadow ingestion from existing local *arr instances:
-# [[arr_sync]]
-# id = "prowlarr-local"
-# name = "Prowlarr"
-# kind = "prowlarr" # prowlarr | sonarr | radarr | lidarr | readarr | bazarr
-# url = "http://127.0.0.1:9696"
-# api_key = "your-prowlarr-api-key"
-# enabled = true
-# sync_indexers = true
-# sync_library = false
-#
-# [[arr_sync]]
-# id = "sonarr-local"
-# name = "Sonarr"
-# kind = "sonarr"
-# url = "http://127.0.0.1:8989"
-# api_key = "your-sonarr-api-key"
-# enabled = true
-# sync_indexers = false
-# sync_library = true
-#
-# [[arr_sync]]
-# id = "radarr-local"
-# name = "Radarr"
-# kind = "radarr"
-# url = "http://127.0.0.1:7878"
-# api_key = "your-radarr-api-key"
-# enabled = true
-# sync_indexers = false
-# sync_library = true
+# Live `*arr`/Prowlarr runtime sync is retired (Monarr connects directly to
+# indexers and download clients standalone).
+# To migrate definitions offline as reviewed, inactive entries, run:
+#   monarr import-arr --kind prowlarr --snapshot /path/to/prowlarr-indexers.json
+# Or configure direct `[[indexers]]` entries above / via the Web UI.
 
 [crossseed]
 enabled_on_complete = true
@@ -434,7 +512,7 @@ min_confidence_to_apply = 0.80
 max_conflicts_per_run = 25
 timeout_secs = 45
 # Local CLI presets (Mac/desktop):
-#   backend = "agy"    # runs: agy -p --disable-slash-commands --output-format text [--model <model>]
+#   backend = "agy"    # runs: agy-guard -p --disable-slash-commands --output-format text [--model <model>]
 #   backend = "claude" # runs: claude -p --output-format text --no-session-persistence [--model <model>]
 #   backend = "codex"  # runs: codex exec [-c model="<model>"] -
 # Locally hosted model preset (works from NAS 256 MB container over LAN too):

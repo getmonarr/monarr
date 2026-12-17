@@ -458,6 +458,11 @@ impl AutoTriageLimiter {
         self.max_per_hour = max_per_hour;
     }
 
+    fn recovered(&mut self, fingerprint: &str) {
+        // Recovery ends this episode. Keep all starts in the hourly budget.
+        self.last_seen.remove(fingerprint);
+    }
+
     pub fn allow(&mut self, fingerprint: &str, now: Instant) -> bool {
         if self.max_per_hour == 0 {
             return false;
@@ -551,7 +556,14 @@ pub fn spawn_auto_triage_watcher(
                     };
 
                     if let Some(res) = classify_recovery_resolution(&ev) {
+                        limiter.recovered(&res.fingerprint);
                         let web_cfg = config.read().await.web.clone();
+                        if web_cfg.assistant_native_incidents {
+                            let _ = control.assistant_incident(monarr_kernel::control::IncidentCommand::Resolve {
+                                fingerprint: res.fingerprint, reason: res.reason,
+                            }).await;
+                            continue;
+                        }
                         if let Some(base_url) = web_cfg
                             .assistant_url
                             .as_deref()
@@ -594,15 +606,13 @@ pub fn spawn_auto_triage_watcher(
                     if !web_cfg.assistant_auto_triage {
                         continue;
                     }
-                    let Some(base_url) = web_cfg
+                    let base_url = web_cfg
                         .assistant_url
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned)
-                    else {
-                        continue;
-                    };
+                        .map(ToOwned::to_owned);
+                    if base_url.is_none() && !web_cfg.assistant_native_incidents { continue; }
 
                     limiter.update_limits(
                         Duration::from_secs(web_cfg.assistant_triage_cooldown_secs.max(10)),
@@ -612,6 +622,14 @@ pub fn spawn_auto_triage_watcher(
                         continue;
                     }
 
+                    if web_cfg.assistant_native_incidents {
+                        let _ = control.assistant_incident(monarr_kernel::control::IncidentCommand::Submit(json!({
+                            "fingerprint":incident.fingerprint,"severity":incident.severity,
+                            "event_type":incident.event_type,"title":incident.title,"summary":incident.summary
+                        }))).await;
+                        continue;
+                    }
+                    let Some(base_url) = base_url else {continue;};
                     let events_clone = events.clone();
                     let control_clone = Arc::clone(&control);
                     let client = http.clone();
@@ -1079,6 +1097,19 @@ mod tests {
         // After cooldown expires, expired entries are pruned
         assert!(big.allow("fp-fresh", t0 + Duration::from_secs(120)));
         assert_eq!(big.last_seen.len(), 1);
+    }
+
+    #[test]
+    fn limiter_recovery_only_clears_one_cooldown() {
+        let now = Instant::now();
+        let mut limiter = AutoTriageLimiter::new(Duration::from_secs(600), 3);
+        assert!(limiter.allow("a", now));
+        assert!(limiter.allow("b", now));
+        limiter.recovered("a");
+        assert!(!limiter.allow("b", now));
+        assert!(limiter.allow("a", now));
+        limiter.recovered("a");
+        assert!(!limiter.allow("a", now));
     }
 
     #[test]

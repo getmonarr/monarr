@@ -9,9 +9,10 @@ use crate::components::modals::global_modals;
 use crate::components::overlays::{danger_confirm_modal, toast_stack, tv_nag_banner};
 use crate::json_lite::{json, Value};
 use crate::state::{
-    parse_module_status, AppState, HelpContext, LibraryTab, ModuleStatus, OpsTab, PipelineTab,
+    parse_module_status, AppState, HelpContext, LibraryTab, OpsTab, PipelineTab,
     RequestsTab, Route, SettingsTab,
 };
+use crate::views::settings::SETTINGS_SECTIONS;
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -278,7 +279,7 @@ fn spawn_toggle_alt_speed(
         limits_endpoint(&inst),
         Some(json!({ "alt_speed_enabled": next })),
         Some(lim_busy),
-        "Alt-Speed toggle failed",
+        "Couldn’t switch speed limits",
         Box::new(move |v| {
             apply_limits_value(&v, dl_lim_kib, ul_lim_kib, app.qbit_alt_speed);
             if v.get("alt_speed_enabled").is_none() {
@@ -287,13 +288,61 @@ fn spawn_toggle_alt_speed(
             app.toast(
                 "ok",
                 if app.qbit_alt_speed.get_untracked() {
-                    "Alt-Speed (Turtle) enabled"
+                    "Alternate speed limits enabled"
                 } else {
-                    "Alt-Speed (Turtle) disabled"
+                    "Regular speed limits restored"
                 },
             );
         }),
     );
+}
+
+#[inline(never)]
+fn speed_limits_toggle(
+    app: AppState,
+    routing_info: RwSignal<Value>,
+    speed_inst: RwSignal<String>,
+    dl_lim_kib: RwSignal<String>,
+    ul_lim_kib: RwSignal<String>,
+    lim_busy: RwSignal<bool>,
+    desktop_only: bool,
+) -> AnyView {
+    let alt = app.qbit_alt_speed;
+    dom::show_if(
+        move || {
+            app.module_active("bt-external")
+                && routing_info.with(|routing| {
+                    routing
+                        .get("registered_backends")
+                        .and_then(Value::as_array)
+                        .is_none_or(|clients| {
+                            clients.iter().any(|c| c.as_str() == Some("qbittorrent"))
+                        })
+                })
+        },
+        move || {
+            view! {
+                <button
+                    type="button"
+                    class=if desktop_only { "btn sm speed-limits-toggle desktop-only" } else { "btn sm speed-limits-toggle" }
+                    disabled=move || lim_busy.get()
+                    aria-label="Speed limits"
+                    aria-pressed=move || if alt.get() { "true" } else { "false" }
+                    title=move || if alt.get() {
+                        "Restore regular upload and download limits"
+                    } else {
+                        "Use alternate upload and download limits"
+                    }
+                    on:click=move |_| spawn_toggle_alt_speed(
+                        app, speed_inst.get_untracked(), dl_lim_kib, ul_lim_kib, lim_busy,
+                    )
+                >
+                    {move || if alt.get() { "Speed limits on" } else { "Speed limits off" }}
+                </button>
+            }
+            .into_any()
+        },
+    )
 }
 
 fn qbit_topbar_summary(insts: &[Value]) -> Option<(&'static str, IconKind, String, String)> {
@@ -343,6 +392,888 @@ fn qbit_topbar_summary(insts: &[Value]) -> Option<(&'static str, IconKind, Strin
 }
 
 #[inline(never)]
+fn route_matches_group(cur: &Route, target: &Route) -> bool {
+    if matches!(cur, Route::Library(LibraryTab::Schedule)) || matches!(target, Route::Library(LibraryTab::Schedule)) {
+        return target == cur;
+    }
+    matches!(
+        (target, cur),
+        (Route::Overview, Route::Overview)
+            | (Route::Library(_), Route::Library(_))
+            | (Route::Requests(_), Route::Requests(_))
+            | (Route::Pipeline(_), Route::Pipeline(_))
+            | (Route::Globe, Route::Globe)
+            | (Route::Ops(_), Route::Ops(_))
+            | (Route::Settings(_), Route::Settings(_))
+    )
+}
+
+#[inline(never)]
+fn lock_or_logout(app: AppState) {
+    app.end_session_notifications();
+    clear_token();
+    stop_events_ws(app);
+    globe_disconnect();
+    crate::api::set_stored(crate::components::auth_gate::LOGOUT_PENDING, "1", true);
+    app.auth.update(|a| {
+        a.unlocked = false;
+        a.logout_pending = true;
+    });
+}
+
+#[inline(never)]
+fn rate_spans(dl: u64, ul: u64) -> Vec<AnyView> {
+    vec![
+        dom::span_t("fg-accent", crate::api::fmt_pre("↓ ", &(fmt_speed(dl)))),
+        dom::span_t("fg-warn", crate::api::fmt_pre("↑ ", &(fmt_speed(ul)))),
+    ]
+}
+
+#[inline(never)]
+fn rail_nav_btn(app: AppState, target: Route, ico: IconKind, label: &'static str) -> AnyView {
+    let t_cls = target.clone();
+    view! {
+        <button
+            class=move || {
+                if route_matches_group(&app.route.get(), &t_cls) {
+                    "rail-item active"
+                } else {
+                    "rail-item"
+                }
+            }
+            type="button"
+            aria-label=label
+            title=move || app.rail_collapsed.get().then_some(label)
+            on:click=move |_| app.navigate(target.clone())
+        >
+            <span class="rail-item-main">
+                {dom::icon(ico, 16)}
+                <span class="rail-label">{label}</span>
+            </span>
+        </button>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+fn settings_rail(app: AppState) -> AnyView {
+    let links = SETTINGS_SECTIONS
+        .into_iter()
+        .map(|(tab, label)| {
+            view! {
+                <a
+                    class="rail-settings-link"
+                    href=Route::Settings(tab).to_path()
+                    aria-current=move || (app.route.get() == Route::Settings(tab)).then_some("page")
+                    on:click=move |ev| {
+                        if ev.button() == 0 && !ev.meta_key() && !ev.ctrl_key()
+                            && !ev.shift_key() && !ev.alt_key()
+                        {
+                            ev.prevent_default();
+                            app.navigate(Route::Settings(tab));
+                        }
+                    }
+                >{label}</a>
+            }
+            .into_any()
+        })
+        .collect();
+    dom::el_role(
+        "rail-settings",
+        "group",
+        "Settings sections".into(),
+        false,
+        links,
+    )
+}
+
+#[inline(never)]
+fn rail_group(
+    app: AppState,
+    label: &'static str,
+    items: Vec<(Route, IconKind, &'static str)>,
+) -> AnyView {
+    let mut kids = Vec::with_capacity(items.len() + 1);
+    kids.push(dom::div_t("rail-group-label", label.to_string()));
+    for (route, ico, lbl) in items {
+        kids.push(rail_nav_btn(app, route, ico, lbl));
+    }
+    dom::el("rail-group", kids)
+}
+
+#[inline(never)]
+fn popover_shell(
+    open: RwSignal<bool>,
+    card_cls: &'static str,
+    aria_label: &'static str,
+    kids: Vec<AnyView>,
+) -> AnyView {
+    view! {
+        <div class="popover-backdrop" on:click=move |_| open.set(false)></div>
+        <div class=card_cls role="dialog" aria-label=aria_label>
+            {kids}
+        </div>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+fn display_section_row(label: &'static str, control: AnyView) -> AnyView {
+    dom::el(
+        "display-section",
+        vec![dom::span_t("field-label", label.to_string()), control],
+    )
+}
+
+#[inline(never)]
+fn seg_btn_bool(
+    active: RwSignal<bool>,
+    target: bool,
+    label: &'static str,
+    on_click: Box<dyn Fn()>,
+) -> AnyView {
+    dom::btn_dyn_boxed(
+        Box::new(move || {
+            if active.get() == target {
+                "seg-btn active"
+            } else {
+                "seg-btn"
+            }
+        }),
+        Box::new(|| false),
+        Box::new(move || label.to_string()),
+        on_click,
+    )
+}
+
+#[inline(never)]
+fn display_popover_view(app: AppState) -> AnyView {
+    let privacy_btns = dom::el(
+        "segmented",
+        vec![
+            seg_btn_bool(
+                app.incognito,
+                false,
+                "Off",
+                Box::new(move || {
+                    if app.incognito.get_untracked() {
+                        app.toggle_incognito();
+                    }
+                }),
+            ),
+            seg_btn_bool(
+                app.incognito,
+                true,
+                "On",
+                Box::new(move || {
+                    if !app.incognito.get_untracked() {
+                        app.toggle_incognito();
+                    }
+                }),
+            ),
+        ],
+    );
+    popover_shell(
+        app.display_popover_open,
+        "popover-card display-popover",
+        "Display Settings",
+        vec![
+            dom::el(
+                "row",
+                vec![
+                    dom::strong_t("Display".to_string()),
+                    dom::btn("btn xs", "Close", move || {
+                        app.display_popover_open.set(false);
+                    }),
+                ],
+            ),
+            display_section_row(
+                "Theme",
+                dom::segmented_cb(
+                    vec![("dark", "Dark"), ("light", "Light")],
+                    app.theme,
+                    move |v| app.set_theme(v),
+                ),
+            ),
+            display_section_row(
+                "Density",
+                dom::segmented_cb(
+                    vec![("comfortable", "Comfortable"), ("compact", "Compact")],
+                    app.density,
+                    move |v| app.set_density(v),
+                ),
+            ),
+            display_section_row(
+                "UI Scale",
+                dom::segmented_cb(
+                    vec![
+                        ("90", "90%"),
+                        ("100", "100%"),
+                        ("110", "110%"),
+                        ("125", "125%"),
+                    ],
+                    app.ui_scale,
+                    move |v| app.set_ui_scale(v),
+                ),
+            ),
+            dom::el(
+                "display-section",
+                vec![
+                    dom::el(
+                        "stack g-2",
+                        vec![
+                            dom::span_kids(
+                                "field-label flex g-5",
+                                vec![dom::icon(IconKind::Eye, 13), dom::text("Privacy Mask")],
+                            ),
+                            dom::span_t(
+                                "field-hint",
+                                "Blurs titles, trackers, paths, peer IPs · Shift+I".to_string(),
+                            ),
+                        ],
+                    ),
+                    privacy_btns,
+                ],
+            ),
+        ],
+    )
+}
+
+#[inline(never)]
+fn modules_popover_view(app: AppState) -> AnyView {
+    crate::views::settings_setup::refresh_modules(app);
+    popover_shell(
+        app.modules_popover_open,
+        "popover-card modules-popover",
+        "Module Status",
+        vec![
+            dom::el(
+                "row",
+                vec![
+                    dom::strong_t("Runtime Modules".to_string()),
+                    dom::el(
+                        "flex",
+                        vec![
+                            dom::btn("btn xs", "Refresh", move || crate::views::settings_setup::refresh_modules(app)),
+                            dom::btn("btn xs primary", "Manage", move || {
+                                app.navigate(Route::Settings(SettingsTab::Setup));
+                            }),
+                            dom::btn("btn xs", "Close", move || {
+                                app.modules_popover_open.set(false);
+                            }),
+                        ],
+                    ),
+                ],
+            ),
+            dom::div_t("field-hint", "Changes affect this running server. Startup settings stay unchanged.".into()),
+            dom::el("module-list", vec![dom::dyn_v(move || {
+                let mut rows = Vec::new();
+                for m in app.modules.get() {
+                    let st = parse_module_status(&m);
+                    let name = s_field(&m, &["display_name", "name", "id"]);
+                    let mut labels = vec![dom::strong_t(name.to_string())];
+                    let error = s_field(&m, &["last_error"]);
+                    if !error.is_empty() {
+                        labels.push(dom::div_t("field-hint fg-danger", error.into()));
+                    }
+                    rows.push(dom::el("module-line", vec![
+                        dom::el("mw-0", labels),
+                        crate::views::settings_setup::module_actions(app, &m, st),
+                    ]));
+                }
+                rows.into_any()
+            })]),
+        ],
+    )
+}
+
+#[inline(never)]
+fn target_instance_row(app: AppState, speed_inst: RwSignal<String>) -> AnyView {
+    dom::dyn_v_boxed(Box::new(move || {
+        let insts = app.qbit_instances.get();
+        if insts.len() <= 1 {
+            return dom::empty();
+        }
+        let mut opts = vec![(String::new(), "Default Instance".to_string())];
+        for i in &insts {
+            let id = s_field(i, &["instance_id"]).to_string();
+            let dn = s_field(i, &["display_name"]);
+            let lbl = if dn.is_empty() {
+                id.clone()
+            } else {
+                crate::api::sbuf!(dn, " (", id, ")")
+            };
+            if !id.is_empty() {
+                opts.push((id, lbl));
+            }
+        }
+        dom::el(
+            "row",
+            vec![
+                dom::span_t("field-label", "Target Instance".to_string()),
+                dom::select_sig("input-sm", opts, speed_inst),
+            ],
+        )
+    }))
+}
+
+#[inline(never)]
+fn speed_client_btn(
+    app: AppState,
+    kind: String,
+    label: String,
+    is_active: bool,
+    ver_badge: Option<(&'static str, String, String)>,
+    route_busy: RwSignal<bool>,
+    routing_info: RwSignal<Value>,
+    dl_lim_kib: RwSignal<String>,
+    ul_lim_kib: RwSignal<String>,
+    alt_speed: RwSignal<bool>,
+) -> AnyView {
+    let label_toast = label.clone();
+    view! {
+        <button
+            type="button"
+            class=if is_active { "seg-btn active" } else { "seg-btn" }
+            disabled=move || route_busy.get()
+            aria-pressed=is_active.to_string()
+            on:click=move |_| {
+                if is_active || route_busy.get_untracked() {
+                    return;
+                }
+                let next_kind = kind.clone();
+                let next_label = label_toast.clone();
+                route_busy.set(true);
+                spawn_local(async move {
+                    let res = api_post(
+                        "/api/v1/transfers/routing",
+                        json!({ "default_backend": next_kind }),
+                    )
+                    .await;
+                    match res {
+                        Ok(updated) => {
+                            routing_info.set(updated);
+                            if let Ok(lim) = api_get("/api/v1/transfers/limits").await {
+                                apply_limits_value(&lim, dl_lim_kib, ul_lim_kib, alt_speed);
+                            }
+                            route_busy.set(false);
+                            app.toast("ok", crate::api::fmt_pre("Default BT client set to ", &(next_label)));
+                            app.trigger_refresh();
+                        }
+                        Err(e) => {
+                            route_busy.set(false);
+                            app.toast("danger", crate::api::fmt_pre("Default client switch failed: ", &(e)));
+                        }
+                    }
+                });
+            }
+        >
+            <span>{label}</span>
+            {ver_badge.map(|(tone, txt, tip)| {
+                dom::span_t_title(
+                    match tone {
+                        "danger" => "badge danger mono",
+                        _ => "badge ok mono",
+                    },
+                    tip,
+                    txt,
+                )
+            })}
+        </button>
+    }
+    .into_any()
+}
+
+#[inline(never)]
+fn speed_preset_chip(
+    kib: &'static str,
+    label: &'static str,
+    dl_lim_kib: RwSignal<String>,
+    ul_lim_kib: RwSignal<String>,
+) -> AnyView {
+    dom::chip_btn_dyn(
+        Box::new(move || dl_lim_kib.get().trim() == kib && ul_lim_kib.get().trim() == kib),
+        Box::new(move || label.to_string()),
+        Box::new(move || {
+            dl_lim_kib.set(kib.to_string());
+            ul_lim_kib.set(kib.to_string());
+        }),
+    )
+}
+
+#[inline(never)]
+fn speed_cap_row(id: &'static str, label: &'static str, sig: RwSignal<String>) -> AnyView {
+    dom::el(
+        "speed-cap-row",
+        vec![
+            dom::label_for(id, label.to_string()),
+            dom::input_ex(dom::InputCfg {
+                id,
+                cls: "input-sm mono",
+                min: "0",
+                step: "",
+                ty: Box::new(|| "number"),
+                placeholder: Box::new(String::new),
+                value: Box::new(move || sig.get()),
+                on_input: Box::new(move |v| sig.set(v)),
+                on_enter: None,
+            }),
+            dom::span_dyn(
+                "speed-mib-preview mono",
+                Box::new(move || format_mib_preview(&sig.get())),
+            ),
+        ],
+    )
+}
+
+#[inline(never)]
+fn apply_speed_limits(
+    app: AppState,
+    speed_inst: RwSignal<String>,
+    dl_lim_kib: RwSignal<String>,
+    ul_lim_kib: RwSignal<String>,
+    alt_dl_kib: RwSignal<String>,
+    alt_up_kib: RwSignal<String>,
+    alt_speed: RwSignal<bool>,
+    lim_busy: RwSignal<bool>,
+) {
+    let dl = dl_lim_kib
+        .get_untracked()
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    let ul = ul_lim_kib
+        .get_untracked()
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    let alt_dl = alt_dl_kib
+        .get_untracked()
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    let alt_ul = alt_up_kib
+        .get_untracked()
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(1024);
+    let alt = alt_speed.get_untracked();
+    let raw_inst = speed_inst.get_untracked();
+    let qid = resolve_qbit_target_id(app, &raw_inst);
+    if !qid.is_empty() {
+        spawn_req_cb(
+            app,
+            "PUT",
+            crate::api::fmt_wrap(
+                "/api/v1/qbit/instances/",
+                &url_encode(&qid),
+                "/speed-limits",
+            ),
+            Some(json!({
+                "dl_limit": dl as i64,
+                "up_limit": ul as i64,
+                "alt_dl_limit": alt_dl as i64,
+                "alt_up_limit": alt_ul as i64,
+            })),
+            Some(lim_busy),
+            "Save Speed Limits V2 failed",
+            Box::new(move |v| {
+                apply_speed_limits_v2(&v, dl_lim_kib, ul_lim_kib, alt_dl_kib, alt_up_kib);
+                app.toast("ok", "Global & Alt speed limits saved");
+                app.trigger_refresh();
+            }),
+        );
+    } else {
+        spawn_req_cb(
+            app,
+            "PUT",
+            limits_endpoint(&raw_inst),
+            Some(json!({
+                "download_limit_bps": dl,
+                "upload_limit_bps": ul,
+                "alt_speed_enabled": alt,
+            })),
+            Some(lim_busy),
+            "Save limits failed",
+            Box::new(move |v| {
+                apply_limits_value(&v, dl_lim_kib, ul_lim_kib, alt_speed);
+                app.toast("ok", "Global speed limits saved");
+                app.trigger_refresh();
+            }),
+        );
+    }
+}
+
+#[inline(never)]
+fn speed_popover_view(
+    app: AppState,
+    routing_info: RwSignal<Value>,
+    speed_inst: RwSignal<String>,
+    dl_lim_kib: RwSignal<String>,
+    ul_lim_kib: RwSignal<String>,
+    alt_dl_kib: RwSignal<String>,
+    alt_up_kib: RwSignal<String>,
+    alt_speed: RwSignal<bool>,
+    lim_busy: RwSignal<bool>,
+    route_busy: RwSignal<bool>,
+) -> AnyView {
+    let presets = [
+        ("0", "Unlimited"),
+        ("5120", "5 MiB/s"),
+        ("25600", "25 MiB/s"),
+        ("51200", "50 MiB/s"),
+    ]
+    .into_iter()
+    .map(|(kib, lbl)| speed_preset_chip(kib, lbl, dl_lim_kib, ul_lim_kib))
+    .collect();
+
+    popover_shell(
+        app.speed_popover_open,
+        "popover-card speed-popover",
+        "BT Client and Speed Control",
+        vec![
+            dom::el(
+                "row",
+                vec![
+                    dom::el(
+                        "stack g-2",
+                        vec![
+                            dom::strong_t("BT Client & Speed Control".to_string()),
+                            dom::span_t(
+                                "field-hint",
+                                "Default torrent routing & global bandwidth limits".to_string(),
+                            ),
+                        ],
+                    ),
+                    dom::btn("btn xs", "Close", move || {
+                        app.speed_popover_open.set(false);
+                    }),
+                ],
+            ),
+            dom::el(
+                "speed-section",
+                vec![
+                    target_instance_row(app, speed_inst),
+                    dom::el(
+                        "row",
+                        vec![
+                            dom::span_t("field-label", "Default BT Client".to_string()),
+                            dom::dyn_v_boxed(Box::new(move || {
+                                let r = routing_info.get();
+                                let def = s_field(&r, &["default_backend"]);
+                                if def.is_empty() {
+                                    dom::span_t("field-hint", "Loading...".to_string())
+                                } else {
+                                    dom::span_t(
+                                        "badge accent",
+                                        backend_display_name(def).to_string(),
+                                    )
+                                }
+                            })),
+                        ],
+                    ),
+                    dom::dyn_v_boxed(Box::new(move || {
+                        let r = routing_info.get();
+                        let def = s_field(&r, &["default_backend"]).to_string();
+                        let reg: Vec<String> = arr_field(&r, &["registered_backends"])
+                            .iter()
+                            .filter_map(|v| v.as_str().map(ToString::to_string))
+                            .collect();
+                        let clients = arr_field(&r, &["clients"]).to_vec();
+                        if r.is_null() {
+                            return dom::div_t(
+                                "field-hint",
+                                "Fetching client routing...".to_string(),
+                            );
+                        }
+                        if reg.is_empty() {
+                            return dom::div_t(
+                                "field-hint",
+                                "No transfer backends registered.".to_string(),
+                            );
+                        }
+                        let btns: Vec<AnyView> = reg
+                            .into_iter()
+                            .map(|kind| {
+                                let label = backend_display_name(&kind).to_string();
+                                let is_active = kind == def;
+                                let client_info =
+                                    clients.iter().find(|c| s_field(c, &["backend"]) == kind);
+                                let ver_badge = client_info.and_then(|c| {
+                                    let ver = s_field(c, &["app_version"]).trim();
+                                    let reachable = b_field(c, &["reachable"]);
+                                    if !reachable {
+                                        let err = s_field(c, &["error"]);
+                                        let tip = if err.is_empty() {
+                                            "Client unreachable".to_string()
+                                        } else {
+                                            crate::api::fmt_pre("Client unreachable: ", &(err))
+                                        };
+                                        Some(("danger", "offline".to_string(), tip))
+                                    } else if !ver.is_empty() && ver != "unknown" {
+                                        Some((
+                                            "ok",
+                                            ver.to_string(),
+                                            crate::api::sbuf!(label, " ", ver),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                });
+                                speed_client_btn(
+                                    app,
+                                    kind,
+                                    label,
+                                    is_active,
+                                    ver_badge,
+                                    route_busy,
+                                    routing_info,
+                                    dl_lim_kib,
+                                    ul_lim_kib,
+                                    alt_speed,
+                                )
+                            })
+                            .collect();
+                        dom::el("segmented speed-clients", btns)
+                    })),
+                    dom::dyn_v_boxed(Box::new(move || {
+                        let r = routing_info.get();
+                        if r.is_null() {
+                            return dom::empty();
+                        }
+                        let (summary, full_tip) = format_tracker_pins_summary(&r);
+                        dom::div_t_title("field-hint", full_tip, summary)
+                    })),
+                ],
+            ),
+            dom::el(
+                "speed-section",
+                vec![
+                    target_instance_row(app, speed_inst),
+                    dom::el(
+                        "row",
+                        vec![
+                            dom::span_dyn(
+                                "field-label",
+                                Box::new(move || {
+                                    let r = routing_info.get();
+                                    let def = s_field(&r, &["default_backend"]);
+                                    if def.is_empty() {
+                                        "Speed Limits".to_string()
+                                    } else {
+                                        crate::api::fmt_pre(
+                                            "Speed Limits · Default: ",
+                                            &(backend_display_name(def)),
+                                        )
+                                    }
+                                }),
+                            ),
+                            dom::el(
+                                "speed-live-readout",
+                                vec![dom::dyn_v_boxed(Box::new(move || {
+                                    let st = app.status.get();
+                                    let dl = app.dl_rate_bps.get().max(
+                                        i_field(&st, &["dl_rate_bps", "download_rate_bps"]).max(0)
+                                            as u64,
+                                    );
+                                    let ul = app.ul_rate_bps.get().max(
+                                        i_field(&st, &["ul_rate_bps", "upload_rate_bps"]).max(0)
+                                            as u64,
+                                    );
+                                    rate_spans(dl, ul).into_any()
+                                }))],
+                            ),
+                        ],
+                    ),
+                    dom::el(
+                        "row",
+                        vec![
+                            dom::span_t("field-hint", "Session & alternate limits".to_string()),
+                            dom::el(
+                                "flex g-6",
+                                vec![
+                                    dom::dyn_v_boxed(Box::new(move || {
+                                        if app.qbit_instances.with(Vec::is_empty) {
+                                            return dom::empty();
+                                        }
+                                        let paused = app.qbit_session_paused.get();
+                                        dom::btn_dis(
+                                            if paused {
+                                                "btn sm primary"
+                                            } else {
+                                                "btn sm warning"
+                                            },
+                                            if paused {
+                                                "Resume Session"
+                                            } else {
+                                                "Pause Session"
+                                            }
+                                            .to_string(),
+                                            lim_busy.get(),
+                                            move || {
+                                                let qid = resolve_qbit_target_id(
+                                                    app,
+                                                    &speed_inst.get_untracked(),
+                                                );
+                                                spawn_qbit_session_toggle(
+                                                    app, qid, paused, lim_busy,
+                                                );
+                                            },
+                                        )
+                                    })),
+                                    speed_limits_toggle(
+                                        app,
+                                        routing_info,
+                                        speed_inst,
+                                        dl_lim_kib,
+                                        ul_lim_kib,
+                                        lim_busy,
+                                        false,
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                    dom::el_role(
+                        "chip-bar speed-presets",
+                        "group",
+                        "Speed Limit Presets".to_string(),
+                        false,
+                        presets,
+                    ),
+                    dom::el(
+                        "speed-cap-grid",
+                        vec![
+                            speed_cap_row("speed-dl-cap", "DL Cap (KiB/s)", dl_lim_kib),
+                            speed_cap_row("speed-ul-cap", "UL Cap (KiB/s)", ul_lim_kib),
+                            dom::show_if_boxed(
+                                Box::new(move || !app.qbit_instances.with(Vec::is_empty)),
+                                Box::new(move || {
+                                    dom::el(
+                                        "stack g-6",
+                                        vec![
+                                            dom::el(
+                                                "speed-cap-row",
+                                                vec![
+                                                    dom::span_t(
+                                                        "field-label",
+                                                        "Alt DL (KiB/s)".to_string(),
+                                                    ),
+                                                    dom::input_aria(
+                                                        "number",
+                                                        "input-sm mono",
+                                                        "0",
+                                                        "Alt download limit KiB/s",
+                                                        alt_dl_kib,
+                                                        None,
+                                                    ),
+                                                    dom::span_dyn(
+                                                        "speed-mib-preview mono",
+                                                        Box::new(move || {
+                                                            format_mib_preview(&alt_dl_kib.get())
+                                                        }),
+                                                    ),
+                                                ],
+                                            ),
+                                            dom::el(
+                                                "speed-cap-row",
+                                                vec![
+                                                    dom::span_t(
+                                                        "field-label",
+                                                        "Alt UL (KiB/s)".to_string(),
+                                                    ),
+                                                    dom::input_aria(
+                                                        "number",
+                                                        "input-sm mono",
+                                                        "0",
+                                                        "Alt upload limit KiB/s",
+                                                        alt_up_kib,
+                                                        None,
+                                                    ),
+                                                    dom::span_dyn(
+                                                        "speed-mib-preview mono",
+                                                        Box::new(move || {
+                                                            format_mib_preview(&alt_up_kib.get())
+                                                        }),
+                                                    ),
+                                                ],
+                                            ),
+                                        ],
+                                    )
+                                }),
+                            ),
+                        ],
+                    ),
+                    dom::el(
+                        "row",
+                        vec![
+                            dom::span_t("field-hint", "0 KiB/s = Unlimited".to_string()),
+                            dom::btn_dyn_boxed(
+                                Box::new(|| "btn sm primary"),
+                                Box::new(move || lim_busy.get()),
+                                Box::new(|| "Apply Limits".to_string()),
+                                Box::new(move || {
+                                    apply_speed_limits(
+                                        app, speed_inst, dl_lim_kib, ul_lim_kib, alt_dl_kib,
+                                        alt_up_kib, alt_speed, lim_busy,
+                                    );
+                                }),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+}
+
+#[inline(never)]
+fn portal_seg_tab(app: AppState, tab: RequestsTab, label: &'static str) -> AnyView {
+    dom::btn_dyn_boxed(
+        Box::new(move || {
+            if matches!(app.route.get(), Route::Requests(cur) if cur == tab) {
+                "seg-btn active"
+            } else {
+                "seg-btn"
+            }
+        }),
+        Box::new(|| false),
+        Box::new(move || label.to_string()),
+        Box::new(move || app.navigate(Route::Requests(tab))),
+    )
+}
+
+#[inline(never)]
+fn portal_bottom_btn(
+    app: AppState,
+    tab: RequestsTab,
+    ico: IconKind,
+    label: &'static str,
+) -> AnyView {
+    view! {
+        <button
+            class=move || {
+                if matches!(app.route.get(), Route::Requests(cur) if cur == tab) {
+                    "portal-bottom-btn active"
+                } else {
+                    "portal-bottom-btn"
+                }
+            }
+            type="button"
+            on:click=move |_| app.navigate(Route::Requests(tab))
+        >
+            {dom::icon(ico, 18)}
+            <span>{label}</span>
+        </button>
+    }
+    .into_any()
+}
+
+#[inline(never)]
 pub fn admin_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
 
@@ -367,6 +1298,11 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        if !app.module_active("bt-external") {
+            app.qbit_instances.set(Vec::new());
+            app.qbit_fleet_error.set(None);
+            return;
+        }
         fetch_qbit_instances(app);
         spawn_routing_and_limits_refresh(
             app,
@@ -380,7 +1316,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
     });
 
     Effect::new(move |_| {
-        if app.speed_popover_open.get() {
+        if app.speed_popover_open.get() && app.module_active("bt-external") {
             spawn_routing_and_limits_refresh(
                 app,
                 speed_inst.get(),
@@ -392,20 +1328,6 @@ pub fn admin_shell(children: AnyView) -> AnyView {
             );
         }
     });
-
-    let is_active = move |r: &Route| -> bool {
-        let cur = app.route.get();
-        matches!(
-            (r, &cur),
-            (Route::Overview, Route::Overview)
-                | (Route::Library(_), Route::Library(_))
-                | (Route::Requests(_), Route::Requests(_))
-                | (Route::Pipeline(_), Route::Pipeline(_))
-                | (Route::Globe, Route::Globe)
-                | (Route::Ops(_), Route::Ops(_))
-                | (Route::Settings(_), Route::Settings(_))
-        )
-    };
 
     let status_summary = move || {
         let st = app.status.get();
@@ -443,7 +1365,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 on:click=move |_| app.mobile_rail_open.set(false)
             ></div>
 
-            <aside class=move || if app.mobile_rail_open.get() { "app-rail open" } else { "app-rail" } aria-label="Primary Navigation">
+            <aside id="navigation-rail" class=move || if app.mobile_rail_open.get() { "app-rail open" } else { "app-rail" } aria-label="Primary Navigation">
                 <div class="rail-brand">
                     <button class="brand-btn" type="button" on:click=move |_| app.navigate(Route::Overview)>
                         <span class="brand-badge">
@@ -458,6 +1380,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         class="rail-collapse-btn desktop-only"
                         type="button"
                         aria-label="Toggle sidebar width"
+                        aria-expanded=move || (!app.rail_collapsed.get()).to_string()
                         on:click=move |_| app.rail_collapsed.update(|v| *v = !*v)
                     >
                         {move || if app.rail_collapsed.get() {
@@ -469,65 +1392,31 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 </div>
 
                 <nav class="rail-scroll">
+                    {rail_group(
+                        app,
+                        "Observe & Browse",
+                        vec![
+                            (Route::Overview, IconKind::Overview, "Overview"),
+                            (Route::Library(LibraryTab::Schedule), IconKind::Schedule, "Calendar"),
+                            (Route::Library(LibraryTab::Tv), IconKind::Library, "Library"),
+                            (Route::Requests(RequestsTab::Discover), IconKind::Requests, "Requests"),
+                        ],
+                    )}
+                    {rail_group(
+                        app,
+                        "Move & Protect",
+                        vec![
+                            (Route::Pipeline(PipelineTab::Transfers), IconKind::Pipeline, "Pipeline"),
+                            (Route::Globe, IconKind::Globe, "Swarm Globe"),
+                            (Route::Ops(OpsTab::Guardian), IconKind::Ops, "Operations"),
+                        ],
+                    )}
                     <div class="rail-group">
-                        <div class="rail-group-label">"Observe & Browse"</div>
-                        <button
-                            class=move || if is_active(&Route::Overview) { "rail-item active" } else { "rail-item" }
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Overview)
-                        >
-                            <span class="rail-item-main">{dom::icon(IconKind::Overview, 16)}<span class="rail-label">"Overview"</span></span>
-                        </button>
-                        <button
-                            class=move || if is_active(&Route::Library(LibraryTab::Tv)) { "rail-item active" } else { "rail-item" }
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Library(LibraryTab::Tv))
-                        >
-                            <span class="rail-item-main">{dom::icon(IconKind::Library, 16)}<span class="rail-label">"Library"</span></span>
-                        </button>
-                        <button
-                            class=move || if is_active(&Route::Requests(RequestsTab::Discover)) { "rail-item active" } else { "rail-item" }
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Requests(RequestsTab::Discover))
-                        >
-                            <span class="rail-item-main">{dom::icon(IconKind::Requests, 16)}<span class="rail-label">"Requests"</span></span>
-                        </button>
-                    </div>
-
-                    <div class="rail-group">
-                        <div class="rail-group-label">"Move & Protect"</div>
-                        <button
-                            class=move || if is_active(&Route::Pipeline(PipelineTab::Transfers)) { "rail-item active" } else { "rail-item" }
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Pipeline(PipelineTab::Transfers))
-                        >
-                            <span class="rail-item-main">{dom::icon(IconKind::Pipeline, 16)}<span class="rail-label">"Pipeline"</span></span>
-                        </button>
-                        <button
-                            class=move || if is_active(&Route::Globe) { "rail-item active" } else { "rail-item" }
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Globe)
-                        >
-                            <span class="rail-item-main">{dom::icon(IconKind::Globe, 16)}<span class="rail-label">"Swarm Globe"</span></span>
-                        </button>
-                        <button
-                            class=move || if is_active(&Route::Ops(OpsTab::Guardian)) { "rail-item active" } else { "rail-item" }
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Ops(OpsTab::Guardian))
-                        >
-                            <span class="rail-item-main">{dom::icon(IconKind::Ops, 16)}<span class="rail-label">"Operations"</span></span>
-                        </button>
-                    </div>
-
-                    <div class="rail-group">
-                        <div class="rail-group-label">"Configure"</div>
-                        <button
-                            class=move || if is_active(&Route::Settings(SettingsTab::Indexers)) { "rail-item active" } else { "rail-item" }
-                            type="button"
-                            on:click=move |_| app.navigate(Route::Settings(SettingsTab::Indexers))
-                        >
-                            <span class="rail-item-main">{dom::icon(IconKind::Settings, 16)}<span class="rail-label">"Settings"</span></span>
-                        </button>
+                        {rail_nav_btn(app, Route::Settings(SettingsTab::Indexers), IconKind::Settings, "Settings")}
+                        {dom::show_if(
+                            move || matches!(app.route.get(), Route::Settings(_)),
+                            move || settings_rail(app),
+                        )}
                     </div>
                 </nav>
 
@@ -543,27 +1432,21 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         <div class="flex g-2 shrink-0">
                             {move || {
                                 (!app.ws_state.get().is_live()).then(|| {
-                                    view! {
-                                        <button
-                                            class="btn xs ghost rail-footer-text"
-                                            type="button"
-                                            title="Reconnect live stream"
-                                            on:click=move |_| reconnect_events_ws(app)
-                                        >"Reconnect"</button>
-                                    }
+                                    dom::btn_aria_boxed(
+                                        "btn xs ghost rail-footer-text",
+                                        "Reconnect".to_string(),
+                                        String::new(),
+                                        "Reconnect live stream".to_string(),
+                                        false,
+                                        Box::new(move || reconnect_events_ws(app)),
+                                    )
                                 })
                             }}
                             <button
                                 class="btn xs ghost rail-footer-text"
                                 type="button"
                                 title="Lock session"
-                                on:click=move |_| {
-                                    clear_token();
-                                    stop_events_ws(app);
-                                    globe_disconnect();
-                                    spawn_local(async { let _ = api_post("/api/v1/auth/logout", json!({})).await; });
-                                    app.auth.update(|a| a.unlocked = false);
-                                }
+                                on:click=move |_| lock_or_logout(app)
                             >
                                 {dom::icon(IconKind::Lock, 13)}
                             </button>
@@ -578,6 +1461,8 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         class="btn sm ghost mobile-only"
                         type="button"
                         aria-label="Open navigation menu"
+                        aria-expanded=move || app.mobile_rail_open.get().to_string()
+                        aria-controls="navigation-rail"
                         on:click=move |_| app.mobile_rail_open.update(|v| *v = !*v)
                     >
                         {dom::icon(IconKind::Menu, 18)}
@@ -585,12 +1470,13 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                     <button
                         class="cmd-trigger"
                         type="button"
+                        aria-label="Search or jump to…"
                         on:click=move |_| app.cmd_open.set(true)
                         title="Command Palette (⌘K)"
                     >
                         <span class="flex">
                             {dom::icon(IconKind::Search, 14)}
-                            <span class="cmd-trigger-text">"Search library, transfers, jump..."</span>
+                            <span class="cmd-trigger-text">"Search or jump to…"</span>
                         </span>
                         <kbd>"⌘K"</kbd>
                     </button>
@@ -600,6 +1486,8 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 </div>
 
                 <div class="topbar-right">
+                    <button class="btn sm status-toggle" type="button" aria-expanded="false" aria-controls="runtime-tools">"Status ▾"</button>
+                    <div class="topbar-tools" id="runtime-tools">
                     {move || {
                         let (running, compiled, unhealthy, dl, ul, read_only) = status_summary();
                         let mod_btn_cls = if unhealthy > 0 { "btn sm warning" } else { "btn sm" };
@@ -612,48 +1500,34 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             crate::api::fmt_wrap("BT Client & Speed Control · Default: ", &(backend_display_name(&default_be)), " — click to switch default client or adjust limits")
                         };
                         view! {
-                            {read_only.then(|| view! {
-                                <button
-                                    class="btn xs warning"
-                                    type="button"
-                                    on:click=move |_| app.navigate(Route::Settings(SettingsTab::Setup))
-                                >"Read-Only"</button>
+                            {read_only.then(|| {
+                                dom::btn("btn xs warning", "Read-Only", move || {
+                                    app.navigate(Route::Settings(SettingsTab::Setup));
+                                })
                             })}
-                            <button
-                                class=move || if alt_speed.get() { "live-rate-pill desktop-only alt-on" } else { "live-rate-pill desktop-only" }
-                                type="button"
-                                aria-expanded=move || app.speed_popover_open.get().to_string()
-                                title=speed_title
-                                on:click=move |_| {
-                                    app.modules_popover_open.set(false);
-                                    app.display_popover_open.set(false);
-                                    app.speed_popover_open.update(|v| *v = !*v);
-                                }
-                            >
-                                {(!default_be.is_empty()).then(|| {
-                                    let short_lbl = backend_short_badge(&default_be).to_string();
-                                    view! { <span class="badge accent">{short_lbl}</span> }
-                                })}
-                                <span class="fg-accent">{crate::api::fmt_pre("↓ ", &(fmt_speed(dl)))}</span>
-                                <span class="fg-warn">{crate::api::fmt_pre("↑ ", &(fmt_speed(ul)))}</span>
-                                {move || alt_speed.get().then(|| view! { <span class="badge warn">"ALT"</span> })}
-                            </button>
-                            {dom::btn_dyn_boxed(
-                                Box::new(move || if alt_speed.get() { "btn sm warning desktop-only" } else { "btn sm desktop-only" }),
-                                Box::new(move || lim_busy.get()),
-                                Box::new(move || if alt_speed.get() { "Turtle ON".to_string() } else { "Turtle".to_string() }),
-                                Box::new(move || {
-                                    spawn_toggle_alt_speed(
-                                        app,
-                                        speed_inst.get_untracked(),
-                                        dl_lim_kib,
-                                        ul_lim_kib,
-                                        lim_busy,
-                                    )
-                                }),
+                            {app.module_active("bt-external").then(|| view! {
+                                <button
+                                    class="live-rate-pill desktop-only"
+                                    type="button"
+                                    aria-expanded=move || app.speed_popover_open.get().to_string()
+                                    title=speed_title
+                                    on:click=move |_| {
+                                        app.modules_popover_open.set(false);
+                                        app.display_popover_open.set(false);
+                                        app.speed_popover_open.update(|v| *v = !*v);
+                                    }
+                                >
+                                    {(!default_be.is_empty()).then(|| {
+                                        dom::span_t("badge accent", backend_short_badge(&default_be).to_string())
+                                    })}
+                                    {rate_spans(dl, ul)}
+                                </button>
+                            })}
+                            {speed_limits_toggle(
+                                app, routing_info, speed_inst, dl_lim_kib, ul_lim_kib, lim_busy, true,
                             )}
                             {dom::dyn_v_boxed(Box::new(move || {
-                                if !app.qbit_session_paused.get() {
+                                if !app.qbit_session_paused.get() || !app.module_active("bt-external") {
                                     return dom::empty();
                                 }
                                 dom::btn_kids(
@@ -743,6 +1617,9 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             }))}
                             {dom::dyn_v_boxed(Box::new(move || {
                                 let insts = app.qbit_instances.get();
+                                if !app.module_active("bt-external") {
+                                    return dom::empty();
+                                }
                                 if let Some(err) = app.qbit_fleet_error.get() {
                                     let lbl = if insts.is_empty() {
                                         "qBit Poll Err".to_string()
@@ -777,6 +1654,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             }))}
                             <button
                                 class=mod_btn_cls
+                                aria-expanded=move || app.modules_popover_open.get().to_string()
                                 type="button"
                                 on:click=move |_| {
                                     app.speed_popover_open.set(false);
@@ -789,6 +1667,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                             </button>
                         }
                     }}
+                    </div>
                     {dom::show_if(
                         move || app.incognito.get(),
                         move || {
@@ -811,7 +1690,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         class=move || if app.display_popover_open.get() { "btn sm primary" } else { "btn sm" }
                         type="button"
                         aria-expanded=move || app.display_popover_open.get().to_string()
-                        title="Display settings: Theme, Density, UI Scale & Privacy Mask"
+                        title="Display settings" aria-label="Display settings"
                         on:click=move |_| {
                             app.speed_popover_open.set(false);
                             app.modules_popover_open.set(false);
@@ -819,7 +1698,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         }
                     >
                         {dom::icon(IconKind::Sliders, 14)}
-                        <span>"Display ▾"</span>
+                        <span class="display-label">"Display ▾"</span>
                     </button>
                     <button
                         class="btn sm ghost desktop-only"
@@ -850,513 +1729,32 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                 </div>
             </header>
 
-            {dom::show_if(
-                move || app.display_popover_open.get(),
-                move || {
-                    view! {
-                        <div class="popover-backdrop" on:click=move |_| app.display_popover_open.set(false)></div>
-                        <div class="popover-card display-popover" role="dialog" aria-label="Display Settings">
-                            <div class="row">
-                                <strong>"Display"</strong>
-                                <button class="btn xs" type="button" on:click=move |_| app.display_popover_open.set(false)>"Close"</button>
-                            </div>
-                            <div class="display-section">
-                                <span class="field-label">"Theme"</span>
-                                <div class="segmented">
-                                    {[("dark", "Dark"), ("light", "Light")].into_iter().map(|(val, lbl)| view! {
-                                        <button
-                                            type="button"
-                                            class=move || if app.theme.get() == val { "seg-btn active" } else { "seg-btn" }
-                                            on:click=move |_| app.set_theme(val)
-                                        >{lbl}</button>
-                                    }).collect_view()}
-                                </div>
-                            </div>
-                            <div class="display-section">
-                                <span class="field-label">"Density"</span>
-                                <div class="segmented">
-                                    {[("comfortable", "Comfortable"), ("compact", "Compact")].into_iter().map(|(val, lbl)| view! {
-                                        <button
-                                            type="button"
-                                            class=move || if app.density.get() == val { "seg-btn active" } else { "seg-btn" }
-                                            on:click=move |_| app.set_density(val)
-                                        >{lbl}</button>
-                                    }).collect_view()}
-                                </div>
-                            </div>
-                            <div class="display-section">
-                                <span class="field-label">"UI Scale"</span>
-                                <div class="segmented">
-                                    {[("90", "90%"), ("100", "100%"), ("110", "110%"), ("125", "125%")].into_iter().map(|(val, lbl)| view! {
-                                        <button
-                                            type="button"
-                                            class=move || if app.ui_scale.get() == val { "seg-btn active" } else { "seg-btn" }
-                                            on:click=move |_| app.set_ui_scale(val)
-                                        >{lbl}</button>
-                                    }).collect_view()}
-                                </div>
-                            </div>
-                            <div class="display-section">
-                                <div class="stack g-2">
-                                    <span class="field-label flex g-5">{dom::icon(IconKind::Eye, 13)}"Privacy Mask"</span>
-                                    <span class="field-hint">"Blurs titles, trackers, paths, peer IPs · Shift+I"</span>
-                                </div>
-                                <div class="segmented">
-                                    {[(false, "Off"), (true, "On")].into_iter().map(|(on, lbl)| view! {
-                                        <button
-                                            type="button"
-                                            class=move || if app.incognito.get() == on { "seg-btn active" } else { "seg-btn" }
-                                            on:click=move |_| {
-                                                if app.incognito.get_untracked() != on {
-                                                    app.toggle_incognito();
-                                                }
-                                            }
-                                        >{lbl}</button>
-                                    }).collect_view()}
-                                </div>
-                            </div>
-                        </div>
-                    }
-                    .into_any()
-                },
+            {dom::show_if_boxed(
+                Box::new(move || app.display_popover_open.get()),
+                Box::new(move || display_popover_view(app)),
             )}
 
-            {dom::show_if(
-                move || app.speed_popover_open.get(),
-                move || {
-                    view! {
-                        <div class="popover-backdrop" on:click=move |_| app.speed_popover_open.set(false)></div>
-                        <div class="popover-card speed-popover" role="dialog" aria-label="BT Client and Speed Control">
-                            <div class="row">
-                                <div class="stack g-2">
-                                    <strong>"BT Client & Speed Control"</strong>
-                            <span class="field-hint">"Default torrent routing & global bandwidth limits"</span>
-                        </div>
-                        <button class="btn xs" type="button" on:click=move |_| app.speed_popover_open.set(false)>"Close"</button>
-                    </div>
-
-                    <div class="speed-section">
-                        {move || {
-                            let insts = app.qbit_instances.get();
-                            if insts.len() <= 1 {
-                                return dom::empty();
-                            }
-                            let mut opts = vec![(String::new(), "Default Instance".to_string())];
-                            for i in &insts {
-                                let id = s_field(i, &["instance_id"]).to_string();
-                                let dn = s_field(i, &["display_name"]);
-                                let lbl = if dn.is_empty() { id.clone() } else { crate::api::sbuf!(dn, " (", id, ")") };
-                                if !id.is_empty() {
-                                    opts.push((id, lbl));
-                                }
-                            }
-                            dom::el(
-                                "row",
-                                vec![
-                                    dom::span_t("field-label", "Target Instance".to_string()),
-                                    dom::select_sig("input-sm", opts, speed_inst),
-                                ],
-                            )
-                        }}
-                        <div class="row">
-                            <span class="field-label">"Default BT Client"</span>
-                            {move || {
-                                let r = routing_info.get();
-                                let def = s_field(&r, &["default_backend"]);
-                                if def.is_empty() {
-                                    view! { <span class="field-hint">"Loading..."</span> }.into_any()
-                                } else {
-                                    view! { <span class="badge accent">{backend_display_name(def).to_string()}</span> }.into_any()
-                                }
-                            }}
-                        </div>
-                        {move || {
-                            let r = routing_info.get();
-                            let def = s_field(&r, &["default_backend"]).to_string();
-                            let reg: Vec<String> = arr_field(&r, &["registered_backends"])
-                                .iter()
-                                .filter_map(|v| v.as_str().map(ToString::to_string))
-                                .collect();
-                            let clients = arr_field(&r, &["clients"]).to_vec();
-
-                            if r.is_null() {
-                                return view! { <div class="field-hint">"Fetching client routing..."</div> }.into_any();
-                            }
-                            if reg.is_empty() {
-                                return view! { <div class="field-hint">"No transfer backends registered."</div> }.into_any();
-                            }
-
-                            view! {
-                                <div class="segmented speed-clients">
-                                    {reg.into_iter().map(|kind| {
-                                        let label = backend_display_name(&kind).to_string();
-                                        let is_active = kind == def;
-                                        let client_info = clients.iter().find(|c| s_field(c, &["backend"]) == kind);
-                                        let ver_badge = client_info.and_then(|c| {
-                                            let ver = s_field(c, &["app_version"]).trim();
-                                            let reachable = b_field(c, &["reachable"]);
-                                            if !reachable {
-                                                let err = s_field(c, &["error"]);
-                                                let tip = if err.is_empty() {
-                                                    "Client unreachable".to_string()
-                                                } else {
-                                                    crate::api::fmt_pre("Client unreachable: ", &(err))
-                                                };
-                                                Some(("danger", "offline".to_string(), tip))
-                                            } else if !ver.is_empty() && ver != "unknown" {
-                                                Some(("ok", ver.to_string(), crate::api::sbuf!(label, " ", ver)))
-                                            } else {
-                                                None
-                                            }
-                                        });
-                                        let kind_click = kind.clone();
-                                        let label_toast = label.clone();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=if is_active { "seg-btn active" } else { "seg-btn" }
-                                                disabled=move || route_busy.get()
-                                                aria-pressed=is_active.to_string()
-                                                on:click=move |_| {
-                                                    if is_active || route_busy.get_untracked() {
-                                                        return;
-                                                    }
-                                                    let next_kind = kind_click.clone();
-                                                    let next_label = label_toast.clone();
-                                                    route_busy.set(true);
-                                                    spawn_local(async move {
-                                                        let res = api_post(
-                                                            "/api/v1/transfers/routing",
-                                                            json!({ "default_backend": next_kind }),
-                                                        ).await;
-                                                        match res {
-                                                            Ok(updated) => {
-                                                                routing_info.set(updated);
-                                                                if let Ok(lim) = api_get("/api/v1/transfers/limits").await {
-                                                                    apply_limits_value(&lim, dl_lim_kib, ul_lim_kib, alt_speed);
-                                                                }
-                                                                route_busy.set(false);
-                                                                app.toast("ok", crate::api::fmt_pre("Default BT client set to ", &(next_label)));
-                                                                app.trigger_refresh();
-                                                            }
-                                                            Err(e) => {
-                                                                route_busy.set(false);
-                                                                app.toast("danger", crate::api::fmt_pre("Default client switch failed: ", &(e)));
-                                                            }
-                                                        }
-                                                    });
-                                                }
-                                            >
-                                                <span>{label}</span>
-                                                {ver_badge.map(|(tone, txt, tip)| {
-                                                    let cls = crate::api::fmt_wrap("badge ", &(tone), " mono");
-                                                    view! { <span class=cls title=tip>{txt}</span> }
-                                                })}
-                                            </button>
-                                        }
-                                    }).collect_view()}
-                                </div>
-                            }.into_any()
-                        }}
-                        {move || {
-                            let r = routing_info.get();
-                            if r.is_null() {
-                                return ().into_any();
-                            }
-                            let (summary, full_tip) = format_tracker_pins_summary(&r);
-                            view! {
-                                <div class="field-hint" title=full_tip>{summary}</div>
-                            }.into_any()
-                        }}
-                    </div>
-
-                    <div class="speed-section">
-                        {move || {
-                            let insts = app.qbit_instances.get();
-                            if insts.len() <= 1 {
-                                return dom::empty();
-                            }
-                            let mut opts = vec![(String::new(), "Default Instance".to_string())];
-                            for i in &insts {
-                                let id = s_field(i, &["instance_id"]).to_string();
-                                let dn = s_field(i, &["display_name"]);
-                                let lbl = if dn.is_empty() { id.clone() } else { crate::api::sbuf!(dn, " (", id, ")") };
-                                if !id.is_empty() {
-                                    opts.push((id, lbl));
-                                }
-                            }
-                            dom::el(
-                                "row",
-                                vec![
-                                    dom::span_t("field-label", "Target Instance".to_string()),
-                                    dom::select_sig("input-sm", opts, speed_inst),
-                                ],
-                            )
-                        }}
-                        <div class="row">
-                            <span class="field-label">
-                                {move || {
-                                    let r = routing_info.get();
-                                    let def = s_field(&r, &["default_backend"]);
-                                    if def.is_empty() {
-                                        "Speed Limits".to_string()
-                                    } else {
-                                        crate::api::fmt_pre("Speed Limits · Default: ", &(backend_display_name(def)))
-                                    }
-                                }}
-                            </span>
-                            <div class="speed-live-readout">
-                                {move || {
-                                    let (_, _, _, dl, ul, _) = status_summary();
-                                    view! {
-                                        <span class="fg-accent">{crate::api::fmt_pre("↓ ", &(fmt_speed(dl)))}</span>
-                                        <span class="fg-warn">{crate::api::fmt_pre("↑ ", &(fmt_speed(ul)))}</span>
-                                    }
-                                }}
-                            </div>
-                        </div>
-
-                        <div class="row">
-                            <span class="field-hint">"Session & Alt-Speed"</span>
-                            <div class="flex g-6">
-                                {dom::dyn_v_boxed(Box::new(move || {
-                                    if app.qbit_instances.with(Vec::is_empty) {
-                                        return dom::empty();
-                                    }
-                                    let paused = app.qbit_session_paused.get();
-                                    dom::btn_dis(
-                                        if paused { "btn sm primary" } else { "btn sm warning" },
-                                        if paused { "Resume Session" } else { "Pause Session" }.to_string(),
-                                        lim_busy.get(),
-                                        move || {
-                                            let qid = resolve_qbit_target_id(app, &speed_inst.get_untracked());
-                                            spawn_qbit_session_toggle(app, qid, paused, lim_busy);
-                                        },
-                                    )
-                                }))}
-                                <button
-                                    class=move || if alt_speed.get() { "btn sm warning" } else { "btn sm" }
-                                    type="button"
-                                    disabled=move || lim_busy.get()
-                                    on:click=move |_| {
-                                        spawn_toggle_alt_speed(
-                                            app,
-                                            speed_inst.get_untracked(),
-                                            dl_lim_kib,
-                                            ul_lim_kib,
-                                            lim_busy,
-                                        );
-                                    }
-                                >
-                                    {move || if alt_speed.get() { "Alt-Speed: ON" } else { "Alt-Speed: OFF" }}
-                                </button>
-                            </div>
-                        </div>
-
-                        <div class="chip-bar speed-presets" role="group" aria-label="Speed Limit Presets">
-                            {[
-                                ("0", "Unlimited"),
-                                ("5120", "5 MiB/s"),
-                                ("25600", "25 MiB/s"),
-                                ("51200", "50 MiB/s"),
-                            ].into_iter().map(|(kib, label)| {
-                                view! {
-                                    <button
-                                        type="button"
-                                        class=move || {
-                                            if dl_lim_kib.get().trim() == kib && ul_lim_kib.get().trim() == kib {
-                                                "chip active"
-                                            } else {
-                                                "chip"
-                                            }
-                                        }
-                                        on:click=move |_| {
-                                            dl_lim_kib.set(kib.to_string());
-                                            ul_lim_kib.set(kib.to_string());
-                                        }
-                                    >{label}</button>
-                                }
-                            }).collect_view()}
-                        </div>
-
-                        <div class="speed-cap-grid">
-                            <div class="speed-cap-row">
-                                <label class="field-label" for="speed-dl-cap">"DL Cap (KiB/s)"</label>
-                                <input
-                                    id="speed-dl-cap"
-                                    type="number"
-                                    min="0"
-                                    class="input-sm mono"
-                                    prop:value=move || dl_lim_kib.get()
-                                    on:input=move |ev| dl_lim_kib.set(event_target_value(&ev))
-                                />
-                                <span class="speed-mib-preview mono">{move || format_mib_preview(&dl_lim_kib.get())}</span>
-                            </div>
-                            <div class="speed-cap-row">
-                                <label class="field-label" for="speed-ul-cap">"UL Cap (KiB/s)"</label>
-                                <input
-                                    id="speed-ul-cap"
-                                    type="number"
-                                    min="0"
-                                    class="input-sm mono"
-                                    prop:value=move || ul_lim_kib.get()
-                                    on:input=move |ev| ul_lim_kib.set(event_target_value(&ev))
-                                />
-                                <span class="speed-mib-preview mono">{move || format_mib_preview(&ul_lim_kib.get())}</span>
-                            </div>
-                            {dom::show_if(
-                                move || !app.qbit_instances.with(Vec::is_empty),
-                                move || {
-                                    dom::el(
-                                        "stack g-6",
-                                        vec![
-                                            dom::el(
-                                                "speed-cap-row",
-                                                vec![
-                                                    dom::span_t("field-label", "Alt DL (KiB/s)".to_string()),
-                                                    dom::input_aria("number", "input-sm mono", "0", "Alt download limit KiB/s", alt_dl_kib, None),
-                                                    dom::span_dyn("speed-mib-preview mono", Box::new(move || format_mib_preview(&alt_dl_kib.get()))),
-                                                ],
-                                            ),
-                                            dom::el(
-                                                "speed-cap-row",
-                                                vec![
-                                                    dom::span_t("field-label", "Alt UL (KiB/s)".to_string()),
-                                                    dom::input_aria("number", "input-sm mono", "0", "Alt upload limit KiB/s", alt_up_kib, None),
-                                                    dom::span_dyn("speed-mib-preview mono", Box::new(move || format_mib_preview(&alt_up_kib.get()))),
-                                                ],
-                                            ),
-                                        ],
-                                    )
-                                },
-                            )}
-                        </div>
-
-                        <div class="row">
-                            <span class="field-hint">"0 KiB/s = Unlimited"</span>
-                            <button
-                                class="btn sm primary"
-                                type="button"
-                                disabled=move || lim_busy.get()
-                                on:click=move |_| {
-                                    let dl = dl_lim_kib.get_untracked().trim().parse::<u64>().unwrap_or(0).saturating_mul(1024);
-                                    let ul = ul_lim_kib.get_untracked().trim().parse::<u64>().unwrap_or(0).saturating_mul(1024);
-                                    let alt_dl = alt_dl_kib.get_untracked().trim().parse::<u64>().unwrap_or(0).saturating_mul(1024);
-                                    let alt_ul = alt_up_kib.get_untracked().trim().parse::<u64>().unwrap_or(0).saturating_mul(1024);
-                                    let alt = alt_speed.get_untracked();
-                                    let raw_inst = speed_inst.get_untracked();
-                                    let qid = resolve_qbit_target_id(app, &raw_inst);
-                                    if !qid.is_empty() {
-                                        spawn_req_cb(
-                                            app,
-                                            "PUT",
-                                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &url_encode(&qid), "/speed-limits"),
-                                            Some(json!({
-                                                "dl_limit": dl as i64,
-                                                "up_limit": ul as i64,
-                                                "alt_dl_limit": alt_dl as i64,
-                                                "alt_up_limit": alt_ul as i64,
-                                            })),
-                                            Some(lim_busy),
-                                            "Save Speed Limits V2 failed",
-                                            Box::new(move |v| {
-                                                apply_speed_limits_v2(&v, dl_lim_kib, ul_lim_kib, alt_dl_kib, alt_up_kib);
-                                                app.toast("ok", "Global & Alt speed limits saved");
-                                                app.trigger_refresh();
-                                            }),
-                                        );
-                                    } else {
-                                        spawn_req_cb(
-                                            app,
-                                            "PUT",
-                                            limits_endpoint(&raw_inst),
-                                            Some(json!({ "download_limit_bps": dl, "upload_limit_bps": ul, "alt_speed_enabled": alt })),
-                                            Some(lim_busy),
-                                            "Save limits failed",
-                                            Box::new(move |v| {
-                                                apply_limits_value(&v, dl_lim_kib, ul_lim_kib, alt_speed);
-                                                app.toast("ok", "Global speed limits saved");
-                                                app.trigger_refresh();
-                                            }),
-                                        );
-                                    }
-                                }
-                            >"Apply Limits"</button>
-                        </div>
-                    </div>
-                </div>
-                    }
-                    .into_any()
-                },
+            {dom::show_if_boxed(
+                Box::new(move || app.speed_popover_open.get()),
+                Box::new(move || {
+                    speed_popover_view(
+                        app,
+                        routing_info,
+                        speed_inst,
+                        dl_lim_kib,
+                        ul_lim_kib,
+                        alt_dl_kib,
+                        alt_up_kib,
+                        alt_speed,
+                        lim_busy,
+                        route_busy,
+                    )
+                }),
             )}
 
-            {dom::show_if(
-                move || app.modules_popover_open.get(),
-                move || {
-                    view! {
-                        <div class="popover-backdrop" on:click=move |_| app.modules_popover_open.set(false)></div>
-                        <div class="popover-card" role="dialog" aria-label="Module Status">
-                            <div class="row">
-                                <strong>"Runtime Modules"</strong>
-                                <div class="flex">
-                                    <button class="btn xs primary" type="button" on:click=move |_| app.navigate(Route::Settings(SettingsTab::Setup))>"Manage"</button>
-                                    <button class="btn xs" type="button" on:click=move |_| app.modules_popover_open.set(false)>"Close"</button>
-                                </div>
-                            </div>
-                            {move || {
-                                let mut compiled_mods = Vec::new();
-                                let mut uncompiled_mods = Vec::new();
-                                for m in app.modules.get() {
-                                    let st = parse_module_status(&m);
-                                    if st == ModuleStatus::NotCompiled {
-                                        uncompiled_mods.push(m);
-                                    } else {
-                                        compiled_mods.push((m, st));
-                                    }
-                                }
-                                view! {
-                                    <div class="flex wrap">
-                                        {compiled_mods.into_iter().map(|(m, st)| {
-                                            let id = s_field(&m, &["id", "name"]).to_string();
-                                            let err = s_field(&m, &["last_error"]);
-                                            let tip = if err.is_empty() {
-                                                crate::api::sbuf!(id, ": ", st.label())
-                                            } else {
-                                                crate::api::sbuf!(id, ": ", st.label(), " — ", err)
-                                            };
-                                            view! {
-                                                <span title=tip>
-                                                    {dom::status_badge(st.badge_tone(), crate::api::sbuf!(id, " · ", st.label()))}
-                                                </span>
-                                            }
-                                        }).collect_view()}
-                                    </div>
-                                    {(!uncompiled_mods.is_empty()).then(|| {
-                                        let cnt = uncompiled_mods.len();
-                                        view! {
-                                            <details class="debug-raw">
-                                                <summary>{crate::api::fmt_wrap("Not compiled in this build (", &(cnt), ")")}</summary>
-                                                <div class="flex wrap mt-8">
-                                                    {uncompiled_mods.into_iter().map(|m| {
-                                                        let id = s_field(&m, &["id", "name"]).to_string();
-                                                        let desc = s_field(&m, &["description"]).to_string();
-                                                        let tip = if desc.is_empty() {
-                                                            crate::api::fmt_suf(&(id), ": Not Compiled")
-                                                        } else {
-                                                            crate::api::sbuf!(id, ": Not Compiled — ", desc)
-                                                        };
-                                                        view! { <span class="badge" title=tip>{crate::api::fmt_suf(&(id), " · Not Compiled")}</span> }
-                                                    }).collect_view()}
-                                                </div>
-                                            </details>
-                                        }
-                                    })}
-                                }
-                            }}
-                        </div>
-                    }
-                    .into_any()
-                },
+            {dom::show_if_boxed(
+                Box::new(move || app.modules_popover_open.get()),
+                Box::new(move || modules_popover_view(app)),
             )}
 
             <main class="app-main">
@@ -1378,8 +1776,16 @@ pub fn admin_shell(children: AnyView) -> AnyView {
 pub fn portal_shell(children: AnyView) -> AnyView {
     let app = expect_context::<AppState>();
 
-    let is_tab = move |t: RequestsTab| matches!(app.route.get(), Route::Requests(cur) if cur == t);
-
+    let requests_label = if app
+        .auth
+        .get_untracked()
+        .role
+        .eq_ignore_ascii_case("manager")
+    {
+        "All Requests"
+    } else {
+        "My Requests"
+    };
     view! {
         <div class="portal-shell">
             <header class="portal-header">
@@ -1391,37 +1797,19 @@ pub fn portal_shell(children: AnyView) -> AnyView {
                     </div>
                 </div>
                 <div class="segmented desktop-only">
-                    <button
-                        class=move || if is_tab(RequestsTab::Discover) { "seg-btn active" } else { "seg-btn" }
-                        type="button"
-                        on:click=move |_| app.navigate(Route::Requests(RequestsTab::Discover))
-                    >"Discover"</button>
-                    <button
-                        class=move || if is_tab(RequestsTab::Requests) { "seg-btn active" } else { "seg-btn" }
-                        type="button"
-                        on:click=move |_| app.navigate(Route::Requests(RequestsTab::Requests))
-                    >"My Requests"</button>
-                    <button
-                        class=move || if is_tab(RequestsTab::Issues) { "seg-btn active" } else { "seg-btn" }
-                        type="button"
-                        on:click=move |_| app.navigate(Route::Requests(RequestsTab::Issues))
-                    >"Issues"</button>
+                    {portal_seg_tab(app, RequestsTab::Discover, "Discover")}
+                    {portal_seg_tab(app, RequestsTab::Requests, requests_label)}
+                    {portal_seg_tab(app, RequestsTab::Issues, "Issues")}
                 </div>
                 <div class="flex">
-                    <button class="btn sm ghost" type="button" on:click=move |_| app.toggle_theme()>
-                        {dom::icon(IconKind::Theme, 15)}
-                    </button>
-                    <button
-                        class="btn sm"
-                        type="button"
-                        on:click=move |_| {
-                            clear_token();
-                            stop_events_ws(app);
-                            globe_disconnect();
-                            spawn_local(async { let _ = api_post("/api/v1/auth/logout", json!({})).await; });
-                            app.auth.update(|a| a.unlocked = false);
-                        }
-                    >"Sign Out"</button>
+                    {dom::btn_kids(
+                        "btn sm ghost",
+                        "Toggle theme".to_string(),
+                        "Toggle theme".to_string(),
+                        Box::new(move || app.toggle_theme()),
+                        vec![dom::icon(IconKind::Theme, 15)],
+                    )}
+                    {dom::btn("btn sm", "Sign Out", move || lock_or_logout(app))}
                 </div>
             </header>
 
@@ -1430,30 +1818,9 @@ pub fn portal_shell(children: AnyView) -> AnyView {
             </main>
 
             <nav class="portal-bottom-nav" aria-label="Requests Portal Navigation">
-                <button
-                    class=move || if is_tab(RequestsTab::Discover) { "portal-bottom-btn active" } else { "portal-bottom-btn" }
-                    type="button"
-                    on:click=move |_| app.navigate(Route::Requests(RequestsTab::Discover))
-                >
-                    {dom::icon(IconKind::Requests, 18)}
-                    <span>"Discover"</span>
-                </button>
-                <button
-                    class=move || if is_tab(RequestsTab::Requests) { "portal-bottom-btn active" } else { "portal-bottom-btn" }
-                    type="button"
-                    on:click=move |_| app.navigate(Route::Requests(RequestsTab::Requests))
-                >
-                    {dom::icon(IconKind::Schedule, 18)}
-                    <span>"Requests"</span>
-                </button>
-                <button
-                    class=move || if is_tab(RequestsTab::Issues) { "portal-bottom-btn active" } else { "portal-bottom-btn" }
-                    type="button"
-                    on:click=move |_| app.navigate(Route::Requests(RequestsTab::Issues))
-                >
-                    {dom::icon(IconKind::Help, 18)}
-                    <span>"Issues"</span>
-                </button>
+                {portal_bottom_btn(app, RequestsTab::Discover, IconKind::Requests, "Discover")}
+                {portal_bottom_btn(app, RequestsTab::Requests, IconKind::Schedule, "Requests")}
+                {portal_bottom_btn(app, RequestsTab::Issues, IconKind::Help, "Issues")}
             </nav>
 
             {toast_stack()}
@@ -1516,7 +1883,6 @@ pub fn format_shell_sync_errors(errs: &[(&str, String)]) -> Option<String> {
 }
 
 pub fn hydrate_shell(app: AppState) {
-    fetch_qbit_instances(app);
     spawn_local(async move {
         let mut errs: Vec<(&'static str, String)> = Vec::new();
         match api_get("/api/v1/status").await {
@@ -1525,7 +1891,9 @@ pub fn hydrate_shell(app: AppState) {
             }
             Err(e) => errs.push(("status", e.to_string())),
         }
+        let epoch = app.module_epoch.get_untracked();
         match api_get("/api/v1/modules").await {
+            Ok(_) if app.module_epoch.get_untracked() != epoch || app.module_change.get_untracked().is_some() => {},
             Ok(v) => {
                 let _ = app.modules.try_set(arr_field(&v, &["modules"]).to_vec());
             }
@@ -1550,22 +1918,25 @@ pub fn hydrate_shell(app: AppState) {
             }
             Err(e) => errs.push(("tv-alerts", e.to_string())),
         }
-        match api_get("/api/v1/transfers").await {
+        if !app.module_active("bt-external") && !app.module_active("usenet") {
+            let _ = app.dl_rate_bps.try_set(0);
+            let _ = app.ul_rate_bps.try_set(0);
+            let _ = app
+                .shell_sync_error
+                .try_set(format_shell_sync_errors(&errs));
+            return;
+        }
+        match api_get("/api/v1/transfers?summary=true").await {
             Ok(v) => {
-                let mut dl = 0u64;
-                let mut ul = 0u64;
-                for t in arr_field(&v, &["transfers", "items"]) {
-                    dl = dl.saturating_add(
-                        i_field(t, &["download_rate_bps", "dl_speed_bps", "download_rate"]).max(0)
-                            as u64,
-                    );
-                    ul = ul.saturating_add(
-                        i_field(t, &["upload_rate_bps", "ul_speed_bps", "upload_rate"]).max(0)
-                            as u64,
-                    );
+                if let (Some(dl), Some(ul)) = (
+                    v.get("download_rate_bps").and_then(Value::as_u64),
+                    v.get("upload_rate_bps").and_then(Value::as_u64),
+                ) {
+                    let _ = app.dl_rate_bps.try_set(dl);
+                    let _ = app.ul_rate_bps.try_set(ul);
+                } else {
+                    errs.push(("transfers", "Transfer rates unavailable".into()));
                 }
-                let _ = app.dl_rate_bps.try_set(dl);
-                let _ = app.ul_rate_bps.try_set(ul);
             }
             Err(e) => errs.push(("transfers", e.to_string())),
         }
@@ -1577,7 +1948,8 @@ pub fn hydrate_shell(app: AppState) {
 
 #[cfg(test)]
 mod shell_sync_tests {
-    use super::format_shell_sync_errors;
+    use super::{format_mib_preview, format_shell_sync_errors, route_matches_group};
+    use crate::state::{LibraryTab, OpsTab, PipelineTab, RequestsTab, Route, SettingsTab};
 
     #[test]
     fn formats_empty_single_and_multi_sync_errors() {
@@ -1594,5 +1966,43 @@ mod shell_sync_tests {
             .as_deref(),
             Some("Shell sync failed (status, transfers): network error")
         );
+    }
+
+    #[test]
+    fn route_group_matches_across_subtabs() {
+        assert!(route_matches_group(&Route::Overview, &Route::Overview));
+        assert!(route_matches_group(&Route::Globe, &Route::Globe));
+        assert!(route_matches_group(
+            &Route::Library(LibraryTab::Movies),
+            &Route::Library(LibraryTab::Tv),
+        ));
+        assert!(route_matches_group(
+            &Route::Requests(RequestsTab::Issues),
+            &Route::Requests(RequestsTab::Discover),
+        ));
+        assert!(route_matches_group(
+            &Route::Pipeline(PipelineTab::History),
+            &Route::Pipeline(PipelineTab::Transfers),
+        ));
+        assert!(route_matches_group(
+            &Route::Ops(OpsTab::Plex),
+            &Route::Ops(OpsTab::Guardian),
+        ));
+        assert!(route_matches_group(
+            &Route::Settings(SettingsTab::System),
+            &Route::Settings(SettingsTab::Indexers),
+        ));
+        assert!(!route_matches_group(
+            &Route::Overview,
+            &Route::Settings(SettingsTab::Indexers),
+        ));
+    }
+
+    #[test]
+    fn formats_mib_preview_values() {
+        assert_eq!(format_mib_preview(""), "Unlimited");
+        assert_eq!(format_mib_preview("0"), "Unlimited");
+        assert_eq!(format_mib_preview("5120"), "5.00 MiB/s");
+        assert_eq!(format_mib_preview("abc"), "Invalid");
     }
 }

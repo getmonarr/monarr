@@ -13,8 +13,7 @@ use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, NaiveDateTime, Utc
 use fancy_regex::Regex;
 use monarr_core::config::IndexerConfig;
 use monarr_core::{
-    redact_url_secrets, IndexerClient, MonarrError, ReleaseCandidate, Result, SearchQuery,
-    SecretString,
+    IndexerClient, MonarrError, ReleaseCandidate, Result, SearchQuery, SecretString,
 };
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
@@ -617,12 +616,19 @@ impl CardigannRegistry {
     }
 
     fn load_builtins(&self) {
-        for yaml in BUILTIN_CARDIGANN_YAMLS {
-            if let Ok(def) = parse_cardigann_yaml(yaml) {
-                let mut guard = self.defs.write().unwrap_or_else(|e| e.into_inner());
-                guard.insert(def.id.to_ascii_lowercase(), (def, "builtin".to_string()));
+        static BUILTINS: std::sync::OnceLock<HashMap<String, (CardigannDefinition, String)>> =
+            std::sync::OnceLock::new();
+        let cached = BUILTINS.get_or_init(|| {
+            let mut map = HashMap::new();
+            for yaml in BUILTIN_CARDIGANN_YAMLS {
+                if let Ok(def) = parse_cardigann_yaml(yaml) {
+                    map.insert(def.id.to_ascii_lowercase(), (def, "builtin".to_string()));
+                }
             }
-        }
+            map
+        });
+        let mut guard = self.defs.write().unwrap_or_else(|e| e.into_inner());
+        guard.extend(cached.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
 
     pub fn register_yaml(&self, yaml_str: &str, source: &str) -> Result<String> {
@@ -797,42 +803,10 @@ fn parse_newznab_cat_label(cat: &str) -> Vec<u32> {
     if let Ok(id) = trimmed.parse::<u32>() {
         return vec![id];
     }
-    let low = trimmed.to_ascii_lowercase();
-    match low.as_str() {
-        "movies" => vec![2000],
-        "movies/sd" => vec![2030],
-        "movies/hd" => vec![2040],
-        "movies/uhd" => vec![2045],
-        "movies/bluray" => vec![2050],
-        "movies/3d" => vec![2060],
-        "movies/foreign" => vec![2080],
-        "audio" => vec![3000],
-        "audio/mp3" => vec![3010],
-        "audio/audiobook" => vec![3030],
-        "audio/lossless" => vec![3040],
-        "pc" => vec![4000],
-        "pc/games" => vec![4050],
-        "tv" => vec![5000],
-        "tv/foreign" => vec![5020],
-        "tv/sd" => vec![5030],
-        "tv/hd" => vec![5040],
-        "tv/uhd" => vec![5045],
-        "tv/sport" => vec![5060],
-        "tv/anime" => vec![5070],
-        "tv/documentary" => vec![5080],
-        "xxx" => vec![6000],
-        "books" => vec![7000],
-        "books/ebook" => vec![7020],
-        "books/comics" => vec![7030],
-        "other" => vec![8000],
-        _ if low.starts_with("movies") => vec![2000],
-        _ if low.starts_with("tv") => vec![5000],
-        _ if low.starts_with("audio") => vec![3000],
-        _ if low.starts_with("books") => vec![7000],
-        _ if low.starts_with("pc") => vec![4000],
-        _ if low.starts_with("xxx") => vec![6000],
-        _ => Vec::new(),
-    }
+    crate::categories::standard_newznab_categories()
+        .iter()
+        .filter_map(|(id, label)| label.eq_ignore_ascii_case(trimmed).then_some(*id))
+        .collect()
 }
 
 pub fn map_newznab_to_cardigann_ids(def: &CardigannDefinition, cats: &[u32]) -> Vec<String> {
@@ -2185,8 +2159,17 @@ fn build_candidate_from_fields(
         .map(|c| map_cardigann_id_to_newznab(def, c))
         .unwrap_or_default();
 
+    // Use a stable, source-scoped ID without exposing tracker URLs or session
+    // parameters in GUIDs. Prefer the tracker identifier or content hash.
+    let reference = fields
+        .get("guid")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .or(info_hash.as_deref())
+        .unwrap_or(&download_url);
+    let digest = crate::rss::sha256_bytes(&serde_json::to_vec(&(indexer_id, reference)).ok()?);
     Some(ReleaseCandidate {
-        id: Uuid::new_v4().to_string(),
+        id: Uuid::from_bytes(digest[..16].try_into().ok()?).to_string(),
         indexer_id: indexer_id.to_string(),
         indexer_name: indexer_name.to_string(),
         title: title.to_string(),
@@ -2239,6 +2222,21 @@ impl CardigannAdapter {
         }
     }
 
+    fn check_origin(&self, url: &str) -> Result<()> {
+        let invalid =
+            || MonarrError::Policy("Cardigann endpoint outside the configured origin".into());
+        let base =
+            crate::validate_indexer_url(self.base_url(), &self.cfg.id).map_err(|_| invalid())?;
+        let endpoint = crate::validate_indexer_url(url, &self.cfg.id).map_err(|_| invalid())?;
+        if base.origin() != endpoint.origin()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     async fn ensure_login(&self, ctx: &TemplateContext) -> Result<()> {
         let Some(ref login) = self.def.login else {
             return Ok(());
@@ -2269,6 +2267,7 @@ impl CardigannAdapter {
         let base = self.base_url();
         let path = login.path.as_deref().unwrap_or("login.php");
         let url = format!("{base}/{}", path.trim_start_matches('/'));
+        self.check_origin(&url)?;
         let form: Vec<(String, String)> = login
             .inputs
             .iter()
@@ -2286,10 +2285,21 @@ impl CardigannAdapter {
             }
         }
 
-        let resp = req.send().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: format!("Cardigann login failed ({}): {e}", redact_url_secrets(&url)),
-        })?;
+        let resp = crate::gate::send_req_gated(req, self.cfg.proxy_url.as_deref())
+            .await
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                crate::gate::GateSendError::Transport(_) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: "Cardigann login request failed".into(),
+                },
+            })?;
+        if !resp.status().is_success() && !resp.status().is_redirection() {
+            return Err(MonarrError::Indexer {
+                indexer: self.cfg.id.clone(),
+                message: format!("Cardigann login HTTP {}", resp.status()),
+            });
+        }
         let cookies: Vec<String> = resp
             .headers()
             .get_all(reqwest::header::SET_COOKIE)
@@ -2381,14 +2391,41 @@ impl IndexerClient for CardigannAdapter {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let ctx = TemplateContext::from_query(&self.def, &self.cfg, query);
-        self.ensure_login(&ctx).await?;
+        // An empty mapping would drop the category parameter and turn a
+        // constrained query into an unrestricted search. An invalid default
+        // must also fail the connection test, which issues a generic query.
+        let no_route = || {
+            if query.categories.is_empty() {
+                Err(MonarrError::Config(
+                    "configured categories have no matching Cardigann search path".into(),
+                ))
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        if (!query.categories.is_empty() || !self.cfg.categories.is_empty())
+            && ctx.categories.is_empty()
+        {
+            return no_route();
+        }
 
         let base = self.base_url();
         let default_path = CardigannSearchPath {
             path: "/".to_string(),
             ..Default::default()
         };
-        let path_spec = self.def.search.paths.first().unwrap_or(&default_path);
+        let path_spec = if self.def.search.paths.is_empty() {
+            &default_path
+        } else {
+            let Some(path) = self.def.search.paths.iter().find(|path| {
+                path.categories.is_empty()
+                    || ctx.categories.is_empty()
+                    || path.categories.iter().any(|id| ctx.categories.contains(id))
+            }) else {
+                return no_route();
+            };
+            path
+        };
         let rendered_path = render_template(&path_spec.path, &ctx);
         let mut url =
             if rendered_path.starts_with("http://") || rendered_path.starts_with("https://") {
@@ -2417,8 +2454,20 @@ impl IndexerClient for CardigannAdapter {
             .unwrap_or("get")
             .to_ascii_lowercase();
         let mut all_results = Vec::new();
+        let mut visited_urls = std::collections::HashSet::new();
+        let mut seen_bodies = std::collections::HashSet::new();
+        let mut seen_items: std::collections::HashSet<(String, String, String, String, u64)> =
+            std::collections::HashSet::new();
 
         for page in 0..MAX_CARDIGANN_PAGES {
+            crate::gate::check_cancelled()?;
+            if !visited_urls.insert(url.clone()) {
+                break;
+            }
+            self.check_origin(&url)?;
+            if page == 0 {
+                self.ensure_login(&ctx).await?;
+            }
             let mut req = if method == "post" {
                 self.http.post(&url).form(&rendered_inputs)
             } else if page == 0 {
@@ -2440,13 +2489,24 @@ impl IndexerClient for CardigannAdapter {
                 }
             }
 
-            let resp = req.send().await.map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!(
-                    "Cardigann search failed ({}): {e}",
-                    redact_url_secrets(&url)
-                ),
-            })?;
+            let resp = match crate::gate::send_req_gated(req, self.cfg.proxy_url.as_deref()).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if page > 0 && e.is_non_upstream_stop() && !e.is_cancelled_or_open() {
+                        crate::gate::clear_active_rejection();
+                        break;
+                    }
+                    return Err(match e {
+                        crate::gate::GateSendError::Rejected(_) => {
+                            e.into_monarr_error(&self.cfg.id)
+                        }
+                        crate::gate::GateSendError::Transport(_) => MonarrError::Indexer {
+                            indexer: self.cfg.id.clone(),
+                            message: "Cardigann search request failed".into(),
+                        },
+                    });
+                }
+            };
             if !resp.status().is_success() {
                 return Err(MonarrError::Indexer {
                     indexer: self.cfg.id.clone(),
@@ -2465,6 +2525,10 @@ impl IndexerClient for CardigannAdapter {
                     message: e.to_string(),
                 })?;
 
+            if !seen_bodies.insert(body.clone()) && page > 0 {
+                break;
+            }
+
             let fmt = Self::detect_response_format(path_spec, ct.as_deref(), &body);
             let out = execute_cardigann_response(
                 &self.def,
@@ -2475,7 +2539,23 @@ impl IndexerClient for CardigannAdapter {
                 &body,
                 &ctx,
             )?;
-            all_results.extend(out.candidates);
+            let mut added_on_page = 0usize;
+            for cand in out.candidates {
+                let key = (
+                    cand.info_hash.clone().unwrap_or_default(),
+                    cand.id.clone(),
+                    cand.download_url.clone(),
+                    cand.title.clone(),
+                    cand.size_bytes,
+                );
+                if seen_items.insert(key) {
+                    all_results.push(cand);
+                    added_on_page += 1;
+                }
+            }
+            if page > 0 && added_on_page == 0 {
+                break;
+            }
             if let Some(limit) = query.limit {
                 if all_results.len() >= limit {
                     all_results.truncate(limit);
@@ -2483,7 +2563,7 @@ impl IndexerClient for CardigannAdapter {
                 }
             }
             match out.next_page_url {
-                Some(next) if next != url => url = next,
+                Some(next) if !visited_urls.contains(&next) => url = next,
                 _ => break,
             }
         }
@@ -2647,7 +2727,10 @@ login:
     password: "{{ .Config.password }}"
 search:
   paths:
+    - path: unmatched
+      categories: [movie]
     - path: api/search
+      categories: [tv]
       response:
         type: json
   inputs:
@@ -2678,6 +2761,20 @@ search:
         let base = format!("http://{addr}");
         let base_p1 = base.clone();
 
+        let alternate = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let offsite = format!("http://{}/page", alternate.local_addr().unwrap());
+        let leaked = Arc::new(AtomicU64::new(0));
+        let observed = leaked.clone();
+        let trap = Router::new().route(
+            "/page",
+            get(move || {
+                observed.fetch_add(1, AtomicOrdering::Relaxed);
+                async { "unexpected" }
+            }),
+        );
+        let trap_task = tokio::spawn(async move {
+            let _ = axum::serve(alternate, trap).await;
+        });
         let app = Router::new()
             .route(
                 "/login.php",
@@ -2693,7 +2790,11 @@ search:
                 "/api/search",
                 get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
                     let b = base_p1.clone();
+                    let next = offsite.clone();
                     async move {
+                        if q.get("q").is_some_and(|v|v=="outofscope") {
+                            return (StatusCode::OK,axum::Json(serde_json::json!({"results":[],"next_url":next})));
+                        }
                         let cookie = headers
                             .get("cookie")
                             .and_then(|v| v.to_str().ok())
@@ -2740,15 +2841,36 @@ search:
         };
         cfg.extra_params.insert("password".into(), "hunter2".into());
 
-        let adapter =
+        let mut adapter =
             CardigannAdapter::new(cfg, def, Client::builder().no_proxy().build().unwrap());
-        let results = adapter
-            .search(&SearchQuery {
-                text: Some("Show".into()),
-                ..Default::default()
-            })
+        adapter.cfg.categories = vec![2040];
+        assert!(matches!(
+            adapter.test_connection().await,
+            Err(MonarrError::Config(_))
+        ));
+        adapter.cfg.categories.clear();
+        let query = |text: &str, cat: u32| SearchQuery {
+            text: Some(text.into()),
+            categories: vec![cat],
+            ..Default::default()
+        };
+        assert!(adapter
+            .search(&query("wrong", 2040))
             .await
-            .unwrap();
+            .unwrap()
+            .is_empty());
+        assert!(adapter.download_auth_headers().is_empty());
+        let results = adapter.search(&query("Show", 5040)).await.unwrap();
+        let repeated = adapter.search(&query("Show", 5040)).await.unwrap();
+        assert_eq!(results[0].id, repeated[0].id);
+        assert_ne!(results[0].id, results[1].id);
+        let err = adapter
+            .search(&query("outofscope", 5040))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert_eq!(leaked.load(AtomicOrdering::Relaxed), 0);
+        trap_task.abort();
         assert_eq!(results.len(), 2);
         assert_eq!(
             results[0].download_url,

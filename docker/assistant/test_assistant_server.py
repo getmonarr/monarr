@@ -123,10 +123,11 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertNotEqual(p3["incident"]["id"], inc_id)
 
     def test_process_incident_remediated_needs_auth_and_benign(self):
+        assistant_server.handle_update_config({"auto_repair_enabled": True})
         # 1. code_fix + safe_to_auto_repair + ok_sync=True -> remediated
         _, p1 = assistant_server.handle_auto_remediate(
             {
-                "fingerprint": "guardian:btn_account_alert:btn",
+                "fingerprint": "guardian:btn_account_alert:btn", "auto_repair": True,
                 "severity": "warning",
                 "event_type": "guardian_action",
                 "title": "BTN heartbeat alert",
@@ -149,7 +150,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         # 2. code_fix + safe_to_auto_repair + ok_sync=False -> needs_repo_auth (default off -> no TV alert; opt in -> TV alert posted)
         _, p2 = assistant_server.handle_auto_remediate(
             {
-                "fingerprint": "module_failed:racer",
+                "fingerprint": "module_failed:racer", "auto_repair": True,
                 "severity": "critical",
                 "event_type": "module_state_changed",
                 "title": "racer failed",
@@ -224,6 +225,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertFalse(p_ret["incident"]["auto_repair"])
 
     def test_sync_compat_mode_waits_and_returns_flat_schema(self):
+        assistant_server.handle_update_config({"auto_repair_enabled": True})
         verdict_json = '{"root_cause":"UI null deref","severity":"warning","remediation_kind":"code_fix","safe_to_auto_repair":true,"confidence":"high","proposed_fix":"Guard null","affected_files":["crates/monarr-web/src/ui/app.js"],"operator_steps":[]}'
 
         def fake_enqueue(inc_id):
@@ -238,7 +240,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         with patch.object(assistant_server, "_enqueue_incident_id", side_effect=fake_enqueue):
             code, payload = assistant_server.handle_auto_remediate(
                 {
-                    "fingerprint": "ui-null-1",
+                    "fingerprint": "ui-null-1", "auto_repair": True,
                     "severity": "error",
                     "source": "browser",
                     "route_or_tab": "rules",
@@ -253,6 +255,80 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(payload["branch"], "agent/fix-sync")
         self.assertEqual(payload["pr_url"], "https://github.com/getmonarr/monarr/pull/100")
 
+    def test_no_implicit_repair_or_raw_agy(self):
+        self.assertFalse(assistant_server.load_config()["auto_repair_enabled"])
+        _, data = assistant_server.handle_auto_remediate({"fingerprint": "test", "title": "test", "async_mode": True})
+        self.assertFalse(data["incident"]["auto_repair"])
+        with patch.object(assistant_server, "find_bin", return_value="/usr/local/bin/agy"):
+            self.assertIsNone(assistant_server.find_agy_bin())
+        self.assertEqual(assistant_server.handle_auth_start()[0], 409)
+        self.assertEqual(assistant_server.handle_auth_submit({})[0], 409)
+
+    def test_guard_breaker_wins_over_rate_limit(self):
+        with patch.object(assistant_server, "_AGY_AUTH_COOLDOWN_UNTIL", 0.0), \
+             patch.object(assistant_server, "find_bin", return_value="/usr/local/bin/agy-guard"), \
+             patch.object(assistant_server, "run_cmd", return_value=(1, "", "AGY_AUTH_BREAKER_OPEN 429 RESOURCE_EXHAUSTED")) as run:
+            result = assistant_server.run_backend_prompt("test")
+        self.assertTrue(result[3])
+        run.assert_called_once()
+
+    def test_guard_blocks_aliases_in_other_backend_overrides_and_path(self):
+        with patch.dict(os.environ, {"CLAUDE_BIN": "/tools/claude"}), \
+             patch.object(os.path, "isfile", return_value=True), \
+             patch.object(os, "access", return_value=True), \
+             patch.object(os.path, "realpath", return_value="/tools/agy"), \
+             patch.object(assistant_server, "build_env", return_value={"PATH": "/tools"}), \
+             patch.object(assistant_server.shutil, "which", return_value="/tools/alias"):
+            self.assertIsNone(assistant_server.find_bin("claude", "CLAUDE_BIN"))
+            self.assertIsNone(assistant_server.find_agy_bin())
+            with self.assertRaises(PermissionError):
+                assistant_server._command_env(["alias"])
+
+    def test_guard_failed_version_probe_suspends_health_polling_until_prompt_succeeds(self):
+        assistant_server.save_config({"backend": "agy", "agy_authenticated": True})
+        guard = "/usr/local/bin/agy-guard"
+        with patch.object(assistant_server, "_AGY_AUTH_COOLDOWN_UNTIL", 0.0), \
+             patch.object(assistant_server, "find_agy_bin", return_value=guard), \
+             patch.object(assistant_server, "find_bin", return_value=None), \
+             patch.object(assistant_server, "probe_ollama", return_value=(False, [], False)), \
+             patch.object(assistant_server, "run_cmd", side_effect=[
+                 (78, "", "429"), (0, "answer", ""), (0, "v1", ""),
+             ]) as run:
+            _, first = assistant_server.get_backends_snapshot()
+            self.assertFalse(first["agy"]["authenticated"])
+            self.assertFalse(first["agy"]["installable"])
+            self.assertEqual(first["agy"]["auth_kind"], "managed")
+            self.assertTrue(assistant_server.run_backend_prompt("blocked")[3])
+            assistant_server._AGY_AUTH_COOLDOWN_UNTIL = 0.0
+            assistant_server.invalidate_status_cache()
+            assistant_server.get_backends_snapshot()
+            run.assert_called_once_with([guard, "--version"], timeout=5)
+            self.assertTrue(assistant_server.run_backend_prompt("fresh")[0])
+            _, refreshed = assistant_server.get_backends_snapshot()
+            self.assertEqual(refreshed["agy"]["version"], "v1")
+            self.assertTrue(refreshed["agy"]["authenticated"])
+            self.assertEqual(run.call_count, 3)
+
+    def test_guard_marker_precedes_success_redaction_and_timeout(self):
+        guard = "/usr/local/bin/agy-guard"
+        for response in [
+            subprocess.CompletedProcess([guard], 0, "token=AGY_AUTH_BREAKER_OPEN", ""),
+            subprocess.TimeoutExpired([guard], 5, output=b"429", stderr=b"AGY_AUTH_BREAKER_OPEN"),
+        ]:
+            with self.subTest(response=type(response).__name__), \
+                 patch.object(assistant_server, "_AGY_AUTH_COOLDOWN_UNTIL", 0.0), \
+                 patch.object(assistant_server, "find_agy_bin", return_value=guard), \
+                 patch.object(assistant_server, "build_env", return_value={"PATH": "/tools"}), \
+                 patch.object(assistant_server.shutil, "which", return_value=guard), \
+                 patch.object(subprocess, "run", side_effect=[response]) as launch:
+                ok, out, err, auth, _, _ = assistant_server.run_backend_prompt("test")
+                self.assertFalse(ok)
+                self.assertTrue(auth)
+                self.assertEqual(out, "")
+                self.assertEqual(err, "AGY_AUTH_BREAKER_OPEN")
+                launch.assert_called_once()
+                self.assertEqual(launch.call_args.args[0][0], guard)
+
     def test_agy_repair_mode_enables_headless_permissions(self):
         cmds = []
 
@@ -260,7 +336,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             cmds.append(cmd)
             return 0, "ok", ""
 
-        with patch.object(assistant_server, "find_bin", return_value="/usr/local/bin/agy"), \
+        with patch.object(assistant_server, "find_bin", return_value="/usr/local/bin/agy-guard"), \
              patch.object(assistant_server, "run_cmd", side_effect=fake_run):
             ok_s, _, _, _, _, _ = assistant_server.run_backend_prompt("irc", mode="summarize")
             ok_d, _, _, _, _, _ = assistant_server.run_backend_prompt("diag", mode="diagnose")
@@ -275,7 +351,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertIn("--dangerously-skip-permissions", cmds[2])
         self.assertIn("accept-edits", cmds[2])
 
-    def test_detect_agy_oauth_token_and_auth_cooldown_on_78(self):
+    def test_ignore_local_agy_token_and_auth_cooldown_on_78(self):
         fake_home = os.path.join(self.cfg_dir, "home")
         tok_dir = os.path.join(fake_home, ".gemini", "antigravity-cli")
         os.makedirs(tok_dir, exist_ok=True)
@@ -283,7 +359,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
             fh.write('{"token":{"access_token":"x","refresh_token":"y","expiry":"2030-01-01T00:00:00Z"},"id_token_email":"a@b.com"}')
 
         with patch.object(assistant_server, "HOME_DIR", fake_home):
-            self.assertTrue(assistant_server.detect_agy_credentials_present({}))
+            self.assertIsNone(assistant_server.detect_agy_credentials_present({}))
 
         calls = []
 
@@ -1063,6 +1139,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         )
 
     def test_tv_alert_id_persisted_and_cleared_across_lifecycle(self):
+        assistant_server.handle_update_config({"auto_repair_enabled": True})
         # 1. Default tv_alerts_enabled=False skips TV gateway; opt-in tv_alerts_enabled=True posts and persists tv_alert_id
         wt_root = os.path.join(self.cfg_dir, "worktrees")
         repo_dir = os.path.join(self.cfg_dir, "repo-repair")
@@ -1108,7 +1185,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         inc_off = self._create_incident(
             "tv:repair-default-off",
             status="queued",
-            event_type="repair_default_off",
+            event_type="repair_default_off", auto_repair=True,
         )
         with patch.object(assistant_server, "REPO_DIR", repo_dir), \
              patch.object(assistant_server, "WORKTREE_ROOT", wt_root), \
@@ -1130,7 +1207,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         inc_rep = self._create_incident(
             "tv:repair-persist",
             status="queued",
-            event_type="repair_default_off",
+            event_type="repair_default_off", auto_repair=True,
         )
         with patch.object(assistant_server, "REPO_DIR", repo_dir), \
              patch.object(assistant_server, "WORKTREE_ROOT", wt_root), \
@@ -1149,7 +1226,7 @@ class AssistantAutoRemediateTests(unittest.TestCase):
         self.assertEqual(posted_alerts[-1][1]["id"], rep_copy["tv_alert_id"])
 
         # 2. _process_incident persists tv_alert_id=f"incident-{inc_id}" on critical needs_repo_auth & diagnosed
-        inc_crit_auth = self._create_incident("tv:crit-auth", severity="critical", status="queued")
+        inc_crit_auth = self._create_incident("tv:crit-auth", auto_repair=True, severity="critical", status="queued")
         crit_fix_json = '{"root_cause":"auth broken","severity":"critical","remediation_kind":"code_fix","safe_to_auto_repair":true,"confidence":"high","proposed_fix":"fix","affected_files":["README.md"],"operator_steps":[]}'
         with patch.object(assistant_server, "sync_repo_locked", return_value=(False, "", "no gh")), \
              patch.object(assistant_server, "run_backend_prompt", return_value=(True, crit_fix_json, "", False, "agy", "m")), \

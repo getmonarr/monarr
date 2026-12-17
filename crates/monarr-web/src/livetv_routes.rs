@@ -94,6 +94,24 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/livetv/channels/{id}/reconnect",
             post(api_livetv_channel_reconnect),
         )
+        .route(
+            "/api/v1/livetv/channels/{id}/playout",
+            get(api_livetv_channel_playout_get)
+                .put(api_livetv_channel_playout_publish)
+                .post(api_livetv_channel_playout_publish),
+        )
+        .route(
+            "/api/v1/livetv/channels/{id}/playout/publish",
+            post(api_livetv_channel_playout_publish),
+        )
+        .route(
+            "/api/v1/livetv/channels/{id}/playout/guide",
+            get(api_livetv_channel_playout_guide),
+        )
+        .route(
+            "/api/v1/livetv/channels/{id}/playout/resolve",
+            get(api_livetv_channel_playout_resolve),
+        )
         // Streams catalog (paginated)
         .route("/api/v1/livetv/streams", get(api_livetv_streams_page))
         // Channel profiles
@@ -273,9 +291,10 @@ fn query_map_to_typed_json(params: BTreeMap<String, String>) -> Value {
                 "false" | "0" | "no" => Value::Bool(false),
                 _ => Value::String(v),
             },
-            "limit" | "offset" | "start" | "stop" | "start_utc" | "stop_utc" | "now_utc"
-            | "hours" | "window_hours" | "duration_mins" | "pre_pad_mins" | "post_pad_mins"
-            | "programme_id" | "season_num" | "episode_num" | "keep_latest_n" => {
+            "limit" | "offset" | "start" | "stop" | "start_utc" | "end_utc" | "stop_utc"
+            | "now_utc" | "at_utc" | "hours" | "window_hours" | "duration_mins"
+            | "pre_pad_mins" | "post_pad_mins" | "programme_id" | "season_num" | "episode_num"
+            | "keep_latest_n" => {
                 if let Ok(n) = trimmed.parse::<i64>() {
                     Value::Number(n.into())
                 } else {
@@ -1366,4 +1385,233 @@ async fn api_livetv_vod_downloads_delete(
             .livetv_vod_delete_download(&id, q.delete_file)
             .await,
     )
+}
+
+fn with_no_store(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
+}
+
+async fn api_livetv_channel_playout_get(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    with_no_store(json_control_result(
+        st.control.livetv_playout_get(&id).await,
+    ))
+}
+
+async fn api_livetv_channel_playout_publish(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    with_no_store(json_control_result(
+        st.control.livetv_playout_publish(&id, payload).await,
+    ))
+}
+
+async fn api_livetv_channel_playout_guide(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    with_no_store(json_control_result(
+        st.control
+            .livetv_playout_guide(&id, query_map_to_typed_json(params))
+            .await,
+    ))
+}
+
+async fn api_livetv_channel_playout_resolve(
+    State(st): State<WebAppState>,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<BTreeMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    with_no_store(json_control_result(
+        st.control
+            .livetv_playout_handoff(&id, query_map_to_typed_json(params))
+            .await,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::router;
+    use crate::WebAppState;
+    use async_trait::async_trait;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request, StatusCode};
+    use monarr_core::config::WebConfig;
+    use monarr_core::{EventBus, ModuleDescriptor, ModuleId, Result, SecretString};
+    use monarr_kernel::ControlPlane;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct MockPlayoutControl {
+        publishes: Mutex<Vec<(String, Value)>>,
+        guides: Mutex<Vec<(String, Value)>>,
+        handoffs: Mutex<Vec<(String, Value)>>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for MockPlayoutControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            unreachable!("not used in playout route test")
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn livetv_playout_get(&self, channel_id: &str) -> Result<Value> {
+            Ok(
+                json!({ "channel_id": channel_id, "configured": true, "playout": { "active": { "revision": 1 } } }),
+            )
+        }
+        async fn livetv_playout_publish(&self, channel_id: &str, req: Value) -> Result<Value> {
+            self.publishes
+                .lock()
+                .unwrap()
+                .push((channel_id.to_string(), req.clone()));
+            Ok(json!({ "channel_id": channel_id, "active": { "revision": 2 } }))
+        }
+        async fn livetv_playout_guide(&self, channel_id: &str, query: Value) -> Result<Value> {
+            self.guides
+                .lock()
+                .unwrap()
+                .push((channel_id.to_string(), query));
+            Ok(json!({ "channel_id": channel_id, "entries": [] }))
+        }
+        async fn livetv_playout_handoff(&self, channel_id: &str, query: Value) -> Result<Value> {
+            self.handoffs
+                .lock()
+                .unwrap()
+                .push((channel_id.to_string(), query));
+            Ok(json!({ "channel_id": channel_id, "revision": 2, "media_status": "primary" }))
+        }
+    }
+
+    #[tokio::test]
+    async fn p15e_playout_routes_enforce_auth_and_forward_publish_guide_and_resolve() {
+        let ctrl = Arc::new(MockPlayoutControl::default());
+        let app = router().with_state(WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("adm-secret")),
+                ..Default::default()
+            },
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        });
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/livetv/channels/ch-v1/playout")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/livetv/channels/ch-v1/playout")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        assert_eq!(
+            get_res.headers().get(header::CACHE_CONTROL).unwrap(),
+            "private, no-store"
+        );
+
+        let pub_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/livetv/channels/ch-v1/playout/publish")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"source_id":"src-1","expected_revision":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pub_res.status(), StatusCode::OK);
+        let pub_json: Value =
+            serde_json::from_slice(&to_bytes(pub_res.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(pub_json["active"]["revision"], 2);
+        assert_eq!(ctrl.publishes.lock().unwrap().len(), 1);
+
+        let guide_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/livetv/channels/ch-v1/playout/guide?start_utc=1000&end_utc=2000")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guide_res.status(), StatusCode::OK);
+        assert_eq!(ctrl.guides.lock().unwrap()[0].1["start_utc"], 1000);
+        assert_eq!(ctrl.guides.lock().unwrap()[0].1["end_utc"], 2000);
+
+        let resolve_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/livetv/channels/ch-v1/playout/resolve?at_utc=1500")
+                    .header(header::AUTHORIZATION, "Bearer adm-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolve_res.status(), StatusCode::OK);
+        assert_eq!(ctrl.handoffs.lock().unwrap()[0].1["at_utc"], 1500);
+    }
 }

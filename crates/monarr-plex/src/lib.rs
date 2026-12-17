@@ -1,10 +1,16 @@
 pub mod artwork;
 pub mod auth;
 pub mod client;
+mod combined_history;
 pub mod drift;
 pub mod history;
+pub mod reconcile;
 pub mod scanner;
 pub mod sessions;
+mod settings;
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod settings_tests;
 pub mod sync;
 
 pub use artwork::{ArtworkCache, PlexArtworkExt};
@@ -31,7 +37,7 @@ use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -63,18 +69,56 @@ impl Drop for ResetAtomicFlagOnDrop {
     }
 }
 
+#[derive(Debug, Default)]
+struct HistorySyncState {
+    epoch: u64,
+    complete: bool,
+}
+
+struct SessionObservation {
+    since: i64,
+    current: Arc<AtomicI64>,
+}
+
+impl Drop for SessionObservation {
+    fn drop(&mut self) {
+        let _ = self.current.compare_exchange(
+            self.since,
+            0,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        );
+    }
+}
+
+fn same_reader(a: &monarr_core::PlexConfig, b: &monarr_core::PlexConfig) -> bool {
+    a.enabled == b.enabled && a.url == b.url && a.token == b.token && a.machine_id == b.machine_id
+}
+
+fn reader_server_scope(cfg: &monarr_core::PlexConfig) -> Option<String> {
+    cfg.machine_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(|m| format!("machine:{m}"))
+}
+
 #[derive(Clone)]
 pub struct PlexEngine {
     cfg: Arc<RwLock<monarr_core::PlexConfig>>,
     db: Database,
     events: EventBus,
     live: Arc<RwLock<PlexLiveState>>,
-    coalescer: ScanCoalescer,
+    session_observer_since: Arc<AtomicI64>,
+    reader_generation: Arc<AtomicU64>,
+    settings_writer: Arc<tokio::sync::Mutex<()>>,
+    coalescer: Arc<RwLock<ScanCoalescer>>,
     artwork: Arc<ArtworkCache>,
     client_id: String,
     drift_cache: Arc<tokio::sync::RwLock<Option<(Instant, PlexDriftReport)>>>,
     drift_refresh_inflight: Arc<AtomicBool>,
     drift_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    history_state: Arc<RwLock<HistorySyncState>>,
 }
 
 impl PlexEngine {
@@ -113,25 +157,135 @@ impl PlexEngine {
                 .await?
         };
         let coalescer = ScanCoalescer::new(eff.scan_debounce_secs);
+        coalescer.bind_server_scope(reader_server_scope(&eff));
 
         Ok(Self {
             cfg: Arc::new(RwLock::new(eff)),
             db,
             events,
             live: Arc::new(RwLock::new(PlexLiveState::default())),
-            coalescer,
+            session_observer_since: Arc::new(AtomicI64::new(0)),
+            reader_generation: Arc::new(AtomicU64::new(1)),
+            settings_writer: Arc::new(tokio::sync::Mutex::new(())),
+            coalescer: Arc::new(RwLock::new(coalescer)),
             artwork,
             client_id,
             drift_cache: Arc::new(tokio::sync::RwLock::new(None)),
             drift_refresh_inflight: Arc::new(AtomicBool::new(false)),
             drift_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            history_state: Arc::new(RwLock::new(HistorySyncState::default())),
         })
     }
 
     pub fn update_config(&self, full_cfg: &MonarrConfig) {
         let eff = full_cfg.effective_plex_config();
         let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        if !same_reader(&g, &eff) {
+            self.session_observer_since
+                .store(0, AtomicOrdering::Release);
+            self.reader_generation.fetch_add(1, AtomicOrdering::AcqRel);
+            let next_coalescer = ScanCoalescer::new(eff.scan_debounce_secs);
+            next_coalescer.bind_server_scope(reader_server_scope(&eff));
+            *self.coalescer.write().unwrap_or_else(|e| e.into_inner()) = next_coalescer;
+        }
         *g = eff;
+        self.invalidate_history_sync();
+    }
+
+    fn current_coalescer(&self) -> ScanCoalescer {
+        self.coalescer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn scan_snapshot(&self) -> (monarr_core::PlexConfig, u64, ScanCoalescer) {
+        let cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        let coalescer = self.current_coalescer();
+        let generation = self.reader_generation.load(AtomicOrdering::Acquire);
+        (cfg.clone(), generation, coalescer)
+    }
+
+    fn invalidate_history_sync(&self) {
+        let mut g = self
+            .history_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        g.epoch = g.epoch.wrapping_add(1);
+        g.complete = false;
+    }
+
+    fn begin_history_sync(&self) -> u64 {
+        let mut g = self
+            .history_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        g.epoch = g.epoch.wrapping_add(1);
+        g.complete = false;
+        g.epoch
+    }
+
+    fn finish_history_sync(
+        &self,
+        epoch: u64,
+        cfg: &monarr_core::PlexConfig,
+        report: &PlexHistorySyncReport,
+    ) {
+        let is_complete = cfg.enabled
+            && cfg.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            && cfg.token.as_ref().is_some_and(|t| !t.is_empty())
+            && report.complete
+            && report.unlinked == 0
+            && report.held_ambiguous_legacy == 0;
+        let current_cfg = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        if !same_reader(&current_cfg, cfg) {
+            return;
+        }
+        let mut g = self
+            .history_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.epoch == epoch {
+            g.complete = is_complete;
+        }
+    }
+
+    /// Returns `true` only when the latest bounded watch-history sync for the
+    /// currently configured and active Plex server completed with zero unlinked
+    /// or ambiguous legacy rows, and has not been invalidated by reload, stop,
+    /// disable, disconnect, new scan, or failure.
+    pub fn history_complete(&self) -> bool {
+        let Ok(cfg) = self.cfg.try_read() else {
+            return false;
+        };
+        if !cfg.enabled
+            || cfg.url.as_deref().is_none_or(|u| u.trim().is_empty())
+            || cfg.token.as_ref().is_none_or(|t| t.is_empty())
+        {
+            return false;
+        }
+        let Ok(live) = self.live.try_read() else {
+            return false;
+        };
+        match &live.health {
+            PlexHealth::Degraded { .. } | PlexHealth::AuthFailed { .. } => return false,
+            PlexHealth::Connected { machine_id, .. } => {
+                if cfg
+                    .machine_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .is_some_and(|expected| expected != machine_id.trim())
+                {
+                    return false;
+                }
+            }
+            PlexHealth::Unconfigured => {}
+        }
+        let Ok(state) = self.history_state.try_read() else {
+            return false;
+        };
+        state.complete
     }
 
     pub fn current_config(&self) -> monarr_core::PlexConfig {
@@ -147,7 +301,10 @@ impl PlexEngine {
     }
 
     pub fn build_client(&self) -> Result<PlexClient> {
-        let cfg = self.current_config();
+        self.client_for(&self.current_config())
+    }
+
+    fn client_for(&self, cfg: &monarr_core::PlexConfig) -> Result<PlexClient> {
         let url = cfg
             .url
             .as_deref()
@@ -159,6 +316,52 @@ impl PlexEngine {
             .filter(|t| !t.is_empty())
             .ok_or_else(|| MonarrError::Config("Plex X-Plex-Token is not configured".into()))?;
         PlexClient::new(url, token, self.client_id.clone())
+    }
+
+    // Distinguish an observed idle server from an absent or cancelled reader.
+    // A previous endpoint's last successful poll cannot clear this gate.
+    fn observe_sessions(&self, cfg: &monarr_core::PlexConfig) -> SessionObservation {
+        let current = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        let since = Utc::now().timestamp_micros();
+        if same_reader(&current, cfg) {
+            self.session_observer_since
+                .store(since, AtomicOrdering::Release);
+        }
+        SessionObservation {
+            since,
+            current: self.session_observer_since.clone(),
+        }
+    }
+
+    /// Retention needs positive idle evidence for each configured Plex reader.
+    /// Routine maintenance retains its independent best-effort policy below.
+    pub fn retention_stream_hold(&self) -> bool {
+        let Ok(cfg) = self.cfg.try_read() else {
+            return true;
+        };
+        if !cfg.enabled {
+            return false;
+        }
+        let since = self.session_observer_since.load(AtomicOrdering::Acquire);
+        let Ok(live) = self.live.try_read() else {
+            return true;
+        };
+        let PlexHealth::Connected { machine_id, .. } = &live.health else {
+            return true;
+        };
+        let Some(at) = live.last_sessions_at else {
+            return true;
+        };
+        let age = Utc::now().signed_duration_since(at);
+        since == 0
+            || at.timestamp_micros() < since
+            || age < chrono::Duration::zero()
+            || age > chrono::Duration::seconds(sessions::PLEX_SESSIONS_STALE_SECS)
+            || cfg
+                .machine_id
+                .as_ref()
+                .is_some_and(|expected| expected != machine_id)
+            || !live.active_sessions.is_empty()
     }
 
     /// Trigger a Live TV DVR guide reload on the configured Plex server.
@@ -222,7 +425,7 @@ impl PlexEngine {
             health,
             active_sessions,
             sections,
-            recent_scans: self.coalescer.recent_logs(),
+            recent_scans: self.current_coalescer().recent_logs(),
             last_sync,
         }
     }
@@ -290,17 +493,29 @@ impl PlexEngine {
     }
 
     pub async fn sync_now(&self) -> Result<PlexSyncReport> {
+        let sync_epoch = self.begin_history_sync();
         let client = self.build_client()?;
         let cfg = self.current_config();
-        let mapper = PathMapper::new(cfg.path_mappings);
+        let mapper = PathMapper::new(cfg.path_mappings.clone());
         let report = sync_library(&client, &self.db, &mapper, &cfg.sections).await?;
         {
             let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
             g.last_sync = Some(report.clone());
         }
-        let _ =
-            history::sync_watch_history(&client, &self.db, &self.events, cfg.mask_usernames_in_ui)
-                .await;
+        match history::sync_watch_history(&client, &self.db, &self.events, cfg.mask_usernames_in_ui)
+            .await
+        {
+            Ok(history_report) => {
+                self.finish_history_sync(sync_epoch, &cfg, &history_report);
+            }
+            Err(e) => {
+                self.invalidate_history_sync();
+                debug!(
+                    error = %monarr_core::redact_audit_detail(&e.to_string()),
+                    "plex watch history sync failed"
+                );
+            }
+        }
         self.events.publish(MonarrEvent::PlexLibrarySynced {
             sections_synced: report.sections_synced,
             items_synced: report.items_synced,
@@ -319,6 +534,7 @@ impl PlexEngine {
         labels: &[String],
         append_only: bool,
     ) -> Result<()> {
+        let _writer = self.settings_writer.lock().await;
         let client = self.build_client()?;
         if append_only {
             let detail = client.get_metadata_detail(rating_key).await?;
@@ -339,6 +555,11 @@ impl PlexEngine {
         rating_key: &str,
         update: &PlexMetadataUpdate,
     ) -> Result<()> {
+        let _writer = if update.labels.is_some() {
+            Some(self.settings_writer.lock().await)
+        } else {
+            None
+        };
         let client = self.build_client()?;
         client
             .update_item_metadata(section_key, plex_type, rating_key, update)
@@ -373,32 +594,49 @@ impl PlexEngine {
         monarr_or_plex_path: Option<String>,
         dry_run: bool,
     ) -> Result<PlexScanLogEntry> {
-        let client = self.build_client()?;
-        let cfg = self.current_config();
+        let (cfg, generation, coalescer) = self.scan_snapshot();
+        let client = self.client_for(&cfg)?;
         let mapper = PathMapper::new(cfg.path_mappings);
-        let sections = self.db.list_plex_sections().await.unwrap_or_default();
+        let sections = self.db.list_plex_sections().await?;
 
         let mapped_path = monarr_or_plex_path
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|p| mapper.map_to_plex(std::path::Path::new(p)));
 
-        let sec_key = if let Some(sk) = section_key.filter(|s| !s.trim().is_empty()) {
-            sk
-        } else if let Some(ref mp) = mapped_path {
-            mapper
+        let allowed = |key: &str| {
+            key.parse::<u32>().is_ok_and(|k| {
+                k > 0
+                    && key == k.to_string()
+                    && (cfg.sections.is_empty() || cfg.sections.contains(&k))
+            })
+        };
+        let outside = || {
+            MonarrError::Policy(
+                "Plex scan outside configured sections. Sync the library and check the target"
+                    .into(),
+            )
+        };
+        let sec_key = if let Some(ref mp) = mapped_path {
+            if mp.split(['/', '\\']).any(|part| part == "..") || mp.chars().any(char::is_control) {
+                return Err(outside());
+            }
+            let resolved = mapper
                 .resolve_section(mp, &sections, &cfg.sections)
-                .map(|s| s.section_key.clone())
-                .or_else(|| sections.first().map(|s| s.section_key.clone()))
-                .ok_or_else(|| {
-                    MonarrError::Config(
-                        "Unable to resolve Plex section; sync Plex sections or specify section_key"
-                            .into(),
-                    )
-                })?
+                .ok_or_else(outside)?;
+            if section_key
+                .as_ref()
+                .is_some_and(|key| key != &resolved.section_key)
+            {
+                return Err(outside());
+            }
+            resolved.section_key.clone()
+        } else if let Some(sk) = section_key {
+            sk
         } else {
             sections
-                .first()
+                .iter()
+                .find(|s| allowed(&s.section_key))
                 .map(|s| s.section_key.clone())
                 .ok_or_else(|| {
                     MonarrError::Config(
@@ -407,7 +645,19 @@ impl PlexEngine {
                 })?
         };
 
-        self.coalescer
+        if !allowed(&sec_key) {
+            return Err(outside());
+        }
+        if self.reader_generation.load(AtomicOrdering::Acquire) != generation {
+            return Err(MonarrError::Policy(
+                "Plex server configuration changed during scan".into(),
+            ));
+        }
+
+        if !dry_run {
+            self.invalidate_history_sync();
+        }
+        coalescer
             .scan_now(&client, &self.events, sec_key, mapped_path, dry_run)
             .await
     }
@@ -419,7 +669,7 @@ impl PlexEngine {
         ) {
             return;
         }
-        let cfg = self.current_config();
+        let (cfg, generation, coalescer) = self.scan_snapshot();
         let mapper = PathMapper::new(cfg.path_mappings);
         let sections = self.db.list_plex_sections().await.unwrap_or_default();
         let targets = scanner::resolve_sections_for_import_kind(
@@ -429,16 +679,29 @@ impl PlexEngine {
             &cfg.sections,
             kind,
         );
+        if self.reader_generation.load(AtomicOrdering::Acquire) != generation {
+            return;
+        }
+        if !targets.is_empty() {
+            self.invalidate_history_sync();
+        }
         for (sec_key, dir_opt) in targets {
-            self.coalescer.enqueue(sec_key, dir_opt);
+            coalescer.enqueue(sec_key, dir_opt);
         }
     }
 
     pub async fn flush_pending_scans(&self, dry_run: bool, force_all: bool) -> Result<usize> {
-        let Ok(client) = self.build_client() else {
+        let (cfg, generation, coalescer) = self.scan_snapshot();
+        if coalescer.pending_count() > 0 {
+            self.invalidate_history_sync();
+        }
+        let Ok(client) = self.client_for(&cfg) else {
             return Ok(0);
         };
-        self.coalescer
+        if self.reader_generation.load(AtomicOrdering::Acquire) != generation {
+            return Ok(0);
+        }
+        coalescer
             .flush_ready(&client, &self.events, dry_run, force_all)
             .await
     }
@@ -498,6 +761,129 @@ impl PlexEngine {
         Ok(rep)
     }
 
+    pub async fn scoped_history_aggregate(
+        &self,
+        principal_id: &str,
+        account_id: &str,
+        section_key: &str,
+    ) -> Result<Value> {
+        let clean_principal = principal_id.trim();
+        if clean_principal.is_empty() {
+            return Err(MonarrError::Policy(
+                "principal identity is required for scoped history aggregate".into(),
+            ));
+        }
+        let clean_account = account_id.trim();
+        if clean_account.is_empty() {
+            return Err(MonarrError::Policy(
+                "account scope is required for scoped history aggregate".into(),
+            ));
+        }
+        let clean_section = section_key.trim();
+        if clean_section.is_empty() {
+            return Err(MonarrError::Policy(
+                "library section_key is required for scoped history aggregate".into(),
+            ));
+        }
+
+        let cfg = self.current_config();
+        let configured = cfg.enabled
+            && cfg.url.as_deref().is_some_and(|u| !u.trim().is_empty())
+            && cfg.token.as_ref().is_some_and(|t| !t.is_empty());
+        if !configured {
+            return Err(MonarrError::Config("Plex server is not configured".into()));
+        }
+
+        let since = self.session_observer_since.load(AtomicOrdering::Acquire);
+        let machine_id = {
+            let g = self.live.read().unwrap_or_else(|e| e.into_inner());
+            let PlexHealth::Connected { machine_id, .. } = &g.health else {
+                return Err(MonarrError::Policy("Plex server is not connected".into()));
+            };
+            let clean_machine = machine_id.trim();
+            if clean_machine.is_empty() {
+                return Err(MonarrError::Policy(
+                    "Plex server machine identity is unavailable".into(),
+                ));
+            }
+            if cfg
+                .machine_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .is_some_and(|expected| expected != clean_machine)
+            {
+                return Err(MonarrError::Policy(
+                    "Plex live connection does not match configured server".into(),
+                ));
+            }
+            let Some(at) = g.last_sessions_at else {
+                return Err(MonarrError::Policy(
+                    "Plex live connection state is stale".into(),
+                ));
+            };
+            let age = Utc::now().signed_duration_since(at);
+            if age < chrono::Duration::zero()
+                || age > chrono::Duration::seconds(sessions::PLEX_SESSIONS_STALE_SECS)
+                || (since > 0 && at.timestamp_micros() < since)
+            {
+                return Err(MonarrError::Policy(
+                    "Plex live connection state is stale".into(),
+                ));
+            }
+            clean_machine.to_string()
+        };
+
+        let sections = self
+            .db
+            .list_plex_sections()
+            .await
+            .map_err(redact_scoped_history_error)?;
+        let is_known_persisted = sections
+            .iter()
+            .any(|s| s.section_key.trim() == clean_section);
+        let is_allowed_by_cfg = cfg.sections.is_empty()
+            || clean_section
+                .parse::<u32>()
+                .is_ok_and(|k| cfg.sections.contains(&k));
+        if !is_known_persisted || !is_allowed_by_cfg {
+            return Err(MonarrError::Policy(
+                "unknown or unauthorized library section for scoped history aggregate".into(),
+            ));
+        }
+
+        let server_scope = format!("machine:{machine_id}");
+        let principal = history::HistoryPrincipal {
+            principal_id: clean_principal.to_string(),
+            server_scope: server_scope.clone(),
+            allowed_libraries: vec![clean_section.to_string()],
+            account_scope: clean_account.to_string(),
+            allow_titles: false,
+        };
+        let query = history::HistoryProjectionQuery {
+            target_principal_id: clean_principal.to_string(),
+            server_scope,
+            section_key: Some(clean_section.to_string()),
+            account_scope: clean_account.to_string(),
+            include_titles: false,
+        };
+
+        let complete_before = self.history_complete();
+        let mut agg = history::read_history_aggregate(&self.db, &principal, &query)
+            .await
+            .map_err(redact_scoped_history_error)?;
+        if !(complete_before && self.history_complete()) {
+            agg.completeness = history::HistoryCompleteness::Unknown;
+            agg.total_count = None;
+        }
+
+        serde_json::to_value(&agg).map_err(|e| {
+            MonarrError::Parse(monarr_core::redact_audit_detail(&format!(
+                "failed to serialize scoped history aggregate: {e}"
+            )))
+        })
+    }
+
     pub async fn get_signed_artwork_bytes(&self, item_id: &str) -> Result<(Vec<u8>, String)> {
         self.get_signed_artwork_bytes_for(item_id, "poster").await
     }
@@ -555,6 +941,14 @@ impl Module for PlexEngine {
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
+        struct InvalidateHistoryOnDrop(PlexEngine);
+        impl Drop for InvalidateHistoryOnDrop {
+            fn drop(&mut self) {
+                self.0.invalidate_history_sync();
+            }
+        }
+        let _stop_guard = InvalidateHistoryOnDrop(self.clone());
+
         let mut rx = self.events.subscribe();
         let eng_scan = self.clone();
         let scan_cancel = cancel.clone();
@@ -574,7 +968,7 @@ impl Module for PlexEngine {
                         }
                     }
                     _ = flush_tick.tick() => {
-                        if eng_scan.coalescer.pending_count() > 0 {
+                        if eng_scan.current_coalescer().pending_count() > 0 {
                             if let Err(e) = eng_scan.flush_pending_scans(false, false).await {
                                 warn!(error = %e, "plex scan flush failed");
                             }
@@ -593,16 +987,25 @@ impl Module for PlexEngine {
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
             loop {
-                let interval_secs = eng_sync.current_config().sync_interval_secs.max(300);
-                if eng_sync.build_client().is_ok() {
+                let cfg = eng_sync.current_config();
+                let interval_secs = cfg.sync_interval_secs.max(300);
+                if cfg.enabled && eng_sync.client_for(&cfg).is_ok() {
                     match eng_sync.sync_now().await {
                         Ok(rep) => info!(
                             sections = rep.sections_synced,
                             items = rep.items_synced,
                             "plex library sync complete"
                         ),
-                        Err(e) => debug!(error = %e, "periodic plex library sync skipped/failed"),
+                        Err(e) => {
+                            eng_sync.invalidate_history_sync();
+                            debug!(
+                                error = %monarr_core::redact_audit_detail(&e.to_string()),
+                                "periodic plex library sync skipped/failed"
+                            );
+                        }
                     }
+                } else {
+                    eng_sync.invalidate_history_sync();
                 }
                 tokio::select! {
                     _ = sync_cancel.cancelled() => break,
@@ -614,12 +1017,14 @@ impl Module for PlexEngine {
         // Main supervisor loop: SSE real-time notifications + session hydration + circuit breaker
         loop {
             if cancel.is_cancelled() {
+                self.invalidate_history_sync();
                 break;
             }
             let cfg = self.current_config();
-            match self.build_client() {
+            match self.client_for(&cfg) {
                 Ok(client) => {
-                    let wait = sessions::run_sse_supervisor_step(
+                    let observation = self.observe_sessions(&cfg);
+                    let wait = sessions::run_sse_supervisor_step_with_engine(
                         &client,
                         &self.db,
                         &self.live,
@@ -628,8 +1033,11 @@ impl Module for PlexEngine {
                         cfg.log_player_ips,
                         &cancel,
                         cfg.session_poll_fallback_secs,
+                        Some(self),
                     )
                     .await;
+                    drop(observation);
+                    self.invalidate_history_sync();
                     if wait.is_zero() || cancel.is_cancelled() {
                         break;
                     }
@@ -644,6 +1052,7 @@ impl Module for PlexEngine {
                         g.health = PlexHealth::Unconfigured;
                         g.active_sessions.clear();
                     }
+                    self.invalidate_history_sync();
                     tokio::select! {
                         _ = cancel.cancelled() => break,
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {}
@@ -654,7 +1063,18 @@ impl Module for PlexEngine {
 
         let _ = scan_task.await;
         let _ = sync_task.await;
+        self.invalidate_history_sync();
         Ok(())
+    }
+}
+
+fn redact_scoped_history_error(err: MonarrError) -> MonarrError {
+    match err {
+        MonarrError::Policy(msg) => MonarrError::Policy(monarr_core::redact_audit_detail(&msg)),
+        MonarrError::Config(msg) => MonarrError::Config(monarr_core::redact_audit_detail(&msg)),
+        MonarrError::Database(msg) => MonarrError::Database(monarr_core::redact_audit_detail(&msg)),
+        MonarrError::Parse(msg) => MonarrError::Parse(monarr_core::redact_audit_detail(&msg)),
+        other => MonarrError::Internal(monarr_core::redact_audit_detail(&other.to_string())),
     }
 }
 
@@ -1270,6 +1690,14 @@ mod tests {
         let engine = PlexEngine::new(&cfg, db, events, b"test-hmac-secret".to_vec())
             .await
             .unwrap();
+        assert!(!engine.retention_stream_hold(), "Plex is unconfigured");
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some("http://127.0.0.1:12345".into());
+        cfg.plex.token = Some(SecretString::new("fixture"));
+        engine.update_config(&cfg);
+        assert!(engine.retention_stream_hold(), "no observer");
+        let observer = engine.observe_sessions(&engine.current_config());
+        assert!(engine.retention_stream_hold(), "no successful sample");
 
         let sample = client::PlexSessionSummary {
             session_key: "s1".into(),
@@ -1307,15 +1735,32 @@ mod tests {
             g.last_sessions_at = Some(Utc::now());
         }
         assert!(engine.should_defer_maintenance().is_some());
+        assert!(engine.retention_stream_hold(), "active reader");
+        engine.live.write().unwrap().active_sessions.clear();
+        assert!(!engine.retention_stream_hold(), "fresh idle evidence");
 
         // Stale last_sessions_at past TTL must NOT defer maintenance.
         {
             let mut g = engine.live.write().unwrap();
+            g.active_sessions = vec![sample.clone()];
             g.last_sessions_at = Some(
                 Utc::now() - chrono::Duration::seconds(sessions::PLEX_SESSIONS_STALE_SECS + 10),
             );
         }
         assert!(engine.should_defer_maintenance().is_none());
+        engine.live.write().unwrap().active_sessions.clear();
+        assert!(engine.retention_stream_hold(), "stale idle evidence");
+        engine.live.write().unwrap().last_sessions_at = Some(Utc::now());
+        assert!(!engine.retention_stream_hold());
+        drop(observer);
+        assert!(engine.retention_stream_hold(), "cancelled reader");
+        let _next = engine.observe_sessions(&engine.current_config());
+        engine.live.write().unwrap().last_sessions_at = Some(Utc::now());
+        assert!(!engine.retention_stream_hold());
+        cfg.plex.token = Some(SecretString::new("changed"));
+        engine.update_config(&cfg);
+        assert!(engine.retention_stream_hold(), "previous credentials");
+        let _replacement = engine.observe_sessions(&engine.current_config());
 
         // Degraded outage clears sessions and stops deferring immediately.
         {
@@ -1325,5 +1770,1410 @@ mod tests {
         }
         sessions::mark_client_error(&engine.live, &MonarrError::Network("down".into()));
         assert!(engine.should_defer_maintenance().is_none());
+        assert!(engine.retention_stream_hold(), "degraded reader");
+    }
+
+    #[tokio::test]
+    async fn scoped_history_aggregate_enforces_scope_connection_and_filters() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.upsert_plex_sections_batch(&[
+            monarr_db::plex::PlexSectionRow {
+                section_key: "1".into(),
+                title: "Movies".into(),
+                section_type: "movie".into(),
+                uuid: Some("sec-1".into()),
+                locations: vec!["/media/movies".into()],
+                item_count: 2,
+                last_synced_at: now,
+            },
+            monarr_db::plex::PlexSectionRow {
+                section_key: "2".into(),
+                title: "Private".into(),
+                section_type: "movie".into(),
+                uuid: Some("sec-2".into()),
+                locations: vec!["/media/private".into()],
+                item_count: 1,
+                last_synced_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+        history::projection::record_sync_projection(
+            &db,
+            "machine:m-1",
+            Some("acct-1"),
+            true,
+            Some(1_700_000_002),
+            &[
+                history::projection::ProjectionIngestEvent {
+                    dedup_key: "d1".into(),
+                    rating_key: "rk-1".into(),
+                    section_key: "1".into(),
+                    catalog_item_id: "cat-1".into(),
+                    title: "Secret Movie A".into(),
+                    account_id: "acct-1".into(),
+                    viewed_at_epoch: 1_700_000_001,
+                },
+                history::projection::ProjectionIngestEvent {
+                    dedup_key: "d2".into(),
+                    rating_key: "rk-2".into(),
+                    section_key: "1".into(),
+                    catalog_item_id: "cat-2".into(),
+                    title: "Secret Movie A2".into(),
+                    account_id: "acct-1".into(),
+                    viewed_at_epoch: 1_700_000_002,
+                },
+                history::projection::ProjectionIngestEvent {
+                    dedup_key: "d3".into(),
+                    rating_key: "rk-3".into(),
+                    section_key: "2".into(),
+                    catalog_item_id: "cat-3".into(),
+                    title: "Secret Movie B".into(),
+                    account_id: "acct-1".into(),
+                    viewed_at_epoch: 1_700_000_003,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+        history::projection::record_sync_projection(
+            &db,
+            "machine:m-1",
+            Some("acct-2"),
+            false,
+            Some(1_700_000_010),
+            &[history::projection::ProjectionIngestEvent {
+                dedup_key: "d4".into(),
+                rating_key: "rk-4".into(),
+                section_key: "1".into(),
+                catalog_item_id: "cat-4".into(),
+                title: "Other Account Film".into(),
+                account_id: "acct-2".into(),
+                viewed_at_epoch: 1_700_000_010,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(8), vec![9u8; 32])
+            .await
+            .unwrap();
+
+        // Unconfigured must fail closed.
+        let err_unconfigured = engine
+            .scoped_history_aggregate("admin-1", "acct-1", "1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_unconfigured, MonarrError::Config(_)));
+
+        // Configured but disconnected / degraded must fail closed without leaking raw error details.
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some("http://127.0.0.1:1".into());
+        cfg.plex.token = Some(SecretString::new("plex-secret-tok"));
+        cfg.plex.machine_id = Some("m-1".into());
+        cfg.plex.sections = vec![1];
+        engine.update_config(&cfg);
+        sessions::mark_client_error(
+            &engine.live,
+            &MonarrError::Network("http://plex:secret_tok@127.0.0.1/identity failed".into()),
+        );
+        let err_disconnected = engine
+            .scoped_history_aggregate("admin-1", "acct-1", "1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_disconnected, MonarrError::Policy(_)));
+        assert!(!err_disconnected.to_string().contains("secret_tok"));
+
+        // Connected with stale session timestamp must fail closed.
+        {
+            let mut g = engine.live.write().unwrap();
+            g.health = PlexHealth::Connected {
+                machine_id: "m-1".into(),
+                version: None,
+                friendly_name: None,
+                latency_ms: 1,
+            };
+            g.last_sessions_at = Some(
+                Utc::now() - chrono::Duration::seconds(sessions::PLEX_SESSIONS_STALE_SECS + 10),
+            );
+        }
+        let err_stale = engine
+            .scoped_history_aggregate("admin-1", "acct-1", "1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_stale, MonarrError::Policy(_)));
+
+        // Fresh connected state, but replaced/mismatched machine_id must fail closed.
+        {
+            let mut g = engine.live.write().unwrap();
+            g.health = PlexHealth::Connected {
+                machine_id: "m-old".into(),
+                version: None,
+                friendly_name: None,
+                latency_ms: 1,
+            };
+            g.last_sessions_at = Some(Utc::now());
+        }
+        let err_replaced = engine
+            .scoped_history_aggregate("admin-1", "acct-1", "1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err_replaced, MonarrError::Policy(_)));
+
+        // Valid connected server.
+        let _observer = engine.observe_sessions(&engine.current_config());
+        {
+            let mut g = engine.live.write().unwrap();
+            g.health = PlexHealth::Connected {
+                machine_id: "m-1".into(),
+                version: None,
+                friendly_name: None,
+                latency_ms: 1,
+            };
+            g.last_sessions_at = Some(Utc::now());
+        }
+        let cfg_snapshot = engine.current_config();
+        let sync_epoch = engine.begin_history_sync();
+        engine.finish_history_sync(
+            sync_epoch,
+            &cfg_snapshot,
+            &PlexHistorySyncReport {
+                complete: true,
+                unlinked: 0,
+                held_ambiguous_legacy: 0,
+                ..Default::default()
+            },
+        );
+
+        // Missing principal, account, or library scope must fail closed.
+        assert!(matches!(
+            engine.scoped_history_aggregate("", "acct-1", "1").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            engine.scoped_history_aggregate("admin-1", " ", "1").await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            engine
+                .scoped_history_aggregate("admin-1", "acct-1", "")
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        // Unknown or unconfigured section_key must fail closed.
+        assert!(matches!(
+            engine
+                .scoped_history_aggregate("admin-1", "acct-1", "999")
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            engine
+                .scoped_history_aggregate("admin-1", "acct-1", "2")
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Authorized aggregate read filters to exact library/account and redacts titles/raw IDs.
+        let agg1 = engine
+            .scoped_history_aggregate("admin-1", "acct-1", "1")
+            .await
+            .unwrap();
+        assert_eq!(agg1["completeness"], json!("complete"));
+        assert_eq!(agg1["observed_count"], json!(2));
+        assert_eq!(agg1["total_count"], json!(2));
+        assert_eq!(agg1["by_library"], json!({ "1": 2 }));
+        let serialized1 = agg1.to_string();
+        assert!(!serialized1.contains("Secret Movie"));
+        assert!(!serialized1.contains("admin-1"));
+        assert!(!serialized1.contains("acct-1"));
+        assert!(!serialized1.contains("m-1"));
+        assert!(!serialized1.contains("rk-1"));
+        assert!(!serialized1.contains("cat-1"));
+
+        // Unknown completeness for partial account scope preserves null total_count.
+        let agg2 = engine
+            .scoped_history_aggregate("admin-1", "acct-2", "1")
+            .await
+            .unwrap();
+        assert_eq!(agg2["completeness"], json!("unknown"));
+        assert_eq!(agg2["observed_count"], json!(1));
+        assert_eq!(agg2["total_count"], Value::Null);
+        assert_eq!(agg2["by_library"], json!({ "1": 1 }));
+        assert_eq!(agg2["server_scope_fp"], agg1["server_scope_fp"]);
+        assert_ne!(agg2["account_scope_fp"], agg1["account_scope_fp"]);
+
+        // In-memory invalidation must prevent reporting complete via stale KV while preserving local readback.
+        engine.invalidate_history_sync();
+        let agg_invalidated = engine
+            .scoped_history_aggregate("admin-1", "acct-1", "1")
+            .await
+            .unwrap();
+        assert_eq!(agg_invalidated["completeness"], json!("unknown"));
+        assert_eq!(agg_invalidated["observed_count"], json!(2));
+        assert_eq!(agg_invalidated["total_count"], Value::Null);
+        assert_eq!(agg_invalidated["by_library"], json!({ "1": 2 }));
+    }
+
+    #[tokio::test]
+    async fn signed_artwork_blocks_restricted_links_identically_to_missing_before_cache_or_fetch() {
+        let dir = tempdir().unwrap();
+        let fetch_hits = Arc::new(AtomicUsize::new(0));
+        let fetch_hits_srv = Arc::clone(&fetch_hits);
+
+        let app = Router::new().without_v07_checks().route(
+            "/photo/:/transcode",
+            get(move || {
+                let fetch_hits_srv = Arc::clone(&fetch_hits_srv);
+                async move {
+                    fetch_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "image/jpeg")],
+                        vec![0xFFu8, 0xD8, 0xFF, 0xD9],
+                    )
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:100".into(),
+            kind: MediaKind::Tv,
+            title: "Allowed Show".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: PathBuf::from("/data/tv/Allowed"),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (
+                    id, kind, title, year, external_id, monitored, quality_profile,
+                    root_path, status, metadata_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                monarr_db::rusqlite::params![
+                    "whisparr:200",
+                    "adult",
+                    "Restricted Item",
+                    2024i64,
+                    None::<String>,
+                    1i64,
+                    "default",
+                    "/data/adult/Restricted",
+                    "available",
+                    "{}",
+                    &now_str,
+                    &now_str,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let mk_plex = |rk: &str, cid: &str, title: &str| monarr_db::plex::PlexItemRow {
+            rating_key: rk.into(),
+            section_key: "1".into(),
+            item_type: "show".into(),
+            parent_rating_key: None,
+            title: title.into(),
+            year: Some(2024),
+            catalog_item_id: Some(cid.into()),
+            catalog_node_id: None,
+            match_confidence: Some("exact_guid".into()),
+            file_path: None,
+            guids: vec![],
+            thumb_path: Some(format!("/library/metadata/{rk}/thumb/1")),
+            art_path: None,
+            view_count: 0,
+            last_viewed_at: None,
+            added_at: None,
+            updated_at: now,
+        };
+        db.upsert_plex_items_batch(&[
+            mk_plex("rk-100", "sonarr:100", "Allowed Show"),
+            mk_plex("rk-200", "whisparr:200", "Restricted Item"),
+            mk_plex("rk-300", "orphan:300", "Orphan Show"),
+        ])
+        .await
+        .unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some(format!("http://{addr}"));
+        cfg.plex.token = Some(SecretString::new("plex-secret-tok"));
+
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(8), vec![7u8; 32])
+            .await
+            .unwrap();
+
+        // Pre-warm cache for restricted item to ensure lookup blocks before any cached read.
+        engine
+            .artwork_cache()
+            .write_cached(
+                "plex:rk-200:poster:/library/metadata/rk-200/thumb/1",
+                b"cached-restricted",
+                "image/jpeg",
+            )
+            .unwrap();
+
+        let (bytes, ct) = engine
+            .get_signed_artwork_bytes_for("sonarr:100", "poster")
+            .await
+            .unwrap();
+        assert_eq!(ct, "image/jpeg");
+        assert_eq!(bytes, vec![0xFFu8, 0xD8, 0xFF, 0xD9]);
+        assert_eq!(fetch_hits.load(Ordering::SeqCst), 1);
+
+        let (orphan_bytes, orphan_ct) = engine
+            .get_signed_artwork_bytes_for("orphan:300", "poster")
+            .await
+            .unwrap();
+        assert_eq!(orphan_ct, "image/jpeg");
+        assert_eq!(orphan_bytes, vec![0xFFu8, 0xD8, 0xFF, 0xD9]);
+        assert_eq!(fetch_hits.load(Ordering::SeqCst), 2);
+
+        let restricted_err = engine
+            .get_signed_artwork_bytes_for("whisparr:200", "poster")
+            .await
+            .unwrap_err();
+        let missing_err = engine
+            .get_signed_artwork_bytes_for("missing:400", "poster")
+            .await
+            .unwrap_err();
+        assert_eq!(fetch_hits.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            restricted_err,
+            MonarrError::NotFound(ref msg) if msg == "no Plex artwork linked for 'whisparr:200'"
+        ));
+        assert!(matches!(
+            missing_err,
+            MonarrError::NotFound(ref msg) if msg == "no Plex artwork linked for 'missing:400'"
+        ));
+    }
+
+    #[tokio::test]
+    async fn flush_pending_scans_discards_stale_queue_on_server_swap_without_calling_new_target() {
+        let dir = tempdir().unwrap();
+        let a_refresh_hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let a_refresh_srv = Arc::clone(&a_refresh_hits);
+
+        let b_any_calls = Arc::new(AtomicUsize::new(0));
+        let b_any_identity = Arc::clone(&b_any_calls);
+        let b_any_refresh = Arc::clone(&b_any_calls);
+        let b_any_fallback = Arc::clone(&b_any_calls);
+        let b_refresh_hits: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let b_refresh_srv = Arc::clone(&b_refresh_hits);
+
+        let app_a = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "machineIdentifier": "machine-a",
+                            "version": "1.41.0",
+                            "friendlyName": "Plex-A"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/refresh",
+                get(
+                    move |AxumPath(key): AxumPath<String>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let a_refresh_srv = Arc::clone(&a_refresh_srv);
+                        async move {
+                            a_refresh_srv
+                                .lock()
+                                .unwrap()
+                                .push((key, q.get("path").cloned().unwrap_or_default()));
+                            StatusCode::OK
+                        }
+                    },
+                ),
+            );
+
+        let app_b = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(move || {
+                    let b_any_identity = Arc::clone(&b_any_identity);
+                    async move {
+                        b_any_identity.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "MediaContainer": {
+                                "machineIdentifier": "machine-b",
+                                "version": "1.41.0",
+                                "friendlyName": "Plex-B"
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/library/sections/{key}/refresh",
+                get(
+                    move |AxumPath(key): AxumPath<String>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let b_any_refresh = Arc::clone(&b_any_refresh);
+                        let b_refresh_srv = Arc::clone(&b_refresh_srv);
+                        async move {
+                            b_any_refresh.fetch_add(1, Ordering::SeqCst);
+                            b_refresh_srv
+                                .lock()
+                                .unwrap()
+                                .push((key, q.get("path").cloned().unwrap_or_default()));
+                            StatusCode::OK
+                        }
+                    },
+                ),
+            )
+            .fallback(move || {
+                let b_any_fallback = Arc::clone(&b_any_fallback);
+                async move {
+                    b_any_fallback.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::NOT_FOUND
+                }
+            });
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_plex_sections_batch(&[monarr_db::plex::PlexSectionRow {
+            section_key: "2".into(),
+            title: "TV Shows".into(),
+            section_type: "show".into(),
+            uuid: Some("sec-2".into()),
+            locations: vec!["/share/Media/TV".into()],
+            item_count: 0,
+            last_synced_at: Utc::now(),
+        }])
+        .await
+        .unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some(format!("http://{addr_a}"));
+        cfg.plex.token = Some(SecretString::new("tok-a-synthetic"));
+        cfg.plex.machine_id = Some("machine-a".into());
+        cfg.plex.path_mappings = vec![PlexPathMapping {
+            monarr_prefix: "/data/tv".into(),
+            plex_prefix: "/share/Media/TV".into(),
+        }];
+
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(16), vec![5u8; 32])
+            .await
+            .unwrap();
+
+        // Normal coalescing on server A works as expected.
+        for ep in 1..=3 {
+            engine
+                .enqueue_import_scan(
+                    MediaKind::Tv,
+                    std::path::Path::new(&format!(
+                        "/data/tv/ShowA/Season 01/ShowA.S01E{ep:02}.mkv"
+                    )),
+                )
+                .await;
+        }
+        assert_eq!(engine.flush_pending_scans(false, true).await.unwrap(), 1);
+        assert_eq!(
+            a_refresh_hits.lock().unwrap().as_slice(),
+            &[(
+                "2".to_string(),
+                "/share/Media/TV/ShowA/Season 01".to_string()
+            )]
+        );
+
+        // Queue a scan on A, then swap config to server B (overlapping section key "2").
+        engine
+            .enqueue_import_scan(
+                MediaKind::Tv,
+                std::path::Path::new("/data/tv/SecretShowA/Season 01/Secret.S01E01.mkv"),
+            )
+            .await;
+        assert_eq!(engine.current_coalescer().pending_count(), 1);
+
+        cfg.plex.url = Some(format!("http://{addr_b}"));
+        cfg.plex.token = Some(SecretString::new("tok-b-synthetic"));
+        cfg.plex.machine_id = Some("machine-b".into());
+        engine.update_config(&cfg);
+
+        // Flushing after reader swap must make zero calls to B and disclose no A paths.
+        assert_eq!(engine.flush_pending_scans(false, true).await.unwrap(), 0);
+        assert_eq!(b_any_calls.load(Ordering::SeqCst), 0);
+        assert!(b_refresh_hits.lock().unwrap().is_empty());
+        assert_eq!(a_refresh_hits.lock().unwrap().len(), 1);
+
+        // Normal coalescing and immediate scans on server B work unaffected.
+        for ep in 1..=2 {
+            engine
+                .enqueue_import_scan(
+                    MediaKind::Tv,
+                    std::path::Path::new(&format!(
+                        "/data/tv/ShowB/Season 01/ShowB.S01E{ep:02}.mkv"
+                    )),
+                )
+                .await;
+        }
+        assert_eq!(engine.flush_pending_scans(false, true).await.unwrap(), 1);
+        let log = engine
+            .scan_path_now(
+                Some("2".into()),
+                Some("/data/tv/ShowB/Season 02".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(log.section_key, "2");
+        assert_eq!(
+            log.plex_path.as_deref(),
+            Some("/share/Media/TV/ShowB/Season 02")
+        );
+        assert_eq!(
+            b_refresh_hits.lock().unwrap().as_slice(),
+            &[
+                (
+                    "2".to_string(),
+                    "/share/Media/TV/ShowB/Season 01".to_string()
+                ),
+                (
+                    "2".to_string(),
+                    "/share/Media/TV/ShowB/Season 02".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn history_complete_tracks_bounded_sync_and_rejects_unlinked_incomplete_or_failures() {
+        let dir = tempdir().unwrap();
+        let lib_fail = Arc::new(AtomicUsize::new(0));
+        let lib_fail_srv = Arc::clone(&lib_fail);
+        let history_mode = Arc::new(AtomicUsize::new(0));
+        let history_mode_srv = Arc::clone(&history_mode);
+
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "machineIdentifier": "machine-hist",
+                            "version": "1.41.0",
+                            "friendlyName": "Hist-Plex"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections",
+                get(move || {
+                    let lib_fail_srv = Arc::clone(&lib_fail_srv);
+                    async move {
+                        if lib_fail_srv.load(Ordering::SeqCst) == 1 {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "sections failed")
+                                .into_response();
+                        }
+                        Json(json!({
+                            "MediaContainer": {
+                                "Directory": [{
+                                    "key": "2",
+                                    "title": "TV Shows",
+                                    "type": "show",
+                                    "uuid": "uuid-tv",
+                                    "Location": [{ "path": "/share/Media/TV" }]
+                                }]
+                            }
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/library/sections/{key}/all",
+                get(|AxumPath(key): AxumPath<String>| async move {
+                    if key != "2" {
+                        return Json(
+                            json!({ "MediaContainer": { "totalSize": 0, "Metadata": [] } }),
+                        );
+                    }
+                    Json(json!({
+                        "MediaContainer": {
+                            "totalSize": 1,
+                            "Metadata": [{
+                                "ratingKey": "1",
+                                "type": "show",
+                                "title": "Severance",
+                                "year": 2022,
+                                "Guid": [{ "id": "tvdb://371980" }],
+                                "Location": [{ "path": "/share/Media/TV/Severance" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/status/sessions/history/all",
+                get(move || {
+                    let history_mode_srv = Arc::clone(&history_mode_srv);
+                    async move {
+                        match history_mode_srv.load(Ordering::SeqCst) {
+                            1 => (StatusCode::INTERNAL_SERVER_ERROR, "history failed")
+                                .into_response(),
+                            2 => Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [{
+                                        "ratingKey": "9999",
+                                        "title": "Unlinked Show",
+                                        "type": "episode",
+                                        "grandparentRatingKey": "9999",
+                                        "accountID": 10,
+                                        "account": "Alice",
+                                        "viewedAt": 1_700_000_200i64
+                                    }]
+                                }
+                            }))
+                            .into_response(),
+                            _ => Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [{
+                                        "ratingKey": "1",
+                                        "title": "Severance",
+                                        "type": "episode",
+                                        "grandparentRatingKey": "1",
+                                        "accountID": 10,
+                                        "account": "Alice",
+                                        "viewedAt": 1_700_000_100i64
+                                    }]
+                                }
+                            }))
+                            .into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:371980".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: Some("tt11280740".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/data/tv/Severance"),
+            status: "available".into(),
+            metadata_json: json!({ "tvdb_id": 371980 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: "sonarr:371980".into(),
+            scheme: ExternalIdScheme::Tvdb,
+            value: "371980".into(),
+        })
+        .await
+        .unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some(format!("http://{addr}"));
+        cfg.plex.token = Some(SecretString::new("plex-secret-tok"));
+        cfg.plex.machine_id = Some("machine-hist".into());
+
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(16), vec![3u8; 32])
+            .await
+            .unwrap();
+        assert!(!engine.history_complete());
+
+        // Complete bounded sync with 0 unlinked and 0 held legacy rows.
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+
+        // History sync failure preserves sync_now Ok(report) semantics and invalidates completeness.
+        history_mode.store(1, Ordering::SeqCst);
+        let rep = engine.sync_now().await.unwrap();
+        assert_eq!(rep.sections_synced, 1);
+        assert!(!engine.history_complete());
+
+        // Recovery restores completeness.
+        history_mode.store(0, Ordering::SeqCst);
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+
+        // Unlinked row in history report prevents completeness.
+        history_mode.store(2, Ordering::SeqCst);
+        engine.sync_now().await.unwrap();
+        assert!(!engine.history_complete());
+
+        // Recovery restores completeness.
+        history_mode.store(0, Ordering::SeqCst);
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+
+        // Library sync failure returns Err and invalidates completeness.
+        lib_fail.store(1, Ordering::SeqCst);
+        assert!(engine.sync_now().await.is_err());
+        assert!(!engine.history_complete());
+
+        // Direct report checks for complete == false and held_ambiguous_legacy > 0.
+        let plex_cfg = engine.current_config();
+        let ep1 = engine.begin_history_sync();
+        engine.finish_history_sync(
+            ep1,
+            &plex_cfg,
+            &PlexHistorySyncReport {
+                complete: false,
+                unlinked: 0,
+                held_ambiguous_legacy: 0,
+                ..Default::default()
+            },
+        );
+        assert!(!engine.history_complete());
+
+        let ep2 = engine.begin_history_sync();
+        engine.finish_history_sync(
+            ep2,
+            &plex_cfg,
+            &PlexHistorySyncReport {
+                complete: true,
+                unlinked: 0,
+                held_ambiguous_legacy: 1,
+                ..Default::default()
+            },
+        );
+        assert!(!engine.history_complete());
+    }
+
+    #[tokio::test]
+    async fn history_complete_invalidates_on_reload_disable_disconnect_new_scan_stop_and_late_completion(
+    ) {
+        let dir = tempdir().unwrap();
+        let gate_active = Arc::new(AtomicUsize::new(0));
+        let gate_active_srv = Arc::clone(&gate_active);
+        let gate_entered = Arc::new(tokio::sync::Notify::new());
+        let gate_entered_srv = Arc::clone(&gate_entered);
+        let gate_release = Arc::new(tokio::sync::Notify::new());
+        let gate_release_srv = Arc::clone(&gate_release);
+
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "machineIdentifier": "machine-inv",
+                            "version": "1.41.0",
+                            "friendlyName": "Inv-Plex"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "Directory": [{
+                                "key": "2",
+                                "title": "TV Shows",
+                                "type": "show",
+                                "uuid": "uuid-tv",
+                                "Location": [{ "path": "/share/Media/TV" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/all",
+                get(|AxumPath(key): AxumPath<String>| async move {
+                    if key != "2" {
+                        return Json(
+                            json!({ "MediaContainer": { "totalSize": 0, "Metadata": [] } }),
+                        );
+                    }
+                    Json(json!({
+                        "MediaContainer": {
+                            "totalSize": 1,
+                            "Metadata": [{
+                                "ratingKey": "1",
+                                "type": "show",
+                                "title": "Severance",
+                                "year": 2022,
+                                "Guid": [{ "id": "tvdb://371980" }],
+                                "Location": [{ "path": "/share/Media/TV/Severance" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/refresh",
+                get(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/status/sessions",
+                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }),
+            )
+            .route(
+                "/:/eventsource/notifications",
+                get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            )
+            .route(
+                "/status/sessions/history/all",
+                get(move || {
+                    let gate_active_srv = Arc::clone(&gate_active_srv);
+                    let gate_entered_srv = Arc::clone(&gate_entered_srv);
+                    let gate_release_srv = Arc::clone(&gate_release_srv);
+                    async move {
+                        if gate_active_srv.swap(0, Ordering::SeqCst) == 1 {
+                            gate_entered_srv.notify_one();
+                            gate_release_srv.notified().await;
+                        }
+                        Json(json!({
+                            "MediaContainer": {
+                                "Metadata": [{
+                                    "ratingKey": "1",
+                                    "title": "Severance",
+                                    "type": "episode",
+                                    "grandparentRatingKey": "1",
+                                    "accountID": 10,
+                                    "account": "Alice",
+                                    "viewedAt": 1_700_000_100i64
+                                }]
+                            }
+                        }))
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:371980".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: Some("tt11280740".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/data/tv/Severance"),
+            status: "available".into(),
+            metadata_json: json!({ "tvdb_id": 371980 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: "sonarr:371980".into(),
+            scheme: ExternalIdScheme::Tvdb,
+            value: "371980".into(),
+        })
+        .await
+        .unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some(format!("http://{addr}"));
+        cfg.plex.token = Some(SecretString::new("plex-secret-tok"));
+        cfg.plex.machine_id = Some("machine-inv".into());
+
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(16), vec![4u8; 32])
+            .await
+            .unwrap();
+
+        // Sync cleanly -> complete.
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+
+        // Reload invalidates.
+        engine.update_config(&cfg);
+        assert!(!engine.history_complete());
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+
+        // Disabled invalidates.
+        cfg.plex.enabled = false;
+        engine.update_config(&cfg);
+        assert!(!engine.history_complete());
+        cfg.plex.enabled = true;
+        engine.update_config(&cfg);
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+
+        // Disconnect / degraded invalidates.
+        sessions::mark_client_error(&engine.live, &MonarrError::Network("down".into()));
+        assert!(!engine.history_complete());
+        {
+            let mut g = engine.live.write().unwrap();
+            g.health = PlexHealth::Connected {
+                machine_id: "machine-inv".into(),
+                version: None,
+                friendly_name: None,
+                latency_ms: 1,
+            };
+        }
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+
+        // A read-only preview must leave history completeness untouched.
+        engine
+            .scan_path_now(Some("2".into()), None, true)
+            .await
+            .unwrap();
+        assert!(engine.history_complete());
+        assert!(engine
+            .scan_path_now(Some("2".into()), Some("/other/../private".into()), true)
+            .await
+            .is_err());
+        assert!(engine.history_complete());
+
+        // New scan invalidates.
+        engine
+            .scan_path_now(Some("2".into()), None, false)
+            .await
+            .unwrap();
+        assert!(!engine.history_complete());
+
+        // Late completion after config reset must not mark history complete.
+        gate_active.store(1, Ordering::SeqCst);
+        let in_flight_reset = tokio::spawn({
+            let eng = engine.clone();
+            async move { eng.sync_now().await }
+        });
+        gate_entered.notified().await;
+        engine.update_config(&cfg);
+        gate_release.notify_one();
+        in_flight_reset.await.unwrap().unwrap();
+        assert!(
+            !engine.history_complete(),
+            "late completion after config reset must be ignored"
+        );
+
+        // Late completion after new scan must not mark history complete.
+        gate_active.store(1, Ordering::SeqCst);
+        let in_flight_scan = tokio::spawn({
+            let eng = engine.clone();
+            async move { eng.sync_now().await }
+        });
+        gate_entered.notified().await;
+        engine
+            .scan_path_now(Some("2".into()), None, false)
+            .await
+            .unwrap();
+        gate_release.notify_one();
+        in_flight_scan.await.unwrap().unwrap();
+        assert!(
+            !engine.history_complete(),
+            "late completion after new scan must be ignored"
+        );
+
+        // Stop invalidates.
+        engine.sync_now().await.unwrap();
+        assert!(engine.history_complete());
+        let cancel = CancellationToken::new();
+        let run_handle = tokio::spawn({
+            let eng = engine.clone();
+            let c = cancel.clone();
+            async move { eng.run(c).await }
+        });
+        cancel.cancel();
+        run_handle.await.unwrap().unwrap();
+        assert!(!engine.history_complete());
+    }
+
+    #[tokio::test]
+    async fn sse_stop_routes_through_engine_lifecycle_and_handles_partial_error_and_invalidation() {
+        let dir = tempdir().unwrap();
+        let history_mode = Arc::new(AtomicUsize::new(0));
+        let history_mode_srv = Arc::clone(&history_mode);
+        let history_calls = Arc::new(AtomicUsize::new(0));
+        let history_calls_srv = Arc::clone(&history_calls);
+        let gate_active = Arc::new(AtomicUsize::new(0));
+        let gate_active_srv = Arc::clone(&gate_active);
+        let gate_entered = Arc::new(tokio::sync::Notify::new());
+        let gate_entered_srv = Arc::clone(&gate_entered);
+        let gate_release = Arc::new(tokio::sync::Notify::new());
+        let gate_release_srv = Arc::clone(&gate_release);
+
+        let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<
+            std::result::Result<axum::body::Bytes, std::io::Error>,
+        >(16);
+        let sse_rx = Arc::new(tokio::sync::Mutex::new(Some(sse_rx)));
+
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "machineIdentifier": "machine-sse",
+                            "version": "1.41.0",
+                            "friendlyName": "SSE-Plex"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "Directory": [{
+                                "key": "2",
+                                "title": "TV Shows",
+                                "type": "show",
+                                "uuid": "uuid-tv",
+                                "Location": [{ "path": "/share/Media/TV" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/all",
+                get(|AxumPath(key): AxumPath<String>| async move {
+                    if key != "2" {
+                        return Json(
+                            json!({ "MediaContainer": { "totalSize": 0, "Metadata": [] } }),
+                        );
+                    }
+                    Json(json!({
+                        "MediaContainer": {
+                            "totalSize": 1,
+                            "Metadata": [{
+                                "ratingKey": "1",
+                                "type": "show",
+                                "title": "Severance",
+                                "year": 2022,
+                                "Guid": [{ "id": "tvdb://371980" }],
+                                "Location": [{ "path": "/share/Media/TV/Severance" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/refresh",
+                get(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/status/sessions",
+                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }),
+            )
+            .route(
+                "/:/eventsource/notifications",
+                get({
+                    let sse_rx = Arc::clone(&sse_rx);
+                    move || {
+                        let sse_rx = Arc::clone(&sse_rx);
+                        async move {
+                            let rx = sse_rx.lock().await.take().expect("single SSE connection");
+                            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from_stream(stream))
+                                .unwrap()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/status/sessions/history/all",
+                get(move || {
+                    let history_mode_srv = Arc::clone(&history_mode_srv);
+                    let history_calls_srv = Arc::clone(&history_calls_srv);
+                    let gate_active_srv = Arc::clone(&gate_active_srv);
+                    let gate_entered_srv = Arc::clone(&gate_entered_srv);
+                    let gate_release_srv = Arc::clone(&gate_release_srv);
+                    async move {
+                        if gate_active_srv.swap(0, Ordering::SeqCst) == 1 {
+                            gate_entered_srv.notify_one();
+                            gate_release_srv.notified().await;
+                        }
+                        history_calls_srv.fetch_add(1, Ordering::SeqCst);
+                        match history_mode_srv.load(Ordering::SeqCst) {
+                            1 => (StatusCode::INTERNAL_SERVER_ERROR, "history failed")
+                                .into_response(),
+                            2 => Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [{
+                                        "ratingKey": "9999",
+                                        "title": "Unlinked Show",
+                                        "type": "episode",
+                                        "grandparentRatingKey": "9999",
+                                        "accountID": 10,
+                                        "account": "Alice",
+                                        "viewedAt": 1_700_000_200i64
+                                    }]
+                                }
+                            }))
+                            .into_response(),
+                            _ => Json(json!({
+                                "MediaContainer": {
+                                    "Metadata": [{
+                                        "ratingKey": "1",
+                                        "title": "Severance",
+                                        "type": "episode",
+                                        "grandparentRatingKey": "1",
+                                        "accountID": 10,
+                                        "account": "Alice",
+                                        "viewedAt": 1_700_000_100i64
+                                    }]
+                                }
+                            }))
+                            .into_response(),
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:371980".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: Some("tt11280740".into()),
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/data/tv/Severance"),
+            status: "available".into(),
+            metadata_json: json!({ "tvdb_id": 371980 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_external_id(&ExternalIdRef {
+            catalog_item_id: "sonarr:371980".into(),
+            scheme: ExternalIdScheme::Tvdb,
+            value: "371980".into(),
+        })
+        .await
+        .unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some(format!("http://{addr}"));
+        cfg.plex.token = Some(SecretString::new("plex-secret-tok"));
+        cfg.plex.machine_id = Some("machine-sse".into());
+
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(16), vec![6u8; 32])
+            .await
+            .unwrap();
+        let _observer = engine.observe_sessions(&engine.current_config());
+        let client = engine.build_client().unwrap();
+        let cancel = CancellationToken::new();
+
+        let sse_handle = tokio::spawn({
+            let eng = engine.clone();
+            let c = cancel.clone();
+            async move {
+                sessions::run_sse_supervisor_step_with_engine(
+                    &client,
+                    &eng.db,
+                    &eng.live,
+                    &eng.events,
+                    false,
+                    false,
+                    &c,
+                    60,
+                    Some(&eng),
+                )
+                .await
+            }
+        });
+
+        let wait_for_calls = |target: usize| {
+            let history_calls = Arc::clone(&history_calls);
+            async move {
+                for _ in 0..100 {
+                    if history_calls.load(Ordering::SeqCst) >= target {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("timed out waiting for history calls >= {target}");
+            }
+        };
+
+        let stop_frame = axum::body::Bytes::from_static(
+            b"data: {\"NotificationContainer\":{\"type\":\"playing\",\"PlaySessionStateNotification\":[{\"state\":\"stopped\"}]}}\n\n",
+        );
+
+        // 1. Stop-triggered sync succeeds -> updates last_sync, history_complete, and scoped_history_aggregate.
+        sse_tx.send(Ok(stop_frame.clone())).await.unwrap();
+        wait_for_calls(1).await;
+        for _ in 0..50 {
+            if engine.history_complete() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(engine.history_complete());
+        let snap = engine.status_snapshot().await;
+        assert_eq!(snap.last_sync.as_ref().map(|s| s.sections_synced), Some(1));
+        assert_eq!(snap.last_sync.as_ref().map(|s| s.items_synced), Some(1));
+        let agg_ok = engine
+            .scoped_history_aggregate("admin-1", "10", "2")
+            .await
+            .unwrap();
+        assert_eq!(agg_ok["completeness"], json!("complete"));
+        assert_eq!(agg_ok["observed_count"], json!(1));
+        assert_eq!(agg_ok["total_count"], json!(1));
+
+        // 2. Subsequent stop-triggered partial/unlinked sync invalidates completeness & scoped aggregate.
+        history_mode.store(2, Ordering::SeqCst);
+        sse_tx.send(Ok(stop_frame.clone())).await.unwrap();
+        wait_for_calls(2).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!engine.history_complete());
+        let agg_partial = engine
+            .scoped_history_aggregate("admin-1", "10", "2")
+            .await
+            .unwrap();
+        assert_eq!(agg_partial["completeness"], json!("unknown"));
+        assert_eq!(agg_partial["observed_count"], json!(1));
+        assert_eq!(agg_partial["total_count"], Value::Null);
+
+        // Recover completeness via stop-triggered sync.
+        history_mode.store(0, Ordering::SeqCst);
+        sse_tx.send(Ok(stop_frame.clone())).await.unwrap();
+        wait_for_calls(3).await;
+        for _ in 0..50 {
+            if engine.history_complete() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(engine.history_complete());
+
+        // 3. Subsequent stop-triggered history error invalidates completeness & prevents stale KV complete.
+        history_mode.store(1, Ordering::SeqCst);
+        sse_tx.send(Ok(stop_frame.clone())).await.unwrap();
+        wait_for_calls(4).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!engine.history_complete());
+        let agg_err = engine
+            .scoped_history_aggregate("admin-1", "10", "2")
+            .await
+            .unwrap();
+        assert_eq!(agg_err["completeness"], json!("unknown"));
+        assert_eq!(agg_err["observed_count"], json!(1));
+        assert_eq!(agg_err["total_count"], Value::Null);
+
+        // Recover completeness, then verify in-memory invalidation + stale epoch on stop.
+        history_mode.store(0, Ordering::SeqCst);
+        sse_tx.send(Ok(stop_frame.clone())).await.unwrap();
+        wait_for_calls(5).await;
+        for _ in 0..50 {
+            if engine.history_complete() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(engine.history_complete());
+
+        engine.invalidate_history_sync();
+        assert!(!engine.history_complete());
+        let agg_inv = engine
+            .scoped_history_aggregate("admin-1", "10", "2")
+            .await
+            .unwrap();
+        assert_eq!(agg_inv["completeness"], json!("unknown"));
+        assert_eq!(agg_inv["observed_count"], json!(1));
+        assert_eq!(agg_inv["total_count"], Value::Null);
+
+        gate_active.store(1, Ordering::SeqCst);
+        sse_tx.send(Ok(stop_frame)).await.unwrap();
+        gate_entered.notified().await;
+        engine.update_config(&cfg);
+        gate_release.notify_one();
+        wait_for_calls(6).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!engine.history_complete());
+        let agg_stale_epoch = engine
+            .scoped_history_aggregate("admin-1", "10", "2")
+            .await
+            .unwrap();
+        assert_eq!(agg_stale_epoch["completeness"], json!("unknown"));
+        assert_eq!(agg_stale_epoch["observed_count"], json!(1));
+        assert_eq!(agg_stale_epoch["total_count"], Value::Null);
+
+        cancel.cancel();
+        let _ = sse_handle.await.unwrap();
     }
 }

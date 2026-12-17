@@ -244,6 +244,61 @@ fn build_sync_state_row(r: RawSyncStateTuple) -> MetadataSyncStateRow {
 }
 
 impl Database {
+    /// Upsert a catalog artwork record on an existing SQLite connection (such as an
+    /// active transaction). When `respect_pin` is `true`, an existing row with
+    /// `pinned = 1` is preserved and `Ok(false)` is returned.
+    pub fn upsert_catalog_artwork_in(
+        conn: &rusqlite::Connection,
+        r: &CatalogArtworkRow,
+        respect_pin: bool,
+    ) -> Result<bool> {
+        if respect_pin {
+            let is_pinned: Option<i64> = conn
+                .query_row(
+                    "SELECT pinned FROM catalog_artwork
+                     WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3
+                     AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))",
+                    params![r.catalog_item_id, r.kind, r.season_number],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if is_pinned == Some(1) {
+                return Ok(false);
+            }
+        }
+        let changed = conn.execute(
+            "INSERT INTO catalog_artwork
+                (catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11 FROM catalog_items
+             WHERE id = ?1 AND NOT monarr_restricted_kind(kind)
+             ON CONFLICT(catalog_item_id, kind, season_number) DO UPDATE SET
+                source = excluded.source,
+                source_ref = excluded.source_ref,
+                cache_key = excluded.cache_key,
+                pinned = excluded.pinned,
+                width = excluded.width,
+                height = excluded.height,
+                etag = excluded.etag,
+                updated_at = excluded.updated_at",
+            params![
+                r.catalog_item_id,
+                r.kind,
+                r.season_number,
+                r.source,
+                r.source_ref,
+                r.cache_key,
+                if r.pinned { 1 } else { 0 },
+                r.width,
+                r.height,
+                r.etag,
+                r.updated_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
     /// Upsert a catalog artwork record. When `respect_pin` is `true`, an existing
     /// row with `pinned = 1` is preserved and `Ok(false)` is returned.
     pub async fn upsert_catalog_artwork(
@@ -252,52 +307,8 @@ impl Database {
         respect_pin: bool,
     ) -> Result<bool> {
         let r = row.clone();
-        self.with_conn(move |conn| {
-            if respect_pin {
-                let is_pinned: Option<i64> = conn
-                    .query_row(
-                        "SELECT pinned FROM catalog_artwork
-                         WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3",
-                        params![r.catalog_item_id, r.kind, r.season_number],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if is_pinned == Some(1) {
-                    return Ok(false);
-                }
-            }
-            conn.execute(
-                "INSERT INTO catalog_artwork
-                    (catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-                 ON CONFLICT(catalog_item_id, kind, season_number) DO UPDATE SET
-                    source = excluded.source,
-                    source_ref = excluded.source_ref,
-                    cache_key = excluded.cache_key,
-                    pinned = excluded.pinned,
-                    width = excluded.width,
-                    height = excluded.height,
-                    etag = excluded.etag,
-                    updated_at = excluded.updated_at",
-                params![
-                    r.catalog_item_id,
-                    r.kind,
-                    r.season_number,
-                    r.source,
-                    r.source_ref,
-                    r.cache_key,
-                    if r.pinned { 1 } else { 0 },
-                    r.width,
-                    r.height,
-                    r.etag,
-                    r.updated_at.to_rfc3339(),
-                ],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(true)
-        })
-        .await
+        self.with_conn(move |conn| Self::upsert_catalog_artwork_in(conn, &r, respect_pin))
+            .await
     }
 
     pub async fn unpin_catalog_artwork(
@@ -312,7 +323,8 @@ impl Database {
             let changed = conn
                 .execute(
                     "UPDATE catalog_artwork SET pinned = 0, updated_at = ?4
-                     WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3",
+                     WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3
+                         AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))",
                     params![item_id, kind, season_number, Utc::now().to_rfc3339()],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -335,7 +347,8 @@ impl Database {
                     .prepare_cached(
                         "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
                          FROM catalog_artwork
-                         WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3",
+                         WHERE catalog_item_id = ?1 AND kind = ?2 AND season_number = ?3
+                         AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 stmt.query_row(params![item_id, kind, season_number], map_raw_artwork)
@@ -359,6 +372,7 @@ impl Database {
                         "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
                          FROM catalog_artwork
                          WHERE catalog_item_id = ?1
+                         AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))
                          ORDER BY kind ASC, season_number ASC",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -391,6 +405,7 @@ impl Database {
                                 "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
                                  FROM catalog_artwork
                                  WHERE (catalog_item_id, kind, season_number) > (?1, ?2, ?3)
+                                   AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))
                                  ORDER BY catalog_item_id ASC, kind ASC, season_number ASC
                                  LIMIT ?4",
                             )
@@ -398,6 +413,7 @@ impl Database {
                             conn.prepare_cached(
                                 "SELECT catalog_item_id, kind, season_number, source, source_ref, cache_key, pinned, width, height, etag, updated_at
                                  FROM catalog_artwork
+                                 WHERE EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))
                                  ORDER BY catalog_item_id ASC, kind ASC, season_number ASC
                                  LIMIT ?1",
                             )
@@ -441,10 +457,11 @@ impl Database {
     pub async fn upsert_metadata_sync_state(&self, row: &MetadataSyncStateRow) -> Result<()> {
         let r = row.clone();
         self.with_conn(move |conn| {
-            conn.execute(
+            let changed = conn.execute(
                 "INSERT INTO metadata_sync_state
                     (catalog_item_id, provider_used, last_attempted_at, last_succeeded_at, next_retry_at, failure_count, last_error, etag)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM catalog_items
+                 WHERE id = ?1 AND NOT monarr_restricted_kind(kind)
                  ON CONFLICT(catalog_item_id) DO UPDATE SET
                     provider_used = excluded.provider_used,
                     last_attempted_at = excluded.last_attempted_at,
@@ -465,6 +482,9 @@ impl Database {
                 ],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if changed == 0 {
+                return Err(MonarrError::NotFound("catalog item".into()));
+            }
             Ok(())
         })
         .await
@@ -480,7 +500,8 @@ impl Database {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT catalog_item_id, provider_used, last_attempted_at, last_succeeded_at, next_retry_at, failure_count, last_error, etag
-                         FROM metadata_sync_state WHERE catalog_item_id = ?1",
+                         FROM metadata_sync_state WHERE catalog_item_id = ?1
+                         AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 stmt.query_row(params![item_id], map_raw_sync_state)
@@ -498,7 +519,8 @@ impl Database {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT catalog_item_id, provider_used, last_attempted_at, last_succeeded_at, next_retry_at, failure_count, last_error, etag
-                         FROM metadata_sync_state",
+                         FROM metadata_sync_state
+                         WHERE EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let rows = stmt
@@ -523,7 +545,8 @@ impl Database {
         let pinned_count: usize = self
             .with_conn(|conn| {
                 let mut stmt = conn
-                    .prepare_cached("SELECT COUNT(*) FROM catalog_artwork WHERE pinned != 0")
+                    .prepare_cached("SELECT COUNT(*) FROM catalog_artwork WHERE pinned != 0
+                        AND EXISTS (SELECT 1 FROM catalog_items c WHERE c.id = catalog_item_id AND NOT monarr_restricted_kind(c.kind))")
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let count: i64 = stmt
                     .query_row([], |r| r.get(0))
@@ -932,6 +955,51 @@ mod tests {
         assert_eq!(cov.missing_poster, 0);
         assert_eq!(cov.missing_fanart, 1);
         assert_eq!(cov.missing_overview, 1);
+
+        // Old snapshots can contain disabled records with cached artwork.
+        assert!(db.upsert_catalog_artwork(&pinned_row, false).await.unwrap());
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE catalog_items SET kind = 'xxx' WHERE id = 'mov-meta-1'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(db
+            .get_catalog_artwork(&item.id, "poster", -1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .list_catalog_artwork_for_item(&item.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db.list_all_catalog_artwork().await.unwrap().is_empty());
+        assert!(!db
+            .unpin_catalog_artwork(&item.id, "poster", -1)
+            .await
+            .unwrap());
+        assert!(!db
+            .upsert_catalog_artwork(&overwrite_attempt, false)
+            .await
+            .unwrap());
+        assert!(db
+            .get_metadata_sync_state(&item.id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db.list_metadata_sync_states().await.unwrap().is_empty());
+        assert!(db.upsert_metadata_sync_state(&sync_row).await.is_err());
+        assert_eq!(
+            db.metadata_coverage_stats()
+                .await
+                .unwrap()
+                .pinned_artwork_count,
+            0
+        );
     }
 
     #[tokio::test]
@@ -1015,5 +1083,60 @@ mod tests {
         assert_eq!(cov.missing_overview, 2);
         assert_eq!(cov.missing_external_ids, 2);
         assert_eq!(cov.due_backfill_count, 3);
+    }
+
+    #[tokio::test]
+    async fn upsert_catalog_artwork_in_rolls_back_with_immediate_transaction() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "mov-tx-rollback-1".to_string(),
+            kind: MediaKind::Movie,
+            title: "Dune".to_string(),
+            year: Some(2021),
+            external_id: Some("tmdb:438631".to_string()),
+            monitored: true,
+            quality_profile: "default".to_string(),
+            root_path: PathBuf::from("/media/movies"),
+            status: "wanted".to_string(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await.unwrap();
+
+        let artwork = CatalogArtworkRow {
+            catalog_item_id: item.id.clone(),
+            kind: "poster".to_string(),
+            season_number: -1,
+            source: "tmdb".to_string(),
+            source_ref: "https://image.tmdb.org/t/p/w342/dune.jpg".to_string(),
+            cache_key: Some("mov-tx-rollback-1:poster:-1".to_string()),
+            pinned: false,
+            width: Some(342),
+            height: Some(513),
+            etag: None,
+            updated_at: now,
+        };
+
+        let art_for_tx = artwork.clone();
+        db.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let inserted = Database::upsert_catalog_artwork_in(&tx, &art_for_tx, true)?;
+            assert!(inserted);
+            tx.rollback()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(db
+            .get_catalog_artwork(&item.id, "poster", -1)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

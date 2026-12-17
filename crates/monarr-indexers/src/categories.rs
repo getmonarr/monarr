@@ -6,38 +6,7 @@
 use monarr_core::MediaKind;
 use std::collections::BTreeMap;
 
-/// Standard Newznab category IDs and labels exposed in Torznab `t=caps`.
-pub fn standard_newznab_categories() -> &'static [(u32, &'static str)] {
-    &[
-        (2000, "Movies"),
-        (2030, "Movies/SD"),
-        (2040, "Movies/HD"),
-        (2045, "Movies/UHD"),
-        (2050, "Movies/BluRay"),
-        (2060, "Movies/3D"),
-        (2080, "Movies/Foreign"),
-        (3000, "Audio"),
-        (3010, "Audio/MP3"),
-        (3030, "Audio/Audiobook"),
-        (3040, "Audio/Lossless"),
-        (4000, "PC"),
-        (4050, "PC/Games"),
-        (5000, "TV"),
-        (5020, "TV/Foreign"),
-        (5030, "TV/SD"),
-        (5040, "TV/HD"),
-        (5045, "TV/UHD"),
-        (5050, "TV/Other"),
-        (5060, "TV/Sport"),
-        (5070, "TV/Anime"),
-        (5080, "TV/Documentary"),
-        (6000, "XXX"),
-        (7000, "Books"),
-        (7020, "Books/EBook"),
-        (7030, "Books/Comics"),
-        (8000, "Other"),
-    ]
-}
+pub use monarr_core::standard_newznab_categories;
 
 fn push_unique(out: &mut Vec<u32>, cat: u32) {
     if !out.contains(&cat) {
@@ -485,5 +454,13 @@ mod tests {
         );
         assert_eq!(bhd_categories_param(None, &[5000]), Some("TV".to_string()));
         assert_eq!(bhd_native_to_newznab("Movies"), vec![2000]);
+    }
+
+    #[test]
+    fn standard_newznab_categories_reexports_core_source_of_truth() {
+        assert_eq!(
+            standard_newznab_categories(),
+            monarr_core::standard_newznab_categories()
+        );
     }
 }

@@ -1,4 +1,3 @@
-use chrono::Utc;
 use encoding_rs::{
     Encoding, EUC_KR, GBK, SHIFT_JIS, UTF_16BE, UTF_16LE, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
     WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
@@ -114,6 +113,11 @@ pub struct SubtitleTrackInfo {
 /// Result of resolving embedded subtitle tracks via `0020` `media_file_details` cache or pure-Rust container probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EmbeddedProbeResult {
+    /// Audio from the same fingerprint-matched probe as the subtitle tracks.
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default)]
+    pub audio_verified: bool,
     pub tracks: Vec<MediaSubtitleTrack>,
     pub cache_hit: bool,
     pub probe_source: String,
@@ -136,67 +140,10 @@ fn is_modifier_token(token: &str) -> bool {
     SUBTITLE_MODIFIERS.contains(&lower.as_str())
 }
 
-/// Normalize ISO-639-1 / ISO-639-2 / BCP-47 language codes to lowercase ISO-639-1 where known.
+/// Normalize language tags to ISO 639-1 where available. Preserve detected
+/// three-letter codes even when the compact label catalog lacks a name.
 pub fn normalize_lang_code(raw: &str) -> String {
-    let lc = raw
-        .split(['-', '_'])
-        .next()
-        .unwrap_or(raw)
-        .trim()
-        .to_ascii_lowercase();
-    match lc.as_str() {
-        "eng" => "en".to_string(),
-        "spa" => "es".to_string(),
-        "fra" | "fre" => "fr".to_string(),
-        "deu" | "ger" => "de".to_string(),
-        "ita" => "it".to_string(),
-        "por" => "pt".to_string(),
-        "jpn" => "ja".to_string(),
-        "kor" => "ko".to_string(),
-        "zho" | "chi" => "zh".to_string(),
-        "rus" => "ru".to_string(),
-        "nld" | "dut" => "nl".to_string(),
-        "pol" => "pl".to_string(),
-        "swe" => "sv".to_string(),
-        "nor" | "nob" | "nno" => "no".to_string(),
-        "dan" => "da".to_string(),
-        "fin" => "fi".to_string(),
-        "ara" => "ar".to_string(),
-        "ces" | "cze" => "cs".to_string(),
-        "ell" | "gre" => "el".to_string(),
-        "heb" => "he".to_string(),
-        "hin" => "hi".to_string(),
-        "hun" => "hu".to_string(),
-        "ind" => "id".to_string(),
-        "msa" | "may" => "ms".to_string(),
-        "ron" | "rum" => "ro".to_string(),
-        "slk" | "slo" => "sk".to_string(),
-        "tha" => "th".to_string(),
-        "tur" => "tr".to_string(),
-        "ukr" => "uk".to_string(),
-        "vie" => "vi".to_string(),
-        _ if lc.is_empty() => "und".to_string(),
-        _ => lc,
-    }
-}
-
-fn is_iso_lang_tag(token: &str) -> bool {
-    if token.is_empty() || is_modifier_token(token) {
-        return false;
-    }
-    let mut parts = token.split('-');
-    let Some(primary) = parts.next() else {
-        return false;
-    };
-    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return false;
-    }
-    for subtag in parts {
-        if !(2..=8).contains(&subtag.len()) || !subtag.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return false;
-        }
-    }
-    true
+    crate::subtitle_languages::normalize_tag(raw).unwrap_or_else(|| "und".to_owned())
 }
 
 fn parse_subtitle_suffix(suffix: &str) -> Option<(Option<String>, bool, bool, bool)> {
@@ -204,29 +151,33 @@ fn parse_subtitle_suffix(suffix: &str) -> Option<(Option<String>, bool, bool, bo
         return Some((None, false, false, false));
     }
     let trimmed = suffix.strip_prefix('.')?;
-    if trimmed.is_empty() {
-        return None;
-    }
-    let tokens: Vec<&str> = trimmed.split('.').collect();
+    // "hi" alone is Hindi. With an explicit language (in either order) it
+    // denotes hearing-impaired captions. "hin" is always a language code.
+    let has_language = trimmed.split('.').any(|s| !is_modifier_token(s));
     let mut lang: Option<String> = None;
     let mut forced = false;
     let mut hearing_impaired = false;
     let mut default = false;
-    for tok in tokens {
-        let lower = tok.to_ascii_lowercase();
-        if is_iso_lang_tag(tok) {
-            if lang.is_none() {
-                lang = Some(normalize_lang_code(tok));
+    for tok in trimmed.split('.') {
+        match tok.to_ascii_lowercase().as_str() {
+            "forced" => forced = true,
+            "hi" if !has_language && lang.is_none() => lang = Some("hi".to_owned()),
+            "sdh" | "hi" | "cc" => hearing_impaired = true,
+            "default" => default = true,
+            "signs" | "songs" | "full" => {}
+            _ => {
+                if tok.trim() != tok {
+                    return None;
+                }
+                let code = crate::subtitle_languages::normalize_tag(tok)?;
+                if matches!(code.as_str(), "und" | "mul" | "zxx" | "mis") {
+                    continue;
+                }
+                if lang.as_ref().is_some_and(|first| first != &code) {
+                    return None;
+                }
+                lang = Some(code);
             }
-        } else if is_modifier_token(&lower) {
-            match lower.as_str() {
-                "forced" => forced = true,
-                "sdh" | "hi" | "cc" => hearing_impaired = true,
-                "default" => default = true,
-                _ => {}
-            }
-        } else {
-            return None;
         }
     }
     Some((lang, forced, hearing_impaired, default))
@@ -326,35 +277,174 @@ pub fn discover_subtitles(media_path: &Path) -> Vec<SubtitleTrack> {
         .collect()
 }
 
+fn is_video_extension(ext: &str, media_ext: Option<&str>) -> bool {
+    let lower = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if let Some(m_ext) = media_ext {
+        if lower == m_ext.trim().trim_start_matches('.').to_ascii_lowercase() {
+            return true;
+        }
+    }
+    matches!(
+        lower.as_str(),
+        "mkv"
+            | "mp4"
+            | "m4v"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "flv"
+            | "webm"
+            | "mpg"
+            | "mpeg"
+            | "ts"
+            | "m2ts"
+            | "mts"
+            | "vob"
+            | "ogv"
+            | "3gp"
+            | "divx"
+            | "asf"
+            | "rmvb"
+    )
+}
+
+fn stem_owns_candidate(owner_stem: &str, candidate_stem: &str) -> bool {
+    candidate_stem == owner_stem
+        || (candidate_stem.len() > owner_stem.len()
+            && candidate_stem.starts_with(owner_stem)
+            && candidate_stem.as_bytes().get(owner_stem.len()) == Some(&b'.'))
+}
+
 /// Discover all allowlisted sidecar subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`, `.sub`, `.idx`)
 /// alongside `media_path`.
 pub fn discover_all_sidecars(media_path: &Path) -> Vec<ParsedSidecarMetadata> {
+    let parent = sidecar_parent(media_path);
+    find_sidecars(media_path, parent, directory_names(parent))
+}
+
+fn sidecar_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn directory_names(parent: &Path) -> impl Iterator<Item = String> {
+    std::fs::read_dir(parent)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+}
+
+/// A single request visits media files in path order. Keep only the current
+/// directory and use the same ownership and symlink checks as a fresh scan.
+#[cfg(feature = "subtitles")]
+#[derive(Default)]
+pub(crate) struct SidecarListing {
+    directory: PathBuf,
+    names: Vec<String>,
+}
+
+#[cfg(feature = "subtitles")]
+impl SidecarListing {
+    pub(crate) fn discover(&mut self, media_path: &Path) -> Vec<ParsedSidecarMetadata> {
+        let parent = sidecar_parent(media_path);
+        if parent != self.directory {
+            self.directory = parent.to_owned();
+            self.names = directory_names(parent).collect();
+            self.names.sort_unstable();
+        }
+        let Some(stem) = media_path.file_stem().and_then(|s| s.to_str()) else {
+            return Vec::new();
+        };
+        let prefix = format!("{stem}.");
+        let first = self.names.partition_point(|name| name < &prefix);
+        let matching = self.names[first..]
+            .iter()
+            .take_while(|name| name.starts_with(&prefix));
+        find_sidecars(media_path, parent, matching)
+    }
+}
+
+fn find_sidecars(
+    media_path: &Path,
+    parent: &Path,
+    names: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Vec<ParsedSidecarMetadata> {
     let Some(media_stem) = media_path.file_stem().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    let parent = match media_path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let Ok(entries) = std::fs::read_dir(parent) else {
+    let Some(media_fname) = media_path.file_name().and_then(|n| n.to_str()) else {
         return Vec::new();
     };
+    match std::fs::symlink_metadata(media_path) {
+        Ok(lmeta) if !lmeta.file_type().is_file() => return Vec::new(),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Vec::new(),
+        _ => {}
+    }
+    let media_ext = media_path.extension().and_then(|e| e.to_str());
+    let mut candidates = Vec::new();
+    let mut longer_video_stems = Vec::new();
+    for name in names {
+        let fname = name.as_ref();
+        let fname_path = Path::new(fname);
+        let is_video_ext = fname_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| is_video_extension(ext, media_ext));
+        let video_stem = if is_video_ext {
+            fname_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|stem| {
+                    (fname != media_fname && *stem == media_stem)
+                        || (*stem != media_stem && stem_owns_candidate(media_stem, stem))
+                })
+        } else {
+            None
+        };
+        let parsed_sidecar = parse_sidecar_filename(media_stem, fname);
 
-    let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        if video_stem.is_none() && parsed_sidecar.is_none() {
             continue;
         }
-        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+
+        let path = parent.join(fname);
+        let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if let Some(mut meta) = parse_sidecar_filename(media_stem, fname) {
-            meta.path = path;
-            found.push(meta);
+        let ftype = lmeta.file_type();
+
+        if let Some(stem) = video_stem {
+            if ftype.is_file() || ftype.is_symlink() {
+                if fname != media_fname && stem == media_stem {
+                    // Fail closed when multiple videos in the same directory share this stem.
+                    return Vec::new();
+                }
+                if stem != media_stem && stem_owns_candidate(media_stem, stem) {
+                    longer_video_stems.push(stem.to_string());
+                }
+            }
+        }
+
+        if ftype.is_file() {
+            if let Some(mut meta) = parsed_sidecar {
+                meta.path = path;
+                candidates.push(meta);
+            }
         }
     }
-    found.sort_by(|a, b| {
+
+    if !longer_video_stems.is_empty() {
+        candidates.retain(|meta| {
+            let Some(cand_stem) = meta.path.file_stem().and_then(|s| s.to_str()) else {
+                return false;
+            };
+            !longer_video_stems
+                .iter()
+                .any(|other_stem| stem_owns_candidate(other_stem, cand_stem))
+        });
+    }
+    candidates.sort_by(|a, b| {
         a.language
             .as_deref()
             .unwrap_or("")
@@ -362,12 +452,31 @@ pub fn discover_all_sidecars(media_path: &Path) -> Vec<ParsedSidecarMetadata> {
             .then_with(|| a.format.cmp(&b.format))
             .then_with(|| a.path.cmp(&b.path))
     });
-    found
+    candidates
 }
 
 /// Read a subtitle file enforcing the `MAX_SUBTITLE_BYTES` (4 MiB) memory cap,
 /// decoding via BOM / UTF-8 / `encoding_rs` fallback.
 pub fn read_subtitle_bounded(path: &Path) -> Result<String> {
+    let buf = read_subtitle_bytes_bounded(path)?;
+    Ok(decode_subtitle_bytes_to_utf8(&buf, None)?.content)
+}
+
+pub(crate) fn read_subtitle_bytes_bounded(path: &Path) -> Result<Vec<u8>> {
+    let lmeta = std::fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            MonarrError::NotFound(format!("subtitle '{}' missing on disk", path.display()))
+        } else {
+            MonarrError::Io(e)
+        }
+    })?;
+    if !lmeta.file_type().is_file() {
+        return Err(MonarrError::Policy(format!(
+            "subtitle '{}' must be a regular file",
+            path.display()
+        )));
+    }
+
     let file = File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MonarrError::NotFound(format!("subtitle '{}' missing on disk", path.display()))
@@ -376,6 +485,22 @@ pub fn read_subtitle_bounded(path: &Path) -> Result<String> {
         }
     })?;
     let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "subtitle '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
+            return Err(MonarrError::Policy(format!(
+                "subtitle '{}' resolved through symlink or changed during open",
+                path.display()
+            )));
+        }
+    }
     if meta.len() > MAX_SUBTITLE_BYTES as u64 {
         return Err(MonarrError::Policy(format!(
             "subtitle file '{}' exceeds {} byte limit",
@@ -396,8 +521,7 @@ pub fn read_subtitle_bounded(path: &Path) -> Result<String> {
         )));
     }
 
-    let decoded = decode_subtitle_bytes_to_utf8(&buf, None)?;
-    Ok(decoded.content)
+    Ok(buf)
 }
 
 fn fallback_encoding_for_lang(lang_hint: Option<&str>) -> &'static Encoding {
@@ -472,8 +596,7 @@ pub fn decode_subtitle_bytes_to_utf8(
     })
 }
 
-/// Validate that decoded subtitle content actually looks like a subtitle (never HTML error pages).
-pub fn validate_subtitle_content(content: &str, format: SidecarSubtitleFormat) -> Result<()> {
+pub(crate) fn validate_subtitle_envelope(content: &str) -> Result<()> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return Err(MonarrError::Parse("subtitle content is empty".into()));
@@ -493,6 +616,13 @@ pub fn validate_subtitle_content(content: &str, format: SidecarSubtitleFormat) -
         ));
     }
 
+    Ok(())
+}
+
+/// Validate that decoded subtitle content actually looks like a subtitle (never HTML error pages).
+pub fn validate_subtitle_content(content: &str, format: SidecarSubtitleFormat) -> Result<()> {
+    validate_subtitle_envelope(content)?;
+    let trimmed = content.trim();
     match format {
         SidecarSubtitleFormat::Srt | SidecarSubtitleFormat::Vtt => {
             let has_cue = trimmed
@@ -1071,47 +1201,16 @@ pub async fn probe_embedded_tracks_cached(
     media_file_id: &str,
     video_path: &Path,
 ) -> Result<EmbeddedProbeResult> {
-    let path_buf = video_path.to_path_buf();
-    let current_fp = tokio::task::spawn_blocking(move || file_mediainfo_fingerprint(&path_buf))
-        .await
-        .ok()
-        .flatten();
-
-    let mf_id = media_file_id.to_string();
-    let cached: Option<(Option<String>, Option<String>)> = db
-        .with_conn(move |conn| {
-            conn.query_row(
-                "SELECT mediainfo_json, mediainfo_fingerprint
-                 FROM media_file_details
-                 WHERE media_file_id = ?1",
-                params![mf_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
-        })
-        .await?;
-
-    if let Some((Some(json_str), cached_fp)) = cached {
-        let fp_matches = match (&current_fp, &cached_fp) {
-            (Some(cur), Some(c)) => cur == c,
-            (None, _) => true,
-            _ => false,
-        };
-        if fp_matches {
-            if let Ok(summary) = serde_json::from_str::<MediaInfoSummary>(&json_str) {
-                return Ok(EmbeddedProbeResult {
-                    tracks: summary.subtitle_tracks,
-                    cache_hit: true,
-                    probe_source: if summary.probe_source.is_empty() {
-                        "mediainfo_cache".to_string()
-                    } else {
-                        summary.probe_source
-                    },
-                    fingerprint: cached_fp,
-                });
-            }
-        }
+    if !db
+        .verified_media_file(media_file_id)
+        .await?
+        .is_some_and(|f| f.path == video_path)
+    {
+        return Err(MonarrError::NotFound("media file".into()));
+    }
+    let (current_fp, cached) = cached_embedded_tracks(db, media_file_id, video_path).await?;
+    if let Some(result) = cached {
+        return Ok(result);
     }
 
     // Cache miss or stale fingerprint: run bounded pure-Rust MKV/MP4 header probe.
@@ -1131,55 +1230,93 @@ pub async fn probe_embedded_tracks_cached(
         summary.container = Some(ext.to_ascii_lowercase());
     }
 
-    // Cache into media_file_details if the media_file exists in SQLite.
-    let mf_id_save = media_file_id.to_string();
-    let fp_save = current_fp.clone();
-    let now_s = Utc::now().to_rfc3339();
-    let summary_json =
-        serde_json::to_string(&summary).map_err(|e| MonarrError::Database(e.to_string()))?;
-    let _ = db
-        .with_conn(move |conn| {
-            let updated = conn
-                .execute(
-                    "UPDATE media_file_details
-                     SET mediainfo_json = ?2,
-                         mediainfo_probed_at = ?3,
-                         mediainfo_fingerprint = ?4,
-                         updated_at = ?3
-                     WHERE media_file_id = ?1",
-                    params![mf_id_save, summary_json, now_s, fp_save],
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            if updated == 0 {
-                let exists: Option<String> = conn
-                    .query_row(
-                        "SELECT id FROM media_files WHERE id = ?1",
-                        params![mf_id_save],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                if exists.is_some() {
-                    conn.execute(
-                        "INSERT INTO media_file_details (
-                            media_file_id, node_ids_json, quality_json, custom_formats_json,
-                            languages_json, mediainfo_json, mediainfo_probed_at,
-                            mediainfo_fingerprint, updated_at
-                         ) VALUES (?1, '[]', '{}', '[]', '[]', ?2, ?3, ?4, ?3)",
-                        params![mf_id_save, summary_json, now_s, fp_save],
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                }
-            }
-            Ok(())
-        })
-        .await;
+    let fingerprint = current_fp
+        .as_deref()
+        .ok_or_else(|| MonarrError::NotFound("media file".into()))?;
+    db.save_verified_mediainfo(media_file_id, &summary, fingerprint)
+        .await?;
 
     Ok(EmbeddedProbeResult {
+        audio_languages: Vec::new(),
+        audio_verified: false,
         tracks,
         cache_hit: false,
         probe_source: "container_header".to_string(),
         fingerprint: current_fp,
+    })
+}
+
+/// Passive lookup for an already scoped file. A matching fingerprint can
+/// filter a sweep, but cannot authorize probing, writing or enqueueing.
+pub(crate) async fn cached_embedded_tracks(
+    db: &Database,
+    media_file_id: &str,
+    video_path: &Path,
+) -> Result<(Option<String>, Option<EmbeddedProbeResult>)> {
+    let path_buf = video_path.to_path_buf();
+    let current_fp = tokio::task::spawn_blocking(move || file_mediainfo_fingerprint(&path_buf))
+        .await
+        .ok()
+        .flatten();
+
+    let mf_id = media_file_id.to_string();
+    let cached: Option<(Option<String>, Option<String>)> = db
+        .with_conn(move |conn| {
+            conn.query_row(
+                "SELECT mediainfo_json, mediainfo_fingerprint
+                 FROM media_file_details d JOIN media_files f ON f.id=d.media_file_id
+                 WHERE d.media_file_id = ?1 AND f.superseded = 0",
+                params![mf_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+
+    let probe = cached.and_then(|(raw, fingerprint)| {
+        cached_probe(
+            raw.as_deref()?,
+            fingerprint.as_deref()?,
+            current_fp.as_deref()?,
+        )
+    });
+    Ok((current_fp, probe))
+}
+
+pub(crate) fn cached_probe(
+    raw: &str,
+    fingerprint: &str,
+    current: &str,
+) -> Option<EmbeddedProbeResult> {
+    if current != fingerprint {
+        return None;
+    }
+    let summary = serde_json::from_str::<MediaInfoSummary>(raw).ok()?;
+    #[cfg(feature = "subtitles")]
+    let audio_verified = crate::postprocess::unambiguous_audio(&summary);
+    #[cfg(not(feature = "subtitles"))]
+    let audio_verified = false;
+    let audio_languages = if summary.audio_tracks.is_empty() {
+        summary.audio_languages
+    } else {
+        summary
+            .audio_tracks
+            .into_iter()
+            .map(|track| track.language.unwrap_or_else(|| "und".into()))
+            .collect()
+    };
+    Some(EmbeddedProbeResult {
+        audio_languages,
+        audio_verified,
+        tracks: summary.subtitle_tracks,
+        cache_hit: true,
+        probe_source: if summary.probe_source.is_empty() {
+            "mediainfo_cache".to_string()
+        } else {
+            summary.probe_source
+        },
+        fingerprint: Some(fingerprint.to_owned()),
     })
 }
 
@@ -1674,7 +1811,30 @@ pub fn write_sidecar_atomic(
     sidecar_path: &Path,
     utf8_content: &str,
 ) -> Result<PathBuf> {
-    if utf8_content.len() > MAX_SUBTITLE_BYTES {
+    write_sidecar_checked(video_path, sidecar_path, utf8_content.as_bytes(), None)
+}
+
+pub(crate) fn check_sidecar_snapshot(path: &Path, original: &[u8]) -> Result<()> {
+    if !path.symlink_metadata()?.is_file() || read_subtitle_bytes_bounded(path)? != original {
+        return Err(MonarrError::Policy("subtitle changed during sync".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn sidecar_commit_lock() -> std::sync::MutexGuard<'static, ()> {
+    static COMMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    COMMIT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Check a sync input snapshot immediately before replacing it, after staging
+/// and fsync. Compare raw bytes so even encoding-only edits are respected.
+pub(crate) fn write_sidecar_checked(
+    video_path: &Path,
+    sidecar_path: &Path,
+    content: &[u8],
+    expected: Option<&[u8]>,
+) -> Result<PathBuf> {
+    if content.len() > MAX_SUBTITLE_BYTES {
         return Err(MonarrError::Policy(format!(
             "subtitle content exceeds {MAX_SUBTITLE_BYTES} byte limit"
         )));
@@ -1690,19 +1850,30 @@ pub fn write_sidecar_atomic(
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{video_stem}.{}.{seq}.tmp", std::process::id()));
 
-    {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        f.write_all(utf8_content.as_bytes())?;
+    if let Some(original) = expected.filter(|&bytes| bytes == content) {
+        check_sidecar_snapshot(&safe_target, original)?;
+        return Ok(safe_target);
+    }
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)?;
+    let staged = (|| -> Result<()> {
+        f.write_all(content)?;
         f.flush()?;
         f.sync_all()?;
-    }
-
-    if let Err(e) = std::fs::rename(&tmp_path, &safe_target) {
+        drop(f);
+        // Serialize the final check and rename across in-process writers.
+        let _guard = sidecar_commit_lock();
+        if let Some(original) = expected {
+            check_sidecar_snapshot(&safe_target, original)?;
+        }
+        std::fs::rename(&tmp_path, &safe_target)?;
+        Ok(())
+    })();
+    if let Err(e) = staged {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(MonarrError::Io(e));
+        return Err(e);
     }
     Ok(safe_target)
 }
@@ -2024,5 +2195,132 @@ JOHN: (SIGHS) l'm here , l think | know .
             vec!["English", "French"]
         );
         assert!(parse_cached_audio_languages_json(Some("[]")).is_empty());
+    }
+
+    #[test]
+    fn discover_excludes_longer_prefix_variant_video_companions() {
+        let dir = tempdir().unwrap();
+        let base_video = dir.path().join("A.mkv");
+        let ext_video = dir.path().join("A.Extended.mkv");
+        let cut_video = dir.path().join("A.Cut.mkv");
+        std::fs::write(&base_video, b"base").unwrap();
+        std::fs::write(&ext_video, b"ext").unwrap();
+        std::fs::write(&cut_video, b"cut").unwrap();
+
+        let base_sub = dir.path().join("A.en.srt");
+        let ext_sub = dir.path().join("A.Extended.en.srt");
+        let ext_bare = dir.path().join("A.Extended.srt");
+        let cut_sub = dir.path().join("A.Cut.en.srt");
+        let cut_bare = dir.path().join("A.Cut.srt");
+        for p in [&base_sub, &ext_sub, &ext_bare, &cut_sub, &cut_bare] {
+            std::fs::write(p, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+        }
+
+        let base_tracks = discover_subtitles(&base_video);
+        assert_eq!(base_tracks.len(), 1);
+        assert_eq!(base_tracks[0].path, base_sub);
+        assert_eq!(discover_all_sidecars(&base_video).len(), 1);
+
+        let ext_tracks = discover_subtitles(&ext_video);
+        assert_eq!(ext_tracks.len(), 2);
+        assert!(ext_tracks.iter().any(|t| t.path == ext_sub));
+        assert!(ext_tracks.iter().any(|t| t.path == ext_bare));
+
+        let cut_tracks = discover_subtitles(&cut_video);
+        assert_eq!(cut_tracks.len(), 2);
+        assert!(cut_tracks.iter().any(|t| t.path == cut_sub));
+        assert!(cut_tracks.iter().any(|t| t.path == cut_bare));
+    }
+
+    #[test]
+    fn discover_fails_closed_on_tied_same_stem_videos() {
+        let dir = tempdir().unwrap();
+        let mkv = dir.path().join("Movie.mkv");
+        let mp4 = dir.path().join("Movie.mp4");
+        let sub = dir.path().join("Movie.en.srt");
+        std::fs::write(&mkv, b"mkv").unwrap();
+        std::fs::write(&mp4, b"mp4").unwrap();
+        std::fs::write(&sub, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+
+        assert!(discover_all_sidecars(&mkv).is_empty());
+        assert!(discover_subtitles(&mkv).is_empty());
+        assert!(cleanup_sidecars_for_media_file(&mkv).unwrap().is_empty());
+        assert!(sub.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_and_read_reject_symlinks_and_nonregular_files() {
+        let dir = tempdir().unwrap();
+        let film = dir.path().join("Film.mkv");
+        let regular_sub = dir.path().join("Film.en.srt");
+        let target_sub = dir.path().join("Target.srt");
+        let symlink_sub = dir.path().join("Film.fr.srt");
+        let dir_sub = dir.path().join("Film.de.srt");
+        std::fs::write(&film, b"video").unwrap();
+        std::fs::write(&regular_sub, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+        std::fs::write(&target_sub, b"1\n00:00:00,000 --> 00:00:01,000\nsecret\n").unwrap();
+        std::os::unix::fs::symlink(&target_sub, &symlink_sub).unwrap();
+        std::fs::create_dir(&dir_sub).unwrap();
+
+        let tracks = discover_subtitles(&film);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].path, regular_sub);
+        assert!(read_subtitle_bounded(&symlink_sub).is_err());
+
+        let symlink_video = dir.path().join("SymlinkVideo.mkv");
+        let symlink_video_sub = dir.path().join("SymlinkVideo.en.srt");
+        std::os::unix::fs::symlink(&film, &symlink_video).unwrap();
+        std::fs::write(
+            &symlink_video_sub,
+            b"1\n00:00:00,000 --> 00:00:01,000\nhi\n",
+        )
+        .unwrap();
+        assert!(discover_all_sidecars(&symlink_video).is_empty());
+        assert!(discover_subtitles(&symlink_video).is_empty());
+    }
+
+    #[test]
+    fn discover_ignores_non_media_and_preserves_modifier_stem_ownership() {
+        let dir = tempdir().unwrap();
+        let base_video = dir.path().join("Movie.mkv");
+        let forced_video = dir.path().join("Movie.forced.mkv");
+        let base_sub = dir.path().join("Movie.en.srt");
+        let forced_sub = dir.path().join("Movie.forced.en.srt");
+        let unrelated_sub = dir.path().join("Other.en.srt");
+        let nfo = dir.path().join("Movie.nfo");
+        let nested_dir = dir.path().join("Movie.en.srt.dir");
+        std::fs::write(&base_video, b"base").unwrap();
+        std::fs::write(&forced_video, b"forced").unwrap();
+        std::fs::write(&base_sub, b"1\n00:00:00,000 --> 00:00:01,000\nbase\n").unwrap();
+        std::fs::write(&forced_sub, b"1\n00:00:00,000 --> 00:00:01,000\nforced\n").unwrap();
+        std::fs::write(&unrelated_sub, b"unrelated").unwrap();
+        std::fs::write(&nfo, b"<movie/>").unwrap();
+        std::fs::create_dir(&nested_dir).unwrap();
+
+        let base_tracks = discover_subtitles(&base_video);
+        assert_eq!(base_tracks.len(), 1);
+        assert_eq!(base_tracks[0].path, base_sub);
+
+        let forced_tracks = discover_subtitles(&forced_video);
+        assert_eq!(forced_tracks.len(), 1);
+        assert_eq!(forced_tracks[0].path, forced_sub);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_fails_closed_on_tied_same_stem_symlink_video() {
+        let dir = tempdir().unwrap();
+        let mkv = dir.path().join("Movie.mkv");
+        let target = dir.path().join("Target.mp4");
+        let symlink_mp4 = dir.path().join("Movie.mp4");
+        let sub = dir.path().join("Movie.en.srt");
+        std::fs::write(&mkv, b"mkv").unwrap();
+        std::fs::write(&target, b"mp4").unwrap();
+        std::os::unix::fs::symlink(&target, &symlink_mp4).unwrap();
+        std::fs::write(&sub, b"1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+
+        assert!(discover_all_sidecars(&mkv).is_empty());
+        assert!(discover_subtitles(&mkv).is_empty());
     }
 }

@@ -40,6 +40,10 @@ pub enum MonarrEvent {
         backend: TransferBackendKind,
         at: DateTime<Utc>,
     },
+    TransferAttemptReady {
+        attempt: crate::TransferAttemptRef,
+        at: DateTime<Utc>,
+    },
     TransferCompleted {
         info_hash: String,
         name: String,
@@ -424,6 +428,26 @@ impl EventBus {
     }
 
     pub fn publish(&self, mut event: MonarrEvent) {
+        // Shared history, websocket subscribers and notifications all use this
+        // bus. Discard scoped events before either storage or live delivery.
+        match &event {
+            MonarrEvent::FileImported { kind, .. }
+            | MonarrEvent::CatalogItemAdded { kind, .. }
+            | MonarrEvent::CatalogItemDeleted { kind, .. }
+            | MonarrEvent::MediaProbed { kind, .. }
+            | MonarrEvent::TransferFailed {
+                kind: Some(kind), ..
+            }
+            | MonarrEvent::MediaRequested { kind, .. }
+            | MonarrEvent::MediaRequestUpdated { kind, .. }
+            | MonarrEvent::MediaIssueReported { kind, .. }
+            | MonarrEvent::MediaIssueResolved { kind, .. }
+                if kind.is_restricted() =>
+            {
+                return
+            }
+            _ => {}
+        }
         if let MonarrEvent::ReleaseAnnounced { download_url, .. } = &mut event {
             *download_url = crate::secret::redact_url_secrets(download_url);
         }

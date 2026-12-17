@@ -167,7 +167,7 @@ fn build_bucket(r: RawBucketTuple) -> LibraryBucketRow {
 const SELECT_BUCKETS_WITH_COUNT: &str = "
     SELECT b.id, b.name, b.color, b.icon, b.default_root_path, b.default_quality_profile,
            b.sort_order, b.created_at,
-           (SELECT COUNT(*) FROM catalog_items c WHERE c.bucket_id = b.id)
+           (SELECT COUNT(*) FROM catalog_items c WHERE c.bucket_id = b.id AND NOT monarr_restricted_kind(c.kind))
            + (SELECT COUNT(*) FROM youtube_channels y WHERE y.bucket_id = b.id)
            + (SELECT COUNT(*) FROM rss_feeds r WHERE r.bucket_id = b.id) AS item_count
     FROM library_buckets b";
@@ -355,6 +355,13 @@ impl Database {
             let tx = conn
                 .unchecked_transaction()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let locked = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM catalog_items WHERE bucket_id = ?1 AND monarr_restricted_kind(kind))",
+                params![&id], |r| r.get::<_, bool>(0),
+            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+            if locked {
+                return Ok(false);
+            }
             tx.execute(
                 "UPDATE catalog_items SET bucket_id = NULL WHERE bucket_id = ?1",
                 params![&id],
@@ -391,7 +398,7 @@ impl Database {
         self.with_conn(move |conn| {
             let changed = conn
                 .execute(
-                    "UPDATE catalog_items SET bucket_id = ?2, updated_at = ?3 WHERE id = ?1",
+                    "UPDATE catalog_items SET bucket_id = ?2, updated_at = ?3 WHERE id = ?1 AND NOT monarr_restricted_kind(kind)",
                     params![item_id, bucket_id, now],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -404,7 +411,7 @@ impl Database {
         let item_id = item_id.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
-                "SELECT bucket_id FROM catalog_items WHERE id = ?1",
+                "SELECT bucket_id FROM catalog_items WHERE id = ?1 AND NOT monarr_restricted_kind(kind)",
                 params![item_id],
                 |r| r.get::<_, Option<String>>(0),
             )
@@ -419,7 +426,7 @@ impl Database {
         self.with_conn(move |conn| {
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT id, bucket_id FROM catalog_items WHERE bucket_id IS NOT NULL",
+                    "SELECT id, bucket_id FROM catalog_items WHERE bucket_id IS NOT NULL AND NOT monarr_restricted_kind(kind)",
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = collect_rows(&mut stmt, [], |r| {
@@ -548,6 +555,29 @@ mod tests {
             .unwrap();
         assert_eq!(updated.name, "Science & Tech");
         assert_eq!(updated.color, "emerald");
+
+        // A shared legacy bucket cannot expose or detach a restricted item.
+        let change_kind = |kind: &'static str| {
+            db.with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE catalog_items SET kind = ?1 WHERE id = 'tv-blippi'",
+                    params![kind],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+        };
+        change_kind("adult").await.unwrap();
+        let mixed = db.get_library_bucket(&created.id).await.unwrap().unwrap();
+        assert_eq!(mixed.item_count, 2);
+        assert_eq!(db.get_catalog_item_bucket(&item.id).await.unwrap(), None);
+        assert!(db.list_catalog_item_buckets().await.unwrap().is_empty());
+        assert!(!db.set_catalog_item_bucket(&item.id, None).await.unwrap());
+        assert!(!db.delete_library_bucket(&created.id).await.unwrap());
+        change_kind("tv").await.unwrap();
+        assert_eq!(
+            db.get_catalog_item_bucket(&item.id).await.unwrap(),
+            Some(created.id.clone())
+        );
 
         // Delete bucket: MUST clear bucket_id = NULL and NEVER delete media items!
         assert!(db.delete_library_bucket(&created.id).await.unwrap());

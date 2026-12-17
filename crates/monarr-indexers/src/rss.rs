@@ -7,10 +7,56 @@ use monarr_core::{
 use quick_xml::events::{BytesStart, Event as XmlEvent};
 use quick_xml::Reader;
 use reqwest::Client;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+const MAX_RSS_EXTRA_ENTRIES: usize = 64;
+const MAX_RSS_EXTRA_KEY_LEN: usize = 64;
+const MAX_RSS_EXTRA_VALUE_LEN: usize = 256;
+const MAX_RSS_CONFLICT_VALUES: usize = 4;
+
 const NYAA_DEFAULT_BASE_URL: &str = "https://nyaa.si";
+
+impl super::IndexerHub {
+    /// A delayed URL belongs to the credentials and route that produced it.
+    /// Serializing IndexerConfig alone redacts every nonempty secret identically.
+    pub async fn rss_source_scopes(
+        &self,
+        vault: &monarr_core::SecretVault,
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>> {
+        let providers = self.indexers.read().await;
+        let revision = self
+            .resources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision;
+        self.db.ensure_indexer_revision(revision).await?;
+        let mut scopes = std::collections::HashMap::new();
+        for provider in providers.iter().filter(|p| p.cfg.enabled && p.searchable) {
+            let cfg = &provider.cfg;
+            let credentials = [&cfg.api_key, &cfg.api_user, &cfg.passkey, &cfg.cookie]
+                .map(|value| value.as_ref().map(|value| value.expose_secret()));
+            let input = serde_json::to_vec(&(
+                "monarr.rss.source.v1",
+                revision,
+                cfg,
+                credentials,
+                &provider.direct_proxy,
+                &provider.protocol,
+                &provider.source_app,
+                &provider.privacy,
+                &provider.implementation,
+                &provider.preset_id,
+            ))
+            .map_err(|_| MonarrError::Parse("invalid RSS source".into()))?;
+            scopes.insert(
+                cfg.id.clone(),
+                serde_json::json!(*vault.derive_subkey(&input)),
+            );
+        }
+        Ok(scopes)
+    }
+}
 
 pub struct TorrentRssAdapter {
     cfg: IndexerConfig,
@@ -53,14 +99,14 @@ impl IndexerClient for TorrentRssAdapter {
                 self.cfg.id
             )));
         }
-        let resp = self
-            .http
-            .get(url)
-            .send()
+        let resp = crate::gate::send_req_gated(self.http.get(url), self.cfg.proxy_url.as_deref())
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("request failed ({}): {e}", redact_url_secrets(url)),
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("request failed ({}): {msg}", redact_url_secrets(url)),
+                },
             })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
@@ -102,14 +148,14 @@ impl IndexerClient for TorrentRssAdapter {
                 self.cfg.id
             )));
         }
-        let resp = self
-            .http
-            .get(url)
-            .send()
+        let resp = crate::gate::send_req_gated(self.http.get(url), self.cfg.proxy_url.as_deref())
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("request failed ({}): {e}", redact_url_secrets(url)),
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("request failed ({}): {msg}", redact_url_secrets(url)),
+                },
             })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
@@ -219,14 +265,14 @@ impl IndexerClient for NyaaAdapter {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let url = self.build_search_url(query)?;
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        let resp = crate::gate::send_req_gated(self.http.get(&url), self.cfg.proxy_url.as_deref())
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("request failed ({}): {e}", redact_url_secrets(&url)),
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("request failed ({}): {msg}", redact_url_secrets(&url)),
+                },
             })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
@@ -265,6 +311,7 @@ struct FeedItemState {
     current_tag: String,
     current_prefix: String,
     title: String,
+    guid: String,
     enclosure_url: String,
     atom_enclosure_url: String,
     atom_link_url: String,
@@ -282,12 +329,14 @@ struct FeedItemState {
     ul_factor: f64,
     categories: Vec<u32>,
     extra: BTreeMap<String, String>,
+    conflicted_extra: BTreeSet<&'static str>,
     text_buf: String,
 }
 
 impl FeedItemState {
     fn reset(&mut self) {
         self.title.clear();
+        self.guid.clear();
         self.enclosure_url.clear();
         self.atom_enclosure_url.clear();
         self.atom_link_url.clear();
@@ -305,8 +354,243 @@ impl FeedItemState {
         self.ul_factor = 1.0;
         self.categories.clear();
         self.extra.clear();
+        self.conflicted_extra.clear();
         self.text_buf.clear();
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataExtraKind {
+    RecordingId,
+    ForeignTrackId,
+    ForeignReleaseId,
+    Isbn,
+    Asin,
+    Language,
+    Medium,
+}
+
+impl MetadataExtraKind {
+    const fn canonical_key(self) -> &'static str {
+        match self {
+            Self::RecordingId => "recording_id",
+            Self::ForeignTrackId => "foreign_track_id",
+            Self::ForeignReleaseId => "foreign_release_id",
+            Self::Isbn => "isbn",
+            Self::Asin => "asin",
+            Self::Language => "language",
+            Self::Medium => "medium",
+        }
+    }
+
+    fn from_attr_name(name: &str) -> Option<Self> {
+        match name {
+            "recording_id"
+            | "recordingid"
+            | "musicbrainz_recording_id"
+            | "musicbrainzrecordingid"
+            | "mb_recording_id"
+            | "mbrecordingid" => Some(Self::RecordingId),
+            "foreign_track_id"
+            | "foreigntrackid"
+            | "musicbrainz_track_id"
+            | "musicbrainztrackid"
+            | "mb_track_id"
+            | "mbtrackid" => Some(Self::ForeignTrackId),
+            "foreign_release_id"
+            | "foreignreleaseid"
+            | "musicbrainz_release_id"
+            | "musicbrainzreleaseid"
+            | "mb_release_id"
+            | "mbreleaseid" => Some(Self::ForeignReleaseId),
+            "isbn" | "isbn10" | "isbn-10" | "isbn_10" | "isbn13" | "isbn-13" | "isbn_13"
+            | "edition_isbn" | "editionisbn" => Some(Self::Isbn),
+            "asin" | "edition_asin" | "editionasin" => Some(Self::Asin),
+            "language" | "lang" => Some(Self::Language),
+            "medium" | "media" => Some(Self::Medium),
+            _ => None,
+        }
+    }
+}
+
+fn normalize_mb_uuid(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let parsed = Uuid::parse_str(trimmed).ok()?;
+    if parsed.is_nil() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn normalize_isbn(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| *c != '-' && !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let bytes = clean.as_bytes();
+    if bytes.len() == 10 {
+        if !bytes[..9].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let last = bytes[9];
+        if !(last.is_ascii_digit() || last == b'X') {
+            return None;
+        }
+        let sum: u32 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                let d = if b == b'X' { 10 } else { u32::from(b - b'0') };
+                (10 - i as u32) * d
+            })
+            .sum();
+        if sum % 11 != 0 {
+            return None;
+        }
+        return Some(clean);
+    }
+    if bytes.len() == 13 && (clean.starts_with("978") || clean.starts_with("979")) {
+        if !bytes.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let sum: u32 = bytes
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                let d = u32::from(b - b'0');
+                if i % 2 == 0 {
+                    d
+                } else {
+                    d * 3
+                }
+            })
+            .sum();
+        if sum % 10 != 0 {
+            return None;
+        }
+        return Some(clean);
+    }
+    None
+}
+
+fn normalize_asin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 10 {
+        return None;
+    }
+    let norm = trimmed.to_ascii_uppercase();
+    if !norm.bytes().all(|b| b.is_ascii_alphanumeric()) || norm.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    Some(norm)
+}
+
+fn normalize_bounded_tag_value(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.chars().any(char::is_control)
+        || !trimmed.chars().any(|c| c.is_alphanumeric())
+    {
+        return None;
+    }
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() > max_len {
+        return None;
+    }
+    Some(collapsed.to_ascii_lowercase())
+}
+
+fn normalize_metadata_extra_value(kind: MetadataExtraKind, raw: &str) -> Option<String> {
+    match kind {
+        MetadataExtraKind::RecordingId
+        | MetadataExtraKind::ForeignTrackId
+        | MetadataExtraKind::ForeignReleaseId => normalize_mb_uuid(raw),
+        MetadataExtraKind::Isbn => normalize_isbn(raw),
+        MetadataExtraKind::Asin => normalize_asin(raw),
+        MetadataExtraKind::Language | MetadataExtraKind::Medium => {
+            normalize_bounded_tag_value(raw, MAX_RSS_EXTRA_VALUE_LEN.min(64))
+        }
+    }
+}
+
+fn append_extra_conflict(extra: &mut BTreeMap<String, String>, key: &str, val: &str) {
+    let conflict_key = format!("conflict_{key}");
+    if let Some(existing) = extra.get_mut(&conflict_key) {
+        if existing.split(',').any(|item| item == val)
+            || existing.split(',').count() >= MAX_RSS_CONFLICT_VALUES
+        {
+            return;
+        }
+        if existing.len() + 1 + val.len() <= MAX_RSS_EXTRA_VALUE_LEN {
+            existing.push(',');
+            existing.push_str(val);
+        }
+    } else if extra.len() < MAX_RSS_EXTRA_ENTRIES && val.len() <= MAX_RSS_EXTRA_VALUE_LEN {
+        extra.insert(conflict_key, val.to_string());
+    }
+}
+
+fn record_canonical_metadata_extra(
+    extra: &mut BTreeMap<String, String>,
+    conflicted: &mut BTreeSet<&'static str>,
+    kind: MetadataExtraKind,
+    raw_val: &str,
+) {
+    let key = kind.canonical_key();
+    let Some(norm) = normalize_metadata_extra_value(kind, raw_val) else {
+        let prev = extra.remove(key);
+        conflicted.insert(key);
+        if let Some(prev) = prev {
+            append_extra_conflict(extra, key, &prev);
+        }
+        append_extra_conflict(extra, key, "1");
+        return;
+    };
+    if conflicted.contains(key) {
+        append_extra_conflict(extra, key, &norm);
+        return;
+    }
+    match extra.get(key) {
+        Some(existing) if existing == &norm => {}
+        Some(existing) => {
+            let prev = existing.clone();
+            extra.remove(key);
+            conflicted.insert(key);
+            append_extra_conflict(extra, key, &prev);
+            append_extra_conflict(extra, key, &norm);
+        }
+        None => {
+            if extra.len() < MAX_RSS_EXTRA_ENTRIES {
+                extra.insert(key.to_string(), norm);
+            }
+        }
+    }
+}
+
+/// Normalize and record recognized unambiguous metadata attributes (`recording_id`,
+/// `foreign_track_id`, `foreign_release_id`, `isbn`, `asin`, `language`, `medium`).
+/// Returns `false` for unrecognized or opaque attributes (such as `release_id` / `track_id`).
+pub(crate) fn record_canonical_metadata_attr(
+    extra: &mut BTreeMap<String, String>,
+    conflicted: &mut BTreeSet<&'static str>,
+    attr_name: &str,
+    raw_val: &str,
+) -> bool {
+    let normalized_name = attr_name.trim().to_ascii_lowercase();
+    let Some(kind) = MetadataExtraKind::from_attr_name(&normalized_name) else {
+        return false;
+    };
+    record_canonical_metadata_extra(extra, conflicted, kind, raw_val);
+    true
 }
 
 fn split_tag_name(raw: &[u8]) -> (String, String) {
@@ -369,10 +653,18 @@ fn handle_feed_element_attrs(e: &BytesStart<'_>, local: &str, state: &mut FeedIt
             let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
             let v = attr_value(&attr);
             if k == "name" {
-                k_name = v.to_ascii_lowercase();
+                k_name = v.trim().to_ascii_lowercase();
             } else if k == "value" {
                 k_val = v;
             }
+        }
+        if record_canonical_metadata_attr(
+            &mut state.extra,
+            &mut state.conflicted_extra,
+            &k_name,
+            &k_val,
+        ) {
+            return;
         }
         match k_name.as_str() {
             "seeders" => state.seeders = k_val.trim().parse().ok(),
@@ -420,7 +712,31 @@ fn handle_feed_element_attrs(e: &BytesStart<'_>, local: &str, state: &mut FeedIt
             }
             "" => {}
             other => {
-                state.extra.insert(other.to_string(), k_val);
+                let key = other.trim();
+                let val = k_val.trim();
+                if !key.is_empty()
+                    && key.len() <= MAX_RSS_EXTRA_KEY_LEN
+                    && !val.is_empty()
+                    && val.len() <= MAX_RSS_EXTRA_VALUE_LEN
+                    && !val.chars().any(char::is_control)
+                {
+                    if key == "tag" {
+                        if let Some(existing) = state.extra.get_mut("tag") {
+                            if !existing.split(',').any(|t| t == val)
+                                && existing.len() + 1 + val.len() <= MAX_RSS_EXTRA_VALUE_LEN
+                            {
+                                existing.push(',');
+                                existing.push_str(val);
+                            }
+                        } else if state.extra.len() < MAX_RSS_EXTRA_ENTRIES {
+                            state.extra.insert("tag".to_string(), val.to_string());
+                        }
+                    } else if !state.extra.contains_key(key)
+                        && state.extra.len() < MAX_RSS_EXTRA_ENTRIES
+                    {
+                        state.extra.insert(key.to_string(), val.to_string());
+                    }
+                }
             }
         }
     }
@@ -434,6 +750,11 @@ fn commit_tag_text(state: &mut FeedItemState) {
     }
     match state.current_tag.as_str() {
         "title" => state.title.push_str(&text),
+        "guid" | "id" if state.current_prefix.is_empty() => {
+            if state.guid.is_empty() {
+                state.guid.push_str(&text);
+            }
+        }
         "link" => {
             if state.link_text.is_empty() {
                 state.link_text.push_str(&text);
@@ -565,8 +886,19 @@ fn parse_feed_xml(
                         } else {
                             state.categories.clone()
                         };
+                        // Preserve feed item identity across polls without leaking passkey-bearing
+                        // GUIDs or enclosure URLs into ReleaseCandidate::id.
+                        let source = if state.guid.trim().is_empty() {
+                            final_link.as_str()
+                        } else {
+                            state.guid.trim()
+                        };
+                        let digest =
+                            sha256_bytes(format!("{indexer_id}\0torrent\0{source}").as_bytes());
+                        let mut id = [0_u8; 16];
+                        id.copy_from_slice(&digest[..16]);
                         results.push(ReleaseCandidate {
-                            id: Uuid::new_v4().to_string(),
+                            id: Uuid::from_bytes(id).to_string(),
                             indexer_id: indexer_id.to_string(),
                             indexer_name: indexer_name.to_string(),
                             title: state.title.trim().to_string(),
@@ -661,6 +993,8 @@ pub struct CachedRssEntry {
 
 #[derive(Debug, Clone)]
 struct IndexerRssRing {
+    client: Option<std::sync::Weak<dyn monarr_core::IndexerClient>>,
+    generic: bool,
     items: std::collections::VecDeque<CachedRssEntry>,
     last_polled_at: DateTime<Utc>,
     authkey_fingerprint: Option<[u8; 32]>,
@@ -703,6 +1037,16 @@ impl RssRingCache {
     /// Record a freshly polled RSS batch for `indexer_id`.
     /// Returns `(new_items_count, authkey_rotated)`.
     pub fn record_poll(&self, indexer_id: &str, items: &[ReleaseCandidate]) -> (usize, bool) {
+        self.record_scoped_poll(indexer_id, items, None, false)
+    }
+
+    pub(super) fn record_scoped_poll(
+        &self,
+        indexer_id: &str,
+        items: &[ReleaseCandidate],
+        client: Option<std::sync::Weak<dyn monarr_core::IndexerClient>>,
+        generic: bool,
+    ) -> (usize, bool) {
         let now = Utc::now();
         let cutoff = now - chrono::Duration::hours(RSS_RING_TTL_HOURS);
         let new_fp = items
@@ -710,14 +1054,25 @@ impl RssRingCache {
             .find_map(|c| extract_authkey_fingerprint(&c.download_url));
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let is_unscoped = client.is_none();
         let mut ring = guard
             .map
             .remove(indexer_id)
+            .filter(|ring| match (&ring.client, &client) {
+                (_, None) => true,
+                (Some(a), Some(b)) => a.ptr_eq(b),
+                (None, Some(_)) => false,
+            })
             .unwrap_or_else(|| IndexerRssRing {
+                client,
+                generic,
                 items: std::collections::VecDeque::with_capacity(MAX_RSS_ITEMS_PER_INDEXER),
                 last_polled_at: now,
                 authkey_fingerprint: None,
             });
+        if is_unscoped {
+            ring.client = None;
+        }
 
         while let Some(front) = ring.items.front() {
             if front.cached_at < cutoff {
@@ -731,6 +1086,10 @@ impl RssRingCache {
             (Some(old_fp), Some(cur_fp)) => old_fp != cur_fp,
             _ => false,
         };
+        if authkey_rotated {
+            ring.items.clear();
+        }
+        ring.generic = generic;
         if let Some(cur_fp) = new_fp {
             ring.authkey_fingerprint = Some(cur_fp);
         }
@@ -767,6 +1126,30 @@ impl RssRingCache {
         Self::touch_lru(&mut guard.order, indexer_id);
         guard.map.insert(indexer_id.to_string(), ring);
         (new_count, authkey_rotated)
+    }
+
+    /// A previous adapter or a category-specific poll cannot stand in for a
+    /// fresh, generic Torznab request on a reused provider ID.
+    pub(super) fn recent_for_client(
+        &self,
+        id: &str,
+        since: DateTime<Utc>,
+        client: &std::sync::Weak<dyn monarr_core::IndexerClient>,
+    ) -> Vec<ReleaseCandidate> {
+        let store = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ring) = store
+            .map
+            .get(id)
+            .filter(|ring| ring.generic && ring.client.as_ref().is_some_and(|c| c.ptr_eq(client)))
+        else {
+            return Vec::new();
+        };
+        ring.items
+            .iter()
+            .rev()
+            .filter(|item| item.cached_at >= since)
+            .map(|item| item.candidate.clone())
+            .collect()
     }
 
     pub fn last_polled_at(&self, indexer_id: &str) -> Option<DateTime<Utc>> {
@@ -821,7 +1204,7 @@ pub fn extract_authkey_fingerprint(raw_url: &str) -> Option<[u8; 32]> {
     Some(sha256_bytes(authkey.trim().as_bytes()))
 }
 
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1082,5 +1465,414 @@ mod tests {
             Some("Yes")
         );
         assert!(item.published_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn rss_intake_isolates_shared_guid_title_preserves_walk_continuity_and_recovers_after_failure(
+    ) {
+        use crate::{torznab::TorznabApiRequest, IndexerHub};
+        use axum::http::StatusCode;
+        use monarr_core::{EventBus, IndexerSearchIntent, MonarrEvent};
+        use monarr_db::Database;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        struct DbDirCleanup(std::path::PathBuf);
+        impl Drop for DbDirCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let mode_a = Arc::new(AtomicUsize::new(0));
+        let mode_b = Arc::new(AtomicUsize::new(0));
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+
+        let mode_a_c = Arc::clone(&mode_a);
+        let mode_b_c = Arc::clone(&mode_b);
+        let hits_a_c = Arc::clone(&hits_a);
+        let hits_b_c = Arc::clone(&hits_b);
+
+        let shared_feed = |prefix: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+                <rss version="2.0">
+                  <channel>
+                    <item>
+                      <title>Shared.Release.S01E01.1080p</title>
+                      <guid isPermaLink="false">shared-guid-1</guid>
+                      <link>https://rss.test/{prefix}/1.torrent</link>
+                      <pubDate>Tue, 14 May 2024 12:00:00 +0000</pubDate>
+                    </item>
+                    <item>
+                      <title>Shared.Release.S01E02.1080p</title>
+                      <guid isPermaLink="false">shared-guid-2</guid>
+                      <link>https://rss.test/{prefix}/2.torrent</link>
+                      <pubDate>Tue, 14 May 2024 11:00:00 +0000</pubDate>
+                    </item>
+                  </channel>
+                </rss>"#
+            )
+        };
+
+        let app = Router::new()
+            .route(
+                "/feed-a",
+                get(move || {
+                    let m = mode_a_c.load(Ordering::SeqCst);
+                    hits_a_c.fetch_add(1, Ordering::SeqCst);
+                    let body = if m == 0 {
+                        shared_feed("a")
+                    } else {
+                        r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>"#.to_string()
+                    };
+                    let etag = if m == 0 { "\"v1\"" } else { "\"v2\"" };
+                    async move { (StatusCode::OK, [("etag", etag)], body) }
+                }),
+            )
+            .route(
+                "/feed-b",
+                get(move || {
+                    let m = mode_b_c.load(Ordering::SeqCst);
+                    hits_b_c.fetch_add(1, Ordering::SeqCst);
+                    let body = shared_feed("b");
+                    async move {
+                        if m == 1 {
+                            (StatusCode::INTERNAL_SERVER_ERROR, [("etag", "\"err\"")], String::new())
+                        } else {
+                            (StatusCode::OK, [("etag", "\"v3\"")], body)
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("monarr-rss-p03-{}", Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let _cleanup = DbDirCleanup(dir.clone());
+        let db_path = dir.join("rss.db");
+
+        let cfg_a = IndexerConfig {
+            id: "rss-a".into(),
+            name: "RSS A".into(),
+            kind: IndexerKind::TorrentRss,
+            url: format!("http://{addr}/feed-a"),
+            enabled: true,
+            burst: 30,
+            requests_per_minute: 120,
+            ..Default::default()
+        };
+        let cfg_b = IndexerConfig {
+            id: "rss-b".into(),
+            name: "RSS B".into(),
+            kind: IndexerKind::TorrentRss,
+            url: format!("http://{addr}/feed-b"),
+            enabled: true,
+            burst: 30,
+            requests_per_minute: 120,
+            ..Default::default()
+        };
+
+        let db = Database::open(&db_path).unwrap();
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let hub = IndexerHub::from_configs(&[cfg_a.clone(), cfg_b.clone()], db, events).unwrap();
+        let svc = hub.torznab_service();
+
+        // 1. Page continuity for rss-a across changed feed validator / empty refresh.
+        let req0 = TorznabApiRequest {
+            t: Some("search".into()),
+            limit: Some(1),
+            offset: Some(0),
+            apikey: Some("secret-scope".into()),
+            ..Default::default()
+        };
+        let page0 = svc
+            .handle_api_request_with_walk("rss-a", &req0, "", None, Some("rss_walk_a"))
+            .await;
+        assert_eq!(page0.status_code, 200);
+        assert_eq!(page0.body.matches("<item>").count(), 1);
+        assert!(page0.body.contains("Shared.Release.S01E01.1080p"));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // Upstream validator changes and feed becomes empty; walk page 1 still serves pinned item 2.
+        mode_a.store(1, Ordering::SeqCst);
+        let req1 = TorznabApiRequest {
+            t: Some("search".into()),
+            limit: Some(1),
+            offset: Some(1),
+            apikey: Some("secret-scope".into()),
+            ..Default::default()
+        };
+        let page1 = svc
+            .handle_api_request_with_walk("rss-a", &req1, "", None, Some("rss_walk_a"))
+            .await;
+        assert_eq!(page1.status_code, 200);
+        assert_eq!(page1.body.matches("<item>").count(), 1);
+        assert!(page1.body.contains("Shared.Release.S01E02.1080p"));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+        // 2. Transient response failure on rss-b does not advance poll timestamp or pin empty page.
+        mode_b.store(1, Ordering::SeqCst);
+        let failed = svc
+            .handle_api_request_with_walk("rss-b", &req0, "", None, Some("rss_walk_b"))
+            .await;
+        assert_eq!(failed.status_code, 502);
+        assert!(hub.rss_ring.last_polled_at("rss-b").is_none());
+        assert!(hub
+            .recent_rss_items(Some("rss-b"), Utc::now() - chrono::Duration::hours(1))
+            .await
+            .is_empty());
+
+        // Recover rss-b and retry the same walk: succeeds, isolates shared GUID/title from rss-a.
+        mode_b.store(0, Ordering::SeqCst);
+        let recovered0 = svc
+            .handle_api_request_with_walk("rss-b", &req0, "", None, Some("rss_walk_b"))
+            .await;
+        assert_eq!(recovered0.status_code, 200);
+        assert_eq!(recovered0.body.matches("<item>").count(), 1);
+        assert!(recovered0.body.contains("Shared.Release.S01E01.1080p"));
+        assert!(hub.rss_ring.last_polled_at("rss-b").is_some());
+
+        let recovered1 = svc
+            .handle_api_request_with_walk("rss-b", &req1, "", None, Some("rss_walk_b"))
+            .await;
+        assert_eq!(recovered1.status_code, 200);
+        assert_eq!(recovered1.body.matches("<item>").count(), 1);
+        assert!(recovered1.body.contains("Shared.Release.S01E02.1080p"));
+        assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let items_a = hub.recent_rss_items(Some("rss-a"), since).await;
+        let items_b = hub.recent_rss_items(Some("rss-b"), since).await;
+        assert_eq!(items_a.len(), 2);
+        assert_eq!(items_b.len(), 2);
+        assert_ne!(items_a[0].id, items_b[0].id);
+
+        // Re-recording the exact original fixture page in wire order for rss-b
+        // produces 0 new items (no duplicate accepted item).
+        let raw_a =
+            TorrentRssAdapter::parse_rss_or_atom("rss-a", "RSS A", &shared_feed("a")).unwrap();
+        let raw_b =
+            TorrentRssAdapter::parse_rss_or_atom("rss-b", "RSS B", &shared_feed("b")).unwrap();
+        let (dup_new, rotated) = hub.rss_ring.record_poll("rss-b", &raw_b);
+        assert_eq!(dup_new, 0);
+        assert!(!rotated);
+        assert_eq!(hub.recent_rss_items(Some("rss-b"), since).await.len(), 2);
+
+        let mut polled_events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let MonarrEvent::IndexerRssPolled {
+                indexer_id,
+                new_items,
+            } = ev
+            {
+                polled_events.push((indexer_id, new_items));
+            }
+        }
+        assert!(polled_events.contains(&("rss-a".to_string(), 2)));
+        assert!(polled_events.contains(&("rss-b".to_string(), 2)));
+
+        // 3. Reopen DB and IndexerHub, then verify RssSync intake & dedup still work cleanly.
+        drop(svc);
+        drop(hub);
+        mode_a.store(0, Ordering::SeqCst);
+        let db2 = Database::open(&db_path).unwrap();
+        let hub2 = IndexerHub::from_configs(&[cfg_a, cfg_b], db2, EventBus::default()).unwrap();
+        hub2.hydrate_from_db().await.unwrap();
+        let report = hub2
+            .search_with_intent(&SearchQuery::default(), IndexerSearchIntent::RssSync)
+            .await;
+        assert!(report.errors.is_empty());
+        assert_eq!(report.results.len(), 4);
+        let items_a2 = hub2.recent_rss_items(Some("rss-a"), since).await;
+        let items_b2 = hub2.recent_rss_items(Some("rss-b"), since).await;
+        assert_eq!(items_a2.len(), 2);
+        assert_eq!(items_b2.len(), 2);
+        assert_eq!(hub2.rss_ring.record_poll("rss-a", &raw_a), (0, false));
+        assert_eq!(hub2.rss_ring.record_poll("rss-b", &raw_b), (0, false));
+    }
+
+    #[test]
+    fn rss_ring_record_poll_dedups_after_scoped_poll_and_detects_authkey_rotation() {
+        let ring = RssRingCache::new();
+        let client: std::sync::Arc<dyn IndexerClient> =
+            std::sync::Arc::new(TorrentRssAdapter::new(
+                IndexerConfig {
+                    id: "rss-b".into(),
+                    name: "RSS B".into(),
+                    kind: IndexerKind::TorrentRss,
+                    url: "https://rss.test/feed-b".into(),
+                    ..Default::default()
+                },
+                test_http(),
+            ));
+        let xml_v1 = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel>
+          <item>
+            <title>Release.One.1080p</title>
+            <guid isPermaLink="false">g1</guid>
+            <link>https://rss.test/dl/1.torrent?authkey=oldkey</link>
+          </item>
+          <item>
+            <title>Release.Two.1080p</title>
+            <guid isPermaLink="false">g2</guid>
+            <link>https://rss.test/dl/2.torrent?authkey=oldkey</link>
+          </item>
+        </channel></rss>"#;
+        let items_v1 = TorrentRssAdapter::parse_rss_or_atom("rss-b", "RSS B", xml_v1).unwrap();
+
+        assert_eq!(
+            ring.record_scoped_poll(
+                "rss-b",
+                &items_v1,
+                Some(std::sync::Arc::downgrade(&client)),
+                true,
+            ),
+            (2, false)
+        );
+        assert_eq!(ring.record_poll("rss-b", &items_v1), (0, false));
+
+        let xml_v2 = xml_v1.replace("authkey=oldkey", "authkey=newkey");
+        let items_v2 = TorrentRssAdapter::parse_rss_or_atom("rss-b", "RSS B", &xml_v2).unwrap();
+        assert_eq!(ring.record_poll("rss-b", &items_v2), (2, true));
+    }
+
+    #[test]
+    fn feed_xml_preserves_and_normalizes_p10_p11_metadata_extra_without_conflict_overwrite() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed" xmlns:newznab="http://www.newznab.com/schemas/2010/feeds/attributes/">
+          <channel>
+            <item>
+              <title>Artist - Album (2024) [FLAC]</title>
+              <guid isPermaLink="false">music-1</guid>
+              <link>https://rss.test/dl/music-1.torrent</link>
+              <torznab:attr name="musicbrainz_recording_id" value="550E8400-E29B-41D4-A716-446655440000" />
+              <torznab:attr name="recording_id" value="550e8400-e29b-41d4-a716-446655440000" />
+              <torznab:attr name="musicbrainz_track_id" value="11111111-2222-3333-4444-555555555555" />
+              <torznab:attr name="trackid" value="987654" />
+              <torznab:attr name="foreign_release_id" value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" />
+              <torznab:attr name="musicbrainz_release_id" value="ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee" />
+              <torznab:attr name="release_id" value="424242" />
+              <torznab:attr name="release_group_id" value="99999999-8888-7777-6666-555555555555" />
+              <torznab:attr name="artist_id" value="77777777-6666-5555-4444-333333333333" />
+              <torznab:attr name="album_id" value="66666666-5555-4444-3333-222222222222" />
+              <torznab:attr name="media" value="  CD  " />
+              <torznab:attr name="lang" value="EN" />
+              <torznab:attr name="format" value="FLAC" />
+            </item>
+            <item>
+              <title>Example Book Edition [EPUB]</title>
+              <guid isPermaLink="false">book-1</guid>
+              <link>https://rss.test/dl/book-1.nzb</link>
+              <newznab:attr name="isbn-13" value="978-0-306-40615-7" />
+              <newznab:attr name="edition_asin" value="b08n5wrwnw" />
+              <newznab:attr name="medium" value="Digital" />
+              <newznab:attr name="language" value="en-US" />
+              <newznab:attr name="recording_id" value="not-a-uuid" />
+              <newznab:attr name="recording_id" value="550e8400-e29b-41d4-a716-446655440000" />
+              <newznab:attr name="foreign_track_id" value="00000000-0000-0000-0000-000000000000" />
+              <newznab:attr name="isbn10" value="0306406159" />
+              <newznab:attr name="asin" value="BAD" />
+            </item>
+            <item>
+              <title>Clean Book Edition [EPUB]</title>
+              <guid isPermaLink="false">book-2</guid>
+              <link>https://rss.test/dl/book-2.nzb</link>
+              <newznab:attr name="isbn-13" value="978-0-306-40615-7" />
+              <newznab:attr name="edition_asin" value="b08n5wrwnw" />
+              <newznab:attr name="medium" value="Digital" />
+              <newznab:attr name="language" value="en-US" />
+            </item>
+          </channel>
+        </rss>"#;
+
+        let items = TorrentRssAdapter::parse_rss_or_atom("p10-p11", "P10 P11", xml).unwrap();
+        assert_eq!(items.len(), 3);
+
+        let music = &items[0];
+        assert_eq!(
+            music.extra.get("recording_id").map(String::as_str),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert_eq!(
+            music.extra.get("foreign_track_id").map(String::as_str),
+            Some("11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            music.extra.get("trackid").map(String::as_str),
+            Some("987654")
+        );
+        assert_eq!(music.extra.get("foreign_release_id"), None);
+        assert_eq!(
+            music
+                .extra
+                .get("conflict_foreign_release_id")
+                .map(String::as_str),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee,ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee")
+        );
+        assert_eq!(
+            music.extra.get("release_id").map(String::as_str),
+            Some("424242")
+        );
+        assert_eq!(
+            music.extra.get("release_group_id").map(String::as_str),
+            Some("99999999-8888-7777-6666-555555555555")
+        );
+        assert_eq!(
+            music.extra.get("artist_id").map(String::as_str),
+            Some("77777777-6666-5555-4444-333333333333")
+        );
+        assert_eq!(
+            music.extra.get("album_id").map(String::as_str),
+            Some("66666666-5555-4444-3333-222222222222")
+        );
+        assert_eq!(music.extra.get("medium").map(String::as_str), Some("cd"));
+        assert_eq!(music.extra.get("language").map(String::as_str), Some("en"));
+        assert_eq!(music.extra.get("format").map(String::as_str), Some("FLAC"));
+
+        let book = &items[1];
+        assert_eq!(book.extra.get("isbn"), None);
+        assert!(book.extra.contains_key("conflict_isbn"));
+        assert_eq!(book.extra.get("asin"), None);
+        assert!(book.extra.contains_key("conflict_asin"));
+        assert_eq!(
+            book.extra.get("medium").map(String::as_str),
+            Some("digital")
+        );
+        assert_eq!(
+            book.extra.get("language").map(String::as_str),
+            Some("en-us")
+        );
+        assert_eq!(book.extra.get("recording_id"), None);
+        assert!(book.extra.contains_key("conflict_recording_id"));
+        assert_eq!(book.extra.get("foreign_track_id"), None);
+        assert!(book.extra.contains_key("conflict_foreign_track_id"));
+
+        let clean_book = &items[2];
+        assert_eq!(
+            clean_book.extra.get("isbn").map(String::as_str),
+            Some("9780306406157")
+        );
+        assert_eq!(
+            clean_book.extra.get("asin").map(String::as_str),
+            Some("B08N5WRWNW")
+        );
+        assert_eq!(
+            clean_book.extra.get("medium").map(String::as_str),
+            Some("digital")
+        );
+        assert_eq!(
+            clean_book.extra.get("language").map(String::as_str),
+            Some("en-us")
+        );
     }
 }

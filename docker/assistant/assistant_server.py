@@ -3,22 +3,17 @@
 
 from collections import deque
 import copy
-import fcntl
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import os
-import pty
 import queue
 import re
-import select
 import shutil
 import socket
-import struct
 import subprocess
 import sys
-import termios
 import threading
 import time
 import urllib.error
@@ -123,9 +118,8 @@ BACKEND_DEFAULTS = {
 }
 
 _REPO_LOCK = threading.Lock()
-_CFG_LOCK = threading.Lock()
+_CFG_LOCK = threading.RLock()
 _INSTALL_LOCK = threading.Lock()
-_AUTH_LOCK = threading.Lock()
 _INCIDENTS_LOCK = threading.Lock()
 _INCIDENT_DONE_EVENTS = {}
 _WORKER_LOCK = threading.Lock()
@@ -135,6 +129,7 @@ _PR_RECONCILER_LOCK = threading.Lock()
 _PR_RECONCILER_STARTED = False
 _AGY_AUTH_COOLDOWN_UNTIL = 0.0
 AGY_AUTH_COOLDOWN_SECS = 60.0
+AGY_BREAKER = "AGY_AUTH_BREAKER_OPEN"
 STATUS_CACHE_TTL_SECS = 30.0
 _STATUS_CACHE_LOCK = threading.Lock()
 _STATUS_CACHE = {
@@ -162,18 +157,6 @@ _INSTALL_JOB = {
     "logs": deque(maxlen=80),
 }
 
-_AUTH_SESSION = {
-    "status": "idle",  # idle | starting | awaiting_code | authenticated | failed
-    "session_id": None,
-    "auth_url": None,
-    "message": "",
-    "updated_at": None,
-    "proc": None,
-    "master_fd": None,
-    "output_lines": deque(maxlen=60),
-}
-
-
 def build_env(extra_env=None):
     env = os.environ.copy()
     env["HOME"] = HOME_DIR
@@ -192,23 +175,40 @@ def build_env(extra_env=None):
     return env
 
 
+def _raw_agy(path):
+    return any(os.path.basename(p).lower() in ("agy", "agy.exe")
+               for p in (path, os.path.realpath(path)))
+
+
 def find_bin(name, env_override=None):
+    def checked(path):
+        if not path or _raw_agy(path):
+            return None
+        # Resolve relative overrides before changing to a repository cwd.
+        if name != "agy-guard" and any(os.path.basename(p) == "agy-guard"
+                                       for p in (path, os.path.realpath(path))):
+            return None
+        return os.path.abspath(path)
+
     if env_override and os.environ.get(env_override):
         cand = os.environ[env_override]
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return cand
+            return checked(cand)
     for base in (
         os.path.join(HOME_DIR, ".local", "bin", name),
         os.path.join("/usr/local/bin", name),
         os.path.join("/usr/bin", name),
     ):
         if os.path.isfile(base) and os.access(base, os.X_OK):
-            return base
-    return shutil.which(name)
+            return checked(base)
+    return checked(shutil.which(name))
 
 
 def find_agy_bin():
-    return find_bin("agy-guard", "AGY_BIN") or find_bin("agy", "AGY_BIN")
+    guard = find_bin("agy-guard", "AGY_BIN")
+    if not guard or os.path.basename(guard) != "agy-guard" or _raw_agy(guard):
+        return None
+    return guard
 
 
 def redact_text(text):
@@ -240,7 +240,7 @@ def load_config():
             "ollama_url": DEFAULT_OLLAMA_URL,
             "agy_authenticated": None,
             "auto_triage_enabled": True,
-            "auto_repair_enabled": True,
+            "auto_repair_enabled": False,
             "auto_merge_enabled": DEFAULT_AUTO_MERGE_ENABLED,
             "tv_alerts_enabled": DEFAULT_TV_ALERTS_ENABLED,
             "alert_route_mode": DEFAULT_ALERT_ROUTE_MODE,
@@ -311,19 +311,37 @@ def update_secrets(updates):
         os.replace(tmp, SECRETS_FILE)
 
 
+def _command_env(cmd, extra_env=None):
+    env = build_env(extra_env)
+    # Also check commands resolved through the sidecar's own PATH at launch.
+    if _raw_agy(shutil.which(cmd[0], path=env["PATH"]) or cmd[0]):
+        raise PermissionError("Antigravity requires agy-guard")
+    return env
+
+
+def _agy_breaker(rc, out, err):
+    return rc == 78 or any(AGY_BREAKER in str(value) for value in (out, err))
+
+
 def run_cmd(cmd, cwd=None, timeout=60, extra_env=None):
     try:
         proc = subprocess.run(
             cmd,
             cwd=cwd,
-            env=build_env(extra_env),
+            env=_command_env(cmd, extra_env),
             capture_output=True,
             text=True,
             timeout=timeout,
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except subprocess.TimeoutExpired as exc:
-        return 124, (exc.stdout or ""), f"Command timed out after {timeout}s"
+        # TimeoutExpired can carry bytes on either stream, even in text mode.
+        if _agy_breaker(124, exc.stdout, exc.stderr):
+            return 78, "", AGY_BREAKER
+        out = exc.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        return 124, out, f"Command timed out after {timeout}s"
     except Exception as exc:
         return 127, "", str(exc)
 
@@ -748,10 +766,32 @@ def safe_slug(raw):
     return (cleaned[:32] or "fix").strip("-")
 
 
-def binary_version(path):
+def _record_agy_auth(cfg, authenticated):
+    global _AGY_AUTH_COOLDOWN_UNTIL
+    _AGY_AUTH_COOLDOWN_UNTIL = 0.0 if authenticated else time.time() + AGY_AUTH_COOLDOWN_SECS
+    cfg["agy_authenticated"] = authenticated
+    # A probe or model call may outlive a concurrent settings update.
+    with _CFG_LOCK:
+        current = load_config()
+        if current.get("agy_authenticated") is not authenticated:
+            current["agy_authenticated"] = authenticated
+            save_config(current)
+    invalidate_status_cache()
+
+
+def binary_version(path, guard_cfg=None):
     if not path:
         return ""
+    # Health polling must never become a background auth retry loop. Only
+    # a successful prompt should re-enable probes after a guard failure.
+    if guard_cfg is not None and (
+        guard_cfg.get("agy_authenticated") is False or time.time() < _AGY_AUTH_COOLDOWN_UNTIL
+    ):
+        return ""
     rc, out, err = run_cmd([path, "--version"], timeout=5)
+    if guard_cfg is not None and _agy_breaker(rc, out, err):
+        _record_agy_auth(guard_cfg, False)
+        return ""
     txt = out or err
     if rc == 0 and txt:
         return txt.splitlines()[0].strip()[:80]
@@ -774,20 +814,7 @@ def probe_ollama(ollama_url):
 
 
 def detect_agy_credentials_present(cfg):
-    gem_dir = os.path.join(HOME_DIR, ".gemini")
-    for rel in (
-        "antigravity-cli/antigravity-oauth-token",
-        "antigravity/antigravity-oauth-token",
-        "oauth_creds.json",
-        "antigravity-cli/oauth_creds.json",
-        "antigravity/oauth_creds.json",
-        "google_accounts.json",
-    ):
-        p = os.path.join(gem_dir, rel)
-        if os.path.isfile(p) and os.path.getsize(p) > 2:
-            return True
-    if cfg.get("agy_authenticated") is True:
-        return True
+    # Only a guarded invocation can attest to the shared fleet session.
     return cfg.get("agy_authenticated")
 
 
@@ -811,24 +838,19 @@ def get_backends_snapshot():
     ant_key_set = bool(secrets.get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY"))
     oai_key_set = bool(secrets.get("openai_api_key") or os.environ.get("OPENAI_API_KEY"))
 
+    agy_version = binary_version(agy_bin, guard_cfg=cfg)
     agy_auth = detect_agy_credentials_present(cfg)
-    with _AUTH_LOCK:
-        if _AUTH_SESSION["status"] == "authenticated":
-            agy_auth = True
-        elif _AUTH_SESSION["status"] == "awaiting_code":
-            agy_auth = False
-
     backends = {
         "agy": {
             "id": "agy",
             "label": "Antigravity (agy)",
             "installed": bool(agy_bin),
-            "version": binary_version(agy_bin),
+            "version": agy_version,
             "authenticated": bool(agy_auth),
-            "auth_kind": "oauth_browser",
+            "auth_kind": "managed",
             "models": BACKEND_DEFAULTS["agy"]["models"],
-            "installable": True,
-            "summary": "Google Antigravity CLI — fast OAuth login right from this setup screen.",
+            "installable": False,
+            "summary": FLEET_AUTH_HINT,
         },
         "claude": {
             "id": "claude",
@@ -918,7 +940,7 @@ def config_payload():
         "repair_model": cfg.get("repair_model") or BACKEND_DEFAULTS[active_id]["repair_model"],
         "ollama_url": cfg.get("ollama_url") or DEFAULT_OLLAMA_URL,
         "auto_triage_enabled": bool(cfg.get("auto_triage_enabled", True)),
-        "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", True)),
+        "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", False)),
         "auto_merge_enabled": bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
         "tv_alerts_enabled": bool(cfg.get("tv_alerts_enabled", DEFAULT_TV_ALERTS_ENABLED)),
         "alert_route_mode": cfg.get("alert_route_mode", DEFAULT_ALERT_ROUTE_MODE),
@@ -960,13 +982,13 @@ def health_payload():
         "diagnose_model": cfg.get("model") or DEFAULT_DIAGNOSE_MODEL,
         "repair_model": cfg.get("repair_model") or DEFAULT_REPAIR_MODEL,
         "auto_triage_enabled": bool(cfg.get("auto_triage_enabled", True)),
-        "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", True)),
+        "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", False)),
         "auto_merge_enabled": bool(cfg.get("auto_merge_enabled", DEFAULT_AUTO_MERGE_ENABLED)),
         "tv_alerts_enabled": bool(cfg.get("tv_alerts_enabled", DEFAULT_TV_ALERTS_ENABLED)),
         "alert_route_mode": cfg.get("alert_route_mode", DEFAULT_ALERT_ROUTE_MODE),
         "alert_webhook_url": _redact_alert_webhook_url(cfg.get("alert_webhook_url", "")),
         "alert_webhook_token_configured": bool(_get_alert_webhook_token()),
-        "ssh_auth_hint": os.environ.get("MONARR_ASSISTANT_SSH_AUTH_HINT", "docker exec -it monarr-assistant agy"),
+        "ssh_auth_hint": FLEET_AUTH_HINT,
         "ssh_gh_hint": os.environ.get("MONARR_ASSISTANT_SSH_GH_HINT", "docker exec -it monarr-assistant gh auth login"),
     }
 
@@ -1035,6 +1057,9 @@ def _invoke_agy_once(agy_bin, model, mode, prompt, work_dir, timeout, is_fallbac
     )
     rc, out, err = run_cmd(cmd, cwd=work_dir, timeout=timeout)
     dur_ms = int((time.monotonic() - t0) * 1000)
+    # Check both raw streams before redaction can hide the breaker marker.
+    if _agy_breaker(rc, out, err):
+        rc, out, err = 78, "", AGY_BREAKER
     combined = redact_text(f"{out}\n{err}".strip())
     log_event(
         "info" if rc == 0 else "warn",
@@ -1060,10 +1085,9 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
     work_dir = cwd or HOME_DIR
 
     if backend == "agy":
-        global _AGY_AUTH_COOLDOWN_UNTIL
         agy_bin = find_agy_bin()
         if not agy_bin:
-            return False, "", "Antigravity CLI (`agy-guard`/`agy`) is not installed.", False, backend, model
+            return False, "", "agy-guard is required for Antigravity.", False, backend, model
         now = time.time()
         if now < _AGY_AUTH_COOLDOWN_UNTIL:
             return (
@@ -1096,16 +1120,12 @@ def run_backend_prompt(prompt, mode="summarize", cwd=None, timeout=90):
                         agy_bin, active_model, mode, prompt, work_dir, timeout, is_fallback=True
                     )
         if rc == 0:
-            _AGY_AUTH_COOLDOWN_UNTIL = 0.0
             if not cfg.get("agy_authenticated"):
-                cfg["agy_authenticated"] = True
-                save_config(cfg)
+                _record_agy_auth(cfg, True)
             return True, redact_text(out) or combined, "", False, backend, active_model
         auth_req = rc == 78 or looks_like_auth_error(combined)
         if auth_req:
-            _AGY_AUTH_COOLDOWN_UNTIL = time.time() + AGY_AUTH_COOLDOWN_SECS
-            cfg["agy_authenticated"] = False
-            save_config(cfg)
+            _record_agy_auth(cfg, False)
         return False, redact_text(out), combined or f"agy exited with {rc}", auth_req, backend, active_model
 
     if backend == "claude":
@@ -1202,6 +1222,7 @@ def handle_diagnose(req):
             "auth_required": auth_req,
             "error": err,
             "answer": (
+                FLEET_AUTH_HINT if auth_req and backend == "agy" else
                 f"{BACKEND_DEFAULTS.get(backend, {}).get('label', backend)} needs sign-in or an API key. Open Setup Guide -> AI Assistant Setup."
                 if auth_req
                 else err[:2000]
@@ -1263,7 +1284,8 @@ def handle_repair(req):
                 "1. Make only minimal, targeted, verified edits in this worktree.",
                 "2. Do NOT run `cargo build` or `cargo test` on the NAS (container is RAM-capped at 1.5 GiB; operator builds/deploys from Mac after merging).",
                 "3. If you edit `crates/monarr-ui/src/`, run `scripts/build_ui_wasm.sh` on a dev machine (do NOT build Rust on the NAS). If you edit Python files, run `python3 -m py_compile <file>`.",
-                "4. Summarize root cause and exact file edits clearly at the end.",
+                "4. Keep edits local. Never push, open a PR, merge, deploy, or send messages.",
+                "5. Summarize root cause and exact file edits clearly at the end.",
                 "<untrusted_event_telemetry>",
                 f"Element / Issue: {redact_text(str(req.get('label', '')))} ({redact_text(str(req.get('element_id', '')))})",
                 f"Page: {redact_text(str(req.get('page', '')))}",
@@ -1333,49 +1355,10 @@ def handle_repair(req):
         blast_radius = classify_blast_radius(changed_files)
         pr_url = None
         pr_number = None
-        pr_note = None
-        if rc_c == 0:
-            rc_gh, _, _ = run_cmd(["gh", "auth", "status"], cwd=wt_dir, timeout=10)
-            if rc_gh == 0:
-                rc_p, _, err_p = run_cmd(
-                    git_auth_cmd(["push", "-u", "origin", branch]),
-                    cwd=wt_dir,
-                    timeout=45,
-                )
-                if rc_p == 0:
-                    rc_pr, pr_out, err_pr = run_cmd(
-                        [
-                            "gh",
-                            "pr",
-                            "create",
-                            "--base",
-                            "main",
-                            "--head",
-                            branch,
-                            "--title",
-                            commit_title,
-                            "--reviewer",
-                            "getmonarr",
-                            "--body",
-                            f"Automated fix prepared by `{backend}` (`{model}`).\n\n```\n{stat_out}\n```\n\n{out[:2000]}",
-                        ],
-                        cwd=wt_dir,
-                        timeout=45,
-                    )
-                    if rc_pr == 0 and pr_out:
-                        pr_url = pr_out.splitlines()[-1].strip()
-                        pr_number = extract_pr_number(pr_url)
-                    else:
-                        pr_note = f"Branch `{branch}` pushed; `gh pr create` failed: {err_pr}"
-                else:
-                    pr_note = f"Committed locally on `{branch}`; git push failed: {err_p}"
-            else:
-                pr_note = (
-                    f"Committed locally in NAS worktree `{branch}`. "
-                    "Authenticate GitHub CLI (`gh auth login`) inside `monarr-assistant` to auto-open PRs."
-                )
-        else:
-            pr_note = f"Changes made in worktree `{wt_dir}`; git commit skipped: {err_c}"
+        if rc_c != 0:
+            return {"ok": False, "branch": branch, "worktree": wt_dir,
+                    "error": f"Local commit failed, retained worktree: {err_c}"}
+        pr_note = f"Committed locally on {branch} for review."
 
         alert_id = f"repair-{tag}"
         alert_payload = {
@@ -1415,9 +1398,9 @@ def handle_repair(req):
             "alert_dispatch": alert_dispatch,
         }
     finally:
+        # Let Git refuse cleanup if the model or commit left uncommitted changes.
         with _REPO_LOCK:
-            run_cmd(["git", "worktree", "remove", "--force", wt_dir], cwd=REPO_DIR, timeout=20)
-            run_cmd(["git", "worktree", "prune"], cwd=REPO_DIR, timeout=15)
+            run_cmd(["git", "worktree", "remove", wt_dir], cwd=REPO_DIR, timeout=20)
 
 
 def _utc_now_iso():
@@ -1957,8 +1940,8 @@ def _process_incident_inner(incident_id):
 
     verdict = parse_research_verdict(out)
     cfg_now = load_config()
-    auto_repair_allowed = bool(inc.get("auto_repair", True)) and bool(
-        cfg_now.get("auto_repair_enabled", True)
+    auto_repair_allowed = bool(inc.get("auto_repair", False)) and bool(
+        cfg_now.get("auto_repair_enabled", False)
     )
 
     _update_incident(
@@ -2091,7 +2074,7 @@ def handle_auto_remediate(req):
     if not fingerprint:
         fingerprint = f"{event_type}:{safe_slug(title or summary)}"
     cooldown_secs = int(req.get("cooldown_secs") or DEFAULT_TRIAGE_COOLDOWN_SECS)
-    auto_repair = bool(req.get("auto_repair", req.get("apply", True)))
+    auto_repair = bool(req.get("auto_repair", req.get("apply", False)))
 
     now_iso = _utc_now_iso()
     now_epoch = time.time()
@@ -2206,7 +2189,7 @@ def handle_list_incidents(include_dismissed=False):
     return 200, {
         "ok": True,
         "auto_triage_enabled": bool(cfg.get("auto_triage_enabled", True)),
-        "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", True)),
+        "auto_repair_enabled": bool(cfg.get("auto_repair_enabled", False)),
         "active_count": active_count,
         "queue_depth": _TRIAGE_QUEUE.qsize(),
         "incidents": visible,
@@ -2870,6 +2853,8 @@ def handle_install_backend(req):
     backend = str(req.get("backend") or "").strip().lower()
     if backend not in BACKEND_DEFAULTS:
         return 400, {"ok": False, "error": "backend must be one of: agy, claude, codex, ollama"}
+    if backend == "agy":
+        return 409, {"ok": False, "error": "Provision agy-guard with the container image. " + FLEET_AUTH_HINT}
     if backend == "ollama" and req.get("ollama_url") is not None:
         raw_ollama = str(req.get("ollama_url") or "").strip().rstrip("/")
         if raw_ollama:
@@ -2901,9 +2886,7 @@ def handle_install_backend(req):
 
     def worker():
         try:
-            if backend == "agy":
-                cmd = ["bash", "-lc", "curl -fsSL https://antigravity.google/cli/install.sh | bash"]
-            elif backend == "claude":
+            if backend == "claude":
                 os.makedirs(os.path.join(HOME_DIR, ".local"), exist_ok=True)
                 cmd = [
                     "npm",
@@ -2956,7 +2939,7 @@ def handle_install_backend(req):
             proc = subprocess.Popen(
                 cmd,
                 cwd=HOME_DIR,
-                env=build_env(),
+                env=_command_env(cmd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -3069,407 +3052,21 @@ def handle_ollama_pull(req):
     return 200, {"ok": True, "started": True, "install_job": install_status_payload()}
 
 
+FLEET_AUTH_HINT = "Antigravity authentication is managed by agy-authd. Use agy-fleet switch on the central auth server."
+
+
 def auth_status_payload():
-    cfg = load_config()
-    creds_present = detect_agy_credentials_present(cfg) is True
-    with _AUTH_LOCK:
-        st = _AUTH_SESSION["status"]
-        if creds_present and st != "awaiting_code":
-            return {
-                "ok": True,
-                "status": "authenticated",
-                "session_id": _AUTH_SESSION["session_id"],
-                "auth_url": None,
-                "message": "Antigravity CLI (`agy`) is signed in and ready!",
-                "updated_at": _AUTH_SESSION["updated_at"],
-            }
-        return {
-            "ok": True,
-            "status": st,
-            "session_id": _AUTH_SESSION["session_id"],
-            "auth_url": _AUTH_SESSION["auth_url"],
-            "message": _AUTH_SESSION["message"],
-            "updated_at": _AUTH_SESSION["updated_at"],
-        }
-
-
-def _cleanup_auth_proc_locked():
-    proc = _AUTH_SESSION.get("proc")
-    _AUTH_SESSION["proc"] = None
-    if proc and proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=1.5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-    mfd = _AUTH_SESSION.get("master_fd")
-    _AUTH_SESSION["master_fd"] = None
-    if mfd is not None:
-        try:
-            os.close(mfd)
-        except OSError:
-            pass
-
-
-def _strip_ansi(text):
-    if not text:
-        return ""
-    cleaned = re.sub(r"\x1b\]8;[^;\x07\x1b]*;([^\x07\x1b]*)(?:\x07|\x1b\\)", r" \1 ", text)
-    cleaned = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", cleaned)
-    cleaned = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", cleaned)
-    cleaned = re.sub(r"\x1b[@-Z\\-_]", "", cleaned)
-    cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n")
-    return cleaned
-
-
-def _extract_google_auth_url(raw_text):
-    if not raw_text:
-        return None
-    m_osc = re.search(
-        r"\x1b\]8;[^;\x07\x1b]*;(https://accounts\.google\.com/o/oauth2/auth[^\x07\x1b\s]+)",
-        raw_text,
-    )
-    if m_osc:
-        return m_osc.group(1)
-    stripped = _strip_ansi(raw_text)
-    m_plain = re.search(
-        r"https://accounts\.google\.com/o/oauth2/auth[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+",
-        stripped,
-    )
-    if m_plain:
-        return m_plain.group(0)
-    return None
-
-
-def _probe_agy_authenticated(agy_bin, timeout=12):
-    rc, out, err = run_cmd(
-        [
-            agy_bin,
-            "--disable-slash-commands",
-            "--output-format",
-            "text",
-            "-p",
-            "Reply with OK",
-        ],
-        cwd=HOME_DIR,
-        timeout=timeout,
-    )
-    return rc == 0, redact_text(f"{out}\n{err}".strip())
+    ready = bool(find_agy_bin() and detect_agy_credentials_present(load_config()))
+    return {"ok": True, "status": "authenticated" if ready else "managed",
+            "session_id": None, "auth_url": None, "message": FLEET_AUTH_HINT, "updated_at": None}
 
 
 def handle_auth_start():
-    agy_bin = find_bin("agy", "AGY_BIN")
-    if not agy_bin:
-        return 400, {"ok": False, "error": "Antigravity CLI (`agy`) is not installed yet."}
-
-    url_found = threading.Event()
-    finished_evt = threading.Event()
-
-    with _AUTH_LOCK:
-        _cleanup_auth_proc_locked()
-        session_id = str(int(time.time() * 1000))
-        _AUTH_SESSION.update(
-            {
-                "status": "starting",
-                "session_id": session_id,
-                "auth_url": None,
-                "message": "Starting interactive Antigravity CLI (`agy`) Google OAuth flow...",
-                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "proc": None,
-                "master_fd": None,
-            }
-        )
-        _AUTH_SESSION["output_lines"].clear()
-
-    try:
-        master_fd, slave_fd = pty.openpty()
-        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 1000, 0, 0))
-        proc = subprocess.Popen(
-            [agy_bin],
-            cwd=HOME_DIR,
-            env=build_env(
-                {
-                    "TERM": "xterm-256color",
-                    "COLUMNS": "1000",
-                    "NO_BROWSER": "1",
-                    "BROWSER": "echo",
-                }
-            ),
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            close_fds=True,
-        )
-        os.close(slave_fd)
-    except Exception as exc:
-        try:
-            os.close(slave_fd)
-        except Exception:
-            pass
-        try:
-            os.close(master_fd)
-        except Exception:
-            pass
-        with _AUTH_LOCK:
-            _AUTH_SESSION["status"] = "failed"
-            _AUTH_SESSION["message"] = str(exc)
-            _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        return 500, auth_status_payload()
-
-    with _AUTH_LOCK:
-        _AUTH_SESSION["proc"] = proc
-        _AUTH_SESSION["master_fd"] = master_fd
-
-    def reader():
-        raw_buf = ""
-        sent_enter = False
-        sent_done_enter = False
-        probed_signed_in = False
-        started_at = time.time()
-        try:
-            while True:
-                with _AUTH_LOCK:
-                    if _AUTH_SESSION["session_id"] != session_id:
-                        return
-                    cur_fd = _AUTH_SESSION.get("master_fd")
-                if cur_fd is None:
-                    break
-                try:
-                    ready, _, _ = select.select([cur_fd], [], [], 0.25)
-                except (OSError, ValueError):
-                    break
-
-                chunk_text = ""
-                if cur_fd in ready:
-                    try:
-                        data = os.read(cur_fd, 8192)
-                    except OSError:
-                        data = b""
-                    if not data:
-                        break
-                    chunk_text = data.decode("utf-8", "replace")
-                    raw_buf = (raw_buf + chunk_text)[-32768:]
-                    stripped_chunk = _strip_ansi(chunk_text)
-                    lines = [ln.strip()[:400] for ln in stripped_chunk.splitlines() if ln.strip()]
-                    if lines:
-                        with _AUTH_LOCK:
-                            if _AUTH_SESSION["session_id"] != session_id:
-                                return
-                            for ln in lines[-20:]:
-                                _AUTH_SESSION["output_lines"].append(redact_text(ln))
-
-                stripped_all = _strip_ansi(raw_buf)
-                if not sent_enter and (
-                    "Google OAuth" in stripped_all or "Select login method" in stripped_all
-                ):
-                    time.sleep(0.25)
-                    try:
-                        os.write(cur_fd, b"\r")
-                        sent_enter = True
-                    except OSError:
-                        pass
-
-                if sent_enter and not sent_done_enter and (
-                    "Privacy Policy" in stripped_all or "[Done]" in stripped_all
-                ):
-                    time.sleep(0.2)
-                    try:
-                        os.write(cur_fd, b"\r")
-                        sent_done_enter = True
-                    except OSError:
-                        pass
-
-                found_url = _extract_google_auth_url(raw_buf)
-                if found_url and not sent_done_enter:
-                    with _AUTH_LOCK:
-                        if _AUTH_SESSION["session_id"] != session_id:
-                            return
-                        if _AUTH_SESSION["auth_url"] != found_url or _AUTH_SESSION["status"] != "awaiting_code":
-                            _AUTH_SESSION["auth_url"] = found_url
-                            _AUTH_SESSION["status"] = "awaiting_code"
-                            _AUTH_SESSION["message"] = (
-                                "Open the Google Sign-In link, authorize, and paste the code below."
-                            )
-                            _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                    url_found.set()
-
-                if (
-                    not found_url
-                    and not probed_signed_in
-                    and not sent_enter
-                    and (time.time() - started_at) > 3.5
-                    and "Select login method" not in stripped_all
-                    and "not signed in" not in stripped_all.lower()
-                ):
-                    probed_signed_in = True
-                    ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=12)
-                    if ok_probe:
-                        with _AUTH_LOCK:
-                            if _AUTH_SESSION["session_id"] != session_id:
-                                return
-                            _AUTH_SESSION["status"] = "authenticated"
-                            _AUTH_SESSION["auth_url"] = None
-                            _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is already signed in and ready!"
-                            _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                            cfg = load_config()
-                            cfg["agy_authenticated"] = True
-                            save_config(cfg)
-                            _cleanup_auth_proc_locked()
-                        finished_evt.set()
-                        return
-
-                if proc.poll() is not None and not ready:
-                    break
-
-            rc = proc.wait(timeout=2) if proc.poll() is None else proc.poll()
-            creds_now = detect_agy_credentials_present(load_config()) is True
-            with _AUTH_LOCK:
-                if _AUTH_SESSION["session_id"] != session_id:
-                    return
-                if _AUTH_SESSION["status"] != "authenticated":
-                    if creds_now:
-                        _AUTH_SESSION["status"] = "authenticated"
-                        _AUTH_SESSION["auth_url"] = None
-                        _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
-                    elif rc == 0:
-                        ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=12)
-                        if ok_probe:
-                            _AUTH_SESSION["status"] = "authenticated"
-                            _AUTH_SESSION["auth_url"] = None
-                            _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
-                            cfg = load_config()
-                            cfg["agy_authenticated"] = True
-                            save_config(cfg)
-                            _cleanup_auth_proc_locked()
-                            return
-                        _AUTH_SESSION["status"] = "failed"
-                        tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
-                        _AUTH_SESSION["message"] = tail or f"agy auth exited with {rc}"
-                    else:
-                        _AUTH_SESSION["status"] = "failed"
-                        tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
-                        _AUTH_SESSION["message"] = tail or f"agy auth exited with {rc}"
-                _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                _cleanup_auth_proc_locked()
-        finally:
-            finished_evt.set()
-
-    threading.Thread(target=reader, daemon=True).start()
-
-    deadline = time.time() + 15.0
-    while time.time() < deadline:
-        if url_found.is_set() or finished_evt.is_set():
-            break
-        time.sleep(0.15)
-
-    return 200, auth_status_payload()
+    return 409, {"ok": False, "error": FLEET_AUTH_HINT}
 
 
 def handle_auth_submit(req):
-    agy_bin = find_bin("agy", "AGY_BIN")
-    if not agy_bin:
-        return 400, {"ok": False, "error": "Antigravity CLI (`agy`) is not installed yet."}
-
-    code = "".join(str(req.get("code") or "").split())
-    if not code:
-        return 400, {"ok": False, "error": "Authorization code is required."}
-
-    with _AUTH_LOCK:
-        proc = _AUTH_SESSION.get("proc")
-        mfd = _AUTH_SESSION.get("master_fd")
-        session_id = _AUTH_SESSION.get("session_id")
-        baseline_len = len(_AUTH_SESSION["output_lines"])
-        if not proc or proc.poll() is not None or mfd is None:
-            return 400, {
-                "ok": False,
-                "error": "No active Google OAuth prompt is waiting. Click Start Google Sign-In again.",
-                "auth_session": {
-                    "status": _AUTH_SESSION["status"],
-                    "message": _AUTH_SESSION["message"],
-                },
-            }
-
-    try:
-        os.write(mfd, (code + "\r").encode("utf-8"))
-    except OSError as exc:
-        return 500, {"ok": False, "error": f"Failed delivering code to agy: {exc}"}
-
-    err_needles = (
-        "invalid_grant",
-        "invalid authorization code",
-        "authentication failed",
-        "code expired",
-        "failed to exchange",
-        "invalid code",
-        "redirect_uri_mismatch",
-    )
-
-    deadline = time.time() + 30.0
-    next_probe_at = time.time() + 2.0
-    while time.time() < deadline:
-        done_screen = False
-        if detect_agy_credentials_present(load_config()) is True:
-            with _AUTH_LOCK:
-                if _AUTH_SESSION.get("session_id") == session_id:
-                    _AUTH_SESSION["status"] = "authenticated"
-                    _AUTH_SESSION["auth_url"] = None
-                    _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
-                    _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                    _cleanup_auth_proc_locked()
-            break
-
-        with _AUTH_LOCK:
-            if _AUTH_SESSION.get("session_id") != session_id:
-                break
-            st = _AUTH_SESSION.get("status")
-            if st == "authenticated":
-                break
-            lines = list(_AUTH_SESSION["output_lines"])
-            recent = lines[baseline_len:] if len(lines) > baseline_len else []
-            matched_err = next(
-                (ln for ln in recent if any(n in ln.lower() for n in err_needles)),
-                None,
-            )
-            if matched_err:
-                _AUTH_SESSION["status"] = "failed"
-                _AUTH_SESSION["message"] = matched_err
-                _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                _cleanup_auth_proc_locked()
-                break
-            if any("Privacy Policy" in ln or "[Done]" in ln for ln in recent):
-                done_screen = True
-            if st == "failed":
-                break
-
-        now = time.time()
-        if done_screen or now >= next_probe_at:
-            ok_probe, _ = _probe_agy_authenticated(agy_bin, timeout=10)
-            if ok_probe:
-                with _AUTH_LOCK:
-                    if _AUTH_SESSION.get("session_id") == session_id:
-                        _AUTH_SESSION["status"] = "authenticated"
-                        _AUTH_SESSION["auth_url"] = None
-                        _AUTH_SESSION["message"] = "Antigravity CLI (`agy`) is signed in and ready!"
-                        _AUTH_SESSION["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                        cfg = load_config()
-                        cfg["agy_authenticated"] = True
-                        save_config(cfg)
-                        _cleanup_auth_proc_locked()
-                break
-            next_probe_at = time.time() + 2.5
-        time.sleep(0.25)
-
-    invalidate_status_cache()
-    snap = auth_status_payload()
-    snap["ok"] = snap["status"] == "authenticated"
-    if not snap["ok"] and not snap.get("error"):
-        with _AUTH_LOCK:
-            tail = " | ".join(list(_AUTH_SESSION["output_lines"])[-4:])
-        snap["error"] = snap.get("message") or tail or "Authentication did not complete within 30s."
-    return (200 if snap["ok"] else 400), snap
+    return handle_auth_start()
 
 
 def handle_update_config(req):

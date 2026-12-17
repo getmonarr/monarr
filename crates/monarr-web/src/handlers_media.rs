@@ -3,8 +3,8 @@
 use crate::auth;
 use crate::handlers_transfers::{cache_and_redact_search_urls, resolve_cached_search_url};
 use crate::middleware::{
-    bytes_json_response, check_auth, json_control_result, json_err, monarr_err_response,
-    parse_optional_json_body,
+    bytes_json_response, catalog_err_response, catalog_json_control_result, check_auth,
+    json_control_result, json_err, monarr_err_response, parse_optional_json_body,
 };
 use crate::{is_cacheable_unreleased_stage, media_kind_cache_key, WebAppState, WebReadCache};
 use axum::extract::Extension;
@@ -19,7 +19,6 @@ use axum::response::Response;
 use axum::Json;
 use monarr_core::CatalogItem;
 use monarr_core::MediaKind;
-use monarr_core::ModuleId;
 use monarr_core::Result;
 use monarr_scoring::parse_episode_title;
 use monarr_scoring::parse_movie_title;
@@ -157,6 +156,8 @@ pub(crate) fn apply_plex_enrichment_to_value(val: &mut Value, item_id: &str, art
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct LibraryParams {
+    #[serde(default)]
+    summary: bool,
     kind: Option<String>,
     q: Option<String>,
     availability: Option<String>,
@@ -177,8 +178,8 @@ pub(crate) struct ExplainParams {
     title: Option<String>,
     profile: Option<String>,
     kind: Option<String>,
-    item_id: Option<String>,
     size_bytes: Option<u64>,
+    tags: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,12 +206,18 @@ pub(crate) struct WantedParams {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct HistoryParams {
+    offset: Option<u32>,
+    q: Option<String>,
+    indexer: Option<String>,
     item_id: Option<String>,
     limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct BlocklistParams {
+    offset: Option<u32>,
+    q: Option<String>,
+    indexer: Option<String>,
     item_id: Option<String>,
 }
 
@@ -252,12 +259,9 @@ pub(crate) async fn api_library_list(
         Err(resp) => return resp,
     };
     if let Some(k) = kind {
-        let required = match k {
-            MediaKind::Movie => ModuleId::MediaMovies,
-            MediaKind::Subtitle => ModuleId::MediaSubtitles,
-            MediaKind::ChannelFeed => ModuleId::MediaFeeds,
-            MediaKind::LiveChannel => ModuleId::LiveTv,
-            _ => ModuleId::MediaTv,
+        let required = match k.catalog_module() {
+            Ok(module) => module,
+            Err(e) => return monarr_err_response(&e),
         };
         if let Err(e) = st.control.require_module_enabled(required).await {
             return monarr_err_response(&e);
@@ -283,7 +287,8 @@ pub(crate) async fn api_library_list(
         .map(ToOwned::to_owned);
     let has_paging = p.offset.is_some() || p.limit.is_some();
 
-    if kind.is_none()
+    if !p.summary
+        && kind.is_none()
         && q_needle.is_none()
         && avail_filter.is_none()
         && bucket_filter.is_none()
@@ -299,9 +304,13 @@ pub(crate) async fn api_library_list(
         Ok(v) => v,
         Err(e) => return monarr_err_response(&e),
     };
-    let item_buckets = st.control.catalog_item_buckets().await.unwrap_or_default();
+    let item_buckets = if p.summary && bucket_filter.is_none() {
+        Default::default()
+    } else {
+        st.control.catalog_item_buckets().await.unwrap_or_default()
+    };
     let now = chrono::Utc::now();
-    let matched: Vec<&CatalogItem> = items
+    let matched = items
         .iter()
         .filter(|item| kind.is_none_or(|k| item.kind == k))
         .filter(|item| match bucket_filter.as_deref() {
@@ -339,75 +348,65 @@ pub(crate) async fn api_library_list(
                 "unmonitored" => avail_state == "unmonitored",
                 other => item.status.eq_ignore_ascii_case(other),
             }
-        })
-        .collect();
+        });
 
+    // Summaries cover the entire visible, filtered result before pagination.
+    if p.summary {
+        let (mut total, mut tv, mut movies) = (0usize, 0usize, 0usize);
+        for item in matched {
+            total += 1;
+            match item.kind {
+                MediaKind::Tv => tv += 1,
+                MediaKind::Movie => movies += 1,
+                _ => {}
+            }
+        }
+        return Json(json!({"total": total, "tv": tv, "movies": movies})).into_response();
+    }
+    let matched: Vec<&CatalogItem> = matched.collect();
     let total = matched.len();
     let art_enrich = st
         .control
         .library_artwork_enrichment()
         .await
         .unwrap_or_else(|_| json!({ "artwork_mode": "off", "items": {} }));
+    let tags = crate::LibraryTags::load(&st, kind).await;
     let clamped_limit = p.limit.map(|lim| lim.clamp(1, 500));
+    let offset = p.offset.unwrap_or(0);
+    let enriched: Vec<Value> = matched
+        .into_iter()
+        .skip(offset)
+        .take(clamped_limit.unwrap_or(total))
+        .map(|item| {
+            let mut val = enrich_library_item_value(item, now);
+            tags.apply(item, &mut val);
+            apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "bucket_id".to_string(),
+                    item_buckets
+                        .get(&item.id)
+                        .cloned()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+            }
+            val
+        })
+        .collect();
+    let mut payload = json!({
+        "items": enriched,
+        "total": total,
+        "tv_tags": tags.tv_tags,
+        "movie_tags": tags.movie_tags,
+    });
     if has_paging {
-        let offset = p.offset.unwrap_or(0);
-        let iter = matched.into_iter().skip(offset);
-        let paged_items: Vec<&CatalogItem> = match clamped_limit {
-            Some(lim) => iter.take(lim).collect(),
-            None => iter.collect(),
-        };
-        let enriched: Vec<Value> = paged_items
-            .into_iter()
-            .map(|item| {
-                let mut val = enrich_library_item_value(item, now);
-                apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert(
-                        "bucket_id".to_string(),
-                        item_buckets
-                            .get(&item.id)
-                            .cloned()
-                            .map(Value::String)
-                            .unwrap_or(Value::Null),
-                    );
-                }
-                val
-            })
-            .collect();
-        let mut payload = json!({
-            "items": enriched,
-            "total": total,
-            "offset": offset,
-        });
-        if let Some(lim) = clamped_limit {
-            payload["limit"] = json!(lim);
-        }
-        Json(payload).into_response()
-    } else {
-        let enriched: Vec<Value> = matched
-            .into_iter()
-            .map(|item| {
-                let mut val = enrich_library_item_value(item, now);
-                apply_plex_enrichment_to_value(&mut val, &item.id, &art_enrich);
-                if let Some(obj) = val.as_object_mut() {
-                    obj.insert(
-                        "bucket_id".to_string(),
-                        item_buckets
-                            .get(&item.id)
-                            .cloned()
-                            .map(Value::String)
-                            .unwrap_or(Value::Null),
-                    );
-                }
-                val
-            })
-            .collect();
-        Json(json!({
-            "items": enriched,
-            "total": total,
-        }))
-        .into_response()
+        payload["offset"] = json!(offset);
     }
+    if let Some(lim) = clamped_limit {
+        payload["limit"] = json!(lim);
+    }
+    Json(payload).into_response()
 }
 
 pub(crate) async fn api_library_add(
@@ -586,6 +585,7 @@ fn parse_optional_media_kind(
 ) -> std::result::Result<Option<MediaKind>, Response> {
     match kind.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => MediaKind::parse(s)
+            .filter(|k| !k.is_restricted())
             .map(Some)
             .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, format!("unknown media kind '{s}'"))),
         None => Ok(None),
@@ -616,6 +616,207 @@ pub(crate) async fn api_calendar(
     }
 }
 
+fn escape_native_ics_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\;"),
+            ',' => out.push_str("\\,"),
+            '\r' => {}
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn sanitize_ics_uid_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(96));
+    for ch in raw.chars().take(96) {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "event".to_string()
+    } else {
+        out
+    }
+}
+
+fn format_calendar_item_summary(item: &Value, kind: &str) -> String {
+    let title = item
+        .get("title")
+        .or_else(|| item.get("item_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Untitled Release");
+    if kind.eq_ignore_ascii_case("tv") {
+        let series = item
+            .get("series_title")
+            .or_else(|| item.get("show_title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let season = item.get("season").and_then(Value::as_u64);
+        let episode = item.get("episode").and_then(Value::as_u64);
+        return match (series, season, episode) {
+            (Some(s), Some(se), Some(ep)) => format!("{s} S{se:02}E{ep:02} - {title}"),
+            (Some(s), _, _) => format!("{s} - {title}"),
+            (None, Some(se), Some(ep)) => format!("S{se:02}E{ep:02} - {title}"),
+            _ => title.to_string(),
+        };
+    }
+    if let Some(creator) = item
+        .get("artist_name")
+        .or_else(|| item.get("artist"))
+        .or_else(|| item.get("author_name"))
+        .or_else(|| item.get("author"))
+        .or_else(|| item.get("series_title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("{creator} - {title}");
+    }
+    title.to_string()
+}
+
+fn format_calendar_item_dt_bounds(item: &Value) -> Option<(String, String)> {
+    let raw = [
+        item.get("air_date_utc"),
+        item.get("release_date_utc"),
+        item.get("release_date"),
+        item.get("air_date"),
+        item.get("date"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty())?;
+
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        let start_utc = dt.with_timezone(&chrono::Utc);
+        let end_utc = start_utc + chrono::Duration::hours(1);
+        return Some((
+            format!("DTSTART:{}", start_utc.format("%Y%m%dT%H%M%SZ")),
+            format!("DTEND:{}", end_utc.format("%Y%m%dT%H%M%SZ")),
+        ));
+    }
+    let date_part = raw.get(..10).unwrap_or(raw);
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(date_part, "%Y-%m-%d") {
+        let next_date = date.succ_opt().unwrap_or(date);
+        return Some((
+            format!("DTSTART;VALUE=DATE:{}", date.format("%Y%m%d")),
+            format!("DTEND;VALUE=DATE:{}", next_date.format("%Y%m%d")),
+        ));
+    }
+    None
+}
+
+pub(crate) async fn api_calendar_ics(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Query(q): Query<CalendarParams>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let raw_bytes = match cache
+        .get_calendar_json(
+            &st,
+            q.start.as_deref(),
+            q.end.as_deref(),
+            q.include_unmonitored.unwrap_or(false),
+            q.horizon_overlay.as_deref(),
+        )
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let parsed: Value = match serde_json::from_slice(&raw_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            return json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to decode calendar payload: {e}"),
+            );
+        }
+    };
+    let items = parsed
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| parsed.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let dtstamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    let mut ics = String::from(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Monarr//Native Calendar//EN\r\nCALSCALE:GREGORIAN\r\nX-WR-CALNAME:Monarr Schedule\r\n",
+    );
+
+    for (idx, item) in items.iter().enumerate() {
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("media");
+        if MediaKind::parse(kind).is_some_and(MediaKind::is_restricted) {
+            continue;
+        }
+        let Some((dtstart, dtend)) = format_calendar_item_dt_bounds(item) else {
+            continue;
+        };
+        let raw_uid = item
+            .get("node_id")
+            .or_else(|| item.get("id"))
+            .or_else(|| item.get("catalog_item_id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                item.get("episode_compat_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n.to_string())
+            })
+            .unwrap_or_else(|| format!("row-{idx}"));
+        let safe_uid = sanitize_ics_uid_segment(&raw_uid);
+        let summary = escape_native_ics_text(&format_calendar_item_summary(item, kind));
+        let category = escape_native_ics_text(&kind.to_ascii_uppercase());
+
+        ics.push_str("BEGIN:VEVENT\r\n");
+        ics.push_str(&format!("UID:monarr-cal-{safe_uid}@monarr.local\r\n"));
+        ics.push_str(&format!("DTSTAMP:{dtstamp}\r\n"));
+        ics.push_str(&format!("{dtstart}\r\n"));
+        ics.push_str(&format!("{dtend}\r\n"));
+        ics.push_str(&format!("SUMMARY:{summary}\r\n"));
+        if !category.is_empty() {
+            ics.push_str(&format!("CATEGORIES:{category}\r\n"));
+        }
+        ics.push_str("END:VEVENT\r\n");
+    }
+    ics.push_str("END:VCALENDAR\r\n");
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
+            (header::CACHE_CONTROL, "private, no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        ics,
+    )
+        .into_response()
+}
+
 pub(crate) async fn api_scoring_explain(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -628,43 +829,19 @@ pub(crate) async fn api_scoring_explain(
         Ok(q) => q,
         Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid query parameters"),
     };
-    let Some(title) = p.title.as_deref() else {
+    let Some(title) = p.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) else {
         return json_err(
             StatusCode::BAD_REQUEST,
             "missing required query parameter 'title'",
         );
     };
+    if p.kind.as_deref().is_some_and(|kind|
+        !matches!(MediaKind::parse(kind), Some(MediaKind::Tv | MediaKind::Movie))) {
+        return json_err(StatusCode::BAD_REQUEST, "choose TV or movie");
+    }
     let ep_parsed = parse_episode_title(title);
     let mv_parsed = parse_movie_title(title);
-    if let Ok(mut v) = st
-        .control
-        .interactive_search(
-            p.item_id.as_deref().unwrap_or("__explain__"),
-            json!({
-                "__explain_only": true,
-                "title": title,
-                "profile": p.profile,
-                "kind": p.kind,
-                "size_bytes": p.size_bytes.unwrap_or(0),
-            }),
-        )
-        .await
-    {
-        if v.get("total_score").is_some()
-            || v.get("explanation").is_some()
-            || v.get("decision").is_some()
-            || v.get("canonical").and_then(Value::as_bool) == Some(true)
-        {
-            if let Some(obj) = v.as_object_mut() {
-                obj.entry("sonarr_parse".to_string())
-                    .or_insert_with(|| serde_json::to_value(&ep_parsed).unwrap_or_default());
-                obj.entry("radarr_parse".to_string())
-                    .or_insert_with(|| serde_json::to_value(&mv_parsed).unwrap_or_default());
-            }
-            return Json(v).into_response();
-        }
-    }
-
+    // Never dispatch a search, even if an older client supplies an item_id.
     let kind = p.kind.as_deref().and_then(MediaKind::parse).unwrap_or({
         if !ep_parsed.season_numbers.is_empty()
             || !ep_parsed.episode_numbers.is_empty()
@@ -684,7 +861,7 @@ pub(crate) async fn api_scoring_explain(
         st.control.delay_profiles_list(Some(kind)),
     );
 
-    let mut profile = qps_res
+    let saved_profile = qps_res
         .ok()
         .and_then(|v| v.as_array().cloned())
         .and_then(|arr| {
@@ -696,7 +873,7 @@ pub(crate) async fn api_scoring_explain(
                     let rname = row.get("name").and_then(Value::as_str).unwrap_or("");
                     rid.eq_ignore_ascii_case(&needle) || rname.eq_ignore_ascii_case(&needle)
                 })
-                .or_else(|| arr.first())?;
+                .or_else(|| (needle == "default").then(|| arr.first()).flatten())?;
             let raw_id = chosen
                 .get("id")
                 .and_then(Value::as_str)
@@ -711,7 +888,15 @@ pub(crate) async fn api_scoring_explain(
             )
             .ok()
         })
-        .unwrap_or_else(|| monarr_scoring::ArrQualityProfile::preset(profile_ident, kind));
+        ;
+    let profile_source = if saved_profile.is_some() { "saved" } else { "preset" };
+    let mut profile = match saved_profile {
+        Some(p) => p,
+        None if matches!(profile_ident.trim().to_ascii_lowercase().as_str(),
+            "default" | "uhd-remux" | "2160p" | "uhd" | "hd-bluray-web" | "hd-1080p") =>
+            monarr_scoring::ArrQualityProfile::preset(profile_ident, kind),
+        None => return json_err(StatusCode::BAD_REQUEST, "Unknown quality profile for this media type"),
+    };
 
     let q_defs: Vec<monarr_scoring::QualityDefinition> = qds_res
         .ok()
@@ -747,14 +932,29 @@ pub(crate) async fn api_scoring_explain(
         })
         .collect();
 
-    let delay_profile: monarr_scoring::DelayProfile = dps_res
+    let delay_profiles: Vec<monarr_scoring::DelayProfile> = dps_res
         .ok()
-        .and_then(|v| v.as_array().and_then(|a| a.first()).cloned())
-        .and_then(|row| {
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| {
             let inner = row.get("profile_json").cloned().unwrap_or(row);
             serde_json::from_value(inner).ok()
         })
+        .collect();
+    let explain_tags: Vec<String> = p
+        .tags
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
+    let delay_profile: monarr_scoring::DelayProfile =
+        monarr_scoring::DelayProfile::best_for_tags(&delay_profiles, &explain_tags).clone();
 
     let domain = if kind == MediaKind::Movie {
         monarr_scoring::DomainDecisionContext::Movie {
@@ -793,11 +993,13 @@ pub(crate) async fn api_scoring_explain(
         blocklisted: false,
         user_invoked_search: true,
         proper_preference: monarr_scoring::ProperDownloadTypes::PreferAndUpgrade,
-        profile: &profile,
-        custom_formats: &custom_formats,
-        delay_profile: &delay_profile,
-        release_profiles: &release_profiles,
-        item_tags: &[],
+        rules: monarr_scoring::DecisionRules::new(
+            &profile,
+            &custom_formats,
+            &delay_profile,
+            &release_profiles,
+        ),
+        item_tags: &explain_tags,
         existing_disk: Vec::new(),
         existing_queue: Vec::new(),
         domain,
@@ -819,6 +1021,11 @@ pub(crate) async fn api_scoring_explain(
             "decision".into(),
             serde_json::to_value(&decision).unwrap_or_default(),
         );
+        obj.insert("simulation".into(), json!({
+            "kind": kind.as_str(), "profile": profile.name, "source": profile_source,
+            "runtime_minutes": if kind == MediaKind::Movie {120} else {45},
+            "size_bytes": p.size_bytes, "seeders": 10, "peers": 10
+        }));
         obj.insert("canonical".into(), json!(true));
     }
     Json(base).into_response()
@@ -832,7 +1039,7 @@ pub(crate) async fn api_tv_detail(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.tv_series_detail(&id).await)
+    catalog_json_control_result(st.control.tv_series_detail(&id).await)
 }
 
 pub(crate) async fn api_tv_monitor(
@@ -883,7 +1090,7 @@ pub(crate) async fn api_movie_detail(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.movie_detail(&id).await)
+    catalog_json_control_result(st.control.movie_detail(&id).await)
 }
 
 pub(crate) async fn api_movie_update(
@@ -1343,6 +1550,146 @@ pub(crate) async fn api_wanted_cutoff(
     .await
 }
 
+fn deserialize_non_null_opt_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
+fn is_valid_selection_revision(rev: &str) -> bool {
+    rev.len() == 64 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WantedSearchBody {
+    kind: String,
+    limit: Option<usize>,
+    preview_only: Option<bool>,
+    after: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_opt_string")]
+    expected_selection_revision: Option<String>,
+}
+
+async fn handle_wanted_search(
+    st: WebAppState,
+    cache: Arc<WebReadCache>,
+    principal: Option<auth::AuthPrincipal>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+    cutoff: bool,
+) -> Response {
+    if let Err(resp) = auth::require_admin(&st, &headers, principal.as_ref()) {
+        return resp;
+    }
+    if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+        return json_err(StatusCode::BAD_REQUEST, "expected JSON object body");
+    }
+    let req: WantedSearchBody = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return json_err(StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")),
+    };
+    let kind = match req.kind.as_str() {
+        "tv" => MediaKind::Tv,
+        "movie" => MediaKind::Movie,
+        _ => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'kind': expected 'tv' or 'movie'",
+            );
+        }
+    };
+    let limit = req.limit.unwrap_or(5);
+    if !(1..=25).contains(&limit) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid 'limit': must be between 1 and 25",
+        );
+    }
+    let preview_only = req.preview_only.unwrap_or(true);
+    if let Some(ref after) = req.after {
+        if after.is_empty()
+            || after.len() > 512
+            || after.trim() != after
+            || after.chars().any(|c| c == '\0' || c.is_control())
+        {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'after': must be non-empty, <= 512 bytes, without leading/trailing whitespace or control characters",
+            );
+        }
+    }
+    match (preview_only, req.expected_selection_revision.as_deref()) {
+        (true, Some(_)) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'expected_selection_revision': only allowed when preview_only is false",
+            );
+        }
+        (false, None) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "missing 'expected_selection_revision': required when preview_only is false",
+            );
+        }
+        (false, Some(rev)) if !is_valid_selection_revision(rev) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "invalid 'expected_selection_revision': must be 64 lowercase hex characters",
+            );
+        }
+        _ => {}
+    }
+    let res = st
+        .control
+        .wanted_search_with_selection(
+            kind,
+            cutoff,
+            limit,
+            preview_only,
+            req.after,
+            req.expected_selection_revision,
+        )
+        .await;
+    if res.is_ok() && !preview_only {
+        cache.invalidate_transfers().await;
+        cache.invalidate_library_and_wanted().await;
+    }
+    match res {
+        Err(ref e @ monarr_core::MonarrError::Policy(ref msg))
+            if msg == "wanted selection changed" =>
+        {
+            json_err(StatusCode::CONFLICT, e.to_string())
+        }
+        other => json_control_result(other),
+    }
+}
+
+pub(crate) async fn api_wanted_missing_search(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    handle_wanted_search(st, cache, principal, headers, body, false).await
+}
+
+pub(crate) async fn api_wanted_cutoff_search(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let principal = maybe_principal.and_then(|Extension(p)| p);
+    handle_wanted_search(st, cache, principal, headers, body, true).await
+}
+
 pub(crate) async fn api_activity_queue(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
@@ -1365,6 +1712,10 @@ pub(crate) async fn api_activity_history(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if let (Some(offset), None) = (q.offset, &q.item_id) {
+        return json_control_result(st.control.activity_records(false, offset,
+            q.q.as_deref().unwrap_or_default(), q.indexer.as_deref().unwrap_or_default()).await);
+    }
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     json_control_result(
         st.control
@@ -1380,6 +1731,10 @@ pub(crate) async fn api_activity_blocklist(
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let (Some(offset), None) = (q.offset, &q.item_id) {
+        return json_control_result(st.control.activity_records(true, offset,
+            q.q.as_deref().unwrap_or_default(), q.indexer.as_deref().unwrap_or_default()).await);
     }
     json_control_result(st.control.blocklist_list(q.item_id.as_deref()).await)
 }
@@ -1403,7 +1758,7 @@ pub(crate) async fn api_library_rename_preview(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.rename_preview(&id).await)
+    catalog_json_control_result(st.control.rename_preview(&id).await)
 }
 
 pub(crate) async fn api_library_rename_apply(
@@ -1496,7 +1851,14 @@ pub(crate) async fn api_profiles_quality_upsert(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.quality_profile_upsert(body).await)
+    match st.control.quality_profile_upsert(body).await {
+        Err(monarr_core::MonarrError::Policy(message))
+            if message == monarr_scoring::trash_sync::QUALITY_PROFILE_CONFLICT =>
+        {
+            json_err(StatusCode::CONFLICT, message)
+        }
+        result => json_control_result(result),
+    }
 }
 
 pub(crate) async fn api_profiles_quality_definitions_list(
@@ -1589,7 +1951,7 @@ pub(crate) async fn api_naming_get(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let Some(kind) = MediaKind::parse(&kind_str) else {
+    let Some(kind) = MediaKind::parse(&kind_str).filter(|k| !k.is_restricted()) else {
         return json_err(
             StatusCode::BAD_REQUEST,
             format!("unknown media kind '{kind_str}'"),
@@ -1607,7 +1969,7 @@ pub(crate) async fn api_naming_set(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let Some(kind) = MediaKind::parse(&kind_str) else {
+    let Some(kind) = MediaKind::parse(&kind_str).filter(|k| !k.is_restricted()) else {
         return json_err(
             StatusCode::BAD_REQUEST,
             format!("unknown media kind '{kind_str}'"),
@@ -1855,7 +2217,7 @@ pub(crate) async fn api_artwork_candidates(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let kind = q.kind.as_deref().unwrap_or("poster");
-    json_control_result(st.control.artwork_candidates(&id, kind).await)
+    catalog_json_control_result(st.control.artwork_candidates(&id, kind).await)
 }
 
 pub(crate) async fn api_artwork_pin(
@@ -1883,10 +2245,7 @@ pub(crate) async fn api_library_provenance(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    match st.control.library_item_provenance(&id).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
+    catalog_json_control_result(st.control.library_item_provenance(&id).await)
 }
 
 pub(crate) async fn api_library_search(
@@ -1906,9 +2265,10 @@ pub(crate) async fn api_library_search(
     match st.control.library_item_search(&id, profile).await {
         Ok(mut v) => {
             cache_and_redact_search_urls(&mut v);
+            sanitize_unsigned_artwork_urls(&mut v);
             Json(v).into_response()
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => catalog_err_response(&e),
     }
 }
 
@@ -2174,8 +2534,42 @@ pub(crate) async fn api_policy_bundles(
     }
 }
 
+pub(crate) type PolicyReviewTokens = (Option<String>, Option<String>, Option<String>);
+
+pub(crate) fn parse_policy_review_tokens(
+    payload: &Value,
+) -> std::result::Result<PolicyReviewTokens, Response> {
+    let parse_pair =
+        |primary: &str, alias: &str| -> std::result::Result<Option<String>, Response> {
+            let mut parsed = [None, None];
+            for (idx, key) in [primary, alias].into_iter().enumerate() {
+                if let Some(raw) = payload.get(key) {
+                    let Some(s) = raw.as_str().filter(|v| monarr_scoring::is_hex64(v)) else {
+                        return Err(json_err(
+                            StatusCode::BAD_REQUEST,
+                            format!("invalid '{key}': expected 64-char lowercase hex token"),
+                        ));
+                    };
+                    parsed[idx] = Some(s.to_string());
+                }
+            }
+            match (&parsed[0], &parsed[1]) {
+                (Some(a), Some(b)) if a != b => Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("conflicting '{primary}' and '{alias}' review tokens"),
+                )),
+                _ => Ok(parsed[0].clone().or_else(|| parsed[1].clone())),
+            }
+        };
+    let review_id = parse_pair("expected_review_id", "review_id")?;
+    let preview_rev = parse_pair("expected_preview_revision", "local_preview_revision")?;
+    let content_digest = parse_pair("expected_content_digest", "content_digest")?;
+    Ok((review_id, preview_rev, content_digest))
+}
+
 pub(crate) async fn api_policy_sync(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
@@ -2185,9 +2579,40 @@ pub(crate) async fn api_policy_sync(
     let Some(bundle_id) = body.get("bundle_id").and_then(|v| v.as_str()) else {
         return json_err(StatusCode::BAD_REQUEST, "missing 'bundle_id'");
     };
-    let dry_run = body.get("dry_run").and_then(|v| v.as_bool());
-    match st.control.sync_policy_bundle(bundle_id, dry_run).await {
-        Ok(v) => Json(v).into_response(),
+    let dry_run = match body.get("dry_run") {
+        Some(Value::Bool(b)) => *b,
+        None => true,
+        Some(_) => return json_err(StatusCode::BAD_REQUEST, "dry_run must be a boolean"),
+    };
+    let (review_id, preview_rev, content_digest) = match parse_policy_review_tokens(&body) {
+        Ok(tokens) => tokens,
+        Err(resp) => return resp,
+    };
+    if !dry_run && review_id.is_none() && preview_rev.is_none() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "preview the policy before applying (review_id or local_preview_revision required)",
+        );
+    }
+    match st
+        .control
+        .sync_policy_bundle_reviewed(
+            bundle_id,
+            Some(dry_run),
+            review_id.as_deref(),
+            preview_rev.as_deref(),
+            content_digest.as_deref(),
+        )
+        .await
+    {
+        Ok(v) => {
+            if !dry_run && v.get("applied").and_then(Value::as_bool) == Some(true) {
+                cache.invalidate_arr_compat().await;
+                cache.invalidate_library_and_wanted().await;
+                cache.invalidate_status().await;
+            }
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -2220,7 +2645,7 @@ pub(crate) async fn api_requests_submit(
     if let Err(r) = auth::require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
-    auth::submit_request_normalized(&st, principal.as_ref(), body).await
+    auth::submit_request_normalized_with_headers(&st, principal.as_ref(), &headers, body).await
 }
 
 pub(crate) async fn api_request_approve(
@@ -2237,7 +2662,7 @@ pub(crate) async fn api_request_approve(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    auth::approve_request_normalized(&st, &id, opts).await
+    auth::approve_request_normalized(&st, &id, opts, principal.as_ref()).await
 }
 
 pub(crate) async fn api_request_decline(
@@ -2349,8 +2774,84 @@ pub(crate) async fn api_retention_queue_execute(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let dry_run = payload.get("dry_run").and_then(Value::as_bool);
-    json_control_result(st.control.retention_queue_execute(dry_run).await)
+    let dry_run = match payload.get("dry_run") {
+        None | Some(Value::Null) => true,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return json_err(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean"),
+        },
+    };
+    let review_digest = match payload.get("review_digest") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return json_err(StatusCode::BAD_REQUEST, "'review_digest' must be a string");
+        }
+    };
+    let policy_digest = match payload.get("policy_digest") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return json_err(StatusCode::BAD_REQUEST, "'policy_digest' must be a string");
+        }
+    };
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+    match st
+        .control
+        .retention_queue_execute_reviewed(
+            Some(dry_run),
+            &principal,
+            review_digest.as_deref(),
+            policy_digest.as_deref(),
+        )
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(ref e) => crate::handlers_transfers::review_conflict_or_err(e),
+    }
+}
+
+pub(crate) async fn api_retention_queue_restore(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    AxumPath(operation): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    // Only the server-side receipt identifies the source and destination.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Restore {
+        dry_run: Option<bool>,
+    }
+    let preview = if body.is_empty() {
+        true
+    } else {
+        // Serde also accepts a positional array for a struct. An explicitly
+        // named dry_run field must be the only way to request a live restore.
+        if body.iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'{') {
+            return json_err(StatusCode::BAD_REQUEST, "expected restore options object");
+        }
+        match serde_json::from_slice::<Restore>(&body) {
+            Ok(options) => options.dry_run.unwrap_or(true),
+            Err(_) => {
+                return json_err(StatusCode::BAD_REQUEST, "expected optional dry_run boolean")
+            }
+        }
+    };
+    json_control_result(
+        st.control
+            .retention_queue_restore(&operation, Some(preview))
+            .await,
+    )
 }
 
 pub(crate) async fn api_tv_release_metrics(
@@ -2363,5 +2864,1123 @@ pub(crate) async fn api_tv_release_metrics(
     match st.control.tv_release_metrics().await {
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use monarr_core::{config::WebConfig, EventBus, ModuleDescriptor, ModuleId, MonarrError};
+    use monarr_kernel::ControlPlane;
+
+    struct MusicGateMockControl {
+        tv_enabled: bool,
+        music_enabled: bool,
+        books_enabled: bool,
+        illustrated_enabled: bool,
+    }
+
+    #[async_trait]
+    impl ControlPlane for MusicGateMockControl {
+        async fn require_module_enabled(&self, id: ModuleId) -> Result<()> {
+            let enabled = match id {
+                ModuleId::MediaTv => self.tv_enabled,
+                ModuleId::MediaMusic => self.music_enabled,
+                ModuleId::MediaBooks => self.books_enabled,
+                ModuleId::MediaIllustrated => self.illustrated_enabled,
+                _ => true,
+            };
+            if enabled {
+                Ok(())
+            } else {
+                Err(MonarrError::ModuleDisabled(id))
+            }
+        }
+
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::Policy("not implemented".into()))
+        }
+
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn test_state_with_modules(
+        tv_enabled: bool,
+        music_enabled: bool,
+        books_enabled: bool,
+        illustrated_enabled: bool,
+    ) -> WebAppState {
+        let mut cfg = WebConfig::default();
+        cfg.auth_token = None;
+        WebAppState {
+            cfg,
+            control: Arc::new(MusicGateMockControl {
+                tv_enabled,
+                music_enabled,
+                books_enabled,
+                illustrated_enabled,
+            }),
+            mcp: None,
+            events: EventBus::default(),
+        }
+    }
+
+    fn test_state(tv_enabled: bool, music_enabled: bool) -> WebAppState {
+        test_state_with_modules(tv_enabled, music_enabled, false, false)
+    }
+
+    fn library_query(kind: &str) -> LibraryParams {
+        LibraryParams {
+            summary: false,
+            kind: Some(kind.to_string()),
+            q: None,
+            availability: None,
+            status: None,
+            bucket_id: None,
+            offset: None,
+            limit: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn api_library_list_gates_music_on_media_music_module() {
+        // Music disabled, TV enabled -> music denied on media-music, tv allowed.
+        let st_no_music = test_state(true, false);
+        let cache = Arc::new(WebReadCache::new());
+
+        let resp_music_denied = api_library_list(
+            State(st_no_music.clone()),
+            Extension(Arc::clone(&cache)),
+            HeaderMap::new(),
+            Query(library_query("music")),
+        )
+        .await;
+        assert_eq!(resp_music_denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp_music_denied.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json_body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json_body["module"], "media-music");
+
+        let resp_tv_ok = api_library_list(
+            State(st_no_music),
+            Extension(Arc::clone(&cache)),
+            HeaderMap::new(),
+            Query(library_query("tv")),
+        )
+        .await;
+        assert_eq!(resp_tv_ok.status(), StatusCode::OK);
+
+        // Inverse: Music enabled, TV disabled -> music allowed, tv denied on media-tv.
+        let st_no_tv = test_state(false, true);
+        let cache_inv = Arc::new(WebReadCache::new());
+
+        let resp_music_ok = api_library_list(
+            State(st_no_tv.clone()),
+            Extension(Arc::clone(&cache_inv)),
+            HeaderMap::new(),
+            Query(library_query("music")),
+        )
+        .await;
+        assert_eq!(resp_music_ok.status(), StatusCode::OK);
+
+        let resp_tv_denied = api_library_list(
+            State(st_no_tv),
+            Extension(cache_inv),
+            HeaderMap::new(),
+            Query(library_query("tv")),
+        )
+        .await;
+        assert_eq!(resp_tv_denied.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body_tv = axum::body::to_bytes(resp_tv_denied.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json_tv: Value = serde_json::from_slice(&body_tv).unwrap();
+        assert_eq!(json_tv["module"], "media-tv");
+    }
+
+    async fn assert_library_list_denied(
+        st: &WebAppState,
+        cache: &Arc<WebReadCache>,
+        kind: &str,
+        expected_module: &str,
+    ) {
+        let resp = api_library_list(
+            State(st.clone()),
+            Extension(Arc::clone(cache)),
+            HeaderMap::new(),
+            Query(library_query(kind)),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "kind '{kind}' should be denied on '{expected_module}'"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let json_body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json_body["module"], expected_module);
+    }
+
+    async fn assert_library_list_ok(st: &WebAppState, cache: &Arc<WebReadCache>, kind: &str) {
+        let resp = api_library_list(
+            State(st.clone()),
+            Extension(Arc::clone(cache)),
+            HeaderMap::new(),
+            Query(library_query(kind)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "kind '{kind}' should be ok");
+    }
+
+    #[tokio::test]
+    async fn reading_catalog_api_library_list_gates_modules_independently() {
+        // TV only active -> music, book, audiobook, comic, manga all denied on their exact modules.
+        let st_tv_only = test_state_with_modules(true, false, false, false);
+        let cache_tv = Arc::new(WebReadCache::new());
+        assert_library_list_ok(&st_tv_only, &cache_tv, "tv").await;
+        assert_library_list_denied(&st_tv_only, &cache_tv, "music", "media-music").await;
+        assert_library_list_denied(&st_tv_only, &cache_tv, "book", "media-books").await;
+        assert_library_list_denied(&st_tv_only, &cache_tv, "audiobook", "media-books").await;
+        assert_library_list_denied(&st_tv_only, &cache_tv, "comic", "media-illustrated").await;
+        assert_library_list_denied(&st_tv_only, &cache_tv, "manga", "media-illustrated").await;
+
+        // Books only active, TV disabled -> book/audiobook allowed, illustrated/music/tv denied.
+        let st_books_only = test_state_with_modules(false, false, true, false);
+        let cache_books = Arc::new(WebReadCache::new());
+        assert_library_list_ok(&st_books_only, &cache_books, "book").await;
+        assert_library_list_ok(&st_books_only, &cache_books, "audiobook").await;
+        assert_library_list_denied(&st_books_only, &cache_books, "comic", "media-illustrated")
+            .await;
+        assert_library_list_denied(&st_books_only, &cache_books, "manga", "media-illustrated")
+            .await;
+        assert_library_list_denied(&st_books_only, &cache_books, "tv", "media-tv").await;
+        assert_library_list_denied(&st_books_only, &cache_books, "music", "media-music").await;
+
+        // Illustrated only active, TV disabled -> comic/manga allowed, books/music/tv denied.
+        let st_illustrated_only = test_state_with_modules(false, false, false, true);
+        let cache_illustrated = Arc::new(WebReadCache::new());
+        assert_library_list_ok(&st_illustrated_only, &cache_illustrated, "comic").await;
+        assert_library_list_ok(&st_illustrated_only, &cache_illustrated, "manga").await;
+        assert_library_list_denied(
+            &st_illustrated_only,
+            &cache_illustrated,
+            "book",
+            "media-books",
+        )
+        .await;
+        assert_library_list_denied(
+            &st_illustrated_only,
+            &cache_illustrated,
+            "audiobook",
+            "media-books",
+        )
+        .await;
+        assert_library_list_denied(&st_illustrated_only, &cache_illustrated, "tv", "media-tv")
+            .await;
+        assert_library_list_denied(
+            &st_illustrated_only,
+            &cache_illustrated,
+            "music",
+            "media-music",
+        )
+        .await;
+
+        // Missing/unknown or restricted kind fails closed even when all modules are enabled.
+        let st_all = test_state_with_modules(true, true, true, true);
+        let cache_all = Arc::new(WebReadCache::new());
+        for bad_kind in ["adult", "unknown_kind"] {
+            let resp = api_library_list(
+                State(st_all.clone()),
+                Extension(Arc::clone(&cache_all)),
+                HeaderMap::new(),
+                Query(library_query(bad_kind)),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "kind '{bad_kind}' should fail closed"
+            );
+        }
+    }
+
+    struct CatalogErrorBoundaryMockControl;
+
+    impl CatalogErrorBoundaryMockControl {
+        fn resolve(id: &str) -> Result<Value> {
+            match id {
+                "absent-sentinel-secret-id-xyz" => Err(MonarrError::NotFound(format!(
+                    "catalog item '{id}' not found"
+                ))),
+                "hidden-sentinel-secret-id-xyz" => Err(MonarrError::NotFound(format!(
+                    "disabled catalog row '{id}' unavailable"
+                ))),
+                "disabled-module-id" => Err(MonarrError::ModuleDisabled(ModuleId::MediaTv)),
+                "ok-id" => Ok(json!({
+                    "id": id,
+                    "poster_url": format!("/api/v1/artwork/{id}?kind=poster"),
+                })),
+                _ => Err(MonarrError::NotFound(format!("unknown '{id}'"))),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for CatalogErrorBoundaryMockControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::Policy("not implemented".into()))
+        }
+
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn tv_series_detail(&self, item_id: &str) -> Result<Value> {
+            Self::resolve(item_id)
+        }
+
+        async fn movie_detail(&self, item_id: &str) -> Result<Value> {
+            Self::resolve(item_id)
+        }
+
+        async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
+            Self::resolve(item_id)
+        }
+
+        async fn rename_preview(&self, item_id: &str) -> Result<Value> {
+            Self::resolve(item_id)
+        }
+
+        async fn artwork_candidates(&self, item_id: &str, _kind: &str) -> Result<Value> {
+            Self::resolve(item_id)
+        }
+
+        async fn catalog_delete_preview(&self, id: &str) -> Result<Value> {
+            Self::resolve(id)
+        }
+
+        async fn library_item_search(
+            &self,
+            item_id: &str,
+            _profile: Option<&str>,
+        ) -> Result<Value> {
+            Self::resolve(item_id)
+        }
+
+        async fn probe_media_file(&self, item_id: &str, _file_id: &str) -> Result<Value> {
+            Self::resolve(item_id)
+        }
+    }
+
+    fn catalog_boundary_test_state(auth_token: Option<&str>) -> WebAppState {
+        let mut cfg = WebConfig::default();
+        cfg.auth_token = auth_token.map(|t| monarr_core::SecretString::new(t.to_string()));
+        WebAppState {
+            cfg,
+            control: Arc::new(CatalogErrorBoundaryMockControl),
+            mcp: None,
+            events: EventBus::default(),
+        }
+    }
+
+    async fn call_scoped_catalog_endpoint(st: &WebAppState, endpoint: &str, id: &str) -> Response {
+        match endpoint {
+            "tv" => {
+                api_tv_detail(
+                    State(st.clone()),
+                    HeaderMap::new(),
+                    AxumPath(id.to_string()),
+                )
+                .await
+            }
+            "movies" => {
+                api_movie_detail(
+                    State(st.clone()),
+                    HeaderMap::new(),
+                    AxumPath(id.to_string()),
+                )
+                .await
+            }
+            "provenance" => {
+                api_library_provenance(
+                    State(st.clone()),
+                    HeaderMap::new(),
+                    AxumPath(id.to_string()),
+                )
+                .await
+            }
+            "rename-preview" => {
+                api_library_rename_preview(
+                    State(st.clone()),
+                    HeaderMap::new(),
+                    AxumPath(id.to_string()),
+                )
+                .await
+            }
+            "artwork-candidates" => {
+                api_artwork_candidates(
+                    State(st.clone()),
+                    HeaderMap::new(),
+                    AxumPath(id.to_string()),
+                    Query(ArtworkCandidatesQuery { kind: None }),
+                )
+                .await
+            }
+            "delete-preview" => {
+                use axum::body::Body;
+                use axum::http::Request;
+                use tower::ServiceExt;
+                crate::parity_routes::router()
+                    .with_state(st.clone())
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/api/v1/library/{id}/delete-preview"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+            "search" => {
+                api_library_search(
+                    State(st.clone()),
+                    HeaderMap::new(),
+                    AxumPath(id.to_string()),
+                    axum::body::Bytes::new(),
+                )
+                .await
+            }
+            "file-probe" => {
+                use axum::body::Body;
+                use axum::http::{Method, Request};
+                use tower::ServiceExt;
+                crate::parity_routes::router()
+                    .with_state(st.clone())
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::POST)
+                            .uri(format!("/api/v1/library/{id}/files/file-1/probe"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+            other => panic!("unexpected endpoint {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn p13a_catalog_error_boundaries_hide_secret_ids_and_distinguish_nothing() {
+        let st = catalog_boundary_test_state(None);
+        let absent_id = "absent-sentinel-secret-id-xyz";
+        let hidden_id = "hidden-sentinel-secret-id-xyz";
+
+        let endpoints = [
+            "tv",
+            "movies",
+            "provenance",
+            "delete-preview",
+            "rename-preview",
+            "artwork-candidates",
+            "search",
+            "file-probe",
+        ];
+        for endpoint in endpoints {
+            let absent_resp = call_scoped_catalog_endpoint(&st, endpoint, absent_id).await;
+            let hidden_resp = call_scoped_catalog_endpoint(&st, endpoint, hidden_id).await;
+            assert_eq!(absent_resp.status(), StatusCode::NOT_FOUND, "{endpoint}");
+            assert_eq!(hidden_resp.status(), StatusCode::NOT_FOUND, "{endpoint}");
+
+            let absent_bytes = axum::body::to_bytes(absent_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let hidden_bytes = axum::body::to_bytes(hidden_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                absent_bytes, hidden_bytes,
+                "{endpoint} must be indistinguishable"
+            );
+
+            let body_str = String::from_utf8_lossy(&absent_bytes);
+            assert!(
+                !body_str.contains("sentinel-secret-id-xyz"),
+                "{endpoint} echoed sentinel id: {body_str}"
+            );
+            let json_body: Value = serde_json::from_slice(&absent_bytes).unwrap();
+            assert_eq!(json_body["error"], "catalog item not found", "{endpoint}");
+
+            // Other failures (e.g. ModuleDisabled) remain preserved.
+            let disabled_resp =
+                call_scoped_catalog_endpoint(&st, endpoint, "disabled-module-id").await;
+            assert_eq!(
+                disabled_resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{endpoint}"
+            );
+            assert_eq!(
+                disabled_resp
+                    .headers()
+                    .get("x-monarr-module-unavailable")
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{endpoint}"
+            );
+
+            // Positive payloads and unsigned artwork sanitization remain preserved.
+            let ok_resp = call_scoped_catalog_endpoint(&st, endpoint, "ok-id").await;
+            assert_eq!(ok_resp.status(), StatusCode::OK, "{endpoint}");
+            let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let ok_json: Value = serde_json::from_slice(&ok_bytes).unwrap();
+            assert_eq!(ok_json["id"], "ok-id", "{endpoint}");
+            assert!(ok_json.get("poster_url").is_none(), "{endpoint}");
+        }
+
+        // Auth gate remains preserved.
+        let authed_st = catalog_boundary_test_state(Some("secret-token"));
+        for endpoint in endpoints {
+            let unauth_resp = call_scoped_catalog_endpoint(&authed_st, endpoint, absent_id).await;
+            assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED, "{endpoint}");
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecordedWantedSearch {
+        kind: MediaKind,
+        cutoff: bool,
+        limit: usize,
+        preview_only: bool,
+        after: Option<String>,
+        expected_selection_revision: Option<String>,
+    }
+
+    struct WantedSearchMockControl {
+        calls: std::sync::Mutex<Vec<RecordedWantedSearch>>,
+        selection_revision: String,
+    }
+
+    impl WantedSearchMockControl {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+                selection_revision: "a".repeat(64),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for WantedSearchMockControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::Policy("not implemented".into()))
+        }
+
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!({ "items": [], "total": 0 }))
+        }
+
+        async fn wanted_cutoff(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            Ok(json!({ "items": [], "total": 0 }))
+        }
+
+        async fn wanted_search(
+            &self,
+            kind: MediaKind,
+            cutoff: bool,
+            limit: usize,
+            preview_only: bool,
+            after: Option<String>,
+        ) -> Result<Value> {
+            self.wanted_search_with_selection(kind, cutoff, limit, preview_only, after, None)
+                .await
+        }
+
+        async fn wanted_search_with_selection(
+            &self,
+            kind: MediaKind,
+            cutoff: bool,
+            limit: usize,
+            preview_only: bool,
+            after: Option<String>,
+            expected_selection_revision: Option<String>,
+        ) -> Result<Value> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(RecordedWantedSearch {
+                    kind,
+                    cutoff,
+                    limit,
+                    preview_only,
+                    after,
+                    expected_selection_revision: expected_selection_revision.clone(),
+                });
+            if let Some(expected) = expected_selection_revision {
+                if expected != self.selection_revision {
+                    return Err(MonarrError::Policy("wanted selection changed".into()));
+                }
+            }
+            Ok(json!({
+                "kind": kind.as_str(),
+                "cutoff": cutoff,
+                "preview_only": preview_only,
+                "count": 0,
+                "has_more": false,
+                "next_after": Value::Null,
+                "items": [],
+                "selection_revision": self.selection_revision,
+            }))
+        }
+    }
+
+    fn wanted_search_test_state(
+        auth_token: Option<&str>,
+        control: Arc<dyn ControlPlane>,
+    ) -> WebAppState {
+        let mut cfg = WebConfig::default();
+        cfg.auth_token = auth_token.map(|t| monarr_core::SecretString::new(t.to_string()));
+        WebAppState {
+            cfg,
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        }
+    }
+
+    fn test_principal_with_admin(is_admin: bool) -> auth::AuthPrincipal {
+        auth::AuthPrincipal {
+            kind: "session".to_string(),
+            user_id: Some("u-1".to_string()),
+            username: if is_admin { "admin" } else { "viewer" }.to_string(),
+            role: if is_admin { "admin" } else { "requester" }.to_string(),
+            is_admin,
+            movie_quota_limit: None,
+            tv_quota_limit: None,
+            raw_user: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn p07_wanted_search_routes_enforce_admin_auth_and_validation() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let mock = Arc::new(WantedSearchMockControl::new());
+        let st = wanted_search_test_state(Some("secret-token"), mock.clone());
+        let app = crate::build_router(st.clone(), None);
+
+        // Unauthenticated requests are rejected with 401.
+        for uri in [
+            "/api/v1/wanted/missing/search",
+            "/api/v1/wanted/cutoff/search",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"kind":"tv"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+
+        // Non-admin principal is rejected with 403.
+        let cache = Arc::new(WebReadCache::new());
+        let non_admin_resp = api_wanted_missing_search(
+            State(st.clone()),
+            Extension(Arc::clone(&cache)),
+            Some(Extension(Some(test_principal_with_admin(false)))),
+            HeaderMap::new(),
+            axum::body::Bytes::from_static(br#"{"kind":"tv"}"#),
+        )
+        .await;
+        assert_eq!(non_admin_resp.status(), StatusCode::FORBIDDEN);
+
+        // Missing principal without token is rejected with 401.
+        let no_token_st = wanted_search_test_state(None, mock.clone());
+        let unauth_direct = api_wanted_cutoff_search(
+            State(no_token_st),
+            Extension(Arc::clone(&cache)),
+            None,
+            HeaderMap::new(),
+            axum::body::Bytes::from_static(br#"{"kind":"movie"}"#),
+        )
+        .await;
+        assert_eq!(unauth_direct.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid payloads are rejected with 400 before invoking ControlPlane.
+        let too_long_after = "a".repeat(513);
+        let valid_rev = "a".repeat(64);
+        let short_rev = "a".repeat(63);
+        let long_rev = "a".repeat(65);
+        let upper_rev = "A".repeat(64);
+        let non_hex_rev = format!("{}g", "a".repeat(63));
+        let invalid_bodies = [
+            String::new(),
+            r#"["tv"]"#.to_string(),
+            r#"{}"#.to_string(),
+            r#"{"kind":"tv","extra":1}"#.to_string(),
+            r#"{"kind":"music"}"#.to_string(),
+            r#"{"kind":"adult"}"#.to_string(),
+            r#"{"kind":"series"}"#.to_string(),
+            r#"{"kind":"tv","limit":0}"#.to_string(),
+            r#"{"kind":"tv","limit":26}"#.to_string(),
+            r#"{"kind":"tv","after":""}"#.to_string(),
+            r#"{"kind":"tv","after":" leading"}"#.to_string(),
+            r#"{"kind":"tv","after":"trailing "}"#.to_string(),
+            "{\"kind\":\"tv\",\"after\":\"bad\\u0000key\"}".to_string(),
+            "{\"kind\":\"tv\",\"after\":\"bad\\nkey\"}".to_string(),
+            format!(r#"{{"kind":"tv","after":"{too_long_after}"}}"#),
+            r#"{"kind":"tv","preview_only":false}"#.to_string(),
+            r#"{"kind":"tv","preview_only":false,"after":"cursor-1"}"#.to_string(),
+            r#"{"kind":"tv","preview_only":false,"expected_selection_revision":null}"#.to_string(),
+            r#"{"kind":"tv","preview_only":false,"expected_selection_revision":123}"#.to_string(),
+            r#"{"kind":"tv","preview_only":false,"expected_selection_revision":""}"#.to_string(),
+            format!(
+                r#"{{"kind":"tv","preview_only":false,"expected_selection_revision":"{short_rev}"}}"#
+            ),
+            format!(
+                r#"{{"kind":"tv","preview_only":false,"expected_selection_revision":"{long_rev}"}}"#
+            ),
+            format!(
+                r#"{{"kind":"tv","preview_only":false,"expected_selection_revision":"{upper_rev}"}}"#
+            ),
+            format!(
+                r#"{{"kind":"tv","preview_only":false,"expected_selection_revision":"{non_hex_rev}"}}"#
+            ),
+            format!(r#"{{"kind":"tv","expected_selection_revision":"{valid_rev}"}}"#),
+            format!(
+                r#"{{"kind":"tv","preview_only":true,"expected_selection_revision":"{valid_rev}"}}"#
+            ),
+        ];
+        for raw in invalid_bodies {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/wanted/missing/search")
+                        .header("authorization", "Bearer secret-token")
+                        .header("content-type", "application/json")
+                        .body(Body::from(raw.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={raw}");
+        }
+        let cutoff_missing_rev = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/wanted/cutoff/search")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"movie","preview_only":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cutoff_missing_rev.status(), StatusCode::BAD_REQUEST);
+        assert!(mock.calls.lock().unwrap().is_empty());
+
+        // Valid missing search with defaults: limit=5, preview_only=true, after=None, expected_selection_revision=None.
+        let resp_missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/wanted/missing/search")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"kind":"tv"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_missing.status(), StatusCode::OK);
+
+        // Valid cutoff search with explicit bounds, max 512-byte after key, and valid selection revision.
+        let max_after = "k".repeat(512);
+        let resp_cutoff = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/wanted/cutoff/search")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"kind":"movie","limit":25,"preview_only":false,"after":"{max_after}","expected_selection_revision":"{valid_rev}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cutoff.status(), StatusCode::OK);
+
+        // Valid guarded live search with matching expected_selection_revision.
+        let resp_guarded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/wanted/missing/search")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"kind":"tv","limit":5,"preview_only":false,"expected_selection_revision":"{valid_rev}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_guarded.status(), StatusCode::OK);
+
+        // Stale expected_selection_revision maps Policy("wanted selection changed") to 409 Conflict.
+        let stale_rev = "b".repeat(64);
+        let resp_conflict = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/wanted/missing/search")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"kind":"tv","limit":5,"preview_only":false,"expected_selection_revision":"{stale_rev}"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_conflict.status(), StatusCode::CONFLICT);
+
+        // Existing GET wanted endpoints remain unaffected.
+        let resp_get = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/wanted/missing")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_get.status(), StatusCode::OK);
+
+        let recorded = mock.calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                RecordedWantedSearch {
+                    kind: MediaKind::Tv,
+                    cutoff: false,
+                    limit: 5,
+                    preview_only: true,
+                    after: None,
+                    expected_selection_revision: None,
+                },
+                RecordedWantedSearch {
+                    kind: MediaKind::Movie,
+                    cutoff: true,
+                    limit: 25,
+                    preview_only: false,
+                    after: Some(max_after),
+                    expected_selection_revision: Some(valid_rev.clone()),
+                },
+                RecordedWantedSearch {
+                    kind: MediaKind::Tv,
+                    cutoff: false,
+                    limit: 5,
+                    preview_only: false,
+                    after: None,
+                    expected_selection_revision: Some(valid_rev),
+                },
+                RecordedWantedSearch {
+                    kind: MediaKind::Tv,
+                    cutoff: false,
+                    limit: 5,
+                    preview_only: false,
+                    after: None,
+                    expected_selection_revision: Some(stale_rev),
+                },
+            ]
+        );
+    }
+
+    struct NativeCalendarIcsMock;
+
+    #[async_trait::async_trait]
+    impl monarr_kernel::ControlPlane for NativeCalendarIcsMock {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "status": "ok" }))
+        }
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(
+            &self,
+            id: monarr_core::ModuleId,
+            _enabled: bool,
+        ) -> Result<monarr_core::ModuleDescriptor> {
+            Err(monarr_core::MonarrError::ModuleNotCompiled(id))
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn seerr_auth_check(&self) -> Result<Value> {
+            Ok(json!({
+                "setup_required": false,
+                "users_total": 1,
+            }))
+        }
+        async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+            if token == "req-cal-session" {
+                Ok(json!({
+                    "valid": true,
+                    "user": {
+                        "id": "user-req-1",
+                        "username": "requester",
+                        "role": "requester",
+                    }
+                }))
+            } else {
+                Ok(json!({ "valid": false }))
+            }
+        }
+        async fn calendar_events(
+            &self,
+            _start: Option<&str>,
+            _end: Option<&str>,
+            _include_unmonitored: bool,
+            _horizon_overlay: Option<&str>,
+        ) -> Result<Value> {
+            Ok(json!({
+                "count": 5,
+                "items": [
+                    {
+                        "id": "tv-ep-1",
+                        "kind": "tv",
+                        "series_title": "Severance",
+                        "title": "Hello\r\nInjected;Comma,Title",
+                        "season": 2,
+                        "episode": 1,
+                        "air_date_utc": "2026-12-15T02:00:00Z"
+                    },
+                    {
+                        "id": "movie-1",
+                        "kind": "movie",
+                        "title": "Dune: Messiah",
+                        "release_date": "2026-12-18"
+                    },
+                    {
+                        "id": "music-1",
+                        "kind": "music",
+                        "artist_name": "Boards of Canada",
+                        "title": "Geogaddi",
+                        "release_date": "2026-12-20"
+                    },
+                    {
+                        "id": "book-1",
+                        "kind": "books",
+                        "author_name": "Ursula K. Le Guin",
+                        "title": "Earthsea",
+                        "release_date": "2026-12-22"
+                    },
+                    {
+                        "id": "restricted-1",
+                        "kind": "adult",
+                        "title": "Should Never Leak",
+                        "release_date": "2026-12-23"
+                    }
+                ]
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn api_calendar_ics_enforces_auth_filters_restricted_and_renders_rfc5545_without_compat()
+    {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let mut cfg = monarr_core::config::WebConfig::default();
+        cfg.auth_token = Some(monarr_core::SecretString::new("cal-secret-token"));
+        cfg.enable_sonarr_compat = false;
+        cfg.enable_radarr_compat = false;
+        cfg.enable_lidarr_compat = false;
+        cfg.enable_seerr_compat = false;
+        cfg.enable_torznab_proxy = false;
+        assert!(!cfg.enable_sonarr_compat);
+        assert!(!cfg.enable_radarr_compat);
+        assert!(!cfg.enable_lidarr_compat);
+        assert!(!cfg.enable_seerr_compat);
+        assert!(!cfg.enable_torznab_proxy);
+
+        let st = WebAppState {
+            cfg,
+            control: Arc::new(NativeCalendarIcsMock),
+            mcp: None,
+            events: monarr_core::EventBus::default(),
+        };
+        let app = crate::build_router(st, None);
+
+        // 1) Unauthenticated request fails closed with 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/calendar.ics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) Query-param credential bypass (?apikey= and ?token=) fails closed with 401.
+        for uri in [
+            "/api/v1/calendar.ics?apikey=cal-secret-token",
+            "/api/v1/calendar.ics?token=cal-secret-token",
+        ] {
+            let query_bypass = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                query_bypass.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 for {uri}"
+            );
+        }
+
+        // 3) Authenticated non-admin requester session fails closed with 403.
+        let non_admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/calendar.ics")
+                    .header(header::COOKIE, "monarr_session=req-cal-session")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
+
+        // 4) Authorized admin Bearer request succeeds with text/calendar RFC 5545 output and zero compat flags.
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/calendar.ics")
+                    .header(header::AUTHORIZATION, "Bearer cal-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(
+            ok.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/calendar; charset=utf-8")
+        );
+        let body = String::from_utf8(
+            axum::body::to_bytes(ok.into_body(), 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.starts_with("BEGIN:VCALENDAR\r\n"));
+        assert!(body.contains("PRODID:-//Monarr//Native Calendar//EN\r\n"));
+        assert!(body.contains("BEGIN:VEVENT\r\n"));
+        assert!(body.contains("SUMMARY:Severance S02E01 - Hello\\nInjected\\;Comma\\,Title\r\n"));
+        assert!(body.contains("DTSTART:20261215T020000Z\r\n"));
+        assert!(body.contains("DTEND:20261215T030000Z\r\n"));
+        assert!(body.contains("SUMMARY:Dune: Messiah\r\n"));
+        assert!(body.contains("DTSTART;VALUE=DATE:20261218\r\n"));
+        assert!(body.contains("DTEND;VALUE=DATE:20261219\r\n"));
+        assert!(body.contains("SUMMARY:Boards of Canada - Geogaddi\r\n"));
+        assert!(body.contains("SUMMARY:Ursula K. Le Guin - Earthsea\r\n"));
+        assert!(!body.contains("Should Never Leak"));
+        assert!(body.ends_with("END:VCALENDAR\r\n"));
+        assert!(!body.replace("\r\n", "").contains('\n'));
     }
 }

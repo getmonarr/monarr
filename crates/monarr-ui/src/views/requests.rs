@@ -1,120 +1,67 @@
 use crate::api::{
-    api_delete, api_get, api_patch, api_post, api_put, arr_field, b_field, copy_to_clipboard,
-    f_field, fmt_fixed1, i_field, s_field, spawn_mutation, url_encode,
+    arr_field, b_field, copy_to_clipboard, f_field, fmt_fixed1, i_field, s_field, spawn_mutation,
+    spawn_req_res, url_encode,
 };
 use crate::components::dom as d;
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, DetailTarget, RequestsTab, Route};
+use crate::state::{AppState, AuthSession, DetailTarget, RequestsTab, Route, SettingsTab};
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
+
+mod suggestions;
 
 // ---------------------------------------------------------------------------
 // Local Non-Generic AnyView & Async Helpers (Zero Generic Monomorphization)
 // ---------------------------------------------------------------------------
 
-mod rk {
-    use super::*;
+fn subnav_btn(
+    tab: Signal<RequestsTab>,
+    target: RequestsTab,
+    label: &'static str,
+    app: AppState,
+) -> AnyView {
+    d::subnav_tab(
+        Box::new(move || tab.get() == target),
+        label,
+        Box::new(move || app.navigate(Route::Requests(target))),
+    )
+}
 
-    pub fn subnav_btn(
-        tab: Signal<RequestsTab>,
-        target: RequestsTab,
-        label: &'static str,
-        app: AppState,
-    ) -> AnyView {
-        view! {
-            <button
-                class=move || if tab.get() == target { "subnav-tab active" } else { "subnav-tab" }
-                type="button"
-                on:click=move |_| app.navigate(Route::Requests(target))
-            >{label}</button>
-        }
-        .into_any()
+fn num_input_ex(
+    cls: &'static str,
+    min: &'static str,
+    max: &'static str,
+    title: &'static str,
+    aria: &'static str,
+    sig: RwSignal<String>,
+) -> AnyView {
+    view! {
+        <input
+            type="number"
+            class=cls
+            min=min
+            max=max
+            title=title
+            aria-label=aria
+            prop:value=move || sig.get()
+            on:input=move |ev| sig.set(event_target_value(&ev))
+        />
     }
+    .into_any()
+}
 
-    pub fn poster_card(on_click: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
-        view! { <div class="poster-card" on:click=move |_| on_click()>{kids}</div> }.into_any()
+fn detail_modal_shell(on_backdrop: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
+    view! {
+        <div class="backdrop" on:click=move |_| on_backdrop()>
+            <div
+                class="modal-card req-detail-modal"
+                role="dialog"
+                aria-label="Request details"
+                aria-modal="true"
+                on:click=move |ev| ev.stop_propagation()
+            >{kids}</div>
+        </div>
     }
-
-    pub fn img_el(cls: &'static str, src: String, alt: String, lazy: bool) -> AnyView {
-        d::img(cls, src, alt, lazy)
-    }
-
-    pub fn btn_ex(
-        cls: &'static str,
-        disabled: Box<dyn Fn() -> bool + Send + Sync>,
-        title: Option<Box<dyn Fn() -> &'static str + Send + Sync>>,
-        label: Box<dyn Fn() -> &'static str + Send + Sync>,
-        on_click: Box<dyn Fn()>,
-    ) -> AnyView {
-        view! {
-            <button
-                class=cls
-                type="button"
-                disabled=disabled
-                title=move || title.as_ref().map(|f| f())
-                on:click=move |_| on_click()
-            >{move || label()}</button>
-        }
-        .into_any()
-    }
-
-    pub fn btn_disabled(cls: &'static str, label: &'static str) -> AnyView {
-        d::btn_dis(cls, label.to_string(), true, || {})
-    }
-
-    pub fn select_aria_static(
-        cls: &'static str,
-        aria: &'static str,
-        sig: RwSignal<String>,
-        opts: &'static [(&'static str, &'static str)],
-    ) -> AnyView {
-        d::select_static(cls, aria, sig, opts)
-    }
-
-    pub fn num_input_ex(
-        cls: &'static str,
-        min: &'static str,
-        max: &'static str,
-        title: &'static str,
-        aria: &'static str,
-        sig: RwSignal<String>,
-    ) -> AnyView {
-        view! {
-            <input
-                type="number"
-                class=cls
-                min=min
-                max=max
-                title=title
-                aria-label=aria
-                prop:value=move || sig.get()
-                on:input=move |ev| sig.set(event_target_value(&ev))
-            />
-        }
-        .into_any()
-    }
-
-    pub fn p_cls(cls: &'static str, text: String) -> AnyView {
-        d::p_t(cls, text)
-    }
-
-    pub fn ext_a(cls: &'static str, href: String, label: &'static str) -> AnyView {
-        d::ext_link(cls, href, label)
-    }
-
-    pub fn detail_modal_shell(on_backdrop: Box<dyn Fn()>, kids: Vec<AnyView>) -> AnyView {
-        view! {
-            <div class="backdrop" on:click=move |_| on_backdrop()>
-                <div
-                    class="modal-card req-detail-modal"
-                    role="dialog"
-                    aria-modal="true"
-                    on:click=move |ev| ev.stop_propagation()
-                >{kids}</div>
-            </div>
-        }
-        .into_any()
-    }
+    .into_any()
 }
 
 fn fetch_json(
@@ -123,19 +70,92 @@ fn fetch_json(
     on_err: Option<Box<dyn FnOnce(String)>>,
     on_finally: Option<Box<dyn FnOnce()>>,
 ) {
-    spawn_local(async move {
-        match api_get(&url).await {
-            Ok(v) => on_ok(v),
-            Err(e) => {
-                if let Some(cb) = on_err {
-                    cb(e.to_string());
+    run_api(
+        "GET",
+        url,
+        Value::Null,
+        on_ok,
+        on_err.unwrap_or_else(|| Box::new(|_| {})),
+        on_finally,
+    );
+}
+
+// Keep a pending request distinct from an empty response or a failed fetch.
+#[derive(Clone, Copy)]
+struct PortalRead {
+    data: RwSignal<Value>,
+    error: RwSignal<Option<String>>,
+    loading: RwSignal<bool>,
+}
+
+impl PortalRead {
+    #[inline(never)]
+    fn new() -> Self {
+        Self {
+            data: d::sig_null(),
+            error: d::sig_opt_str(),
+            loading: d::sig_bool(true),
+        }
+    }
+
+    #[inline(never)]
+    fn reset(self) {
+        self.loading.set(true);
+        self.error.set(None);
+        self.data.set(Value::Null);
+    }
+}
+
+#[inline(never)]
+fn read_portal(url: String, result: PortalRead, epoch: RwSignal<u64>) {
+    result.loading.set(true);
+    result.error.set(None);
+    let id = epoch.get_untracked();
+    spawn_req_res(
+        "GET",
+        url,
+        None,
+        Box::new(move |response| {
+            if epoch.try_get_untracked() == Some(id) {
+                match response {
+                    Ok(value) => result.data.set(value),
+                    Err(err) => result.error.set(Some(err.to_string())),
                 }
+                result.loading.set(false);
             }
-        }
-        if let Some(fin) = on_finally {
-            fin();
-        }
-    });
+        }),
+    );
+}
+
+#[inline(never)]
+fn portal_response(
+    app: AppState,
+    read: PortalRead,
+    pending: &'static str,
+) -> Result<Value, AnyView> {
+    if read.loading.get() {
+        Err(d::el_role(
+            "request-note",
+            "status",
+            String::new(),
+            false,
+            vec![d::text(pending)],
+        ))
+    } else if let Some(e) = read.error.get() {
+        Err(d::el_role(
+            "request-note",
+            "alert",
+            String::new(),
+            false,
+            vec![
+                d::strong_t("Couldn’t load this data".into()),
+                d::p_t("workspace-description", e),
+                d::btn("btn", "Retry", move || app.trigger_refresh()),
+            ],
+        ))
+    } else {
+        Ok(read.data.get())
+    }
 }
 
 fn run_api(
@@ -146,21 +166,21 @@ fn run_api(
     on_err: Box<dyn FnOnce(String)>,
     on_finally: Option<Box<dyn FnOnce()>>,
 ) {
-    spawn_local(async move {
-        let res = match method {
-            "PUT" => api_put(&ep, body).await,
-            "PATCH" => api_patch(&ep, body).await,
-            "DELETE" => api_delete(&ep).await,
-            _ => api_post(&ep, body).await,
-        };
-        match res {
-            Ok(v) => on_ok(v),
-            Err(e) => on_err(e.to_string()),
-        }
-        if let Some(fin) = on_finally {
-            fin();
-        }
-    });
+    let payload = (!matches!(method, "GET" | "DELETE")).then_some(body);
+    spawn_req_res(
+        method,
+        ep,
+        payload,
+        Box::new(move |res| {
+            match res {
+                Ok(v) => on_ok(v),
+                Err(e) => on_err(e.to_string()),
+            }
+            if let Some(fin) = on_finally {
+                fin();
+            }
+        }),
+    );
 }
 
 fn run_toast_api(
@@ -184,13 +204,135 @@ fn run_toast_api(
     );
 }
 
+fn run_bool_toast_api(
+    app: AppState,
+    busy_sig: RwSignal<bool>,
+    method: &'static str,
+    ep: String,
+    body: Value,
+    ok_msg: &'static str,
+) {
+    busy_sig.set(true);
+    run_toast_api(
+        app,
+        method,
+        ep,
+        body,
+        ok_msg,
+        Some(Box::new(move || {
+            let _ = busy_sig.try_set(false);
+        })),
+    );
+}
+
+fn run_id_toast_api(
+    app: AppState,
+    busy_sig: RwSignal<Option<String>>,
+    id: String,
+    method: &'static str,
+    ep: String,
+    body: Value,
+    ok_msg: &'static str,
+) {
+    busy_sig.set(Some(id));
+    run_toast_api(
+        app,
+        method,
+        ep,
+        body,
+        ok_msg,
+        Some(Box::new(move || {
+            let _ = busy_sig.try_set(None);
+        })),
+    );
+}
+
+fn id_busy_btn(
+    cls: &'static str,
+    idle: &'static str,
+    busy_lbl: &'static str,
+    busy_sig: RwSignal<Option<String>>,
+    id_sv: StoredValue<String>,
+    on_click: Box<dyn Fn()>,
+) -> AnyView {
+    let is_busy = move || busy_sig.get().is_some_and(|b| b == id_sv.get_value());
+    if idle == busy_lbl {
+        d::btn_dis_fn(cls, idle, Box::new(is_busy), "", on_click)
+    } else {
+        d::btn_busy_lbl(cls, idle, busy_lbl, Box::new(is_busy), on_click)
+    }
+}
+
 fn is_admin(app: AppState) -> bool {
     app.auth.get().is_admin
 }
 
-fn can_manage(app: AppState) -> bool {
-    let auth = app.auth.get();
+fn can_manage_session(auth: &AuthSession) -> bool {
     auth.is_admin || auth.role.eq_ignore_ascii_case("manager")
+}
+
+fn can_manage(app: AppState) -> bool {
+    can_manage_session(&app.auth.get())
+}
+
+fn requests_list_endpoint(auth: &AuthSession) -> &'static str {
+    if can_manage_session(auth) {
+        "/api/v1/request"
+    } else {
+        "/api/v1/requests/mine"
+    }
+}
+
+fn is_requests_portal_available(
+    auth: &AuthSession,
+    modules_loaded: bool,
+    requests_module_active: bool,
+) -> bool {
+    if !auth.checked || !auth.unlocked {
+        return false;
+    }
+    if modules_loaded {
+        requests_module_active
+    } else {
+        suggestions::can_use_suggestions_session(auth)
+    }
+}
+
+fn requests_portal_available(app: AppState) -> bool {
+    let auth = app.auth.get();
+    let mods_loaded = !app.modules.get().is_empty();
+    let active = mods_loaded && app.module_active("requests");
+    is_requests_portal_available(&auth, mods_loaded, active)
+}
+
+fn norm_kind(v: &Value) -> &'static str {
+    let k = s_field(v, &["media_type", "kind"]);
+    if k.eq_ignore_ascii_case("tv") || k.eq_ignore_ascii_case("series") {
+        "tv"
+    } else {
+        "movie"
+    }
+}
+
+fn tmdb_id_of(v: &Value) -> i64 {
+    i_field(v, &["tmdb_id", "tmdbId", "id"])
+}
+
+fn insert_nonempty_str(body: &mut Value, key: &str, val: &str) {
+    let trimmed = val.trim();
+    if !trimmed.is_empty() {
+        if let Some(o) = body.as_object_mut() {
+            o.insert(key.into(), json!(trimmed));
+        }
+    }
+}
+
+fn join_str_arr(v: &Value, keys: &[&str]) -> String {
+    arr_field(v, keys)
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn extract_discover_arr(v: Value) -> Vec<Value> {
@@ -203,18 +345,24 @@ fn extract_discover_arr(v: Value) -> Vec<Value> {
 
 #[derive(Clone, Copy)]
 struct ReqState {
-    allow_4k: RwSignal<bool>,
-    quota: RwSignal<Value>,
+    detail_epoch: RwSignal<u64>,
+    issue_cursors: RwSignal<Vec<String>>,
+    quota: PortalRead,
     discover_q: RwSignal<String>,
-    discover_items: RwSignal<Vec<Value>>,
-    req_items: RwSignal<Vec<Value>>,
-    issues: RwSignal<Vec<Value>>,
-    users: RwSignal<Vec<Value>>,
-    invites: RwSignal<Vec<Value>>,
+    discover_kind: RwSignal<String>,
+    submitted_q: RwSignal<String>,
+    submitted_kind: RwSignal<String>,
+    discover_items: PortalRead,
+    req_items: PortalRead,
+    tracking: PortalRead,
+    issues: PortalRead,
+    users: PortalRead,
+    invites: PortalRead,
     selected_item: RwSignal<Value>,
     detail_loading: RwSignal<bool>,
     detail_err: RwSignal<String>,
     req_is_4k: RwSignal<bool>,
+    req_seasons: RwSignal<String>,
     req_submitting: RwSignal<bool>,
     sync_busy: RwSignal<bool>,
     req_busy_id: RwSignal<Option<String>>,
@@ -233,62 +381,61 @@ struct ReqState {
 impl ReqState {
     fn new() -> Self {
         Self {
-            allow_4k: d::sig_bool(false),
-            quota: d::sig_null(),
+            detail_epoch: RwSignal::new(0),
+            issue_cursors: RwSignal::new(Vec::new()),
+            quota: PortalRead::new(),
             discover_q: d::sig_str(""),
-            discover_items: RwSignal::new(Vec::new()),
-            req_items: RwSignal::new(Vec::new()),
-            issues: RwSignal::new(Vec::new()),
-            users: RwSignal::new(Vec::new()),
-            invites: RwSignal::new(Vec::new()),
+            discover_kind: d::sig_str("movie"),
+            submitted_q: d::sig_str(""),
+            submitted_kind: d::sig_str("movie"),
+            discover_items: PortalRead::new(),
+            req_items: PortalRead::new(),
+            tracking: PortalRead::new(),
+            issues: PortalRead::new(),
+            users: PortalRead::new(),
+            invites: PortalRead::new(),
             selected_item: d::sig_null(),
             detail_loading: d::sig_bool(false),
             detail_err: d::sig_str(""),
             req_is_4k: d::sig_bool(false),
+            req_seasons: d::sig_str(""),
             req_submitting: d::sig_bool(false),
             sync_busy: d::sig_bool(false),
-            req_busy_id: RwSignal::new(None),
+            req_busy_id: d::sig_opt_str(),
             issue_title: d::sig_str(""),
             issue_msg: d::sig_str(""),
             issue_submitting: d::sig_bool(false),
-            issue_busy_id: RwSignal::new(None),
+            issue_busy_id: d::sig_opt_str(),
             import_plex_busy: d::sig_bool(false),
-            user_busy_id: RwSignal::new(None),
+            user_busy_id: d::sig_opt_str(),
             inv_role: d::sig_str("requester"),
             inv_max_uses: d::sig_str("5"),
             inv_creating: d::sig_bool(false),
-            inv_busy_id: RwSignal::new(None),
+            inv_busy_id: d::sig_opt_str(),
         }
     }
 
-    fn run_discover(&self, app: AppState) {
-        let q = self.discover_q.get_untracked().trim().to_string();
-        let ep = if q.is_empty() {
-            "/api/v1/discover/trending".to_string()
-        } else {
-            crate::api::fmt_pre("/api/v1/discover/search?q=", &(url_encode(&q)))
-        };
-        let items = self.discover_items;
-        fetch_json(
-            ep,
-            Box::new(move |v| {
-                let _ = items.try_set(extract_discover_arr(v));
-            }),
-            Some(Box::new(move |e| app.toast("danger", e))),
-            None,
-        );
+    fn run_discover(&self) {
+        self.discover_items.reset();
+        self.submitted_kind.set(self.discover_kind.get_untracked());
+        self.submitted_q
+            .set(self.discover_q.get_untracked().trim().to_string());
+    }
+
+    fn close_detail(self) {
+        self.detail_epoch.update(|n| *n = n.wrapping_add(1));
+        self.selected_item.set(Value::Null);
     }
 
     fn open_discover_detail(&self, it: Value) {
-        let tid = i_field(&it, &["tmdb_id", "tmdbId", "id"]);
-        let k_raw = s_field(&it, &["media_type", "kind"]);
-        let kind = if k_raw.eq_ignore_ascii_case("tv") || k_raw.eq_ignore_ascii_case("series") {
-            "tv"
-        } else {
-            "movie"
-        };
+        self.detail_epoch.update(|n| *n = n.wrapping_add(1));
+        let epoch = self.detail_epoch;
+        let id = epoch.get_untracked();
+        let tid = tmdb_id_of(&it);
+        let kind = norm_kind(&it);
         self.selected_item.set(it);
         self.req_is_4k.set(false);
+        self.req_seasons.set(String::new());
         self.req_submitting.set(false);
         self.detail_err.set(String::new());
         if tid > 0 {
@@ -296,26 +443,32 @@ impl ReqState {
             let sel = self.selected_item;
             let err_sig = self.detail_err;
             let load_sig = self.detail_loading;
-            fetch_json(
+            spawn_req_res(
+                "GET",
                 crate::api::sbuf!("/api/v1/discover/", kind, "/", tid),
-                Box::new(move |v| {
-                    let detail = v
-                        .get("candidates")
-                        .and_then(|c| c.get(0))
-                        .cloned()
-                        .unwrap_or(v);
-                    if let Some(cur) = sel.try_get_untracked() {
-                        if !cur.is_null() && i_field(&cur, &["tmdb_id", "tmdbId", "id"]) == tid {
-                            let _ = sel.try_set(merge_detail_json(&cur, &detail));
-                        }
+                None,
+                Box::new(move |response| {
+                    if epoch.try_get_untracked() != Some(id) {
+                        return;
                     }
+                    let cur = sel.get_untracked();
+                    if tmdb_id_of(&cur) != tid || norm_kind(&cur) != kind {
+                        return;
+                    }
+                    match response {
+                        Ok(v) => {
+                            let detail = v.get("candidates").and_then(|c| c.get(0)).unwrap_or(&v);
+                            let merged = merge_detail_json(&cur, detail);
+                            if tmdb_id_of(&merged) == tid && norm_kind(&merged) == kind {
+                                sel.set(merged);
+                            } else {
+                                err_sig.set("Details do not match this title.".into());
+                            }
+                        }
+                        Err(e) => err_sig.set(e.to_string()),
+                    }
+                    load_sig.set(false);
                 }),
-                Some(Box::new(move |e| {
-                    let _ = err_sig.try_set(e);
-                })),
-                Some(Box::new(move || {
-                    let _ = load_sig.try_set(false);
-                })),
             );
         } else {
             self.detail_loading.set(false);
@@ -326,197 +479,103 @@ impl ReqState {
 pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
     let app = expect_context::<AppState>();
     let st = ReqState::new();
+    let sug = suggestions::SuggestionsState::new();
+    suggestions::bind_suggestions_effects(app, sug);
 
     Effect::new(move |_| {
         let _ = app.escape_tick.get();
         if !st.req_submitting.get_untracked() {
-            st.selected_item.set(Value::Null);
+            st.close_detail();
         }
     });
 
+    let list_epoch = RwSignal::new(0u64);
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
-        let discover_ok = app.module_active("media-movies") || app.module_active("horizon");
-        if app.auth.get().is_admin {
-            let _ = st.allow_4k.try_set(true);
-        } else {
-            fetch_json(
-                "/api/v1/auth/me".to_string(),
-                Box::new(move |me| {
-                    let ok_4k = b_field(&me, &["is_admin"])
-                        || me
-                            .get("user")
-                            .is_some_and(|u| b_field(u, &["allow_4k_requests"]));
-                    let _ = st.allow_4k.try_set(ok_4k);
-                }),
-                None,
-                None,
-            );
+        let auth = app.auth.get();
+        list_epoch.update(|e| *e = e.wrapping_add(1));
+        if tab.get() != RequestsTab::Discover {
+            st.close_detail();
         }
-        fetch_json(
-            "/api/v1/requests/quota".to_string(),
-            Box::new(move |v| {
-                let _ = st.quota.try_set(v);
-            }),
-            None,
-            None,
-        );
-        if discover_ok {
-            fetch_json(
-                "/api/v1/discover/trending".to_string(),
-                Box::new(move |v| {
-                    let _ = st.discover_items.try_set(extract_discover_arr(v));
-                }),
-                None,
-                None,
-            );
-        }
-    });
-
-    Effect::new(move |_| {
-        let _tick = app.refresh_tick.get();
-        if !app.module_active("requests") {
-            st.req_items.set(Vec::new());
-            st.issues.set(Vec::new());
+        if !requests_portal_available(app) {
+            st.req_items.reset();
+            st.tracking.reset();
+            st.issues.reset();
+            st.quota.reset();
             return;
         }
-        fetch_json(
-            "/api/v1/request".to_string(),
-            Box::new(move |v| {
-                let _ = st
-                    .req_items
-                    .try_set(arr_field(&v, &["requests", "results", "items"]).to_vec());
-            }),
-            None,
-            None,
-        );
-        fetch_json(
-            "/api/v1/issues".to_string(),
-            Box::new(move |v| {
-                let _ = st
-                    .issues
-                    .try_set(arr_field(&v, &["issues", "items"]).to_vec());
-            }),
-            None,
-            None,
-        );
-    });
-
-    Effect::new(move |_| {
-        let _tick = app.refresh_tick.get();
-        let admin = app.auth.get().is_admin;
-        let inv_ok = app.is_module_compiled("requests");
-        if admin && inv_ok {
-            fetch_json(
-                "/api/v1/auth/users".to_string(),
-                Box::new(move |v| {
-                    let _ = st
-                        .users
-                        .try_set(arr_field(&v, &["users", "items"]).to_vec());
-                }),
-                None,
-                None,
-            );
-            fetch_json(
-                "/api/v1/auth/invites".to_string(),
-                Box::new(move |v| {
-                    let _ = st
-                        .invites
-                        .try_set(arr_field(&v, &["invites", "items"]).to_vec());
-                }),
-                None,
-                None,
-            );
-        } else {
-            let _ = st.users.try_set(Vec::new());
-            let _ = st.invites.try_set(Vec::new());
+        match tab.get() {
+            RequestsTab::Discover => {
+                read_portal("/api/v1/requests/quota".into(), st.quota, list_epoch);
+            }
+            RequestsTab::Requests => {
+                read_portal(requests_list_endpoint(&auth).into(), st.req_items, list_epoch);
+                read_portal("/api/v1/requests/tracking".into(), st.tracking, list_epoch);
+            }
+            RequestsTab::Issues => {
+                let url = st.issue_cursors.with(|pages| match pages.last() {
+                    None => "/api/v1/issues".into(),
+                    Some(c) => crate::api::fmt_pre("/api/v1/issues?cursor=", &url_encode(c)),
+                });
+                read_portal(url, st.issues, list_epoch);
+            }
+            RequestsTab::Users if auth.is_admin && app.is_module_compiled("requests") => {
+                read_portal("/api/v1/auth/users".into(), st.users, list_epoch);
+                read_portal("/api/v1/auth/invites".into(), st.invites, list_epoch);
+            }
+            _ => {}
         }
     });
 
-    let subnav = d::el(
-        "subnav-bar",
-        vec![
-            d::dyn_v_boxed(Box::new(move || {
+    let search_epoch = RwSignal::new(0u64);
+    Effect::new(move |_| {
+        let _tick = app.refresh_tick.get();
+        search_epoch.update(|e| *e = e.wrapping_add(1));
+        if tab.get() != RequestsTab::Discover || !requests_portal_available(app) {
+            st.discover_items.reset();
+            return;
+        }
+        // Refresh the submitted search, not the draft currently being typed.
+        let q = st.submitted_q.get();
+        let kind = st.submitted_kind.get_untracked();
+        let url = if q.is_empty() {
+            "/api/v1/discover/trending".into()
+        } else {
+            crate::api::sbuf!("/api/v1/discover/search?q=", url_encode(&q), "&kind=", kind)
+        };
+        read_portal(url, st.discover_items, search_epoch);
+    });
+
+    // Non-admin users already have the portal header or bottom bar.
+    let subnav = if app.auth.get_untracked().is_admin {
+        d::el(
+            "subnav-bar",
+            vec![d::dyn_v_boxed(Box::new(move || {
                 let mut btns = vec![
-                    rk::subnav_btn(tab, RequestsTab::Discover, "Discover", app),
-                    rk::subnav_btn(tab, RequestsTab::Requests, "Requests", app),
-                    rk::subnav_btn(tab, RequestsTab::Issues, "Issues", app),
+                    subnav_btn(tab, RequestsTab::Discover, "Discover", app),
+                    subnav_btn(tab, RequestsTab::Requests, "Requests", app),
+                    subnav_btn(tab, RequestsTab::Issues, "Issues", app),
                 ];
                 if is_admin(app) {
-                    btns.push(rk::subnav_btn(
-                        tab,
-                        RequestsTab::Users,
-                        "Users & Invites",
-                        app,
-                    ));
-                    btns.push(rk::subnav_btn(
-                        tab,
-                        RequestsTab::Notifications,
-                        "Notifications",
-                        app,
-                    ));
+                    btns.push(subnav_btn(tab, RequestsTab::Users, "Users & Invites", app));
                 }
                 d::el("subnav-tabs", btns)
-            })),
-            d::el(
-                "flex wrap portal-search-bar",
-                vec![
-                    d::dyn_v_boxed(Box::new(move || {
-                        let q = st.quota.get();
-                        let txt = if q.is_null() {
-                            "Quota: —".to_string()
-                        } else if b_field(&q, &["unlimited"]) {
-                            "Quota: Unlimited".to_string()
-                        } else {
-                            let mv_rem = i_field(&q, &["movie_remaining", "movies_remaining"]);
-                            let tv_rem = i_field(&q, &["tv_remaining"]);
-                            let mv_rem = if mv_rem > 0 {
-                                mv_rem
-                            } else {
-                                (i_field(&q, &["movie_limit"]) - i_field(&q, &["movie_used"]))
-                                    .max(0)
-                            };
-                            let tv_rem = if tv_rem > 0 {
-                                tv_rem
-                            } else {
-                                (i_field(&q, &["tv_limit"]) - i_field(&q, &["tv_used"])).max(0)
-                            };
-                            crate::api::sbuf!("Remaining: MV ", mv_rem, " · TV ", tv_rem)
-                        };
-                        d::span_t("badge info", txt)
-                    })),
-                    d::input_ex(d::InputCfg {
-                        id: "",
-                        cls: "input-sm portal-search-input",
-                        min: "",
-                        step: "",
-                        ty: Box::new(|| "search"),
-                        placeholder: Box::new(|| "Search movies, series...".to_string()),
-                        value: Box::new(move || st.discover_q.get()),
-                        on_input: Box::new(move |v| st.discover_q.set(v)),
-                        on_enter: Some(Box::new(move || st.run_discover(app))),
-                    }),
-                    d::btn_boxed(
-                        "btn sm primary",
-                        "Search".to_string(),
-                        false,
-                        Box::new(move || st.run_discover(app)),
-                    ),
-                ],
-            ),
-        ],
-    );
+            }))],
+        )
+    } else {
+        d::empty()
+    };
 
     let page_wrap = d::el(
         "page-wrap",
         vec![
             d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Discover),
-                Box::new(move || render_discover_tab(st)),
+                Box::new(move || render_discover_tab(app, st, sug)),
             ),
             d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Requests),
-                Box::new(move || render_requests_tab(app, st)),
+                Box::new(move || render_requests_tab(app, st, sug)),
             ),
             d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Issues),
@@ -525,10 +584,6 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
             d::show_if_boxed(
                 Box::new(move || tab.get() == RequestsTab::Users && is_admin(app)),
                 Box::new(move || render_users_invites_tab(app, st)),
-            ),
-            d::show_if_boxed(
-                Box::new(move || tab.get() == RequestsTab::Notifications && is_admin(app)),
-                Box::new(move || render_notifications_workspace(app)),
             ),
         ],
     );
@@ -539,88 +594,393 @@ pub fn requests_view(tab: Signal<RequestsTab>) -> AnyView {
     )
 }
 
-fn render_discover_tab(st: ReqState) -> AnyView {
-    d::dyn_v_boxed(Box::new(move || {
-        let list = st.discover_items.get();
+fn unavailable(app: AppState) -> AnyView {
+    if is_admin(app) && app.modules.with(Vec::is_empty) {
+        return d::el(
+            "request-note",
+            vec![
+                d::text("Waiting for module status…"),
+                d::btn("btn", "Refresh", move || crate::shell::hydrate_shell(app)),
+            ],
+        );
+    }
+    let mut body = vec![d::h3_t("", "Requests module is disabled".into())];
+    if is_admin(app) {
+        body.push(d::p_t(
+            "workspace-description",
+            "Enable Requests to let people find and request titles and report issues.".into(),
+        ));
+        body.push(d::btn("btn primary", "Setup & modules", move || {
+            app.navigate(Route::Settings(SettingsTab::Setup))
+        }));
+    } else {
+        body.push(d::p_t(
+            "workspace-description",
+            "Ask your server administrator to enable Requests.".into(),
+        ));
+    }
+    d::el("request-note", body)
+}
+
+fn quota_text(q: &Value) -> String {
+    let remaining = |keys: &[&str], limit: &str, used: &str| {
+        if let Some(n) = keys
+            .iter()
+            .find_map(|key| q.get(*key).and_then(Value::as_u64))
+        {
+            return crate::api::fmt_suf(&n, " left");
+        }
+        match q.get(limit) {
+            Some(Value::Null) => "unlimited".to_string(),
+            Some(cap) => match (cap.as_u64(), q.get(used).and_then(Value::as_u64)) {
+                (Some(cap), Some(n)) => crate::api::fmt_suf(&cap.saturating_sub(n), " left"),
+                _ => "unknown".to_string(),
+            },
+            None => "unknown".to_string(),
+        }
+    };
+    let movies = remaining(
+        &["movie_remaining", "movies_remaining"],
+        "movie_limit",
+        "movie_used",
+    );
+    let series = remaining(&["tv_remaining"], "tv_limit", "tv_used");
+    if b_field(q, &["unlimited"]) || (movies == "unlimited" && series == "unlimited") {
+        "Unlimited requests".into()
+    } else {
+        crate::api::sbuf!("Movies ", movies, " · TV series ", series)
+    }
+}
+
+fn render_discover_tab(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
+    let available = Memo::new(move |_| requests_portal_available(app));
+    d::dyn_v(move || {
+        if !available.get() {
+            return d::el("card", vec![unavailable(app)]);
+        }
+        discover_workspace(app, st, sug)
+    })
+}
+
+fn discover_workspace(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
+    let heading = d::el(
+        "workspace-heading",
+        vec![d::el(
+            "",
+            vec![
+                d::h2_cls("workspace-title", vec![d::text("Find a title")]),
+                d::p_t(
+                    "workspace-description",
+                    "Open a movie or TV series to check availability or request it.".into(),
+                ),
+            ],
+        )],
+    );
+    let search = d::el_role(
+        "portal-search-bar",
+        "search",
+        "Find a title".into(),
+        false,
+        vec![
+            d::input_aria(
+                "search",
+                "portal-search-input",
+                "Search by title",
+                "Search by title",
+                st.discover_q,
+                Some(Box::new(move || st.run_discover())),
+            ),
+            d::select_static(
+                "",
+                "Media type",
+                st.discover_kind,
+                &[("movie", "Movies"), ("tv", "TV series")],
+            ),
+            d::btn("btn primary", "Search", move || st.run_discover()),
+        ],
+    );
+    let quota = d::dyn_v(move || {
+        d::p_t(
+            "request-quota",
+            if st.quota.loading.get() {
+                "Checking request limits…".into()
+            } else if st.quota.error.get().is_some() {
+                "Request limits unavailable".into()
+            } else {
+                st.quota.data.with(quota_text)
+            },
+        )
+    });
+    let panel = suggestions::render_suggestions_panel(
+        app,
+        sug,
+        std::sync::Arc::new(move |it| st.open_discover_detail(it)),
+    );
+    let grid = d::dyn_v_boxed(Box::new(move || {
+        let q = st.submitted_q.get();
+        let kind = st.submitted_kind.get_untracked();
+        let trending = q.is_empty();
+        let value = match portal_response(
+            app,
+            st.discover_items,
+            if trending {
+                "Loading trending titles…"
+            } else {
+                "Searching…"
+            },
+        ) {
+            Ok(value) => value,
+            Err(view) => return view,
+        };
+        let mut list = extract_discover_arr(value);
+        if trending {
+            // The server checks the shared queue. Older feeds can still contain
+            // tracked rows, especially during upgrades. Keep direct search intact.
+            list.retain(|row| {
+                let kind = s_field(row, &["media_type", "kind"]);
+                let status = s_field(row, &["monarr_status", "availability_status", "availability"]);
+                (kind.is_empty() || kind.eq_ignore_ascii_case("movie"))
+                    && matches!(status, "" | "not_requested")
+                    && !["queued_hd", "queued_4k", "has_request", "in_library", "available_on_plex"]
+                        .iter()
+                        .any(|key| b_field(row, &[*key]))
+            });
+        }
+        let mut results = vec![d::h3_t(
+            "",
+            if trending {
+                "Trending".into()
+            } else {
+                let label = if kind == "tv" { "TV series" } else { "Movies" };
+                crate::api::sbuf!(label, " matching “", q, "” · ", list.len())
+            },
+        )];
+        if !trending {
+            results.push(d::btn("btn", "Show trending", move || {
+                st.discover_q.set(String::new());
+                st.run_discover();
+            }));
+        }
+        let results = d::el("workspace-heading request-results", results);
         if list.is_empty() {
-            return d::empty_state("Search or browse trending media", "");
+            return d::el(
+                "stack",
+                vec![
+                    results,
+                    d::p_t(
+                        "workspace-description",
+                        if trending {
+                            "No new trending movies right now. Search above to see all titles."
+                        } else {
+                            "No matches. Check the spelling or try the other media type."
+                        }
+                        .into(),
+                    ),
+                ],
+            );
         }
         let cards = list
             .into_iter()
-            .map(|it| {
+            .map(|mut it| {
+                if !trending && s_field(&it, &["media_type", "kind"]).is_empty() {
+                    insert_nonempty_str(&mut it, "kind", &kind);
+                }
                 let title = s_field(&it, &["title", "name"]).to_string();
-                let kind = s_field(&it, &["media_type", "kind"]).to_string();
+                let kind = if norm_kind(&it) == "tv" {
+                    "TV series"
+                } else {
+                    "Movie"
+                };
+                let year = extract_year(&it);
                 let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
                 let status = s_field(
                     &it,
                     &["monarr_status", "availability_status", "availability"],
                 )
                 .to_string();
-                let show_status = !status.is_empty() && status != "not_requested";
-                let art = if poster_src.is_empty() {
-                    d::div_t("poster-fallback", title.clone())
-                } else {
-                    rk::img_el("", poster_src, title.clone(), true)
+                let label = match status.as_str() {
+                    "" | "not_requested" => "",
+                    _ => modal_status_label(&status),
                 };
-                let mut corner = vec![d::span_t(
-                    "badge info",
-                    if kind.is_empty() {
-                        "media".to_string()
-                    } else {
-                        kind
-                    },
-                )];
-                if show_status {
-                    corner.push(d::span_t(status_badge_cls(&status), status));
+                let art = if poster_src.is_empty() {
+                    d::div_t("poster-fallback", "No artwork".into())
+                } else {
+                    d::img("", poster_src, String::new(), true)
+                };
+                let context = if year > 0 { format!("{kind} · {year}") } else { kind.to_string() };
+                let name = format!("{title}, {context} {label}");
+                let mut meta = vec![d::div_t("poster-title", title), d::div_t("poster-sub", context)];
+                if !label.is_empty() {
+                    meta.push(d::div_t("discover-status", format!("● {label}")));
                 }
-                rk::poster_card(
+                d::btn_kids(
+                    "poster-card",
+                    String::new(),
+                    name,
                     Box::new(move || st.open_discover_detail(it.clone())),
-                    vec![
-                        d::el("poster-art", vec![art, d::el("poster-corner", corner)]),
-                        d::el("poster-meta", vec![d::div_t("poster-title", title)]),
-                    ],
+                    vec![d::el("poster-art", vec![art]), d::el("poster-meta", meta)],
                 )
             })
             .collect();
-        d::el("poster-grid", cards)
-    }))
+        d::el("stack", vec![results, d::el("poster-grid", cards)])
+    }));
+    d::el(
+        "request-discovery",
+        vec![
+            d::el("card request-search", vec![heading, search, quota]),
+            grid,
+            panel,
+        ],
+    )
 }
 
-fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
+#[derive(Clone, Copy)]
+struct RequestPages {
+    query: RwSignal<String>,
+    page: RwSignal<usize>,
+}
+
+impl RequestPages {
+    fn new() -> Self {
+        let query = d::sig_str("");
+        let page = RwSignal::new(0);
+        Effect::new(move |_| {
+            let _ = query.get();
+            page.set(0);
+        });
+        Self { query, page }
+    }
+
+    fn input(self, label: &'static str) -> AnyView {
+        d::input_aria("search", "input-sm", label, label, self.query, None)
+    }
+
+    fn filter(self, mut rows: Vec<Value>) -> (Vec<Value>, AnyView) {
+        let query = self.query.get().trim().to_lowercase();
+        if !query.is_empty() {
+            rows.retain(|r| {
+                [
+                    "title",
+                    "kind",
+                    "source",
+                    "stage",
+                    "status",
+                    "media_status",
+                    "requested_by",
+                ]
+                .iter()
+                .any(|key| s_field(r, &[*key]).to_lowercase().contains(&query))
+            });
+        }
+        let count = rows.len();
+        let page = self.page.get().min(count.saturating_sub(1) / 20);
+        let start = page * 20;
+        let end = count.min(start + 20);
+        let label = if count == 0 {
+            "0 matches".into()
+        } else {
+            format!("{}–{end} of {count}", start + 1)
+        };
+        let controls = d::el(
+            "flex wrap",
+            vec![
+                d::btn_boxed(
+                    "btn xs",
+                    "Previous".into(),
+                    page == 0,
+                    Box::new(move || self.page.set(page.saturating_sub(1))),
+                ),
+                d::span_t("field-hint", label),
+                d::btn_boxed(
+                    "btn xs",
+                    "Next".into(),
+                    end >= count,
+                    Box::new(move || self.page.set(page + 1)),
+                ),
+            ],
+        );
+        (rows.drain(start..end).collect(), controls)
+    }
+}
+
+fn tracking_panel(app: AppState, st: ReqState) -> AnyView {
+    let pages = RequestPages::new();
+    let item = d::sig_null();
+    let open = d::sig_bool(false);
+    d::el("card stack",vec![
+        d::div_t("card-title", "Shared tracking".into()),
+        d::p_t("field-hint", "One row per title being monitored, acquired or requested. Imports and collections do not use anyone’s quota.".into()),
+        pages.input("Filter by title, type, source or stage"),
+        d::dyn_v(move || {
+            let response = match portal_response(app, st.tracking, "Checking shared tracking…") {
+                Ok(value) => value,
+                Err(view) => return view,
+            };
+            let (rows, controls) = pages.filter(arr_field(&response,&["items"]).to_vec());
+            let table = rows.into_iter().map(|r| {
+                let year = i_field(&r, &["year"]);
+                let mut title = s_field(&r, &["title"]).to_string();
+                if year > 0 { title.push_str(&format!(" ({year})")); }
+                let mut source = s_field(&r, &["source"]).to_string();
+                if b_field(&r,&["has_request"]) && source != "Request" { source.push_str(" + request"); }
+                let stage = s_field(&r,&["stage"]).to_string();
+                let next = s_field(&r,&["next"]).to_string();
+                let kind = norm_kind(&r);
+                d::tr_cells(vec![
+                    d::td_t("sensitive-text",title), d::td_t("", kind.into()),
+                    d::td_t("",source), d::td_t("",stage), d::td_t("",next),
+                    d::td_v("",d::btn("btn xs", "Details", move || { item.set(r.clone()); open.set(true); })),
+                ])
+            }).collect();
+            d::el("stack",vec![controls, d::table_wrap(&["Title","Type","Source","Stage","Next step","Details"],"tracking-table", table)])
+        }),
+        d::modal_narrow(open, "Tracking details", move || {
+            let r = item.get_untracked();
+            let mut lines = Vec::new();
+            for (field,label) in [("title","Title"),("source","Source"),("stage","Stage"),("date","Release reference"),("next","Next step")] {
+                let text = s_field(&r,&[field]);
+                if !text.is_empty() {
+                    lines.push(d::div_t("sensitive-text",format!("{label} · {text}")));
+                }
+            }
+            lines.push(d::div_t("field-hint", if b_field(&r,&["has_request"]) {
+                "Includes a formal request. Removing a request does not stop catalog monitoring.".into()
+            } else {
+                "Tracked outside the request flow. There is no request to remove.".into()
+            }));
+            d::el("stack",lines)
+        }),
+    ])
+}
+
+fn render_requests_tab(app: AppState, st: ReqState, sug: suggestions::SuggestionsState) -> AnyView {
     let sync_btn = d::show_if_boxed(
-        Box::new(move || is_admin(app)),
+        Box::new(move || is_admin(app) && requests_portal_available(app)),
         Box::new(move || {
-            rk::btn_ex(
+            d::btn_busy_lbl(
                 "btn sm",
+                "Sync Availability",
+                "Syncing...",
                 Box::new(move || st.sync_busy.get()),
-                None,
                 Box::new(move || {
-                    if st.sync_busy.get() {
-                        "Syncing..."
-                    } else {
-                        "Sync Availability"
-                    }
-                }),
-                Box::new(move || {
-                    st.sync_busy.set(true);
-                    run_toast_api(
+                    run_bool_toast_api(
                         app,
+                        st.sync_busy,
                         "POST",
                         "/api/v1/requests/sync-availability".to_string(),
                         json!({}),
                         "Synced availability",
-                        Some(Box::new(move || {
-                            let _ = st.sync_busy.try_set(false);
-                        })),
                     );
                 }),
             )
         }),
     );
 
+    let pages = RequestPages::new();
     d::el(
-        "card",
+        "stack",
         vec![
+            tracking_panel(app,st),
             d::el(
                 "card-head",
                 vec![
@@ -628,17 +988,29 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                     sync_btn,
                 ],
             ),
+            d::div_t("field-hint", "Approval accepts a request. A title is ready only when available. Removing a request leaves library monitoring in place.".into()),
+            pages.input("Filter formal requests"),
             d::dyn_v_boxed(Box::new(move || {
-                if !app.module_active("requests") {
-                    return d::empty_state(
-                        "Requests module is disabled",
-                        "Enable [modules] requests in Settings → Setup & Modules to manage media requests.",
+                if !requests_portal_available(app) {
+                    return unavailable(app);
+                }
+                let response = match portal_response(app, st.req_items, "Loading requests…") {
+                    Ok(value) => value,
+                    Err(view) => return view,
+                };
+                let list = arr_field(&response, &["requests", "results", "items"]).to_vec();
+                if list.is_empty() {
+                    return d::el(
+                        "request-note",
+                        vec![
+                            d::strong_t("No media requests yet".into()),
+                            d::btn("btn primary", "Find a title", move || {
+                                app.navigate(Route::Requests(RequestsTab::Discover))
+                            }),
+                        ],
                     );
                 }
-                let list = st.req_items.get();
-                if list.is_empty() {
-                    return d::empty_state("No media requests yet", "");
-                }
+                let (list, controls) = pages.filter(list);
                 let rows = list
                     .into_iter()
                     .map(|r| {
@@ -648,12 +1020,12 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                         let user = s_field(&r, &["requested_by", "username"]).to_string();
                         let status = s_field(&r, &["status"]).to_string();
                         let reason = s_field(&r, &["declined_reason"]).to_string();
+                        let updated_at = s_field(&r, &["updated_at"]).to_string();
                         let st_lc = status.to_ascii_lowercase();
-                        let show_approve =
-                            matches!(st_lc.as_str(), "pending" | "declined" | "failed");
-                        let show_decline = !matches!(st_lc.as_str(), "declined" | "available");
                         let tone = request_status_tone(&status);
                         let id_sv = StoredValue::new(id);
+                        let title_sv = StoredValue::new(title.clone());
+                        let updated_at_sv = StoredValue::new(updated_at);
 
                         let mut title_cell = vec![d::span_t("sensitive-text", title)];
                         if !reason.is_empty() {
@@ -662,100 +1034,92 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
 
                         let actions = d::dyn_v_boxed(Box::new(move || {
                             let mut btns = Vec::new();
-                            if can_manage(app) {
-                                if show_approve {
-                                    btns.push(rk::btn_ex(
-                                        "btn xs primary",
-                                        Box::new(move || {
-                                            st.req_busy_id
-                                                .get()
-                                                .is_some_and(|b| b == id_sv.get_value())
-                                        }),
-                                        None,
-                                        Box::new(move || {
-                                            if st
-                                                .req_busy_id
-                                                .get()
-                                                .is_some_and(|b| b == id_sv.get_value())
-                                            {
-                                                "..."
-                                            } else {
-                                                "Approve"
-                                            }
-                                        }),
-                                        Box::new(move || {
-                                            let i = id_sv.get_value();
-                                            st.req_busy_id.set(Some(i.clone()));
-                                            run_toast_api(
-                                                app,
-                                                "POST",
-                                                crate::api::fmt_wrap(
-                                                    "/api/v1/request/",
-                                                    &(url_encode(&i)),
-                                                    "/approve",
-                                                ),
-                                                json!({}),
-                                                "Request approved",
-                                                Some(Box::new(move || {
-                                                    let _ = st.req_busy_id.try_set(None);
-                                                })),
-                                            );
-                                        }),
-                                    ));
-                                }
-                                if show_decline {
-                                    btns.push(rk::btn_ex(
-                                        "btn xs warning",
-                                        Box::new(move || {
-                                            st.req_busy_id
-                                                .get()
-                                                .is_some_and(|b| b == id_sv.get_value())
-                                        }),
-                                        None,
-                                        Box::new(|| "Decline"),
-                                        Box::new(move || {
-                                            let i = id_sv.get_value();
-                                            st.req_busy_id.set(Some(i.clone()));
-                                            run_toast_api(
-                                                app,
-                                                "POST",
-                                                crate::api::fmt_wrap(
-                                                    "/api/v1/request/",
-                                                    &(url_encode(&i)),
-                                                    "/decline",
-                                                ),
-                                                json!({}),
-                                                "Request declined",
-                                                Some(Box::new(move || {
-                                                    let _ = st.req_busy_id.try_set(None);
-                                                })),
-                                            );
-                                        }),
-                                    ));
-                                }
+                            // The service only allows moderation while a request is pending.
+                            if can_manage(app) && st_lc == "pending" {
+                                btns.push(id_busy_btn(
+                                    "btn xs primary",
+                                    "Approve",
+                                    "...",
+                                    st.req_busy_id,
+                                    id_sv,
+                                    Box::new(move || {
+                                        let i = id_sv.get_value();
+                                        let rev = updated_at_sv.get_value();
+                                        let body = if rev.is_empty() {
+                                            json!({})
+                                        } else {
+                                            json!({ "expected_revision": rev })
+                                        };
+                                        run_id_toast_api(
+                                            app,
+                                            st.req_busy_id,
+                                            i.clone(),
+                                            "POST",
+                                            crate::api::fmt_wrap(
+                                                "/api/v1/request/",
+                                                &(url_encode(&i)),
+                                                "/approve",
+                                            ),
+                                            body,
+                                            "Request approved",
+                                        );
+                                    }),
+                                ));
+                                btns.push(id_busy_btn(
+                                    "btn xs warning",
+                                    "Decline",
+                                    "Decline",
+                                    st.req_busy_id,
+                                    id_sv,
+                                    Box::new(move || {
+                                        let i = id_sv.get_value();
+                                        run_id_toast_api(
+                                            app,
+                                            st.req_busy_id,
+                                            i.clone(),
+                                            "POST",
+                                            crate::api::fmt_wrap(
+                                                "/api/v1/request/",
+                                                &(url_encode(&i)),
+                                                "/decline",
+                                            ),
+                                            json!({}),
+                                            "Request declined",
+                                        );
+                                    }),
+                                ));
                             }
-                            btns.push(rk::btn_ex(
-                                "btn xs danger",
-                                Box::new(move || {
-                                    st.req_busy_id.get().is_some_and(|b| b == id_sv.get_value())
-                                }),
-                                None,
-                                Box::new(|| "Remove"),
-                                Box::new(move || {
-                                    let i = id_sv.get_value();
-                                    st.req_busy_id.set(Some(i.clone()));
-                                    run_toast_api(
-                                        app,
-                                        "DELETE",
-                                        crate::api::fmt_pre("/api/v1/request/", &(url_encode(&i))),
-                                        Value::Null,
-                                        "Request removed",
-                                        Some(Box::new(move || {
-                                            let _ = st.req_busy_id.try_set(None);
-                                        })),
-                                    );
-                                }),
+                            btns.push(suggestions::render_watched_action(
+                                app,
+                                sug,
+                                id_sv,
+                                title_sv,
+                                st_lc.clone(),
                             ));
+                            if can_manage(app) || st_lc == "pending" {
+                                btns.push(id_busy_btn(
+                                    "btn xs danger",
+                                    "Remove request",
+                                    "Remove",
+                                    st.req_busy_id,
+                                    id_sv,
+                                    Box::new(move || {
+                                        let i = id_sv.get_value();
+                                        run_id_toast_api(
+                                            app,
+                                            st.req_busy_id,
+                                            i.clone(),
+                                            "DELETE",
+                                            crate::api::fmt_pre(
+                                                "/api/v1/request/",
+                                                &(url_encode(&i)),
+                                            ),
+                                            Value::Null,
+                                            "Request removed",
+                                        );
+                                    }),
+                                ));
+                            }
                             d::el("flex wrap", btns)
                         }));
 
@@ -764,17 +1128,19 @@ fn render_requests_tab(app: AppState, st: ReqState) -> AnyView {
                             d::td_v("", d::span_t("badge", kind)),
                             d::td_t("sensitive-text", user),
                             d::td_v("", d::status_badge(tone, status)),
+                            d::td_t("", s_field(&r, &["media_status"]).replace('_', " ")),
                             d::td_v("", actions),
                         ])
                     })
                     .collect();
-                d::table_view(&["Title", "Kind", "Requester", "Status", "Actions"], rows)
+                d::el("stack", vec![controls,d::table_wrap(&["Title", "Kind", "Requester", "Decision", "Media", "Actions"],"formal-table", rows)])
             })),
         ],
     )
 }
 
 fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
+    let validate = d::sig_bool(false);
     let report_card = d::el(
         "card",
         vec![
@@ -789,20 +1155,39 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                 "Describe missing audio, wrong video, or subtitle sync...",
                 st.issue_msg,
             ),
-            rk::btn_ex(
+            d::show_if(
+                move || {
+                    validate.get()
+                        && (st.issue_title.get().trim().is_empty()
+                            || st.issue_msg.get().trim().is_empty())
+                },
+                || {
+                    d::el_role(
+                        "field-hint",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![d::text("Enter an issue title and a description")],
+                    )
+                },
+            ),
+            d::btn_busy_dis(
                 "btn primary",
-                Box::new(move || !app.module_active("requests") || st.issue_submitting.get()),
-                None,
+                "Submit Issue",
+                "Submitting...",
+                Box::new(move || st.issue_submitting.get()),
+                Box::new(move || !requests_portal_available(app) || st.issue_submitting.get()),
                 Box::new(move || {
-                    if st.issue_submitting.get() {
-                        "Submitting..."
-                    } else {
-                        "Submit Issue"
+                    if st.issue_submitting.get_untracked() {
+                        return;
                     }
-                }),
-                Box::new(move || {
                     let t = st.issue_title.get_untracked();
                     let m = st.issue_msg.get_untracked();
+                    if t.trim().is_empty() || m.trim().is_empty() {
+                        validate.set(true);
+                        return;
+                    }
+                    validate.set(false);
                     st.issue_submitting.set(true);
                     run_api(
                         "POST",
@@ -811,6 +1196,7 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
                         Box::new(move |_| {
                             let _ = st.issue_title.try_set(String::new());
                             let _ = st.issue_msg.try_set(String::new());
+                            let _ = st.issue_cursors.try_set(Vec::new());
                             app.toast("ok", "Issue submitted");
                             app.trigger_refresh();
                         }),
@@ -829,88 +1215,141 @@ fn render_issues_tab(app: AppState, st: ReqState) -> AnyView {
         vec![
             d::div_t("card-title", "Open & Resolved Issues".to_string()),
             d::dyn_v_boxed(Box::new(move || {
-                if !app.module_active("requests") {
-                    return d::empty_state(
-                        "Requests module is disabled",
-                        "Enable [modules] requests in Settings → Setup & Modules to track playback issues.",
-                    );
+                if !requests_portal_available(app) {
+                    return unavailable(app);
                 }
-                let list = st.issues.get();
+                let response = match portal_response(app, st.issues, "Loading issues…") {
+                    Ok(value) => value,
+                    Err(view) => return view,
+                };
+                let list = arr_field(&response, &["issues", "items"]).to_vec();
+                let mut rows = Vec::new();
+                if !st.issue_cursors.get().is_empty() {
+                    rows.push(d::btn("btn", "Previous issues", move || {
+                        st.issue_cursors.update(|p| {
+                            p.pop();
+                        });
+                    }));
+                }
                 if list.is_empty() {
-                    return d::empty_state("No issues reported", "");
+                    rows.push(d::empty_state("No issues reported", ""));
                 }
-                let rows = list
-                    .into_iter()
-                    .map(|is| {
-                        let id = s_field(&is, &["id"]).to_string();
-                        let t = s_field(&is, &["title"]).to_string();
-                        let status = s_field(&is, &["status"]).to_string();
-                        let msg = s_field(&is, &["message"]).to_string();
-                        let is_resolved = status.eq_ignore_ascii_case("resolved");
-                        let id_sv = StoredValue::new(id);
+                rows.extend(list.into_iter().map(|is| {
+                    let id = s_field(&is, &["id"]).to_string();
+                    let t = s_field(&is, &["title"]).to_string();
+                    let status = s_field(&is, &["status"]).to_string();
+                    let msg = s_field(&is, &["message"]).to_string();
+                    let is_resolved = status.eq_ignore_ascii_case("resolved");
+                    let id_sv = StoredValue::new(id);
 
-                        let mut left = vec![d::el(
-                            "flex wrap",
-                            vec![
-                                d::strong_t(t),
-                                d::status_badge(if is_resolved { "ok" } else { "warn" }, status),
-                            ],
-                        )];
-                        if !msg.is_empty() {
-                            left.push(d::div_t("field-hint", msg));
-                        }
-                        let resolve_btn = d::show_if_boxed(
-                            Box::new(move || can_manage(app) && !is_resolved),
-                            Box::new(move || {
-                                rk::btn_ex(
-                                    "btn xs primary",
-                                    Box::new(move || {
-                                        st.issue_busy_id
-                                            .get()
-                                            .is_some_and(|b| b == id_sv.get_value())
-                                    }),
-                                    None,
-                                    Box::new(move || {
-                                        if st
-                                            .issue_busy_id
-                                            .get()
-                                            .is_some_and(|b| b == id_sv.get_value())
-                                        {
-                                            "Resolving..."
-                                        } else {
-                                            "Resolve"
-                                        }
-                                    }),
-                                    Box::new(move || {
-                                        let i = id_sv.get_value();
-                                        st.issue_busy_id.set(Some(i.clone()));
-                                        run_toast_api(
-                                            app,
-                                            "POST",
-                                            crate::api::fmt_wrap(
-                                                "/api/v1/issues/",
-                                                &(url_encode(&i)),
-                                                "/resolve",
-                                            ),
-                                            json!({}),
-                                            "Issue resolved",
-                                            Some(Box::new(move || {
-                                                let _ = st.issue_busy_id.try_set(None);
-                                            })),
-                                        );
-                                    }),
-                                )
-                            }),
-                        );
-                        d::el("subbox row", vec![d::el("mw-0", left), resolve_btn])
-                    })
-                    .collect();
+                    let mut left = vec![d::el(
+                        "flex wrap",
+                        vec![
+                            d::strong_t(t),
+                            d::status_badge(if is_resolved { "ok" } else { "warn" }, status),
+                        ],
+                    )];
+                    if !msg.is_empty() {
+                        left.push(d::div_t("field-hint", msg));
+                    }
+                    let resolve_btn = d::show_if_boxed(
+                        Box::new(move || is_admin(app) && !is_resolved),
+                        Box::new(move || {
+                            id_busy_btn(
+                                "btn xs primary",
+                                "Resolve",
+                                "Resolving...",
+                                st.issue_busy_id,
+                                id_sv,
+                                Box::new(move || {
+                                    let i = id_sv.get_value();
+                                    run_id_toast_api(
+                                        app,
+                                        st.issue_busy_id,
+                                        i.clone(),
+                                        "POST",
+                                        crate::api::fmt_wrap(
+                                            "/api/v1/issues/",
+                                            &(url_encode(&i)),
+                                            "/resolve",
+                                        ),
+                                        json!({}),
+                                        "Issue resolved",
+                                    );
+                                }),
+                            )
+                        }),
+                    );
+                    d::el("subbox row", vec![d::el("mw-0", left), resolve_btn])
+                }));
+                let next = s_field(&response, &["next_cursor"]).to_string();
+                if !next.is_empty() {
+                    rows.push(d::btn("btn", "Next issues", move || {
+                        st.issue_cursors.update(|p| p.push(next.clone()));
+                    }));
+                }
                 d::el("stack", rows)
             })),
         ],
     );
 
     d::el("two-col", vec![report_card, list_card])
+}
+
+fn admin_read(app: AppState, read: PortalRead, keys: &[&str]) -> Result<Vec<Value>, AnyView> {
+    match portal_response(app, read, "Loading…") {
+        Ok(v) => Ok(arr_field(&v, keys).to_vec()),
+        Err(view) => {
+            let stale = read.data.with(|v| {
+                arr_field(v, keys)
+                    .iter()
+                    .map(|item| {
+                        d::div_t(
+                            "field-hint sensitive-text",
+                            s_field(item, &["username", "code"]).into(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            if stale.is_empty() {
+                Err(view)
+            } else {
+                Err(d::el(
+                    "stack",
+                    vec![
+                        view,
+                        d::strong_t("Previous results (out of date)".into()),
+                        d::el("stack", stale),
+                    ],
+                ))
+            }
+        }
+    }
+}
+
+fn quota_label(u: &Value, effective: &str, raw: &str, days: &str) -> String {
+    match u.get(effective) {
+        Some(Value::Null) => "unlimited".into(),
+        Some(v) if v.as_u64().is_some() => crate::api::sbuf!(
+            v.as_u64().unwrap_or_default(),
+            " / ",
+            i_field(u, &[days]).max(1),
+            "d",
+            if u.get(raw).and_then(Value::as_u64).is_none() {
+                " (default)"
+            } else {
+                ""
+            }
+        ),
+        _ => "unavailable".into(),
+    }
+}
+
+fn invite_uses(raw: &str) -> Option<u32> {
+    raw.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=100).contains(n))
 }
 
 fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
@@ -921,17 +1360,11 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 "card-head",
                 vec![
                     d::div_t("card-title", "Users & Quotas".to_string()),
-                    rk::btn_ex(
+                    d::btn_busy_lbl(
                         "btn sm",
+                        "Import Plex Friends",
+                        "Importing...",
                         Box::new(move || st.import_plex_busy.get()),
-                        None,
-                        Box::new(move || {
-                            if st.import_plex_busy.get() {
-                                "Importing..."
-                            } else {
-                                "Import Plex Friends"
-                            }
-                        }),
                         Box::new(move || {
                             st.import_plex_busy.set(true);
                             run_api(
@@ -960,7 +1393,10 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 ],
             ),
             d::dyn_v_boxed(Box::new(move || {
-                let list = st.users.get();
+                let list = match admin_read(app, st.users, &["users", "items"]) {
+                    Ok(rows) => rows,
+                    Err(view) => return view,
+                };
                 if list.is_empty() {
                     return d::empty_state("No portal users yet", "");
                 }
@@ -983,13 +1419,21 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         } else {
                             ("info", "Auto-Approve: Off")
                         };
-                        let mv_q = u.get("movie_quota_limit").and_then(Value::as_u64);
-                        let tv_q = u.get("tv_quota_limit").and_then(Value::as_u64);
                         let q_summary = crate::api::sbuf!(
-                            "Quota: MV ",
-                            mv_q.map_or_else(|| "∞".to_string(), |n| n.to_string()),
+                            "Movies ",
+                            quota_label(
+                                &u,
+                                "effective_movie_limit",
+                                "movie_quota_limit",
+                                "movie_quota_days"
+                            ),
                             " · TV ",
-                            tv_q.map_or_else(|| "∞".to_string(), |n| n.to_string())
+                            quota_label(
+                                &u,
+                                "effective_tv_limit",
+                                "tv_quota_limit",
+                                "tv_quota_days"
+                            )
                         );
                         let id_sv = StoredValue::new(id);
 
@@ -1008,31 +1452,19 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                             ],
                         )];
                         if !is_u_admin {
-                            kids.push(rk::btn_ex(
+                            kids.push(id_busy_btn(
                                 "btn xs",
-                                Box::new(move || {
-                                    st.user_busy_id
-                                        .get()
-                                        .is_some_and(|b| b == id_sv.get_value())
-                                }),
-                                None,
-                                Box::new(move || {
-                                    if st
-                                        .user_busy_id
-                                        .get()
-                                        .is_some_and(|b| b == id_sv.get_value())
-                                    {
-                                        "Saving..."
-                                    } else {
-                                        "Toggle Auto-Approve"
-                                    }
-                                }),
+                                "Toggle Auto-Approve",
+                                "Saving...",
+                                st.user_busy_id,
+                                id_sv,
                                 Box::new(move || {
                                     let i = id_sv.get_value();
                                     let next = !aa_both;
-                                    st.user_busy_id.set(Some(i.clone()));
-                                    run_toast_api(
+                                    run_id_toast_api(
                                         app,
+                                        st.user_busy_id,
+                                        i.clone(),
                                         "PATCH",
                                         crate::api::fmt_pre(
                                             "/api/v1/auth/users/",
@@ -1047,9 +1479,6 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                         } else {
                                             "Auto-approve disabled"
                                         },
-                                        Some(Box::new(move || {
-                                            let _ = st.user_busy_id.try_set(None);
-                                        })),
                                     );
                                 }),
                             ));
@@ -1081,13 +1510,13 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                     d::el(
                         "flex wrap",
                         vec![
-                            rk::select_aria_static(
+                            d::select_static(
                                 "input-sm",
                                 "Invite role",
                                 st.inv_role,
                                 &[("requester", "Requester"), ("manager", "Manager")],
                             ),
-                            rk::num_input_ex(
+                            num_input_ex(
                                 "input-sm w-74",
                                 "1",
                                 "100",
@@ -1095,44 +1524,40 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                 "Max uses",
                                 st.inv_max_uses,
                             ),
-                            rk::btn_ex(
+                            d::show_if(
+                                move || invite_uses(&st.inv_max_uses.get()).is_none(),
+                                || d::span_t("field-hint", "Enter a whole number from 1 to 100".into())
+                            ),
+                            d::btn_dyn_title(
                                 "btn sm primary",
                                 Box::new(move || {
-                                    !app.is_module_compiled("requests") || st.inv_creating.get()
+                                    !app.is_module_compiled("requests") || st.inv_creating.get() || invite_uses(&st.inv_max_uses.get()).is_none()
                                 }),
-                                Some(Box::new(move || {
+                                Box::new(move || {
                                     if app.is_module_compiled("requests") {
                                         "Create invite link"
                                     } else {
                                         "Disabled: requests/auth invites not compiled in this build"
                                     }
-                                })),
+                                }),
                                 Box::new(move || {
                                     if st.inv_creating.get() {
                                         "Creating..."
                                     } else {
                                         "+ Create Invite"
                                     }
+                                    .to_string()
                                 }),
                                 Box::new(move || {
                                     let role = st.inv_role.get_untracked();
-                                    let max_uses = st
-                                        .inv_max_uses
-                                        .get_untracked()
-                                        .trim()
-                                        .parse::<u32>()
-                                        .unwrap_or(5)
-                                        .clamp(1, 1000);
-                                    st.inv_creating.set(true);
-                                    run_toast_api(
+                                    let Some(max_uses) = invite_uses(&st.inv_max_uses.get_untracked()) else { return; };
+                                    run_bool_toast_api(
                                         app,
+                                        st.inv_creating,
                                         "POST",
                                         "/api/v1/auth/invites".to_string(),
                                         json!({ "assigned_role": role, "max_uses": max_uses }),
                                         "Created invite link",
-                                        Some(Box::new(move || {
-                                            let _ = st.inv_creating.try_set(false);
-                                        })),
                                     );
                                 }),
                             ),
@@ -1144,7 +1569,10 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                 if !app.is_module_compiled("requests") {
                     return d::empty_state("Invites not compiled in this build", "");
                 }
-                let list = st.invites.get();
+                let list = match admin_read(app, st.invites, &["invites", "items"]) {
+                    Ok(rows) => rows,
+                    Err(view) => return view,
+                };
                 if list.is_empty() {
                     return d::empty_state(
                         "No active invite links",
@@ -1160,7 +1588,12 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                         let role = s_field(&inv, &["assigned_role", "role"]).to_string();
                         let uses = i_field(&inv, &["uses", "used_count", "use_count"]);
                         let max_uses = i_field(&inv, &["max_uses"]);
-                        let share_url = crate::api::sbuf!(origin, "/requests?invite=", url_encode(&code));
+                        let expires = s_field(&inv, &["expires_at"]);
+                        let inactive = uses >= max_uses || code.is_empty() ||
+                            (!expires.is_empty() && js_sys::Date::parse(expires) <= js_sys::Date::now());
+                        let share_url = if inactive { "Inactive invite".to_string() } else {
+                            crate::api::sbuf!(origin, "/requests?invite=", url_encode(&code))
+                        };
                         let link_copy = share_url.clone();
                         let code_copy = code.clone();
                         let id_sv = StoredValue::new(id);
@@ -1197,7 +1630,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                         d::btn_boxed(
                                             "btn xs primary",
                                             "Copy Invite Link".to_string(),
-                                            false,
+                                            inactive,
                                             Box::new(move || {
                                                 copy_to_clipboard(
                                                     app,
@@ -1209,7 +1642,7 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                         d::btn_boxed(
                                             "btn xs",
                                             "Copy Code".to_string(),
-                                            false,
+                                            inactive,
                                             Box::new(move || {
                                                 copy_to_clipboard(
                                                     app,
@@ -1218,37 +1651,25 @@ fn render_users_invites_tab(app: AppState, st: ReqState) -> AnyView {
                                                 );
                                             }),
                                         ),
-                                        rk::btn_ex(
+                                        id_busy_btn(
                                             "btn xs danger",
-                                            Box::new(move || {
-                                                st.inv_busy_id
-                                                    .get()
-                                                    .is_some_and(|b| b == id_sv.get_value())
-                                            }),
-                                            None,
-                                            Box::new(move || {
-                                                if st
-                                                    .inv_busy_id
-                                                    .get()
-                                                    .is_some_and(|b| b == id_sv.get_value())
-                                                {
-                                                    "..."
-                                                } else {
-                                                    "Revoke"
-                                                }
-                                            }),
+                                            "Revoke",
+                                            "...",
+                                            st.inv_busy_id,
+                                            id_sv,
                                             Box::new(move || {
                                                 let i = id_sv.get_value();
-                                                st.inv_busy_id.set(Some(i.clone()));
-                                                run_toast_api(
+                                                run_id_toast_api(
                                                     app,
+                                                    st.inv_busy_id,
+                                                    i.clone(),
                                                     "DELETE",
-                                                    crate::api::fmt_pre("/api/v1/auth/invites/", &(url_encode(&i))),
+                                                    crate::api::fmt_pre(
+                                                        "/api/v1/auth/invites/",
+                                                        &(url_encode(&i)),
+                                                    ),
                                                     Value::Null,
                                                     "Invite revoked",
-                                                    Some(Box::new(move || {
-                                                        let _ = st.inv_busy_id.try_set(None);
-                                                    })),
                                                 );
                                             }),
                                         ),
@@ -1287,19 +1708,10 @@ fn tmdb_img(raw: &str, size: &str) -> String {
 
 fn request_status_tone(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
-        "approved" | "available" => "ok",
+        "available" => "ok",
         "pending" => "warn",
         "declined" | "failed" => "danger",
         _ => "info",
-    }
-}
-
-fn status_badge_cls(status: &str) -> &'static str {
-    match request_status_tone(status) {
-        "ok" => "badge ok",
-        "warn" => "badge warn",
-        "danger" => "badge danger",
-        _ => "badge info",
     }
 }
 
@@ -1348,12 +1760,77 @@ fn modal_status_label(status: &str) -> &'static str {
     match status {
         "available" => "Available",
         "partially_available" => "Partially Available",
-        "approved" | "processing" => "Requested",
-        "pending" => "Pending Approval",
+        "approved" | "processing" => "In queue",
+        "tracking" => "Tracking",
+        "waiting_release" => "Tracking · Waiting for release",
+        "pending" => "Awaiting approval",
+        "unknown" => "Queue unavailable",
         "declined" => "Declined",
         "failed" => "Failed",
         _ => "Not Requested",
     }
+}
+
+fn build_request_payload(
+    title: String,
+    kind: &str,
+    is_4k: bool,
+    tmdb_id: i64,
+    year: i64,
+    poster_url: &str,
+    seasons_raw: &str,
+) -> Result<Value, &'static str> {
+    let mut requested = Vec::new();
+    if kind == "tv" {
+        for value in split_csv(seasons_raw) {
+            match value.parse::<i32>() {
+                Ok(n) if n >= 0 => requested.push(n),
+                _ => return Err("Enter season numbers separated by commas"),
+            }
+        }
+    }
+    let mut body = json!({
+        "title": title,
+        "kind": kind,
+        "is_4k": is_4k,
+    });
+    if let Some(o) = body.as_object_mut() {
+        if !requested.is_empty() {
+            o.insert("season_numbers".into(), json!(requested));
+        }
+        if tmdb_id > 0 {
+            o.insert("tmdb_id".into(), json!(tmdb_id));
+        }
+        if year > 0 {
+            o.insert("year".into(), json!(year));
+        }
+        if !poster_url.is_empty() {
+            o.insert("poster_url".into(), json!(poster_url));
+        }
+    }
+    Ok(body)
+}
+
+fn request_blocked(q: &Value, kind: &str, is_4k: bool) -> Option<&'static str> {
+    if q.is_null() {
+        return Some("Request limits unavailable");
+    }
+    if !b_field(
+        q,
+        &[if is_4k {
+            "can_request_4k"
+        } else {
+            "can_request"
+        }],
+    ) {
+        return Some("Requests disabled for this account");
+    }
+    let left = if kind == "tv" {
+        "tv_remaining"
+    } else {
+        "movie_remaining"
+    };
+    (q.get(left).and_then(Value::as_u64) == Some(0)).then_some("Request limit reached")
 }
 
 fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
@@ -1363,14 +1840,8 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
             let it = st.selected_item.get();
             let title = s_field(&it, &["title", "name"]).to_string();
             let year = extract_year(&it);
-            let kind_raw = s_field(&it, &["media_type", "kind"]);
-            let kind =
-                if kind_raw.eq_ignore_ascii_case("tv") || kind_raw.eq_ignore_ascii_case("series") {
-                    "tv"
-                } else {
-                    "movie"
-                };
-            let tmdb_id = i_field(&it, &["tmdb_id", "tmdbId", "id"]);
+            let kind = norm_kind(&it);
+            let tmdb_id = tmdb_id_of(&it);
             let poster_src = tmdb_img(s_field(&it, &["poster_url", "poster_path"]), "w342");
             let backdrop_src = tmdb_img(
                 s_field(&it, &["backdrop_url", "backdrop_path", "fanart_url"]),
@@ -1418,10 +1889,15 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 }
             };
             let is_available = monarr_status == "available";
-            let is_requested = matches!(
-                monarr_status.as_str(),
-                "pending" | "approved" | "processing"
-            );
+            let tracked = matches!(monarr_status.as_str(), "tracking" | "waiting_release");
+            let already_queued = tracked || matches!(monarr_status.as_str(), "pending" | "approved" | "processing");
+            let selected_4k = st.req_is_4k.get();
+            let quality_taken = if selected_4k {
+                b_field(&it, &["queued_4k"])
+            } else {
+                it.get("queued_hd").and_then(Value::as_bool).unwrap_or(already_queued)
+            };
+            let is_requested = (already_queued || is_available) && quality_taken && kind != "tv";
 
             let genres: Vec<String> = arr_field(&it, &["genres"])
                 .iter()
@@ -1452,7 +1928,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
 
             let mut hero_kids = Vec::new();
             if !backdrop_src.is_empty() {
-                hero_kids.push(rk::img_el(
+                hero_kids.push(d::img(
                     "req-detail-backdrop",
                     backdrop_src,
                     String::new(),
@@ -1462,7 +1938,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
             if poster_src.is_empty() {
                 hero_kids.push(d::div_t("req-detail-poster poster-fallback", title.clone()));
             } else {
-                hero_kids.push(rk::img_el("req-detail-poster", poster_src, title, false));
+                hero_kids.push(d::img("req-detail-poster", poster_src, title, false));
             }
 
             let mut meta_badges = vec![d::span_t(
@@ -1495,12 +1971,12 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                     "row",
                     vec![
                         d::h3_dyn(Box::new(move || heading.clone())),
-                        rk::btn_ex(
+                        d::btn_dis_fn(
                             "btn sm",
+                            "Close",
                             Box::new(move || st.req_submitting.get()),
-                            None,
-                            Box::new(|| "Close"),
-                            Box::new(move || st.selected_item.set(Value::Null)),
+                            "",
+                            Box::new(move || st.close_detail()),
                         ),
                     ],
                 ),
@@ -1517,14 +1993,14 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
 
             let mut link_kids = Vec::new();
             if tmdb_id > 0 {
-                link_kids.push(rk::ext_a(
+                link_kids.push(d::ext_link(
                     "btn xs",
                     crate::api::sbuf!("https://www.themoviedb.org/", kind, "/", tmdb_id),
                     "TMDB",
                 ));
             }
             if let Some(id) = imdb_id {
-                link_kids.push(rk::ext_a(
+                link_kids.push(d::ext_link(
                     "btn xs",
                     crate::api::fmt_wrap("https://www.imdb.com/title/", &(id), "/"),
                     "IMDb",
@@ -1536,7 +2012,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                     "Open in Library".to_string(),
                     false,
                     Box::new(move || {
-                        st.selected_item.set(Value::Null);
+                        st.close_detail();
                         app.detail_target.set(Some(DetailTarget {
                             item_id: catalog_item_id.clone(),
                             initial_tab: "overview".to_string(),
@@ -1556,7 +2032,7 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         Box::new(move || !st.detail_err.get().is_empty()),
                         Box::new(move || d::div_t("field-hint", st.detail_err.get())),
                     ),
-                    rk::p_cls(
+                    d::p_t(
                         "req-detail-overview",
                         if overview.is_empty() {
                             "No synopsis available.".to_string()
@@ -1565,9 +2041,20 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                         },
                     ),
                     d::el("req-detail-links", link_kids),
+                    if kind == "tv" {
+                        d::field_input_ty(
+                            if already_queued || is_available { "Additional seasons" } else { "Seasons" },
+                            "text",
+                            "All seasons, or enter 1, 3, 4",
+                            st.req_seasons,
+                        )
+                    } else {
+                        d::empty()
+                    },
                     d::show_if_boxed(
                         Box::new(move || {
-                            (st.allow_4k.get() || is_admin(app)) && !is_available && !is_requested
+                            st.quota.data.with(|q| b_field(q, &["can_request_4k"]))
+                                || is_admin(app)
                         }),
                         Box::new(move || {
                             d::checkbox_row("check-row", "Request 4K quality", st.req_is_4k)
@@ -1576,55 +2063,77 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
                 ],
             );
 
-            let primary_action = if is_available {
-                rk::btn_disabled("btn", "Already Available")
-            } else if is_requested {
-                rk::btn_disabled("btn", "Already Requested")
+            let blocked = if is_admin(app) {
+                None
+            } else if st.quota.loading.get() {
+                Some("Checking request limits…")
+            } else if st.quota.error.get().is_some() {
+                Some("Request limits unavailable")
             } else {
-                rk::btn_ex(
+                st.quota
+                    .data
+                    .with(|q| request_blocked(q, kind, st.req_is_4k.get()))
+            };
+            let primary_action = if is_available && !selected_4k && kind != "tv" {
+                d::btn_dis("btn", "Already Available".to_string(), true, || {})
+            } else if monarr_status == "unknown" {
+                d::btn_dis("btn", "Check the queue before requesting".into(), true, || {})
+            } else if is_requested {
+                let label = if tracked { "Already tracking" } else { "Already in queue" };
+                d::btn_dis("btn", label.to_string(), true, || {})
+            } else if let Some(reason) = blocked {
+                d::btn_dis("btn", reason.into(), true, || {})
+            } else {
+                let selection = st.detail_epoch.get_untracked();
+                d::btn_busy_lbl(
                     "btn primary",
+                    "Submit Request",
+                    "Submitting...",
                     Box::new(move || st.req_submitting.get()),
-                    None,
                     Box::new(move || {
-                        if st.req_submitting.get() {
-                            "Submitting..."
-                        } else {
-                            "Submit Request"
+                        if st.req_submitting.get_untracked()
+                            || st.detail_epoch.get_untracked() != selection
+                        {
+                            return;
                         }
-                    }),
-                    Box::new(move || {
-                        let t = title_req.clone();
-                        let p_s = poster_req.clone();
-                        let is_4k = st.req_is_4k.get_untracked();
+                        if kind == "tv" && (is_available || already_queued) && quality_taken
+                            && st.req_seasons.get_untracked().trim().is_empty() {
+                            app.toast("warn", "Enter the additional seasons you need.");
+                            return;
+                        }
+                        let body = match build_request_payload(
+                            title_req.clone(),
+                            kind,
+                            st.req_is_4k.get_untracked(),
+                            tmdb_id,
+                            year,
+                            &poster_req,
+                            &st.req_seasons.get_untracked(),
+                        ) {
+                            Ok(b) => b,
+                            Err(msg) => {
+                                app.toast("danger", msg);
+                                return;
+                            }
+                        };
                         st.req_submitting.set(true);
-                        let mut body = json!({
-                            "title": t,
-                            "kind": kind,
-                            "is_4k": is_4k,
-                        });
-                        if let Some(o) = body.as_object_mut() {
-                            if tmdb_id > 0 {
-                                o.insert("tmdb_id".into(), json!(tmdb_id));
-                            }
-                            if year > 0 {
-                                o.insert("year".into(), json!(year));
-                            }
-                            if !p_s.is_empty() {
-                                o.insert("poster_url".into(), json!(p_s));
-                            }
-                        }
                         run_api(
                             "POST",
                             "/api/v1/request".to_string(),
                             body,
                             Box::new(move |_| {
-                                let _ = st.selected_item.try_set(Value::Null);
+                                if st.detail_epoch.try_get_untracked() == Some(selection) {
+                                    st.close_detail();
+                                    st.req_submitting.set(false);
+                                }
                                 app.toast("ok", "Request submitted");
                                 app.trigger_refresh();
                             }),
                             Box::new(move |e| app.toast("danger", e)),
                             Some(Box::new(move || {
-                                let _ = st.req_submitting.try_set(false);
+                                if st.detail_epoch.try_get_untracked() == Some(selection) {
+                                    st.req_submitting.set(false);
+                                }
                             })),
                         );
                     }),
@@ -1634,21 +2143,21 @@ fn render_discover_detail_modal(app: AppState, st: ReqState) -> AnyView {
             let foot = d::el(
                 "modal-foot",
                 vec![
-                    rk::btn_ex(
+                    d::btn_dis_fn(
                         "btn",
+                        "Cancel",
                         Box::new(move || st.req_submitting.get()),
-                        None,
-                        Box::new(|| "Cancel"),
-                        Box::new(move || st.selected_item.set(Value::Null)),
+                        "",
+                        Box::new(move || st.close_detail()),
                     ),
                     primary_action,
                 ],
             );
 
-            rk::detail_modal_shell(
+            detail_modal_shell(
                 Box::new(move || {
                     if !st.req_submitting.get_untracked() {
-                        st.selected_item.set(Value::Null);
+                        st.close_detail();
                     }
                 }),
                 vec![d::el("req-detail-hero", hero_kids), body, foot],
@@ -1665,17 +2174,12 @@ fn busy_btn(
     busy_sig: RwSignal<Option<&'static str>>,
     cb: Box<dyn Fn()>,
 ) -> AnyView {
-    rk::btn_ex(
+    d::btn_busy_dis(
         cls,
+        idle_lbl,
+        busy_lbl,
+        Box::new(move || busy_sig.get() == Some(busy_key)),
         Box::new(move || busy_sig.get().is_some()),
-        None,
-        Box::new(move || {
-            if busy_sig.get() == Some(busy_key) {
-                busy_lbl
-            } else {
-                idle_lbl
-            }
-        }),
         cb,
     )
 }
@@ -1731,7 +2235,49 @@ fn render_email_feedback(fb_sig: RwSignal<Value>) -> AnyView {
     }))
 }
 
-fn render_notifications_workspace(app: AppState) -> AnyView {
+fn set_email_feedback(fb: RwSignal<Value>, tone: &'static str, title: &'static str, detail: &str) {
+    let _ = fb.try_set(json!({
+        "tone": tone,
+        "title": title,
+        "detail": detail,
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_email_api(
+    app: AppState,
+    email_busy: RwSignal<Option<&'static str>>,
+    email_feedback: RwSignal<Value>,
+    busy_key: &'static str,
+    pending_title: &'static str,
+    err_title: &'static str,
+    method: &'static str,
+    ep: &'static str,
+    body: Value,
+    on_ok: Box<dyn FnOnce(Value)>,
+) {
+    email_busy.set(Some(busy_key));
+    email_feedback.set(json!({ "tone": "info", "title": pending_title }));
+    run_api(
+        method,
+        ep.to_string(),
+        body,
+        on_ok,
+        Box::new(move |msg| {
+            set_email_feedback(email_feedback, "danger", err_title, &msg);
+            app.toast("danger", msg);
+        }),
+        Some(Box::new(move || {
+            let _ = email_busy.try_set(None);
+        })),
+    );
+}
+
+fn valid_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|p| *p != 0)
+}
+
+pub(crate) fn render_notifications_workspace(app: AppState) -> AnyView {
     let email_st = d::sig_null();
     let email_busy = RwSignal::new(Option::<&'static str>::None);
     let email_feedback = d::sig_null();
@@ -1758,7 +2304,12 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
     let send_subj = d::sig_str("Monarr Test Alert");
     let send_body = d::sig_str("Test notification from Monarr.");
 
-    let channels = d::sig_vals();
+    let channels = PortalRead::new();
+    let channel_epoch = RwSignal::new(0u64);
+    let channel_busy = d::sig_bool(false);
+    let email_revision = RwSignal::new(0u64);
+    let email_dirty = d::sig_bool(false);
+    let email_epoch = RwSignal::new(0u64);
     let ch_name = d::sig_str("");
     let ch_kind = d::sig_str("discord");
     let ch_target = d::sig_str("");
@@ -1767,6 +2318,10 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
     let local_tick = RwSignal::new(0u64);
 
     let hydrate_email = move |v: &Value| {
+        if email_st.is_disposed() {
+            return;
+        }
+        email_dirty.set(false);
         em_enabled.set(b_field(v, &["enabled"]));
         em_notify.set(b_field(v, &["notify_on_events"]));
         let m = s_field(v, &["mode"]);
@@ -1775,12 +2330,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
         }
         em_addr.set(s_field(v, &["address"]).to_string());
         em_name.set(s_field(v, &["display_name"]).to_string());
-        let to_csv = arr_field(v, &["notify_to"])
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        em_to.set(to_csv);
+        em_to.set(join_str_arr(v, &["notify_to"]));
         em_user.set(s_field(v, &["username"]).to_string());
         em_smtp_host.set(s_field(v, &["smtp_host"]).to_string());
         let sp = i_field(v, &["smtp_port"]);
@@ -1816,44 +2366,65 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
 
     Effect::new(move |_| {
         let _t = app.refresh_tick.get();
-        let _lt = local_tick.get();
-        let notif_ok = app.is_module_running("notifications");
+        if email_dirty.get_untracked() || email_busy.get_untracked().is_some() {
+            return;
+        }
+        email_epoch.update(|id| *id += 1);
+        let epoch = email_epoch.get_untracked();
         fetch_json(
             "/api/v1/email/status".to_string(),
-            Box::new(move |v| hydrate_email(&v)),
+            Box::new(move |v| {
+                if email_epoch.try_get_untracked() == Some(epoch) && !email_dirty.get_untracked() {
+                    hydrate_email(&v);
+                }
+            }),
             Some(Box::new(move |e| {
-                app.toast("danger", crate::api::fmt_pre("Email status failed: ", &(e)));
+                if email_epoch.try_get_untracked() == Some(epoch) {
+                    app.toast("danger", crate::api::fmt_pre("Email status failed: ", &(e)));
+                }
             })),
             None,
         );
-        if notif_ok {
-            fetch_json(
-                "/api/v1/notifications/channels".to_string(),
-                Box::new(move |v| {
-                    let _ = channels.try_set(arr_field(&v, &["channels", "items"]).to_vec());
-                }),
-                Some(Box::new(move |e| {
-                    app.toast(
-                        "danger",
-                        crate::api::fmt_pre("Channels load failed: ", &(e)),
-                    );
-                })),
-                None,
+    });
+
+    Effect::new(move |_| {
+        let _t = app.refresh_tick.get();
+        let _lt = local_tick.get();
+        channel_epoch.update(|e| *e += 1);
+        if app.is_module_running("notifications") {
+            read_portal(
+                "/api/v1/notifications/channels".into(),
+                channels,
+                channel_epoch,
             );
         } else {
-            let _ = channels.try_set(Vec::new());
+            channels.reset();
         }
     });
 
     let save_email = move || {
         let mode = em_mode.get_untracked();
         let proto = em_in_proto.get_untracked();
-        let in_port: u16 = em_in_port
-            .get_untracked()
-            .trim()
-            .parse()
-            .unwrap_or(if proto == "pop3" { 995 } else { 993 });
-        let smtp_port: u16 = em_smtp_port.get_untracked().trim().parse().unwrap_or(587);
+        let Some(smtp_port) = valid_port(&em_smtp_port.get_untracked()) else {
+            set_email_feedback(
+                email_feedback,
+                "danger",
+                "Invalid SMTP port",
+                "Enter a whole number from 1 to 65535",
+            );
+            return;
+        };
+        let Some(in_port) = valid_port(&em_in_port.get_untracked()) else {
+            set_email_feedback(
+                email_feedback,
+                "danger",
+                "Invalid incoming port",
+                "Enter a whole number from 1 to 65535",
+            );
+            return;
+        };
+        email_epoch.update(|id| *id += 1);
+        let revision = email_revision.get_untracked();
         let smtp_host = em_smtp_host.get_untracked().trim().to_string();
         let in_host = em_in_host.get_untracked().trim().to_string();
         let mm_url = em_mm_url.get_untracked().trim().to_string();
@@ -1896,40 +2467,37 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
             if !pw.is_empty() {
                 obj.insert("password".into(), json!(pw));
             }
-            let tok = em_mm_tok.get_untracked();
-            if !tok.trim().is_empty() {
-                obj.insert("muddlemail_provision_token".into(), json!(tok.trim()));
-            }
         }
-        email_busy.set(Some("save"));
-        email_feedback.set(json!({ "tone": "info", "title": "Saving email configuration..." }));
-        run_api(
+        insert_nonempty_str(
+            &mut body,
+            "muddlemail_provision_token",
+            &em_mm_tok.get_untracked(),
+        );
+        run_email_api(
+            app,
+            email_busy,
+            email_feedback,
+            "save",
+            "Saving email configuration...",
+            "Save failed",
             "PUT",
-            "/api/v1/email/config".to_string(),
+            "/api/v1/email/config",
             body,
             Box::new(move |v| {
-                let _ = em_pass.try_set(String::new());
-                let _ = em_mm_tok.try_set(String::new());
-                hydrate_email(&v);
+                if email_revision.try_get_untracked() == Some(revision) {
+                    em_pass.set(String::new());
+                    em_mm_tok.set(String::new());
+                    hydrate_email(&v);
+                }
                 let detail = crate::api::sbuf!(
                     "Mode: ",
                     s_field(&v, &["mode"]),
                     " · From: ",
                     s_field(&v, &["address"])
                 );
-                let _ = email_feedback.try_set(
-                    json!({ "tone": "ok", "title": "Email configuration saved", "detail": detail }),
-                );
+                set_email_feedback(email_feedback, "ok", "Email configuration saved", &detail);
                 app.toast("ok", "Email configuration saved");
             }),
-            Box::new(move |msg| {
-                let _ = email_feedback
-                    .try_set(json!({ "tone": "danger", "title": "Save failed", "detail": &msg }));
-                app.toast("danger", msg);
-            }),
-            Some(Box::new(move || {
-                let _ = email_busy.try_set(None);
-            })),
         );
     };
 
@@ -1941,8 +2509,8 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
             } else {
                 "Provision Token"
             };
-            d::el(
-                "subbox stack",
+            d::details_box(
+                "subbox stack", "", d::text("Advanced mailbox provisioning"),
                 vec![
                     d::el(
                         "two-col",
@@ -1974,25 +2542,29 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                 "domain": em_mm_domain.get_untracked().trim(),
                                 "address": em_addr.get_untracked().trim(),
                             });
-                            let tok = em_mm_tok.get_untracked();
-                            if !tok.trim().is_empty() {
-                                if let Some(o) = payload.as_object_mut() {
-                                    o.insert("provision_token".into(), json!(tok.trim()));
-                                }
-                            }
-                            email_busy.set(Some("provision"));
-                            email_feedback.set(json!({
-                                "tone": "info",
-                                "title": "Provisioning MuddleMail mailbox..."
-                            }));
-                            run_api(
+                            insert_nonempty_str(
+                                &mut payload,
+                                "provision_token",
+                                &em_mm_tok.get_untracked(),
+                            );
+                            email_epoch.update(|id| *id += 1);
+                            let revision = email_revision.get_untracked();
+                            run_email_api(
+                                app,
+                                email_busy,
+                                email_feedback,
+                                "provision",
+                                "Provisioning MuddleMail mailbox...",
+                                "MuddleMail provisioning failed",
                                 "POST",
-                                "/api/v1/email/provision".to_string(),
+                                "/api/v1/email/provision",
                                 payload,
                                 Box::new(move |v| {
-                                    let _ = em_mm_tok.try_set(String::new());
                                     let em = v.get("email").unwrap_or(&v);
-                                    hydrate_email(em);
+                                    if email_revision.try_get_untracked() == Some(revision) {
+                                        em_mm_tok.set(String::new());
+                                        hydrate_email(em);
+                                    }
                                     let addr = s_field(em, &["address"]);
                                     let smtp = s_field(em, &["smtp_host"]);
                                     let imap = s_field(em, &["imap_host"]);
@@ -2004,25 +2576,14 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                         " · SMTP: ",
                                         smtp
                                     );
-                                    let _ = email_feedback.try_set(json!({
-                                        "tone": "ok",
-                                        "title": "MuddleMail mailbox provisioned",
-                                        "detail": summary,
-                                    }));
+                                    set_email_feedback(
+                                        email_feedback,
+                                        "ok",
+                                        "MuddleMail mailbox provisioned",
+                                        &summary,
+                                    );
                                     app.toast("ok", crate::api::fmt_pre("Provisioned ", &(addr)));
-                                    local_tick.update(|n| *n += 1);
                                 }),
-                                Box::new(move |msg| {
-                                    let _ = email_feedback.try_set(json!({
-                                        "tone": "danger",
-                                        "title": "MuddleMail provisioning failed",
-                                        "detail": &msg,
-                                    }));
-                                    app.toast("danger", msg);
-                                }),
-                                Some(Box::new(move || {
-                                    let _ = email_busy.try_set(None);
-                                })),
                             );
                         }),
                     ),
@@ -2085,7 +2646,7 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                             d::div_t("card-title", "Email Alerts (SMTP / MuddleMail)".to_string()),
                             d::div_t(
                                 "field-hint",
-                                "Active on NAS & Full builds; secrets sealed in AES-256-GCM Vault."
+                                "Server-wide sender for password resets and alerts. Tests use saved settings. Enabled does not confirm delivery."
                                     .to_string(),
                             ),
                         ],
@@ -2182,63 +2743,51 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                         "test",
                         email_busy,
                         Box::new(move || {
-                            email_busy.set(Some("test"));
-                            email_feedback.set(json!({
-                                "tone": "info",
-                                "title": "Testing email connection..."
-                            }));
-                            run_api(
+                            run_email_api(
+                                app,
+                                email_busy,
+                                email_feedback,
+                                "test",
+                                "Testing email connection...",
+                                "Connection test failed",
                                 "POST",
-                                "/api/v1/email/test".to_string(),
+                                "/api/v1/email/test",
                                 json!({}),
                                 Box::new(move |v| {
-                                    let ok = v.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                                    let ok = v.get("ok").and_then(Value::as_bool) == Some(true);
                                     let checks = arr_field(&v, &["checks"]).to_vec();
-                                    let summary =
-                                        s_field(&v, &["summary", "error", "message", "detail"])
-                                            .to_string();
-                                    if ok {
-                                        let msg = if summary.is_empty() {
-                                            "Email connection test passed".to_string()
+                                    let summary = s_field(
+                                        &v,
+                                        if ok {
+                                            &["summary", "error", "message", "detail"]
                                         } else {
-                                            summary
-                                        };
-                                        let _ = email_feedback.try_set(json!({
-                                            "tone": "ok",
-                                            "title": "Connection test passed",
-                                            "detail": &msg,
-                                            "checks": checks,
-                                        }));
-                                        app.toast("ok", msg);
+                                            &["error", "summary", "message", "detail"]
+                                        },
+                                    )
+                                    .to_string();
+                                    let msg = if summary.is_empty() {
+                                        if ok {
+                                            "Email connection test passed"
+                                        } else {
+                                            "Email connection test failed"
+                                        }
+                                        .to_string()
                                     } else {
-                                        let err =
-                                            s_field(&v, &["error", "summary", "message", "detail"])
-                                                .to_string();
-                                        let msg = if err.is_empty() {
-                                            "Email connection test failed".to_string()
-                                        } else {
-                                            err
-                                        };
-                                        let _ = email_feedback.try_set(json!({
-                                            "tone": "danger",
-                                            "title": "Connection test failed",
-                                            "detail": &msg,
-                                            "checks": checks,
-                                        }));
-                                        app.toast("danger", msg);
-                                    }
-                                }),
-                                Box::new(move |msg| {
+                                        summary
+                                    };
+                                    let (tone, title) = if ok {
+                                        ("ok", "Connection test passed")
+                                    } else {
+                                        ("danger", "Connection test failed")
+                                    };
                                     let _ = email_feedback.try_set(json!({
-                                        "tone": "danger",
-                                        "title": "Connection test failed",
+                                        "tone": tone,
+                                        "title": title,
                                         "detail": &msg,
+                                        "checks": checks,
                                     }));
-                                    app.toast("danger", msg);
+                                    app.toast(tone, msg);
                                 }),
-                                Some(Box::new(move || {
-                                    let _ = email_busy.try_set(None);
-                                })),
                             );
                         }),
                     ),
@@ -2274,47 +2823,35 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                     o.insert("to".into(), json!(to_list));
                                 }
                             }
-                            email_busy.set(Some("send"));
-                            email_feedback
-                                .set(json!({ "tone": "info", "title": "Sending test email..." }));
-                            run_api(
+                            run_email_api(
+                                app,
+                                email_busy,
+                                email_feedback,
+                                "send",
+                                "Sending test email...",
+                                "Send test email failed",
                                 "POST",
-                                "/api/v1/email/send".to_string(),
+                                "/api/v1/email/send",
                                 payload,
                                 Box::new(move |v| {
-                                    let to_csv = arr_field(&v, &["to"])
-                                        .iter()
-                                        .filter_map(Value::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
+                                    let to_csv = join_str_arr(&v, &["to"]);
                                     let reply = s_field(&v, &["smtp_reply"]);
                                     let detail = if reply.is_empty() {
                                         crate::api::fmt_pre("Delivered to ", &(to_csv))
                                     } else {
                                         crate::api::sbuf!("To: ", to_csv, " · ", reply)
                                     };
-                                    let _ = email_feedback.try_set(json!({
-                                        "tone": "ok",
-                                        "title": "Test email sent",
-                                        "detail": detail,
-                                    }));
+                                    set_email_feedback(
+                                        email_feedback,
+                                        "ok",
+                                        "Test email sent",
+                                        &detail,
+                                    );
                                     app.toast(
                                         "ok",
                                         crate::api::fmt_pre("Test email sent to ", &(to_csv)),
                                     );
-                                    local_tick.update(|n| *n += 1);
                                 }),
-                                Box::new(move |msg| {
-                                    let _ = email_feedback.try_set(json!({
-                                        "tone": "danger",
-                                        "title": "Send test email failed",
-                                        "detail": &msg,
-                                    }));
-                                    app.toast("danger", msg);
-                                }),
-                                Some(Box::new(move || {
-                                    let _ = email_busy.try_set(None);
-                                })),
                             );
                         }),
                     ),
@@ -2340,9 +2877,9 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                             "Webhook/push module not compiled"
                         },
                         if compiled {
-                            "Enable the notifications module in Settings -> Setup to manage Discord/Webhook/Push channels. Email Alerts on the left remain active."
+                            "Enable the notifications module in Settings -> Setup to manage Discord/Webhook/Push channels. Email works independently."
                         } else {
-                            "Built without the notifications feature; use Email Alerts on the left for outbound alerts."
+                            "This build supports email separately from push."
                         },
                     );
                 }
@@ -2371,11 +2908,15 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                         ),
                         d::field_input_ty("", "url", "Webhook URL or target endpoint", ch_target),
                         d::field_input_ty("", "password", "Optional secret / token", ch_secret),
-                        d::btn_boxed(
+                        d::btn_busy_lbl(
                             "btn sm primary",
-                            "+ Add Channel".to_string(),
-                            false,
+                            "+ Add Channel",
+                            "Saving…",
+                            Box::new(move || channel_busy.get()),
                             Box::new(move || {
+                                if channel_busy.get_untracked() {
+                                    return;
+                                }
                                 let name = ch_name.get_untracked().trim().to_string();
                                 let target = ch_target.get_untracked().trim().to_string();
                                 if name.is_empty() || target.is_empty() {
@@ -2388,28 +2929,54 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                     "target": target,
                                     "enabled": true,
                                 });
-                                let sec = ch_secret.get_untracked();
-                                if !sec.trim().is_empty() {
-                                    if let Some(o) = body.as_object_mut() {
-                                        o.insert("secret".into(), json!(sec.trim()));
-                                    }
-                                }
-                                ch_name.set(String::new());
-                                ch_target.set(String::new());
-                                ch_secret.set(String::new());
-                                spawn_mutation(
-                                    app,
+                                insert_nonempty_str(
+                                    &mut body,
+                                    "secret",
+                                    &ch_secret.get_untracked(),
+                                );
+                                let original = (
+                                    ch_name.get_untracked(),
+                                    ch_kind.get_untracked(),
+                                    ch_target.get_untracked(),
+                                    ch_secret.get_untracked(),
+                                );
+                                channel_busy.set(true);
+                                run_api(
                                     "POST",
                                     "/api/v1/notifications/channels".to_string(),
-                                    Some(body),
-                                    "Channel saved",
-                                    Some(local_tick),
+                                    body,
+                                    Box::new(move |_| {
+                                        if channel_busy.is_disposed() {
+                                            return;
+                                        }
+                                        if original
+                                            == (
+                                                ch_name.get_untracked(),
+                                                ch_kind.get_untracked(),
+                                                ch_target.get_untracked(),
+                                                ch_secret.get_untracked(),
+                                            )
+                                        {
+                                            ch_name.set(String::new());
+                                            ch_target.set(String::new());
+                                            ch_secret.set(String::new());
+                                        }
+                                        local_tick.update(|n| *n += 1);
+                                        app.toast("ok", "Channel saved");
+                                    }),
+                                    Box::new(move |e| app.toast("danger", e)),
+                                    Some(Box::new(move || {
+                                        let _ = channel_busy.try_set(false);
+                                    })),
                                 );
                             }),
                         ),
                     ],
                 );
-                let list = channels.get();
+                let list = match portal_response(app, channels, "Loading channels…") {
+                    Ok(v) => arr_field(&v, &["channels", "items"]).to_vec(),
+                    Err(view) => return d::el("stack", vec![add_form, view]),
+                };
                 let items = if list.is_empty() {
                     d::empty_state("No notification channels configured", "")
                 } else {
@@ -2465,23 +3032,14 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
                                                 ),
                                                 json!({}),
                                                 Box::new(move |v| {
-                                                    if s_field(&v, &["status"])
-                                                        .eq_ignore_ascii_case("failed")
-                                                    {
-                                                        let err = s_field(
-                                                            &v,
-                                                            &["error_detail", "error", "message"],
-                                                        );
-                                                        app.toast(
-                                                            "danger",
-                                                            if err.is_empty() {
-                                                                "Test notification failed"
-                                                            } else {
-                                                                err
-                                                            },
-                                                        );
-                                                    } else {
-                                                        app.toast("ok", "Test notification sent");
+                                                    match s_field(&v, &["status"]) {
+                                                        "sent" => app.toast("ok", "Test notification sent"),
+                                                        "dry_run" => app.toast("info", "Dry run completed. No notification was sent."),
+                                                        "failed" => {
+                                                            let err = s_field(&v, &["error_detail", "error", "message"]);
+                                                            app.toast("danger", if err.is_empty() { "Test notification failed" } else { err });
+                                                        }
+                                                        _ => app.toast("warn", "Notification delivery unconfirmed"),
                                                     }
                                                 }),
                                                 Box::new(move |e| app.toast("danger", e)),
@@ -2541,5 +3099,231 @@ fn render_notifications_workspace(app: AppState) -> AnyView {
         ],
     );
 
-    d::el("two-col", vec![email_card, channels_card])
+    let email_editor = view! {
+        <div class="mw-0" on:input=move |_| {
+            email_dirty.set(true);
+            email_revision.update(|n| *n += 1);
+        }>{email_card}</div>
+    }
+    .into_any();
+    d::el("stack", vec![
+        d::show_if_boxed(Box::new(move || email_dirty.get()), Box::new(move || {
+            d::div_t("banner warn", "Unsaved email settings. Save before leaving this page or testing your changes.".into())
+        })),
+        d::el("two-col", vec![email_editor, channels_card]),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_request_payload, extract_discover_arr, insert_nonempty_str,
+        is_requests_portal_available, join_str_arr, modal_status_label, norm_kind, quota_text,
+        request_status_tone, requests_list_endpoint, tmdb_id_of,
+    };
+    use crate::api::{arr_field, s_field};
+    use crate::json_lite::json;
+    use crate::state::AuthSession;
+
+    #[test]
+    fn validate_invite_and_mail_limits_without_coercion() {
+        for raw in ["", "-1", "0", "2.5", "65536"] {
+            assert!(super::invite_uses(raw).is_none());
+            assert!(super::valid_port(raw).is_none());
+        }
+        assert_eq!(super::invite_uses("1"), Some(1));
+        assert_eq!(super::invite_uses("100"), Some(100));
+        assert_eq!(super::invite_uses("101"), None);
+        assert_eq!(super::valid_port("1"), Some(1));
+        assert_eq!(super::valid_port("65535"), Some(65535));
+    }
+
+    #[test]
+    fn distinguish_inherited_explicit_zero_and_unlimited() {
+        let q = json!({"effective":5, "days":7, "can_request":true, "movie_remaining":0,"tv_remaining":1});
+        assert_eq!(
+            super::quota_label(&q, "effective", "override", "days"),
+            "5 / 7d (default)"
+        );
+        assert_eq!(
+            super::quota_label(
+                &json!({"effective":0, "override":0,"days":7}),
+                "effective",
+                "override",
+                "days"
+            ),
+            "0 / 7d"
+        );
+        assert_eq!(
+            super::quota_label(&json!({"effective":null}), "effective", "override", "days"),
+            "unlimited"
+        );
+        assert!(super::request_blocked(&q, "movie", false).is_some());
+        assert!(super::request_blocked(&q, "tv", false).is_none());
+        assert!(super::request_blocked(&q, "tv", true).is_some());
+    }
+
+    #[test]
+    fn build_request_payload_validates_tv_seasons_and_optional_fields() {
+        let ok = build_request_payload(
+            "Severance".to_string(),
+            "tv",
+            true,
+            95396,
+            2022,
+            "https://image.tmdb.org/t/p/w342/abc.jpg",
+            "1, 2",
+        )
+        .expect("valid tv payload");
+        assert_eq!(
+            ok,
+            json!({
+                "title": "Severance",
+                "kind": "tv",
+                "is_4k": true,
+                "season_numbers": [1, 2],
+                "tmdb_id": 95396,
+                "year": 2022,
+                "poster_url": "https://image.tmdb.org/t/p/w342/abc.jpg",
+            })
+        );
+
+        assert!(
+            build_request_payload("Severance".to_string(), "tv", false, 0, 0, "", "1, nope",)
+                .is_err()
+        );
+
+        let movie = build_request_payload("Dune".to_string(), "movie", false, 0, 0, "", "bad")
+            .expect("movie ignores seasons input");
+        assert_eq!(
+            movie,
+            json!({
+                "title": "Dune",
+                "kind": "movie",
+                "is_4k": false,
+            })
+        );
+    }
+
+    #[test]
+    fn payload_and_discover_helpers_preserve_contract() {
+        let mut obj = json!({ "a": 1 });
+        insert_nonempty_str(&mut obj, "secret", "   ");
+        assert!(obj.get("secret").is_none());
+        insert_nonempty_str(&mut obj, "secret", " tok ");
+        assert_eq!(obj.get("secret").and_then(|v| v.as_str()), Some("tok"));
+
+        let v = json!({ "to": ["a@example.com", "b@example.com"] });
+        assert_eq!(join_str_arr(&v, &["to"]), "a@example.com, b@example.com");
+
+        assert_eq!(norm_kind(&json!({ "media_type": "TV" })), "tv");
+        assert_eq!(norm_kind(&json!({ "kind": "series" })), "tv");
+        assert_eq!(norm_kind(&json!({ "kind": "movie" })), "movie");
+
+        assert_eq!(tmdb_id_of(&json!({ "tmdbId": 42, "id": 7 })), 42);
+        assert_eq!(extract_discover_arr(json!([1, 2])).len(), 2);
+        assert_eq!(extract_discover_arr(json!({ "candidates": [1] })).len(), 1);
+        assert_eq!(request_status_tone("pending"), "warn");
+        assert_eq!(modal_status_label("processing"), "In queue");
+        assert_eq!(modal_status_label("waiting_release"), "Tracking · Waiting for release");
+        assert_ne!(request_status_tone("approved"), request_status_tone("available"));
+    }
+
+    #[test]
+    fn quota_distinguishes_explicit_zero_unlimited_and_missing_data() {
+        assert_eq!(
+            quota_text(
+                &json!({"movie_remaining":0, "movie_limit":5,"movie_used":1, "tv_limit":null})
+            ),
+            "Movies 0 left · TV series unlimited"
+        );
+        assert_eq!(
+            quota_text(&json!({"movie_limit":3,"movie_used":1})),
+            "Movies 2 left · TV series unknown"
+        );
+        assert_eq!(
+            quota_text(&json!({"movie_limit":null,"tv_limit":null})),
+            "Unlimited requests"
+        );
+    }
+
+    #[test]
+    fn requests_portal_availability_handles_unknown_modules_only_for_verified_session() {
+        let default_auth = AuthSession::default();
+        assert!(!is_requests_portal_available(&default_auth, false, false));
+        assert!(!is_requests_portal_available(&default_auth, true, true));
+
+        let requester = AuthSession {
+            checked: true,
+            unlocked: true,
+            auth_required: true,
+            is_admin: false,
+            role: "requester".to_string(),
+            username: "alice".to_string(),
+            session_user: true,
+            ..AuthSession::default()
+        };
+        // Portal shell leaves modules empty; verified signed-in requester should be allowed.
+        assert!(is_requests_portal_available(&requester, false, false));
+        // When modules are explicitly loaded, never infer over a disabled module.
+        assert!(!is_requests_portal_available(&requester, true, false));
+        assert!(is_requests_portal_available(&requester, true, true));
+
+        let no_auth_admin = AuthSession {
+            checked: true,
+            unlocked: true,
+            auth_required: false,
+            is_admin: true,
+            role: "admin".to_string(),
+            username: "admin".to_string(),
+            session_user: true,
+            ..AuthSession::default()
+        };
+        assert!(!is_requests_portal_available(&no_auth_admin, false, false));
+        assert!(is_requests_portal_available(&no_auth_admin, true, true));
+
+        let locked = AuthSession {
+            unlocked: false,
+            ..requester
+        };
+        assert!(!is_requests_portal_available(&locked, false, false));
+        assert!(!is_requests_portal_available(&locked, true, true));
+    }
+
+    #[test]
+    fn requests_list_endpoint_scopes_requesters_to_mine_and_keeps_global_for_managers() {
+        let requester = AuthSession {
+            checked: true,
+            unlocked: true,
+            auth_required: true,
+            is_admin: false,
+            role: "requester".to_string(),
+            username: "alice".to_string(),
+            session_user: true,
+            ..AuthSession::default()
+        };
+        assert_eq!(requests_list_endpoint(&requester), "/api/v1/requests/mine");
+
+        let manager = AuthSession {
+            role: "Manager".to_string(),
+            ..requester.clone()
+        };
+        assert_eq!(requests_list_endpoint(&manager), "/api/v1/request");
+
+        let admin = AuthSession {
+            is_admin: true,
+            role: "admin".to_string(),
+            ..requester
+        };
+        assert_eq!(requests_list_endpoint(&admin), "/api/v1/request");
+
+        let native_mine = json!([
+            { "id": "req-1", "status": "pending", "title": "Dune" }
+        ]);
+        let extracted = arr_field(&native_mine, &["requests", "results", "items"]);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(s_field(&extracted[0], &["id"]), "req-1");
+        assert_eq!(s_field(&extracted[0], &["status"]), "pending");
+        assert_eq!(s_field(&extracted[0], &["title"]), "Dune");
+    }
 }

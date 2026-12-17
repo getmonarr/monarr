@@ -1,12 +1,14 @@
 use crate::api::{
     arr_field, b_field, f_field, fetch_qbit_instances, fmt_bytes, fmt_fixed1, fmt_fixed2, i_field,
-    qbit_freshness_visual, qbit_vpn_visual, s_field, spawn_req_cb, url_encode,
+    qbit_freshness_visual, s_field, spawn_req_cb, spawn_req_res, url_encode,
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Value};
 use crate::state::AppState;
 use leptos::prelude::*;
 use std::collections::BTreeMap;
+
+mod logs;
 
 #[derive(Clone, Copy)]
 enum PrefKind {
@@ -53,6 +55,156 @@ pub fn is_valid_qbit_api_key_fmt(raw: &str) -> bool {
 }
 
 #[inline(never)]
+fn or_dash(s: &str) -> String {
+    if s.is_empty() {
+        "—".to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+#[inline(never)]
+fn pct_or_dash(s: &str) -> String {
+    if s.is_empty() {
+        "—".to_string()
+    } else {
+        crate::api::fmt_suf(&s, "%")
+    }
+}
+
+#[inline(never)]
+fn u64_or_dash(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "—".to_string())
+}
+
+#[inline(never)]
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
+}
+
+#[inline(never)]
+fn dry_run_json(dry_run: bool) -> Value {
+    json!({ "dry_run": dry_run })
+}
+
+#[inline(never)]
+fn qbit_inst_ep(id: &str, suffix: &str) -> String {
+    crate::api::sbuf!("/api/v1/qbit/instances/", url_encode(id), suffix)
+}
+
+#[inline(never)]
+fn inst_query(id: &str) -> String {
+    if id.is_empty() {
+        String::new()
+    } else {
+        crate::api::fmt_pre("?instance_id=", &url_encode(id))
+    }
+}
+
+#[inline(never)]
+fn fetch_scoped(path: String, target: RwSignal<Value>, ops: OpsSignals) {
+    let id = ops.inst_id.get_untracked();
+    let ticket = ops.read_epoch.get_untracked();
+    target.set(Value::Null);
+    spawn_req_res(
+        "GET",
+        path,
+        None,
+        Box::new(move |res| {
+            if ops.read_epoch.try_get_untracked() != Some(ticket) || !ops.current(&id) {
+                return;
+            }
+            let response = res.unwrap_or_else(|e| {
+                let message = if matches!(e.status, 401 | 403) {
+                    "Access restricted"
+                } else {
+                    "Could not load. Refresh to retry."
+                };
+                json!({"load_error":message})
+            });
+            let mut response = response;
+            if response.as_object().is_some() {
+                response["checked_at"] = json!((js_sys::Date::now() / 1000.0) as u64);
+            }
+            let _ = target.try_set(response);
+        }),
+    );
+}
+
+#[inline(never)]
+fn fetch_arr_into(app: AppState, path: String, field: &'static str, target: RwSignal<Vec<Value>>) {
+    spawn_req_cb(
+        app,
+        "GET",
+        path,
+        None,
+        None,
+        "",
+        Box::new(move |v| {
+            let _ = target.try_set(arr_field(&v, &[field]).to_vec());
+        }),
+    );
+}
+
+#[inline(never)]
+fn busy_btn(
+    cls: &'static str,
+    idle: &'static str,
+    busy_lbl: &'static str,
+    busy: RwSignal<bool>,
+    on_click: Box<dyn Fn()>,
+) -> AnyView {
+    d::btn_busy_lbl(cls, idle, busy_lbl, Box::new(move || busy.get()), on_click)
+}
+
+#[inline(never)]
+fn modal_hdr(title: &'static str, hint: &'static str) -> Vec<AnyView> {
+    vec![d::el(
+        "stack g-2",
+        vec![
+            d::h3_t("", title.to_string()),
+            d::div_t("field-hint", hint.to_string()),
+        ],
+    )]
+}
+
+#[inline(never)]
+fn push_warn_banners(out: &mut Vec<AnyView>, items: &[Value]) {
+    for w in items {
+        if let Some(ws) = w.as_str() {
+            out.push(d::div_t("banner warn fs-12", ws.to_string()));
+        }
+    }
+}
+
+#[inline(never)]
+fn id_name_opts(
+    items: &[Value],
+    default_lbl: &'static str,
+    id_key: &'static str,
+    name_key: &'static str,
+    dedup_eq: bool,
+) -> Vec<(String, String)> {
+    let mut opts = vec![(String::new(), default_lbl.to_string())];
+    for item in items {
+        let id = s_field(item, &[id_key]).to_string();
+        if !id.is_empty() {
+            let nm = s_field(item, &[name_key]);
+            let lbl = if nm.is_empty() || (dedup_eq && nm == id) {
+                id.clone()
+            } else {
+                crate::api::sbuf!(nm, " (", id, ")")
+            };
+            opts.push((id, lbl));
+        }
+    }
+    opts
+}
+
+#[inline(never)]
 pub fn render_whitelist_badges(caps: &Value) -> Vec<AnyView> {
     let av = s_field(caps, &["app_version"]);
     if av.is_empty() {
@@ -69,14 +221,14 @@ pub fn render_whitelist_badges(caps: &Value) -> Vec<AnyView> {
     let btn_ok = b_field(caps, &["btn_whitelisted"]);
     out.push(d::badge_icon(
         if btn_ok { "ok" } else { "warn" },
-        if btn_ok { "BTN OK" } else { "BTN Check" }.to_string(),
+        if btn_ok { "BTN version compatible" } else { "BTN Check" }.to_string(),
         IconKind::Shield,
     ));
     if caps.get("ptp_whitelisted").is_some() {
         let ptp_ok = b_field(caps, &["ptp_whitelisted"]);
         out.push(d::badge_icon(
             if ptp_ok { "ok" } else { "warn" },
-            if ptp_ok { "PTP OK" } else { "PTP Check" }.to_string(),
+            if ptp_ok { "PTP version compatible" } else { "PTP Check" }.to_string(),
             IconKind::Shield,
         ));
     }
@@ -143,11 +295,7 @@ pub fn render_ip_audit_card(audit: &Value, on_refresh: Box<dyn Fn()>) -> AnyView
             .collect();
         kids.push(d::el("flex wrap g-4", chips));
     }
-    for w in arr_field(audit, &["warnings"]) {
-        if let Some(ws) = w.as_str() {
-            kids.push(d::div_t("banner warn fs-12", ws.to_string()));
-        }
-    }
+    push_warn_banners(&mut kids, arr_field(audit, &["warnings"]));
     let per = arr_field(audit, &["per_instance"]);
     if !per.is_empty() {
         let rows: Vec<AnyView> = per
@@ -164,19 +312,10 @@ pub fn render_ip_audit_card(audit: &Value, on_refresh: Box<dyn Fn()>) -> AnyView
                     .join(", ");
                 d::tr_cells(vec![
                     d::td_t("fw-600", nm.to_string()),
-                    d::td_t(
-                        "mono sensitive-text fs-12",
-                        if v4.is_empty() { "—" } else { v4 }.to_string(),
-                    ),
-                    d::td_t(
-                        "mono sensitive-text fs-12",
-                        if v6.is_empty() { "—" } else { v6 }.to_string(),
-                    ),
+                    d::td_t("mono sensitive-text fs-12", or_dash(v4)),
+                    d::td_t("mono sensitive-text fs-12", or_dash(v6)),
                     d::td_t("mono", cnt.to_string()),
-                    d::td_t(
-                        "fs-12 field-hint",
-                        if trks.is_empty() { "—" } else { &trks }.to_string(),
-                    ),
+                    d::td_t("fs-12 field-hint", or_dash(&trks)),
                 ])
             })
             .collect();
@@ -213,16 +352,10 @@ pub fn render_create_torrent_modal(app: AppState) -> AnyView {
         app.torrent_create_open,
         "Create Torrent File",
         Box::new(|| {
-            vec![d::el(
-                "stack g-2",
-                vec![
-                    d::h3_t("", "Create .torrent".to_string()),
-                    d::div_t(
-                        "field-hint",
-                        "Build locally with monarr-maker (BTN upload preflight) or submit to remote qBittorrent creator API.".to_string(),
-                    ),
-                ],
-            )]
+            modal_hdr(
+                "Create .torrent",
+                "Build locally with monarr-maker (BTN upload preflight) or submit to remote qBittorrent creator API.",
+            )
         }),
         Box::new(move || {
             let cur_mode = mode.get();
@@ -234,19 +367,13 @@ pub fn render_create_torrent_modal(app: AppState) -> AnyView {
                 mode,
             )];
             if cur_mode == "remote" {
-                let mut opts = vec![(String::new(), "Default Instance".to_string())];
-                for i in app.qbit_instances.get() {
-                    let id = s_field(&i, &["instance_id"]).to_string();
-                    let dn = s_field(&i, &["display_name"]);
-                    if !id.is_empty() {
-                        let lbl = if dn.is_empty() {
-                            id.clone()
-                        } else {
-                            crate::api::sbuf!(dn, " (", id, ")")
-                        };
-                        opts.push((id, lbl));
-                    }
-                }
+                let opts = id_name_opts(
+                    &app.qbit_instances.get(),
+                    "Default Instance",
+                    "instance_id",
+                    "display_name",
+                    false,
+                );
                 kids.push(d::label_field(
                     "",
                     "Target qBittorrent Instance",
@@ -346,11 +473,7 @@ pub fn render_create_torrent_modal(app: AppState) -> AnyView {
                 if !kvs.is_empty() {
                     rkids.push(d::kv_grid(kvs));
                 }
-                for w in arr_field(&rv, &["warnings", "errors"]) {
-                    if let Some(ws) = w.as_str() {
-                        rkids.push(d::div_t("banner warn fs-12", ws.to_string()));
-                    }
-                }
+                push_warn_banners(&mut rkids, arr_field(&rv, &["warnings", "errors"]));
                 kids.push(d::el("subbox stack g-6", rkids));
             }
             kids
@@ -360,11 +483,11 @@ pub fn render_create_torrent_modal(app: AppState) -> AnyView {
                 d::btn("btn sm ghost", "Close", move || {
                     app.torrent_create_open.set(false);
                 }),
-                d::btn_busy_lbl(
+                busy_btn(
                     "btn sm primary",
                     "Create .torrent",
                     "Creating...",
-                    Box::new(move || busy.get()),
+                    busy,
                     Box::new(move || {
                         let sp = source_path.get_untracked().trim().to_string();
                         if sp.is_empty() {
@@ -393,14 +516,14 @@ pub fn render_create_torrent_modal(app: AppState) -> AnyView {
                         let stag = source_tag.get_untracked().trim().to_string();
                         let body = json!({
                             "mode": cur_m,
-                            "instance_id": if cur_m == "remote" && !iid.is_empty() { Some(iid) } else { None::<String> },
+                            "instance_id": if cur_m == "remote" { non_empty(iid) } else { None },
                             "source_path": sp,
                             "trackers": trk_list,
                             "private": private_flag.get_untracked(),
                             "piece_size": ps,
-                            "comment": if cmt.is_empty() { None::<String> } else { Some(cmt) },
-                            "source_tag": if stag.is_empty() { None::<String> } else { Some(stag) },
-                            "output_path": if cur_m == "local" && !op.is_empty() { Some(op) } else { None::<String> },
+                            "comment": non_empty(cmt),
+                            "source_tag": non_empty(stag),
+                            "output_path": if cur_m == "local" { non_empty(op) } else { None },
                             "btn_preflight": cur_m == "local" && btn_preflight.get_untracked(),
                         });
                         spawn_req_cb(
@@ -750,7 +873,28 @@ fn active_instance_id(app: AppState) -> String {
     })
 }
 
+#[inline(never)]
+fn resolve_inst_id(app: AppState, inst_id: RwSignal<String>) -> String {
+    let cur = inst_id.get();
+    if !cur.is_empty() {
+        return cur;
+    }
+    let d_id = active_instance_id(app);
+    if !d_id.is_empty() {
+        inst_id.set(d_id.clone());
+    }
+    d_id
+}
+
 fn instance_selector_bar(app: AppState, active: RwSignal<String>) -> AnyView {
+    instance_selector_bar_guarded(app, active, None)
+}
+
+fn instance_selector_bar_guarded(
+    app: AppState,
+    active: RwSignal<String>,
+    patch: Option<PrefPatchSigs>,
+) -> AnyView {
     d::dyn_v_boxed(Box::new(move || {
         let insts = app.qbit_instances.get();
         if insts.len() <= 1 {
@@ -785,6 +929,12 @@ fn instance_selector_bar(app: AppState, active: RwSignal<String>) -> AnyView {
                     || false,
                     move || lbl.clone(),
                     move || {
+                        if active.get_untracked() == id_clk { return; }
+                        if let Some(sigs) = patch {
+                            if sigs.busy.get_untracked() { return; }
+                            if !sigs.draft.with_untracked(BTreeMap::is_empty)
+                                && !crate::api::window().confirm_with_message("Discard this client’s unsaved settings and switch clients?").unwrap_or(false) { return; }
+                        }
                         active.set(id_clk.clone());
                         app.qbit_active_instance.set(id_clk.clone());
                     },
@@ -801,19 +951,21 @@ pub fn render_path_verify_report(rep: &Value) -> AnyView {
         return d::empty();
     }
     let all_ok = b_field(rep, &["all_ok"]);
+    let tested = !arr_field(rep,&["items"]).is_empty()
+        && arr_field(rep,&["items"]).iter().all(|i| i["hardlink_ok"].as_bool() == Some(true));
     let def_sp = s_field(rep, &["default_save_path"]).to_string();
     let items = arr_field(rep, &["items"]);
     let mut kids = vec![d::el(
         "row",
         vec![
             d::badge_icon(
-                if all_ok { "ok" } else { "danger" },
-                if all_ok {
-                    "All Paths & Hardlinks Verified".to_string()
+                if all_ok && tested { "ok" } else { "warn" },
+                if all_ok && tested {
+                    "All tested paths and hardlinks passed".to_string()
                 } else {
-                    "Path / EXDEV Mismatch Detected".to_string()
+                    "Some path or hardlink checks failed or were skipped".to_string()
                 },
-                if all_ok {
+                if all_ok && tested {
                     IconKind::Check
                 } else {
                     IconKind::Alert
@@ -845,7 +997,7 @@ pub fn render_path_verify_report(rep: &Value) -> AnyView {
                     (Some(true), _) => ("ok", "Hardlink OK"),
                     (Some(false), Some(false)) => ("danger", "EXDEV (Cross-FS)"),
                     (Some(false), _) => ("danger", "Hardlink Fail"),
-                    (None, Some(true)) => ("ok", "Same FS"),
+                    (None, Some(true)) => ("info", "Same FS · Link untested"),
                     (None, Some(false)) => ("warn", "Different FS"),
                     _ => ("info", "N/A"),
                 };
@@ -918,7 +1070,7 @@ pub fn render_instance_diag(diag: &Value) -> AnyView {
             ),
             d::span_t(
                 "badge mono",
-                crate::api::fmt_suf(&(issues.len()), " issue(s)"),
+                crate::api::fmt_suf(&(issues.len()), " diagnostic notice(s)"),
             ),
         ],
     )];
@@ -957,67 +1109,117 @@ pub fn render_instance_diag(diag: &Value) -> AnyView {
     d::el("subbox stack g-8", kids)
 }
 
+#[derive(Clone, Copy)]
+struct CatFormSigs {
+    name: RwSignal<String>,
+    save: RwSignal<String>,
+    dl: RwSignal<String>,
+    ratio: RwSignal<String>,
+    seed_m: RwSignal<String>,
+    inact_m: RwSignal<String>,
+    mode: RwSignal<String>,
+    act: RwSignal<String>,
+}
+
+impl CatFormSigs {
+    #[inline(never)]
+    fn clear(self) {
+        for s in [
+            self.name,
+            self.save,
+            self.dl,
+            self.ratio,
+            self.seed_m,
+            self.inact_m,
+            self.mode,
+            self.act,
+        ] {
+            let _ = s.try_set(String::new());
+        }
+    }
+}
+
+#[inline(never)]
+fn reload_cats_tags(
+    app: AppState,
+    id: &str,
+    cats_cache: RwSignal<Vec<Value>>,
+    tags: RwSignal<Vec<Value>>,
+) {
+    let q = inst_query(id);
+    fetch_arr_into(
+        app,
+        crate::api::fmt_pre("/api/v1/transfers/categories", &q),
+        "categories",
+        cats_cache,
+    );
+    fetch_arr_into(
+        app,
+        crate::api::fmt_pre("/api/v1/transfers/tags", &q),
+        "tags",
+        tags,
+    );
+}
+
+#[inline(never)]
+fn armed_delete_item(
+    app: AppState,
+    armed: RwSignal<Option<String>>,
+    busy: RwSignal<bool>,
+    cats_cache: RwSignal<Vec<Value>>,
+    tags: RwSignal<Vec<Value>>,
+    cid: &str,
+    prefix: &'static str,
+    name: &str,
+    err_ctx: &'static str,
+    ok_msg: &'static str,
+) {
+    if armed.get_untracked().as_deref() != Some(name) {
+        armed.set(Some(name.to_string()));
+        return;
+    }
+    armed.set(None);
+    let ep = crate::api::sbuf!(prefix, url_encode(name), inst_query(cid));
+    let id_r = cid.to_string();
+    spawn_req_cb(
+        app,
+        "DELETE",
+        ep,
+        None,
+        Some(busy),
+        err_ctx,
+        Box::new(move |_| {
+            app.toast("ok", ok_msg);
+            reload_cats_tags(app, &id_r, cats_cache, tags);
+        }),
+    );
+}
+
 #[inline(never)]
 pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) -> AnyView {
     let inst_id = d::sig_str("");
     let tags = d::sig_vals();
-    let cat_name = d::sig_str("");
-    let cat_save = d::sig_str("");
-    let cat_dl = d::sig_str("");
-    let cat_ratio = d::sig_str("");
-    let cat_seed_m = d::sig_str("");
-    let cat_inact_m = d::sig_str("");
-    let cat_mode = d::sig_str("");
-    let cat_act = d::sig_str("");
+    let form = CatFormSigs {
+        name: d::sig_str(""),
+        save: d::sig_str(""),
+        dl: d::sig_str(""),
+        ratio: d::sig_str(""),
+        seed_m: d::sig_str(""),
+        inact_m: d::sig_str(""),
+        mode: d::sig_str(""),
+        act: d::sig_str(""),
+    };
     let new_tags = d::sig_str("");
     let armed_del_cat = d::sig_opt_str();
     let armed_del_tag = d::sig_opt_str();
     let busy = d::sig_bool(false);
 
-    let reload = move |id: String| {
-        let q = if id.is_empty() {
-            String::new()
-        } else {
-            crate::api::fmt_pre("?instance_id=", &(url_encode(&id)))
-        };
-        spawn_req_cb(
-            app,
-            "GET",
-            crate::api::fmt_pre("/api/v1/transfers/categories", &(q)),
-            None,
-            None,
-            "",
-            Box::new(move |v| {
-                let _ = cats_cache.try_set(arr_field(&v, &["categories"]).to_vec());
-            }),
-        );
-        spawn_req_cb(
-            app,
-            "GET",
-            crate::api::fmt_pre("/api/v1/transfers/tags", &(q)),
-            None,
-            None,
-            "",
-            Box::new(move |v| {
-                let _ = tags.try_set(arr_field(&v, &["tags"]).to_vec());
-            }),
-        );
-    };
-
     Effect::new(move |_| {
         if app.qbit_cats_open.get() {
-            let id = if inst_id.get().is_empty() {
-                let d_id = active_instance_id(app);
-                if !d_id.is_empty() {
-                    inst_id.set(d_id.clone());
-                }
-                d_id
-            } else {
-                inst_id.get()
-            };
+            let id = resolve_inst_id(app, inst_id);
             armed_del_cat.set(None);
             armed_del_tag.set(None);
-            reload(id);
+            reload_cats_tags(app, &id, cats_cache, tags);
         }
     });
 
@@ -1025,17 +1227,10 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
         app.qbit_cats_open,
         "qBittorrent Categories and Tags Manager",
         Box::new(move || {
-            vec![d::el(
-                "stack g-2",
-                vec![
-                    d::h3_t("", "Categories & Tags Manager".to_string()),
-                    d::div_t(
-                        "field-hint",
-                        "Manage qBittorrent categories (with save/download paths) & tags"
-                            .to_string(),
-                    ),
-                ],
-            )]
+            modal_hdr(
+                "Categories & Tags Manager",
+                "Manage qBittorrent categories (with save/download paths) & tags",
+            )
         }),
         Box::new(move || {
             let cur_id = inst_id.get();
@@ -1116,10 +1311,7 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                     d::tr_cells(vec![
                         d::td_t_title("mono fw-600 nowrap", nm, tree_lbl),
                         d::td_t("mono sensitive-text fs-12", sp),
-                        d::td_t(
-                            "mono sensitive-text fs-12",
-                            if dp.is_empty() { "—".to_string() } else { dp },
-                        ),
+                        d::td_t("mono sensitive-text fs-12", or_dash(&dp)),
                         d::td_t("mono fs-12 field-hint", lim_summary),
                         d::td_v(
                             "",
@@ -1127,14 +1319,14 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                 "flex g-4",
                                 vec![
                                     d::btn("btn xs", "Edit", move || {
-                                        cat_name.set(nm_e.clone());
-                                        cat_save.set(sp_e.clone());
-                                        cat_dl.set(dp_e.clone());
-                                        cat_ratio.set(r_e.clone());
-                                        cat_seed_m.set(s_e.clone());
-                                        cat_inact_m.set(i_e.clone());
-                                        cat_mode.set(m_e.clone());
-                                        cat_act.set(a_e.clone());
+                                        form.name.set(nm_e.clone());
+                                        form.save.set(sp_e.clone());
+                                        form.dl.set(dp_e.clone());
+                                        form.ratio.set(r_e.clone());
+                                        form.seed_m.set(s_e.clone());
+                                        form.inact_m.set(i_e.clone());
+                                        form.mode.set(m_e.clone());
+                                        form.act.set(a_e.clone());
                                     }),
                                     d::btn_dyn(
                                         move || "btn xs danger",
@@ -1148,38 +1340,17 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                             }
                                         },
                                         move || {
-                                            if armed_del_cat.get_untracked().as_deref()
-                                                != Some(nm_d.as_str())
-                                            {
-                                                armed_del_cat.set(Some(nm_d.clone()));
-                                                return;
-                                            }
-                                            armed_del_cat.set(None);
-                                            let q = if cid_d.is_empty() {
-                                                String::new()
-                                            } else {
-                                                crate::api::fmt_pre(
-                                                    "?instance_id=",
-                                                    &(url_encode(&cid_d)),
-                                                )
-                                            };
-                                            let ep = crate::api::sbuf!(
-                                                "/api/v1/transfers/categories/",
-                                                url_encode(&nm_d),
-                                                q
-                                            );
-                                            let id_r = cid_d.clone();
-                                            spawn_req_cb(
+                                            armed_delete_item(
                                                 app,
-                                                "DELETE",
-                                                ep,
-                                                None,
-                                                Some(busy),
+                                                armed_del_cat,
+                                                busy,
+                                                cats_cache,
+                                                tags,
+                                                &cid_d,
+                                                "/api/v1/transfers/categories/",
+                                                &nm_d,
                                                 "Delete category failed",
-                                                Box::new(move |_| {
-                                                    app.toast("ok", "Category removed");
-                                                    reload(id_r);
-                                                }),
+                                                "Category removed",
                                             );
                                         },
                                     ),
@@ -1215,30 +1386,17 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                             }
                         },
                         move || {
-                            if armed_del_tag.get_untracked().as_deref() != Some(tg_d.as_str()) {
-                                armed_del_tag.set(Some(tg_d.clone()));
-                                return;
-                            }
-                            armed_del_tag.set(None);
-                            let q = if cid_d.is_empty() {
-                                String::new()
-                            } else {
-                                crate::api::fmt_pre("?instance_id=", &(url_encode(&cid_d)))
-                            };
-                            let ep =
-                                crate::api::sbuf!("/api/v1/transfers/tags/", url_encode(&tg_d), q);
-                            let id_r = cid_d.clone();
-                            spawn_req_cb(
+                            armed_delete_item(
                                 app,
-                                "DELETE",
-                                ep,
-                                None,
-                                Some(busy),
+                                armed_del_tag,
+                                busy,
+                                cats_cache,
+                                tags,
+                                &cid_d,
+                                "/api/v1/transfers/tags/",
+                                &tg_d,
                                 "Delete tag failed",
-                                Box::new(move |_| {
-                                    app.toast("ok", "Tag deleted");
-                                    reload(id_r);
-                                }),
+                                "Tag deleted",
                             );
                         },
                     )
@@ -1259,37 +1417,37 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                 d::field_input(
                                     "Category Name (use '/' for subcategory)",
                                     "e.g. tv/4k",
-                                    cat_name,
+                                    form.name,
                                 ),
-                                d::field_input("Save Path (optional)", "/downloads/tv", cat_save),
+                                d::field_input("Save Path (optional)", "/downloads/tv", form.save),
                                 d::field_input(
                                     "Download / Temp Path (optional)",
                                     "/downloads/incomplete",
-                                    cat_dl,
+                                    form.dl,
                                 ),
-                                d::num_field("Ratio Limit", "", "0.1", "Default", cat_ratio),
+                                d::num_field("Ratio Limit", "", "0.1", "Default", form.ratio),
                                 d::num_field(
                                     "Seeding Time Limit (mins)",
                                     "",
                                     "",
                                     "Default",
-                                    cat_seed_m,
+                                    form.seed_m,
                                 ),
                                 d::num_field(
                                     "Inactive Seed Limit (mins)",
                                     "",
                                     "",
                                     "Default",
-                                    cat_inact_m,
+                                    form.inact_m,
                                 ),
                                 d::field_select(
                                     "Share Limits Mode (qBit 5.3+)",
-                                    cat_mode,
+                                    form.mode,
                                     SHARE_LIMITS_MODE_OPTS,
                                 ),
                                 d::field_select(
                                     "Share Limit Action",
-                                    cat_act,
+                                    form.act,
                                     SHARE_LIMIT_ACT_OPTS,
                                 ),
                             ],
@@ -1297,43 +1455,43 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                         d::el(
                             "flex g-6",
                             vec![
-                                d::btn_busy_lbl(
+                                busy_btn(
                                     "btn sm primary",
                                     "Save Category",
                                     "Saving...",
-                                    Box::new(move || busy.get()),
+                                    busy,
                                     Box::new(move || {
-                                        let nm = cat_name.get_untracked().trim().to_string();
+                                        let nm = form.name.get_untracked().trim().to_string();
                                         if nm.is_empty() {
                                             app.toast("warn", "Enter a category name");
                                             return;
                                         }
-                                        let sp = cat_save.get_untracked().trim().to_string();
-                                        let dp = cat_dl.get_untracked().trim().to_string();
+                                        let sp = form.save.get_untracked().trim().to_string();
+                                        let dp = form.dl.get_untracked().trim().to_string();
                                         let mut body = json!({ "name": nm, "save_path": sp });
                                         if !dp.is_empty() {
                                             body["download_path"] = json!(dp);
                                         }
                                         if let Ok(r) =
-                                            cat_ratio.get_untracked().trim().parse::<f64>()
+                                            form.ratio.get_untracked().trim().parse::<f64>()
                                         {
                                             body["ratio_limit"] = json!(r);
                                         }
                                         if let Ok(sm) =
-                                            cat_seed_m.get_untracked().trim().parse::<i64>()
+                                            form.seed_m.get_untracked().trim().parse::<i64>()
                                         {
                                             body["seeding_time_limit"] = json!(sm);
                                         }
                                         if let Ok(im) =
-                                            cat_inact_m.get_untracked().trim().parse::<i64>()
+                                            form.inact_m.get_untracked().trim().parse::<i64>()
                                         {
                                             body["inactive_seeding_time_limit"] = json!(im);
                                         }
-                                        let md = cat_mode.get_untracked();
+                                        let md = form.mode.get_untracked();
                                         if !md.is_empty() {
                                             body["share_limits_mode"] = json!(md);
                                         }
-                                        let ac = cat_act.get_untracked();
+                                        let ac = form.act.get_untracked();
                                         if !ac.is_empty() {
                                             body["share_limit_action"] = json!(ac);
                                         }
@@ -1349,29 +1507,15 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                             Some(busy),
                                             "Save category failed",
                                             Box::new(move |_| {
-                                                let _ = cat_name.try_set(String::new());
-                                                let _ = cat_save.try_set(String::new());
-                                                let _ = cat_dl.try_set(String::new());
-                                                let _ = cat_ratio.try_set(String::new());
-                                                let _ = cat_seed_m.try_set(String::new());
-                                                let _ = cat_inact_m.try_set(String::new());
-                                                let _ = cat_mode.try_set(String::new());
-                                                let _ = cat_act.try_set(String::new());
+                                                form.clear();
                                                 app.toast("ok", "Category saved");
-                                                reload(id_r);
+                                                reload_cats_tags(app, &id_r, cats_cache, tags);
                                             }),
                                         );
                                     }),
                                 ),
                                 d::btn("btn sm ghost", "Clear Form", move || {
-                                    cat_name.set(String::new());
-                                    cat_save.set(String::new());
-                                    cat_dl.set(String::new());
-                                    cat_ratio.set(String::new());
-                                    cat_seed_m.set(String::new());
-                                    cat_inact_m.set(String::new());
-                                    cat_mode.set(String::new());
-                                    cat_act.set(String::new());
+                                    form.clear();
                                 }),
                             ],
                         ),
@@ -1408,11 +1552,11 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                     "Comma-separated tags (e.g. cross-seed, permaseed)",
                                     new_tags,
                                 ),
-                                d::btn_busy_lbl(
+                                busy_btn(
                                     "btn sm primary",
                                     "Create Tags",
                                     "Creating...",
-                                    Box::new(move || busy.get()),
+                                    busy,
                                     Box::new(move || {
                                         let list: Vec<String> = new_tags
                                             .get_untracked()
@@ -1439,7 +1583,7 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                             Box::new(move |_| {
                                                 let _ = new_tags.try_set(String::new());
                                                 app.toast("ok", "Tags created");
-                                                reload(id_r);
+                                                reload_cats_tags(app, &id_r, cats_cache, tags);
                                             }),
                                         );
                                     }),
@@ -1457,7 +1601,7 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
         }),
         Box::new(move || {
             vec![d::btn("btn sm", "Refresh", move || {
-                reload(inst_id.get_untracked());
+                reload_cats_tags(app, &inst_id.get_untracked(), cats_cache, tags);
             })]
         }),
     )
@@ -1484,11 +1628,7 @@ fn render_qbit_stats_panel(ss: &Value) -> AnyView {
         .and_then(Value::as_u64)
         .map(|ms| crate::api::fmt_suf(&ms, " ms"))
         .unwrap_or_else(|| "—".to_string());
-    let q_ann = ss
-        .get("queued_tracker_announces")
-        .and_then(Value::as_u64)
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "—".to_string());
+    let q_ann = u64_or_dash(ss, "queued_tracker_announces");
     let sess_paused = b_field(ss, &["session_paused", "session_state"]);
     d::el(
         "subbox stack g-8",
@@ -1507,23 +1647,11 @@ fn render_qbit_stats_panel(ss: &Value) -> AnyView {
             d::kv_grid(vec![
                 ("All-Time DL", fmt_bytes(all_dl), "kv-val mono"),
                 ("All-Time UL", fmt_bytes(all_ul), "kv-val mono"),
-                (
-                    "Global Ratio",
-                    if gr.is_empty() { "—" } else { gr }.to_string(),
-                    "kv-val mono",
-                ),
+                ("Global Ratio", or_dash(gr), "kv-val mono"),
                 ("Session DL", fmt_bytes(sess_dl), "kv-val mono"),
                 ("Session UL", fmt_bytes(sess_ul), "kv-val mono"),
                 ("Session Wasted", fmt_bytes(wasted), "kv-val mono"),
-                (
-                    "Read Cache Hits",
-                    if r_hits.is_empty() {
-                        "—".to_string()
-                    } else {
-                        crate::api::fmt_suf(&r_hits, "%")
-                    },
-                    "kv-val mono",
-                ),
+                ("Read Cache Hits", pct_or_dash(r_hits), "kv-val mono"),
                 ("Total Buffers", fmt_bytes(bufs), "kv-val mono"),
                 (
                     "Avg Queue Time",
@@ -1541,6 +1669,9 @@ fn render_qbit_stats_panel(ss: &Value) -> AnyView {
 
 #[derive(Clone, Copy)]
 struct OpsSignals {
+    inst_id: RwSignal<String>,
+    read_epoch: RwSignal<u32>,
+    review: RwSignal<Value>,
     managed: RwSignal<Value>,
     db_health: RwSignal<Value>,
     tuner: RwSignal<Value>,
@@ -1553,43 +1684,204 @@ struct OpsSignals {
     busy: RwSignal<bool>,
 }
 
+impl OpsSignals {
+    fn current(self, id: &str) -> bool {
+        self.inst_id.try_get_untracked().as_deref() == Some(id)
+    }
+    fn context(self, id: &str, action: &str) -> Value {
+        json!({"instance_id":id, "action":action, "target":self.target_ver.get_untracked(),
+            "series":self.lt_series.get_untracked()})
+    }
+    fn disarm(self) {
+        self.ops_armed.set(None);
+        self.ops_preview.set(Value::Null);
+        self.review.set(Value::Null);
+    }
+}
+
 #[inline(never)]
-fn load_ops_data(app: AppState, id: &str, sigs: OpsSignals) {
-    let enc = url_encode(id);
-    let m_sig = sigs.managed;
+fn load_ops_data(_app: AppState, id: &str, sigs: OpsSignals) {
+    if !sigs.current(id) {
+        return;
+    }
+    sigs.read_epoch.update(|n| *n = n.wrapping_add(1));
+    fetch_scoped(qbit_inst_ep(id, "/managed"), sigs.managed, sigs);
+    fetch_scoped(qbit_inst_ep(id, "/db/health"), sigs.db_health, sigs);
+    fetch_scoped(qbit_inst_ep(id, "/tuner"), sigs.tuner, sigs);
+}
+
+#[inline(never)]
+fn managed_body(action: &str, sigs: OpsSignals, dry_run: bool) -> Value {
+    let tv = sigs.target_ver.get_untracked().trim().to_string();
+    let lt = sigs.lt_series.get_untracked();
+    json!({
+        "action": action,
+        "target_version": non_empty(tv),
+        "lt_series": non_empty(lt),
+        "dry_run": dry_run,
+    })
+}
+
+#[inline(never)]
+fn managed_post(
+    app: AppState,
+    id: &str,
+    action: &str,
+    ok_msg: &'static str,
+    refresh_instances: bool,
+    preview_to_ops: bool,
+    sigs: OpsSignals,
+) {
+    if !sigs.current(id) || sigs.busy.get_untracked() {
+        return;
+    }
+    sigs.disarm();
+    let id_re = id.to_string();
     spawn_req_cb(
         app,
-        "GET",
-        crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/managed"),
-        None,
-        None,
-        "",
+        "POST",
+        qbit_inst_ep(id, "/managed"),
+        Some(managed_body(action, sigs, false)),
+        Some(sigs.busy),
+        "Managed action failed",
         Box::new(move |v| {
-            let _ = m_sig.try_set(v);
+            if !sigs.current(&id_re) {
+                return;
+            }
+            if v.get("ok").and_then(Value::as_bool) == Some(false) {
+                app.toast("warn", "The client did not complete the operation.");
+                return;
+            }
+            if preview_to_ops {
+                let _ = sigs.ops_preview.try_set(v);
+            }
+            app.toast("ok", ok_msg);
+            if refresh_instances {
+                fetch_qbit_instances(app);
+            }
+            load_ops_data(app, &id_re, sigs);
         }),
     );
-    let db_sig = sigs.db_health;
+}
+
+#[inline(never)]
+fn post_ops_dry_run(
+    app: AppState,
+    id: &str,
+    suffix: &'static str,
+    body: Value,
+    err_ctx: &'static str,
+    arm_key: &'static str,
+    sigs: OpsSignals,
+) {
+    if !sigs.current(id) || sigs.busy.get_untracked() {
+        return;
+    }
+    sigs.disarm();
+    let prior = sigs.context(id, arm_key);
+    let client = id.to_owned();
+    let epoch = sigs.read_epoch.get_untracked();
     spawn_req_cb(
         app,
-        "GET",
-        crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/db/health"),
-        None,
-        None,
-        "",
+        "POST",
+        qbit_inst_ep(id, suffix),
+        Some(body),
+        Some(sigs.busy),
+        err_ctx,
         Box::new(move |v| {
-            let _ = db_sig.try_set(v);
+            if !sigs.current(&client)
+                || sigs.read_epoch.try_get_untracked() != Some(epoch)
+                || sigs.context(&client, arm_key) != prior
+            {
+                return;
+            }
+            if v.get("ok").and_then(Value::as_bool) == Some(false)
+                || v.get("dry_run").and_then(Value::as_bool) != Some(true)
+                || v.get("instance_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != client)
+                || (arm_key == "tuner_apply"
+                    && (v["patch"].is_null()
+                        || b_field(&v, &["already_applied"])
+                        || v.pointer("/proposal/rollback_snapshot")
+                            .and_then(Value::as_object)
+                            .is_none()))
+            {
+                app.toast(
+                    "warn",
+                    "No valid change to apply. Check the client settings or refresh.",
+                );
+                return;
+            }
+            sigs.review.set(prior);
+            sigs.ops_preview.set(v);
+            sigs.ops_armed.set(Some(arm_key.to_string()));
         }),
     );
-    let t_sig = sigs.tuner;
+}
+
+#[inline(never)]
+fn tuner_post(
+    app: AppState,
+    id: &str,
+    action: &'static str,
+    dry_opt: Option<bool>,
+    err_ctx: &'static str,
+    ok_msg: &'static str,
+    sigs: OpsSignals,
+) {
+    if !sigs.current(id) || sigs.busy.get_untracked() {
+        return;
+    }
+    let mut payload = json!({ "action": action });
+    if let Some(dry) = dry_opt {
+        payload["dry_run"] = json!(dry);
+    }
+    if action == "apply" {
+        let preview = sigs.ops_preview.get_untracked();
+        let patch = preview["patch"].clone();
+        if patch.is_null() {
+            return;
+        }
+        payload["expected_patch"] = patch;
+        payload["expected_current"] = preview["proposal"]["rollback_snapshot"].clone();
+    } else if matches!(action, "enable" | "rollback")
+        || (action == "set_dry_run" && dry_opt == Some(false))
+    {
+        if !crate::api::window()
+            .confirm_with_message(
+                "Change the tuner for this client? Live mode can change speed and resource limits.",
+            )
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    sigs.disarm();
+    let client = id.to_string();
     spawn_req_cb(
         app,
-        "GET",
-        crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/tuner"),
-        None,
-        None,
-        "",
+        "POST",
+        qbit_inst_ep(id, "/tuner"),
+        Some(payload),
+        Some(sigs.busy),
+        err_ctx,
         Box::new(move |v| {
-            let _ = t_sig.try_set(v);
+            if !sigs.current(&client) {
+                return;
+            }
+            if s_field(&v, &["instance_id"]) != client
+                || !b_field(&v, &["ok"])
+                || (matches!(action, "apply" | "rollback") && !b_field(&v, &["applied"]))
+            {
+                app.toast(
+                    "warn",
+                    "No preferences changed. Check tuner mode, trial status and telemetry.",
+                );
+            } else {
+                app.toast("ok", ok_msg);
+            }
+            load_ops_data(app, &client, sigs);
         }),
     );
 }
@@ -1629,51 +1921,50 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                 d::el(
                     "flex wrap g-6",
                     vec![
-                        d::btn_busy_lbl(
+                        busy_btn(
                             "btn sm danger",
                             "Confirm & Execute",
                             "Running...",
-                            Box::new(move || sigs.busy.get()),
+                            sigs.busy,
                             Box::new(move || {
-                                let enc = url_encode(&id_exec);
+                                if sigs.busy.get_untracked() || !sigs.current(&id_exec)
+                                    || sigs.review.get_untracked() != sigs.context(&id_exec, &act_exec)
+                                    || sigs.ops_armed.get_untracked().as_deref() != Some(act_exec.as_str()) {
+                                    sigs.disarm();
+                                    app.toast("warn", "Maintenance settings changed. Preview again.");
+                                    return;
+                                }
                                 let id_re = id_exec.clone();
                                 sigs.ops_armed.set(None);
-                                sigs.ops_preview.set(Value::Null);
+                                if act_exec != "tuner_apply" { sigs.disarm(); }
                                 match act_exec.as_str() {
-                                    "stop" | "upgrade" | "rollback" => {
-                                        let tv = sigs.target_ver.get_untracked().trim().to_string();
-                                        let lt = sigs.lt_series.get_untracked();
-                                        let body = json!({
-                                            "action": act_exec,
-                                            "target_version": if tv.is_empty() { None::<String> } else { Some(tv) },
-                                            "lt_series": if lt.is_empty() { None::<String> } else { Some(lt) },
-                                            "dry_run": false,
-                                        });
-                                        spawn_req_cb(
-                                            app,
-                                            "POST",
-                                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/managed"),
-                                            Some(body),
-                                            Some(sigs.busy),
-                                            "Managed action failed",
-                                            Box::new(move |_| {
-                                                app.toast("ok", "Managed action executed");
-                                                fetch_qbit_instances(app);
-                                                load_ops_data(app, &id_re, sigs);
-                                            }),
-                                        );
-                                    }
+                                    "stop" | "upgrade" | "rollback" => managed_post(
+                                        app,
+                                        &id_exec,
+                                        &act_exec,
+                                        "Managed action executed",
+                                        true,
+                                        false,
+                                        sigs,
+                                    ),
                                     "compact" => {
                                         spawn_req_cb(
                                             app,
                                             "POST",
-                                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/db/compact"),
-                                            Some(json!({ "dry_run": false })),
+                                            qbit_inst_ep(&id_exec, "/db/compact"),
+                                            Some(dry_run_json(false)),
                                             Some(sigs.busy),
                                             "Offline VACUUM failed",
                                             Box::new(move |v| {
-                                                let rec = i_field(&v, &["reclaimed_bytes"]).max(0) as u64;
-                                                app.toast("ok", crate::api::fmt_pre("torrents.db compacted · reclaimed ", &fmt_bytes(rec)));
+                                                let rec =
+                                                    i_field(&v, &["reclaimed_bytes"]).max(0) as u64;
+                                                app.toast(
+                                                    "ok",
+                                                    crate::api::fmt_pre(
+                                                        "torrents.db compacted · reclaimed ",
+                                                        &fmt_bytes(rec),
+                                                    ),
+                                                );
                                                 load_ops_data(app, &id_re, sigs);
                                             }),
                                         );
@@ -1682,31 +1973,30 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                                         spawn_req_cb(
                                             app,
                                             "POST",
-                                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/rotate-api-key"),
-                                            Some(json!({ "dry_run": false })),
+                                            qbit_inst_ep(&id_exec, "/rotate-api-key"),
+                                            Some(dry_run_json(false)),
                                             Some(sigs.busy),
                                             "API key rotation failed",
                                             Box::new(move |v| {
+                                                if !sigs.current(&id_re) { return; }
                                                 let _ = sigs.rotate_rep.try_set(v);
-                                                app.toast("ok", "API key rotated & saved to write-only Vault");
+                                                app.toast(
+                                                    "ok",
+                                                    "API key rotated & saved to write-only Vault",
+                                                );
                                                 fetch_qbit_instances(app);
                                             }),
                                         );
                                     }
-                                    "tuner_apply" => {
-                                        spawn_req_cb(
-                                            app,
-                                            "POST",
-                                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/tuner"),
-                                            Some(json!({ "action": "apply", "dry_run": false })),
-                                            Some(sigs.busy),
-                                            "Tuner apply failed",
-                                            Box::new(move |v| {
-                                                let _ = sigs.tuner.try_set(v);
-                                                app.toast("ok", "Tuner proposal applied (rollback snapshot saved)");
-                                            }),
-                                        );
-                                    }
+                                    "tuner_apply" => tuner_post(
+                                        app,
+                                        &id_exec,
+                                        "apply",
+                                        Some(false),
+                                        "Tuner apply failed",
+                                        "Tuner proposal applied (rollback snapshot saved)",
+                                        sigs,
+                                    ),
                                     _ => {}
                                 }
                             }),
@@ -1727,11 +2017,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
     let installed = b_field(&mv, &["installed", "binary_exists"]);
     let running = b_field(&mv, &["running"]);
     let sigterm_sent = b_field(&mv, &["sigterm_sent"]);
-    let pid_s = mv
-        .get("pid")
-        .and_then(Value::as_u64)
-        .map(|p| p.to_string())
-        .unwrap_or_else(|| "—".to_string());
+    let pid_s = u64_or_dash(&mv, "pid");
     let rss_s = mv
         .get("rss_bytes")
         .and_then(Value::as_u64)
@@ -1759,54 +2045,31 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
     let fire_managed_immediate = |action: &'static str, ok_msg: &'static str| {
         let id_c = id.clone();
         Box::new(move || {
-            let tv = sigs.target_ver.get_untracked().trim().to_string();
-            let lt = sigs.lt_series.get_untracked();
-            let body = json!({
-                "action": action,
-                "target_version": if tv.is_empty() { None::<String> } else { Some(tv) },
-                "lt_series": if lt.is_empty() { None::<String> } else { Some(lt) },
-                "dry_run": false,
-            });
-            let id_re = id_c.clone();
-            spawn_req_cb(
+            if action != "check_upgrade" && !crate::api::window().confirm_with_message(
+                "Change the local qBittorrent installation or start the client? This may write files or begin transfers."
+            ).unwrap_or(false) { return; }
+            managed_post(
                 app,
-                "POST",
-                crate::api::fmt_wrap("/api/v1/qbit/instances/", &url_encode(&id_c), "/managed"),
-                Some(body),
-                Some(sigs.busy),
-                "Managed action failed",
-                Box::new(move |v| {
-                    if action == "check_upgrade" {
-                        let _ = sigs.ops_preview.try_set(v);
-                    }
-                    app.toast("ok", ok_msg);
-                    load_ops_data(app, &id_re, sigs);
-                }),
+                &id_c,
+                action,
+                ok_msg,
+                false,
+                action == "check_upgrade",
+                sigs,
             );
         })
     };
     let arm_managed_dry = |action: &'static str| {
         let id_c = id.clone();
         Box::new(move || {
-            let tv = sigs.target_ver.get_untracked().trim().to_string();
-            let lt = sigs.lt_series.get_untracked();
-            let body = json!({
-                "action": action,
-                "target_version": if tv.is_empty() { None::<String> } else { Some(tv) },
-                "lt_series": if lt.is_empty() { None::<String> } else { Some(lt) },
-                "dry_run": true,
-            });
-            spawn_req_cb(
+            post_ops_dry_run(
                 app,
-                "POST",
-                crate::api::fmt_wrap("/api/v1/qbit/instances/", &url_encode(&id_c), "/managed"),
-                Some(body),
-                Some(sigs.busy),
+                &id_c,
+                "/managed",
+                managed_body(action, sigs, true),
                 "Dry-run preview failed",
-                Box::new(move |v| {
-                    let _ = sigs.ops_preview.try_set(v);
-                    sigs.ops_armed.set(Some(action.to_string()));
-                }),
+                action,
+                sigs,
             );
         })
     };
@@ -1872,21 +2135,9 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                 "kv-val mono",
             ),
             ("PID / RSS", crate::api::sbuf!(pid_s, " · ", rss_s), "kv-val mono"),
-            (
-                "Last Hook Event",
-                if hook_ev.is_empty() { "—" } else { hook_ev }.to_string(),
-                "kv-val mono",
-            ),
-            (
-                "Binary",
-                if bin_p.is_empty() { "—" } else { bin_p }.to_string(),
-                "kv-val mono sensitive-text fs-12",
-            ),
-            (
-                "Profile Dir",
-                if prof_p.is_empty() { "—" } else { prof_p }.to_string(),
-                "kv-val mono sensitive-text fs-12",
-            ),
+            ("Last Hook Event", or_dash(hook_ev), "kv-val mono"),
+            ("Binary", or_dash(bin_p), "kv-val mono sensitive-text fs-12"),
+            ("Profile Dir", or_dash(prof_p), "kv-val mono sensitive-text fs-12"),
         ]),
     ];
     if !ug.is_null() {
@@ -1929,58 +2180,69 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
     mg_kids.push(d::el(
         "flex wrap g-6",
         vec![
-            d::btn_busy_lbl(
+            busy_btn(
                 "btn xs",
                 "Init Config",
                 "...",
-                Box::new(move || sigs.busy.get()),
+                sigs.busy,
                 fire_managed_immediate("init_config", "qBittorrent config provisioned"),
             ),
-            d::btn_busy_lbl(
+            busy_btn(
                 "btn xs",
                 "Install Pinned",
                 "...",
-                Box::new(move || sigs.busy.get()),
+                sigs.busy,
                 fire_managed_immediate("install", "Pinned binary installed & SHA-256 verified"),
             ),
-            d::btn_busy_lbl(
+            busy_btn(
                 "btn xs primary",
                 "Start",
                 "...",
-                Box::new(move || sigs.busy.get()),
+                sigs.busy,
                 fire_managed_immediate("start", "Managed qBittorrent started"),
             ),
-            d::btn_busy_lbl(
+            busy_btn(
                 "btn xs warning",
                 "Stop (2-Phase)",
                 "...",
-                Box::new(move || sigs.busy.get()),
+                sigs.busy,
                 arm_managed_dry("stop"),
             ),
-            d::btn_busy_lbl(
+            busy_btn(
                 "btn xs",
                 "Check Upgrade",
                 "...",
-                Box::new(move || sigs.busy.get()),
+                sigs.busy,
                 fire_managed_immediate("check_upgrade", "Upgrade guard checked"),
             ),
-            d::btn_busy_lbl(
+            busy_btn(
                 "btn xs warning",
                 "Upgrade (2-Phase)",
                 "...",
-                Box::new(move || sigs.busy.get()),
+                sigs.busy,
                 arm_managed_dry("upgrade"),
             ),
-            d::btn_busy_lbl(
+            busy_btn(
                 "btn xs danger",
                 "Rollback (2-Phase)",
                 "...",
-                Box::new(move || sigs.busy.get()),
+                sigs.busy,
                 arm_managed_dry("rollback"),
             ),
         ],
     ));
-    out.push(d::el("subbox stack g-8", mg_kids));
+    let local = matches!(mode_s,"managed" | "embedded");
+    if local {
+        out.push(d::el("subbox stack g-8", mg_kids));
+    } else {
+        out.push(d::div_t("field-hint", if mv.is_null() {
+            "Loading installation status…"
+        } else if mv.get("load_error").is_some() {
+            "Installation status unavailable. Refresh to retry."
+        } else {
+            "External client. Manage installation, database backups and recovery on the client host."
+        }.into()));
+    }
 
     // 2. torrents.db Health, Hot Backup (0600) & 2-Phase Offline VACUUM
     let db = sigs.db_health.get();
@@ -2000,11 +2262,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
         .map(|n| n.to_string())
         .unwrap_or_else(|| "—".to_string());
     let jmode = s_field(&db, &["journal_mode"]);
-    let t_cnt = db
-        .get("torrent_count")
-        .and_then(Value::as_u64)
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "—".to_string());
+    let t_cnt = u64_or_dash(&db, "torrent_count");
     let id_bk = id.clone();
     let id_cmp = id.clone();
     let mut db_kids = vec![
@@ -2056,26 +2314,21 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                 "kv-val mono",
             ),
             ("Torrents", t_cnt, "kv-val mono"),
-            (
-                "Path",
-                if db_path.is_empty() { "—" } else { db_path }.to_string(),
-                "kv-val mono sensitive-text fs-12",
-            ),
+            ("Path", or_dash(db_path), "kv-val mono sensitive-text fs-12"),
         ]),
         d::el(
             "flex wrap g-6",
             vec![
-                d::btn_busy_lbl(
+                busy_btn(
                     "btn xs primary",
                     "Hot Backup (0600)",
                     "Backing up...",
-                    Box::new(move || sigs.busy.get()),
+                    sigs.busy,
                     Box::new(move || {
-                        let enc = url_encode(&id_bk);
                         spawn_req_cb(
                             app,
                             "POST",
-                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/db/backup"),
+                            qbit_inst_ep(&id_bk, "/db/backup"),
                             Some(json!({})),
                             Some(sigs.busy),
                             "Hot backup failed",
@@ -2086,24 +2339,20 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                         );
                     }),
                 ),
-                d::btn_busy_lbl(
+                busy_btn(
                     "btn xs warning",
                     "Offline VACUUM (2-Phase)",
                     "Checking...",
-                    Box::new(move || sigs.busy.get()),
+                    sigs.busy,
                     Box::new(move || {
-                        let enc = url_encode(&id_cmp);
-                        spawn_req_cb(
+                        post_ops_dry_run(
                             app,
-                            "POST",
-                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/db/compact"),
-                            Some(json!({ "dry_run": true })),
-                            Some(sigs.busy),
+                            &id_cmp,
+                            "/db/compact",
+                            dry_run_json(true),
                             "VACUUM dry-run failed",
-                            Box::new(move |v| {
-                                let _ = sigs.ops_preview.try_set(v);
-                                sigs.ops_armed.set(Some("compact".to_string()));
-                            }),
+                            "compact",
+                            sigs,
                         );
                     }),
                 ),
@@ -2131,7 +2380,9 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
             ),
         ));
     }
-    out.push(d::el("subbox stack g-8", db_kids));
+    if local && !db.is_null() && db.get("load_error").is_none() {
+        out.push(d::el("subbox stack g-8", db_kids));
+    }
 
     // 3. Adaptive Speed Tuner (Discounted-UCB)
     let tv = sigs.tuner.get();
@@ -2170,29 +2421,28 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
     let fire_tuner = |action: &'static str, dry_opt: Option<bool>, ok_msg: &'static str| {
         let id_c = id.clone();
         Box::new(move || {
-            let enc = url_encode(&id_c);
-            spawn_req_cb(
+            tuner_post(
                 app,
-                "POST",
-                crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/tuner"),
-                Some(json!({ "action": action, "dry_run": dry_opt })),
-                Some(sigs.busy),
+                &id_c,
+                action,
+                dry_opt,
                 "Tuner control failed",
-                Box::new(move |v| {
-                    let _ = sigs.tuner.try_set(v);
-                    app.toast("ok", ok_msg);
-                }),
+                ok_msg,
+                sigs,
             );
         })
     };
     let id_ta = id.clone();
+    if tv.is_null() || tv.get("load_error").is_some() {
+        out.push(d::div_t("field-hint", if tv.is_null() { "Checking tuner…" } else { "Tuner unavailable" }.into()));
+    } else {
     out.push(d::el(
         "subbox stack g-8",
         vec![
             d::el(
                 "row",
                 vec![
-                    d::strong_t("Adaptive Speed Tuner (Discounted-UCB)".to_string()),
+                    d::strong_t("Adaptive speed tuner".to_string()),
                     d::el(
                         "flex g-4",
                         vec![
@@ -2225,18 +2475,18 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
             d::el(
                 "flex wrap g-6",
                 vec![
-                    d::btn_busy_lbl(
+                    busy_btn(
                         if t_en { "btn xs" } else { "btn xs primary" },
                         if t_en { "Disable" } else { "Enable" },
                         "...",
-                        Box::new(move || sigs.busy.get()),
+                        sigs.busy,
                         fire_tuner(
                             if t_en { "disable" } else { "enable" },
                             None,
                             "Tuner state updated",
                         ),
                     ),
-                    d::btn_busy_lbl(
+                    busy_btn(
                         "btn xs",
                         if t_dry {
                             "Switch to Live Mode"
@@ -2244,42 +2494,38 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                             "Switch to Dry-Run"
                         },
                         "...",
-                        Box::new(move || sigs.busy.get()),
+                        sigs.busy,
                         fire_tuner("set_dry_run", Some(!t_dry), "Tuner dry-run mode updated"),
                     ),
-                    d::btn_busy_lbl(
+                    busy_btn(
                         "btn xs",
                         "Step Proposal",
                         "...",
-                        Box::new(move || sigs.busy.get()),
+                        sigs.busy,
                         fire_tuner("step", Some(true), "Tuner stepped"),
                     ),
-                    d::btn_busy_lbl(
+                    busy_btn(
                         "btn xs warning",
                         "Apply (2-Phase)",
                         "...",
-                        Box::new(move || sigs.busy.get()),
+                        sigs.busy,
                         Box::new(move || {
-                            let enc = url_encode(&id_ta);
-                            spawn_req_cb(
+                            post_ops_dry_run(
                                 app,
-                                "POST",
-                                crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/tuner"),
-                                Some(json!({ "action": "apply", "dry_run": true })),
-                                Some(sigs.busy),
+                                &id_ta,
+                                "/tuner",
+                                json!({ "action": "apply", "dry_run": true }),
                                 "Tuner preview failed",
-                                Box::new(move |v| {
-                                    let _ = sigs.ops_preview.try_set(v);
-                                    sigs.ops_armed.set(Some("tuner_apply".to_string()));
-                                }),
+                                "tuner_apply",
+                                sigs,
                             );
                         }),
                     ),
-                    d::btn_busy_lbl(
+                    busy_btn(
                         "btn xs danger",
                         "Rollback",
                         "...",
-                        Box::new(move || sigs.busy.get()),
+                        sigs.busy,
                         fire_tuner("rollback", None, "Tuner rolled back"),
                     ),
                 ],
@@ -2287,6 +2533,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
         ],
     ));
 
+    }
     // 4. Write-Only WebUI API Key Rotation (2-phase)
     let id_rk = id;
     let rr = sigs.rotate_rep.get();
@@ -2305,24 +2552,20 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                         ),
                     ],
                 ),
-                d::btn_busy_lbl(
+                busy_btn(
                     "btn xs warning",
                     "Rotate API Key (2-Phase)",
                     "Validating...",
-                    Box::new(move || sigs.busy.get()),
+                    sigs.busy,
                     Box::new(move || {
-                        let enc = url_encode(&id_rk);
-                        spawn_req_cb(
+                        post_ops_dry_run(
                             app,
-                            "POST",
-                            crate::api::fmt_wrap("/api/v1/qbit/instances/", &enc, "/rotate-api-key"),
-                            Some(json!({ "dry_run": true })),
-                            Some(sigs.busy),
+                            &id_rk,
+                            "/rotate-api-key",
+                            dry_run_json(true),
                             "Rotate preview failed",
-                            Box::new(move |v| {
-                                let _ = sigs.ops_preview.try_set(v);
-                                sigs.ops_armed.set(Some("rotate_key".to_string()));
-                            }),
+                            "rotate_key",
+                            sigs,
                         );
                     }),
                 ),
@@ -2348,6 +2591,518 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
     out
 }
 
+#[derive(Clone, Copy)]
+struct FleetLoadSigs {
+    prefs: RwSignal<Value>,
+    ifaces: RwSignal<Vec<Value>>,
+    diag: RwSignal<Value>,
+    logs: RwSignal<Value>,
+    rules: RwSignal<Value>,
+    ops: OpsSignals,
+}
+
+#[derive(Clone, Copy)]
+struct PrefPatchSigs {
+    problem: RwSignal<String>,
+    revision: RwSignal<u32>,
+    inst_id: RwSignal<String>,
+    prefs: RwSignal<Value>,
+    draft: RwSignal<BTreeMap<String, Value>>,
+    dry_preview: RwSignal<Value>,
+    busy: RwSignal<bool>,
+}
+
+#[inline(never)]
+fn load_tab_data(app: AppState, id: &str, cur_tab: &str, lk: &str, sigs: FleetLoadSigs) {
+    if id.is_empty() {
+        return;
+    }
+    let ops = sigs.ops;
+    ops.read_epoch.update(|n| *n = n.wrapping_add(1));
+    ops.disarm();
+    match cur_tab {
+        "prefs" => fetch_scoped(qbit_inst_ep(id, "/preferences"), sigs.prefs, ops),
+        "ops" => load_ops_data(app, id, ops),
+        "logs" => {
+            fetch_scoped(
+                qbit_inst_ep(id, &format!("/logs?kind={lk}&last_known_id=-1&limit=200")),
+                sigs.logs,
+                ops,
+            );
+            if lk == "peers" {
+                fetch_scoped(qbit_inst_ep(id, "/preferences"), sigs.rules, ops);
+            }
+        }
+        _ => {
+            let ticket = ops.read_epoch.get_untracked();
+            let client = id.to_owned();
+            spawn_req_res(
+                "GET",
+                qbit_inst_ep(id, "/network-interfaces"),
+                None,
+                Box::new(move |reply| {
+                    if ops.current(&client) && ops.read_epoch.try_get_untracked() == Some(ticket) {
+                        sigs.ifaces.set(
+                            reply
+                                .ok()
+                                .map(|v| arr_field(&v, &["interfaces"]).to_vec())
+                                .unwrap_or_default(),
+                        );
+                    }
+                }),
+            );
+            fetch_scoped(qbit_inst_ep(id, "/diagnose"), sigs.diag, ops);
+        }
+    }
+}
+
+fn reviewed_patch(review: &Value, client: &str, patch: &Value) -> bool {
+    s_field(review, &["instance_id"]) == client
+        && b_field(review, &["ok"])
+        && b_field(review, &["dry_run"])
+        && review.get("patch") == Some(patch)
+        && review["expected_current"]
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+}
+
+#[inline(never)]
+fn apply_pref_patch(
+    app: AppState,
+    sigs: PrefPatchSigs,
+    dry_run: bool,
+    patch_map: BTreeMap<String, Value>,
+) {
+    let id = sigs.inst_id.get_untracked();
+    if sigs.busy.get_untracked() {
+        return;
+    }
+    sigs.problem.set(String::new());
+    if dry_run {
+        sigs.dry_preview.set(Value::Null);
+    }
+    if id.is_empty() || patch_map.is_empty() {
+        sigs.problem
+            .set("No client or changes to apply. Review your settings.".into());
+        return;
+    }
+    if patch_map.values().any(Value::is_null) {
+        sigs.problem
+            .set("Enter a valid number for each changed preference.".into());
+        return;
+    }
+    if let Some(p) = patch_map.get("ip_filter_path").and_then(Value::as_str) {
+        if p.contains("..") || p.contains('\0') {
+            app.toast("danger", "ip_filter_path cannot contain '..' or NUL");
+            return;
+        }
+    }
+    let pv_cur = sigs.prefs.get_untracked();
+    let low_wm = patch_map
+        .get("send_buffer_low_watermark")
+        .or_else(|| pv_cur.get("send_buffer_low_watermark"))
+        .and_then(Value::as_i64);
+    let hi_wm = patch_map
+        .get("send_buffer_watermark")
+        .or_else(|| pv_cur.get("send_buffer_watermark"))
+        .and_then(Value::as_i64);
+    if let (Some(lo), Some(hi)) = (low_wm, hi_wm) {
+        if lo > hi {
+            app.toast(
+                "danger",
+                "send_buffer_low_watermark must be <= send_buffer_watermark",
+            );
+            return;
+        }
+    }
+    let patch = Value::Object(patch_map.into_iter().collect());
+    let prior = sigs.dry_preview.get_untracked();
+    let mut payload = json!({ "patch":patch.clone(), "dry_run":dry_run });
+    if !dry_run {
+        if !reviewed_patch(&prior, &id, &patch) {
+            sigs.problem
+                .set("Review expired. Preview these changes again.".into());
+            sigs.dry_preview.set(Value::Null);
+            return;
+        }
+        payload["expected_current"] = prior["expected_current"].clone();
+    }
+    sigs.dry_preview.set(Value::Null);
+    let epoch = sigs.revision.get_untracked();
+    sigs.busy.set(true);
+    spawn_req_res(
+        "PATCH",
+        qbit_inst_ep(&id, "/preferences"),
+        Some(payload),
+        Box::new(move |reply| {
+            if sigs.busy.try_set(false).is_some()
+                || sigs.inst_id.try_get_untracked().as_deref() != Some(&id)
+                || sigs.revision.try_get_untracked() != Some(epoch)
+                || !app.qbit_drawer_open.get_untracked()
+            {
+                return;
+            }
+            let current = Value::Object(sigs.draft.get_untracked().into_iter().collect());
+            match reply {
+                Ok(v) if dry_run && reviewed_patch(&v, &id, &patch) && patch == current => {
+                    sigs.dry_preview.set(v);
+                }
+                Ok(v)
+                    if !dry_run
+                        && b_field(&v, &["ok"])
+                        && b_field(&v, &["verified"])
+                        && s_field(&v, &["instance_id"]) == id
+                        && v.get("applied") == Some(&patch)
+                        && v["preferences"].as_object().is_some() =>
+                {
+                    if patch == current {
+                        sigs.draft.set(BTreeMap::new());
+                    }
+                    sigs.prefs.set(v["preferences"].clone());
+                    app.toast("ok", "qBittorrent preferences verified");
+                    fetch_qbit_instances(app);
+                }
+                Ok(_) => sigs.problem.set(
+                    "Review or update could not be verified. Refresh and preview again.".into(),
+                ),
+                Err(e) => sigs.problem.set(format!(
+                    "Settings unchanged or unconfirmed. Refresh and preview again. {}",
+                    e.message
+                )),
+            }
+        }),
+    );
+}
+
+fn preference_table(
+    pv: &Value,
+    pref_filter: RwSignal<String>,
+    task: RwSignal<String>,
+    draft: RwSignal<BTreeMap<String, Value>>,
+    locked: bool,
+) -> AnyView {
+    let q = pref_filter.get().trim().to_ascii_lowercase();
+    let group = task.get();
+    let rows: Vec<AnyView> = PREF_SPEC
+        .iter()
+        .filter(|&&(key, label, _)| {
+            let topic = if [
+                "disk",
+                "file",
+                "storage",
+                "layout",
+                "save_path",
+                "prealloc",
+                "resume",
+            ]
+            .iter()
+            .any(|k| key.contains(k))
+            {
+                "storage"
+            } else if [
+                "speed",
+                "rate",
+                "scheduler",
+                "dl_limit",
+                "up_limit",
+                "bandwidth",
+            ]
+            .iter()
+            .any(|k| key.contains(k))
+            {
+                "speed"
+            } else if ["queue", "active", "ratio", "seeding", "share", "slow"]
+                .iter()
+                .any(|k| key.contains(k))
+            {
+                "queue"
+            } else {
+                "network"
+            };
+            if group != "all" && topic != group {
+                return false;
+            }
+            q.is_empty()
+                || key.to_ascii_lowercase().contains(&q)
+                || label.to_ascii_lowercase().contains(&q)
+        })
+        .map(|&(key, label, kind)| {
+            let lookup_key = if key == "banned_IPs" {
+                "banned_ips"
+            } else {
+                key
+            };
+            let cur_val = pv
+                .get(key)
+                .or_else(|| pv.get(lookup_key))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let ctrl = if cur_val.is_null() {
+                d::span_t("field-hint", "Unavailable on this client".into())
+            } else if locked {
+                d::span_t("sensitive-text", cur_val.to_string())
+            } else {
+                match kind {
+                    PrefKind::Bool => {
+                        let base = cur_val.as_bool().unwrap_or(false);
+                        d::check_ex(
+                            "",
+                            Box::new(move || {
+                                draft
+                                    .get()
+                                    .get(key)
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(base)
+                            }),
+                            Box::new(|| false),
+                            Box::new(move |checked| {
+                                draft.update(|m| {
+                                    if checked == base {
+                                        m.remove(key);
+                                    } else {
+                                        m.insert(key.to_string(), json!(checked));
+                                    }
+                                });
+                            }),
+                        )
+                    }
+                    PrefKind::Layout | PrefKind::ShareMode | PrefKind::ResumeStorage => {
+                        let (def_val, opts_list): (&str, &'static [&'static str]) = match kind {
+                            PrefKind::Layout => {
+                                ("Original", &["Original", "Subfolder", "NoSubfolder"])
+                            }
+                            PrefKind::ShareMode => {
+                                ("Default", &["Default", "MatchAny", "MatchAll"])
+                            }
+                            _ => ("SQLite", &["SQLite", "Legacy"]),
+                        };
+                        let base = cur_val.as_str().unwrap_or(def_val).to_string();
+                        let b1 = base.clone();
+                        let b2 = base;
+                        d::select_ex(
+                            "",
+                            "input-sm",
+                            label,
+                            Box::new(move || {
+                                draft
+                                    .get()
+                                    .get(key)
+                                    .and_then(Value::as_str)
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| b1.clone())
+                            }),
+                            Box::new(move |val| {
+                                draft.update(|m| {
+                                    if val == b2 {
+                                        m.remove(key);
+                                    } else {
+                                        m.insert(key.to_string(), json!(val));
+                                    }
+                                });
+                            }),
+                            Box::new(move || {
+                                opts_list
+                                    .iter()
+                                    .map(|&s| (s.to_string(), s.to_string()))
+                                    .collect()
+                            }),
+                        )
+                    }
+                    PrefKind::Int | PrefKind::Float | PrefKind::Str => {
+                        let base_str = match &cur_val {
+                            Value::Null => String::new(),
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        };
+                        let b1 = base_str.clone();
+                        let b2 = base_str;
+                        d::input_ex(d::InputCfg {
+                            id: "",
+                            cls: if matches!(kind, PrefKind::Str) {
+                                "input-sm sensitive-text"
+                            } else {
+                                "input-sm mono"
+                            },
+                            min: "",
+                            step: if matches!(kind, PrefKind::Float) {
+                                "0.1"
+                            } else {
+                                ""
+                            },
+                            ty: Box::new(move || {
+                                if matches!(kind, PrefKind::Str) {
+                                    "text"
+                                } else {
+                                    "number"
+                                }
+                            }),
+                            placeholder: Box::new(String::new),
+                            value: Box::new(move || {
+                                draft
+                                    .get()
+                                    .get(key)
+                                    .map(|v| match v {
+                                        Value::String(s) => s.clone(),
+                                        other => other.to_string(),
+                                    })
+                                    .unwrap_or_else(|| b1.clone())
+                            }),
+                            on_input: Box::new(move |raw| {
+                                let t = raw.trim().to_string();
+                                draft.update(|m| {
+                                    if t == b2 {
+                                        m.remove(key);
+                                        return;
+                                    }
+                                    match kind {
+                                        PrefKind::Int => {
+                                            m.insert(
+                                                key.to_string(),
+                                                t.parse::<i64>()
+                                                    .map(Value::from)
+                                                    .unwrap_or(Value::Null),
+                                            );
+                                        }
+                                        PrefKind::Float => {
+                                            m.insert(
+                                                key.to_string(),
+                                                t.parse::<f64>()
+                                                    .map(Value::from)
+                                                    .unwrap_or(Value::Null),
+                                            );
+                                        }
+                                        _ => {
+                                            m.insert(key.to_string(), json!(raw));
+                                        }
+                                    }
+                                });
+                            }),
+                            on_enter: None,
+                        })
+                    }
+                }
+            };
+            d::tr_cells(vec![
+                d::td_t("fw-600", label.to_string()),
+                d::td_t("mono field-hint fs-12", key.to_string()),
+                d::td_v("", ctrl),
+            ])
+        })
+        .collect();
+    d::table_wrap(&["Preference", "Key", "Value"], "prefs-table", rows)
+}
+
+fn qbit_pane(instance: RwSignal<String>, tab: RwSignal<String>, content: AnyView) -> AnyView {
+    view! {
+        <div class="qbit-scroll" data-client=move || instance.get() data-section=move || tab.get()>
+            {content}
+        </div>
+    }
+    .into_any()
+}
+
+fn render_storage_tools(
+    app: AppState,
+    inst_id: RwSignal<String>,
+    id: String,
+    busy: RwSignal<bool>,
+    fs_path: RwSignal<String>,
+    fs_res: RwSignal<Value>,
+    path_rep: RwSignal<Value>,
+) -> Vec<AnyView> {
+    let mut out = Vec::new();
+    let id_fs = id.clone();
+    let fs_val = fs_res.get();
+    out.push(d::el(
+        "subbox flex wrap g-6 ai-c",
+        vec![
+            d::span_t("field-label", "Free Space Probe:".to_string()),
+            d::input_sig(
+                "text",
+                "input-sm sensitive-text f-1",
+                "Path (e.g. /data/downloads)",
+                fs_path,
+            ),
+            busy_btn(
+                "btn xs",
+                "Check free space",
+                "...",
+                busy,
+                Box::new(move || {
+                    let p = fs_path.get_untracked().trim().to_string();
+                    if p.is_empty() || p.contains("..") {
+                        app.toast("warn", "Enter a valid path without '..'");
+                        return;
+                    }
+                    let requested = id_fs.clone();
+                    let ep = crate::api::sbuf!(
+                        "/api/v1/qbit/instances/",
+                        url_encode(&id_fs),
+                        "/free-space?path=",
+                        url_encode(&p)
+                    );
+                    spawn_req_cb(
+                        app,
+                        "GET",
+                        ep,
+                        None,
+                        Some(busy),
+                        "Free-space check failed",
+                        Box::new(move |v| {
+                            if inst_id.try_get_untracked().as_deref() == Some(&requested) {
+                                let _ = fs_res.try_set(v);
+                            }
+                        }),
+                    );
+                }),
+            ),
+            if fs_val.is_null() {
+                d::empty()
+            } else {
+                let fb = i_field(&fs_val, &["free_bytes", "free_space"]).max(0) as u64;
+                d::status_badge("ok", crate::api::fmt_pre("Free: ", &fmt_bytes(fb)))
+            },
+        ],
+    ));
+
+    let id_vp = id.clone();
+    out.push(d::el(
+        "flex wrap g-6",
+        vec![busy_btn(
+            "btn sm",
+            "Test paths and hardlinks",
+            "Verifying...",
+            busy,
+            Box::new(move || {
+                let requested = id_vp.clone();
+                if !crate::api::window()
+                    .confirm_with_message(
+                        "Test paths using temporary files and links on the server?",
+                    )
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                spawn_req_cb(
+                    app,
+                    "POST",
+                    qbit_inst_ep(&id_vp, "/verify-paths"),
+                    Some(json!({})),
+                    Some(busy),
+                    "Path verification failed",
+                    Box::new(move |v| {
+                        if inst_id.try_get_untracked().as_deref() == Some(&requested) {
+                            let _ = path_rep.try_set(v);
+                        }
+                    }),
+                );
+            }),
+        )],
+    ));
+    out.push(render_path_verify_report(&path_rep.get()));
+    out
+}
+
 #[inline(never)]
 pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
     let inst_id = d::sig_str("");
@@ -2363,9 +3118,18 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
     let fs_path = d::sig_str("");
     let fs_res = d::sig_null();
     let log_kind = d::sig_str("main");
-    let log_entries = d::sig_vals();
+    let logs = d::sig_null();
+    let rules = d::sig_null();
+    let log_view = logs::LogView::new();
+    let problem = d::sig_str("");
+    let revision = RwSignal::new(0u32);
+    let previous = d::sig_str("");
+    let task = d::sig_str("all");
     let busy = d::sig_bool(false);
     let ops = OpsSignals {
+        inst_id,
+        read_epoch: RwSignal::new(0u32),
+        review: d::sig_null(),
         managed: d::sig_null(),
         db_health: d::sig_null(),
         tuner: d::sig_null(),
@@ -2377,825 +3141,554 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
         rotate_rep: d::sig_null(),
         busy,
     };
-
-    let load_tab_data = move |id: String, cur_tab: String, lk: String| {
-        if id.is_empty() {
-            return;
-        }
-        let enc = url_encode(&id);
-        match cur_tab.as_str() {
-            "prefs" => spawn_req_cb(
-                app,
-                "GET",
-                crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc), "/preferences"),
-                None,
-                None,
-                "",
-                Box::new(move |v| {
-                    let _ = prefs.try_set(v);
-                }),
-            ),
-            "ops" => load_ops_data(app, &id, ops),
-            "logs" => spawn_req_cb(
-                app,
-                "GET",
-                crate::api::sbuf!(
-                    "/api/v1/qbit/instances/",
-                    enc,
-                    "/logs?kind=",
-                    lk,
-                    "&last_known_id=-1&limit=200"
-                ),
-                None,
-                None,
-                "",
-                Box::new(move |v| {
-                    let _ = log_entries.try_set(arr_field(&v, &["entries"]).to_vec());
-                }),
-            ),
-            _ => {
-                spawn_req_cb(
-                    app,
-                    "GET",
-                    crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc), "/network-interfaces"),
-                    None,
-                    None,
-                    "",
-                    Box::new(move |v| {
-                        let _ = ifaces.try_set(arr_field(&v, &["interfaces"]).to_vec());
-                    }),
-                );
-                spawn_req_cb(
-                    app,
-                    "GET",
-                    crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc), "/diagnose"),
-                    None,
-                    None,
-                    "",
-                    Box::new(move |v| {
-                        let _ = diag.try_set(v);
-                    }),
-                );
-            }
-        }
+    let load_sigs = FleetLoadSigs {
+        prefs,
+        ifaces,
+        diag,
+        logs,
+        rules,
+        ops,
+    };
+    let patch_sigs = PrefPatchSigs {
+        revision,
+        problem,
+        inst_id,
+        prefs,
+        draft,
+        dry_preview,
+        busy,
     };
 
     Effect::new(move |_| {
         if !app.qbit_drawer_open.get() {
+            revision.update(|n| *n = n.wrapping_add(1));
+            ops.read_epoch.update(|n| *n = n.wrapping_add(1));
+            ops.disarm();
+            dry_preview.set(Value::Null);
+            log_view.reset();
             return;
         }
-        let id = if inst_id.get().is_empty() {
-            let d_id = active_instance_id(app);
-            if !d_id.is_empty() {
-                inst_id.set(d_id.clone());
-            }
-            d_id
-        } else {
-            inst_id.get()
-        };
+        if inst_id.get().is_empty() {
+            let _ = app.qbit_instances.get();
+        }
+        let id = resolve_inst_id(app, inst_id);
         let t = tab.get();
         let lk = log_kind.get();
-        draft.set(BTreeMap::new());
-        dry_preview.set(Value::Null);
-        if let Some(snap) = app.qbit_instances.with(|list| {
-            list.iter()
-                .find(|x| s_field(x, &["instance_id"]) == id)
-                .cloned()
-        }) {
-            if let Some(v) = snap.get("vpn") {
-                bind_iface.set(s_field(v, &["configured_interface"]).to_string());
+        if previous.get_untracked() != id {
+            previous.set(id.clone());
+            revision.update(|n| *n = n.wrapping_add(1));
+            draft.set(BTreeMap::new());
+            dry_preview.set(Value::Null);
+            problem.set(String::new());
+            ops.target_ver.set(String::new());
+            ops.lt_series.set(String::new());
+            for sig in [
+                prefs,
+                diag,
+                logs,
+                rules,
+                fs_res,
+                path_rep,
+                ops.managed,
+                ops.db_health,
+                ops.tuner,
+                ops.rotate_rep,
+                ops.backup_rep,
+            ] {
+                sig.set(Value::Null);
             }
+            ifaces.set(Vec::new());
+            fs_path.set(String::new());
+            let current = app.qbit_instances.with_untracked(|list| {
+                list.iter()
+                    .find(|x| s_field(x, &["instance_id"]) == id)
+                    .map(|x| s_field(&x["vpn"], &["configured_interface"]).to_string())
+                    .unwrap_or_default()
+            });
+            bind_iface.set(current);
         }
-        load_tab_data(id, t, lk);
+        log_view.reset_filter();
+        load_tab_data(app, &id, &t, &lk, load_sigs);
     });
 
-    let apply_pref_patch = move |dry_run: bool, patch_map: BTreeMap<String, Value>| {
-        let id = inst_id.get_untracked();
-        if id.is_empty() || patch_map.is_empty() {
-            return;
-        }
-        if let Some(p) = patch_map.get("ip_filter_path").and_then(Value::as_str) {
-            if p.contains("..") || p.contains('\0') {
-                app.toast("danger", "ip_filter_path cannot contain '..' or NUL");
-                return;
+    Effect::new(move |_| {
+        let changed = draft.get();
+        if !dry_preview.get_untracked().is_null() {
+            let patch = Value::Object(changed.into_iter().collect());
+            if !reviewed_patch(
+                &dry_preview.get_untracked(),
+                &inst_id.get_untracked(),
+                &patch,
+            ) {
+                dry_preview.set(Value::Null);
             }
         }
-        let pv_cur = prefs.get_untracked();
-        let low_wm = patch_map
-            .get("send_buffer_low_watermark")
-            .or_else(|| pv_cur.get("send_buffer_low_watermark"))
-            .and_then(Value::as_i64);
-        let hi_wm = patch_map
-            .get("send_buffer_watermark")
-            .or_else(|| pv_cur.get("send_buffer_watermark"))
-            .and_then(Value::as_i64);
-        if let (Some(lo), Some(hi)) = (low_wm, hi_wm) {
-            if lo > hi {
-                app.toast(
-                    "danger",
-                    "send_buffer_low_watermark must be <= send_buffer_watermark",
-                );
-                return;
-            }
-        }
-        let obj: crate::json_lite::Map = patch_map.into_iter().collect();
-        let enc = url_encode(&id);
-        let enc_re = enc.clone();
-        spawn_req_cb(
-            app,
-            "PATCH",
-            crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc), "/preferences"),
-            Some(json!({ "patch": Value::Object(obj), "dry_run": dry_run })),
-            Some(busy),
-            "Preferences patch failed",
-            Box::new(move |v| {
-                if dry_run {
-                    let _ = dry_preview.try_set(v);
-                    app.toast("info", "Dry-run validated — confirm to apply");
-                } else {
-                    let _ = dry_preview.try_set(Value::Null);
-                    let _ = draft.try_set(BTreeMap::new());
-                    app.toast("ok", "qBittorrent preferences updated");
-                    fetch_qbit_instances(app);
-                    spawn_req_cb(
-                        app,
-                        "GET",
-                        crate::api::fmt_wrap("/api/v1/qbit/instances/", &(enc_re), "/preferences"),
-                        None,
-                        None,
-                        "",
-                        Box::new(move |p| {
-                            let _ = prefs.try_set(p);
-                        }),
-                    );
-                }
-            }),
-        );
-    };
+    });
+    Effect::new(move |_| {
+        let _ = (ops.target_ver.get(), ops.lt_series.get());
+        ops.disarm();
+    });
 
     d::modal_wide(
         app.qbit_drawer_open,
-        "qBittorrent Fleet, VPN, Preferences and Logs",
+        "qBittorrent console",
         Box::new(move || {
-            let id = inst_id.get();
-            let snap = app.qbit_instances.with(|list| {
-                list.iter()
-                    .find(|x| s_field(x, &["instance_id"]) == id)
-                    .cloned()
-            });
-            let mut sub_bits = Vec::new();
-            if let Some(ref s) = snap {
-                let reach = b_field(s, &["reachable"]);
-                let (ft, fl) =
-                    qbit_freshness_visual(s.get("freshness").unwrap_or(&Value::Null), reach);
-                sub_bits.push(d::status_badge(ft, fl));
-                if let Some(caps) = s.get("capabilities") {
-                    let av = s_field(caps, &["app_version"]);
-                    let wv = s_field(caps, &["webapi_version"]);
-                    if !av.is_empty() {
-                        sub_bits.push(d::span_t(
-                            "badge mono",
-                            crate::api::sbuf!("qBit ", av, " (API ", wv, ")"),
-                        ));
-                    }
-                    sub_bits.extend(render_whitelist_badges(caps));
-                }
-                if b_field(s, &["read_only"]) {
-                    sub_bits.push(d::status_badge("warn", "Read-Only".to_string()));
-                }
-            }
-            vec![d::el(
-                "stack g-4",
-                vec![
-                    d::h3_t(
-                        "",
-                        crate::api::fmt_pre(
-                            "qBittorrent Fleet Console",
-                            &(if id.is_empty() {
-                                String::new()
-                            } else {
-                                crate::api::fmt_pre(" · ", &(id))
-                            }),
-                        ),
+            vec![d::dyn_v(move || {
+                let id = inst_id.get();
+                let snap = app.qbit_instances.with(|list| {
+                    list.iter()
+                        .find(|x| s_field(x, &["instance_id"]) == id)
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                });
+                let reach = b_field(&snap, &["reachable"]);
+                let (ft, fl) = qbit_freshness_visual(&snap["freshness"], reach);
+                let name = s_field(&snap, &["display_name", "instance_id"]);
+                let mut bits = vec![
+                    d::strong_t(format!("qBittorrent · {}", or_dash(name))),
+                    d::status_badge(
+                        ft,
+                        if reach {
+                            format!("Connected · {fl}")
+                        } else {
+                            fl
+                        },
                     ),
-                    d::el("flex wrap g-6", sub_bits),
-                ],
-            )]
+                ];
+                if b_field(&snap, &["read_only"]) {
+                    bits.push(d::status_badge("warn", "Read only".into()));
+                }
+                d::el("qbit-heading", bits)
+            })]
         }),
         Box::new(move || {
-            let id = inst_id.get();
-            let cur_tab = tab.get();
-            let snap = app.qbit_instances.with(|list| {
-                list.iter()
-                    .find(|x| s_field(x, &["instance_id"]) == id)
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            });
-
-            let mut out = vec![
-                instance_selector_bar(app, inst_id),
-                d::segmented(
+            vec![
+                d::el(
+                    "qbit-tabs",
                     vec![
-                        ("vpn", "VPN & Stats"),
-                        ("prefs", "Safe Prefs"),
-                        ("ops", "Caretaker / Ops"),
-                        ("logs", "Logs"),
+                        instance_selector_bar_guarded(app, inst_id, Some(patch_sigs)),
+                        d::segmented(
+                            vec![
+                                ("vpn", "Overview"),
+                                ("prefs", "Settings"),
+                                ("ops", "Maintenance"),
+                                ("logs", "Logs"),
+                            ],
+                            tab,
+                        ),
                     ],
-                    tab,
                 ),
-            ];
-
-            if id.is_empty() {
-                out.push(d::empty_state(
-                    "No qBittorrent instance configured",
-                    "Add a qBittorrent instance in Settings → Setup & Modules.",
-                ));
-                return out;
-            }
-
-            match cur_tab.as_str() {
-                "prefs" => {
-                    let pv = prefs.get();
-                    out.push(d::div_t(
-                        "banner info fs-12",
-                        "Server-enforced safe allowlist active: web_ui_password, web_ui_username, autorun_program, and SSL/auth keys are permanently blocked. All changes require 2-phase Dry-Run preview.".to_string(),
-                    ));
-                    // Dry-run / staged preview banner
-                    let dr = dry_preview.get();
-                    let pending_cnt = draft.with(BTreeMap::len);
-                    if !dr.is_null() {
-                        let cur_obj = dr
-                            .get("current")
-                            .and_then(Value::as_object)
-                            .or_else(|| pv.as_object());
-                        let fmt_val = |v: Option<&Value>| -> String {
-                            match v {
-                                None | Some(Value::Null) => "—".to_string(),
-                                Some(Value::String(s)) if s.is_empty() => "(empty)".to_string(),
-                                Some(Value::String(s)) => s.clone(),
-                                Some(other) => other.to_string(),
-                            }
-                        };
-                        let diff_lines: Vec<AnyView> = dr
-                            .get("patch")
-                            .and_then(Value::as_object)
-                            .map(|patch_obj| {
-                                patch_obj
-                                    .iter()
-                                    .map(|(k, new_v)| {
-                                        let alt_k = if k == "banned_IPs" {
-                                            "banned_ips"
-                                        } else {
-                                            k.as_str()
+                qbit_pane(
+                    inst_id,
+                    tab,
+                    d::dyn_v(move || {
+                        let id = inst_id.get();
+                        let cur_tab = tab.get();
+                        let snap = app.qbit_instances.with(|list| {
+                            list.iter()
+                                .find(|x| s_field(x, &["instance_id"]) == id)
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        });
+                        let mut out = Vec::new();
+                        if id.is_empty() || snap.is_null() {
+                            return d::empty_state(
+                                "No qBittorrent instance available",
+                                "Check the client in Settings → Setup & Modules.",
+                            );
+                        }
+                        let readonly = b_field(&snap, &["read_only"])
+                            || !app.auth.get().is_admin
+                            || app
+                                .status
+                                .with(crate::views::settings_setup::runtime_locked);
+                        let stale = !b_field(&snap, &["reachable"])
+                            || s_field(&snap["freshness"], &["state"]) != "fresh";
+                        let locked = readonly || stale;
+                        if locked {
+                            out.push(d::div_t(
+                                "banner warn",
+                                if readonly {
+                                    "Read-only client. Changes are disabled."
+                                } else {
+                                    "Offline or stale client. Refresh before changing settings."
+                                }
+                                .into(),
+                            ));
+                        }
+                        match cur_tab.as_str() {
+                            "prefs" => {
+                                let pv = prefs.get();
+                                out.push(d::div_t("field-hint",
+                        "Review exact values before saving. Web login, TLS keys and startup commands cannot be changed here.".into()));
+                                if !problem.get().is_empty() {
+                                    out.push(d::div_t("banner danger", problem.get()));
+                                }
+                                // Keep inputs mounted while a preview appears or the draft changes.
+                                out.push(d::dyn_v(move || {
+                                    let mut out = Vec::new();
+                                    let dr = dry_preview.get();
+                                    let pending_cnt = draft.with(BTreeMap::len);
+                                    let exact = reviewed_patch(
+                                        &dr,
+                                        &id,
+                                        &Value::Object(draft.get_untracked().into_iter().collect()),
+                                    );
+                                    if !locked && exact {
+                                        let cur_obj = dr.get("current").and_then(Value::as_object);
+                                        let fmt_val = |v: Option<&Value>| -> String {
+                                            match v {
+                                                None | Some(Value::Null) => "—".to_string(),
+                                                Some(Value::String(s)) if s.is_empty() => {
+                                                    "(empty)".to_string()
+                                                }
+                                                Some(Value::String(s)) => s.clone(),
+                                                Some(other) => other.to_string(),
+                                            }
                                         };
-                                        let old_v =
-                                            cur_obj.and_then(|c| c.get(k).or_else(|| c.get(alt_k)));
-                                        d::div_t(
-                                            "mono fs-12 brk-word sensitive-text",
-                                            crate::api::sbuf!(
-                                                k,
-                                                ": ",
-                                                fmt_val(old_v),
-                                                " → ",
-                                                fmt_val(Some(new_v))
-                                            ),
-                                        )
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let mut preview_kids = vec![d::strong_t(crate::api::fmt_wrap(
-                            "Phase-2 Dry-Run Validated (",
-                            &(diff_lines.len().max(pending_cnt)),
-                            " change(s))",
-                        ))];
-                        if diff_lines.is_empty() {
-                            preview_kids.push(d::div_t(
+                                        let diff_lines: Vec<AnyView> = dr
+                                            .get("patch")
+                                            .and_then(Value::as_object)
+                                            .map(|patch_obj| {
+                                                patch_obj
+                                                    .iter()
+                                                    .map(|(k, new_v)| {
+                                                        let alt_k = if k == "banned_IPs" {
+                                                            "banned_ips"
+                                                        } else {
+                                                            k.as_str()
+                                                        };
+                                                        let old_v = cur_obj.and_then(|c| {
+                                                            c.get(k).or_else(|| c.get(alt_k))
+                                                        });
+                                                        d::div_t(
+                                                            "mono fs-12 brk-word sensitive-text",
+                                                            crate::api::sbuf!(
+                                                                k,
+                                                                ": ",
+                                                                fmt_val(old_v),
+                                                                " → ",
+                                                                fmt_val(Some(new_v))
+                                                            ),
+                                                        )
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        let mut preview_kids =
+                                            vec![d::strong_t(crate::api::fmt_wrap(
+                                                "Reviewed changes (",
+                                                &(diff_lines.len().max(pending_cnt)),
+                                                " change(s))",
+                                            ))];
+                                        if diff_lines.is_empty() {
+                                            preview_kids.push(d::div_t(
                                 "field-hint brk-word",
                                 "Staged patch validated by server allowlist — confirm to apply."
                                     .to_string(),
                             ));
-                        } else {
-                            preview_kids.extend(diff_lines);
-                        }
-                        out.push(d::el(
-                            "banner warn",
-                            vec![
-                                d::el("stack g-4 f-1 mw-0", preview_kids),
-                                d::el(
-                                    "flex wrap g-6 shrink-0",
-                                    vec![
-                                        d::btn_busy_lbl(
-                                            "btn sm primary",
-                                            "Confirm & Apply",
-                                            "Applying...",
-                                            Box::new(move || busy.get()),
-                                            Box::new(move || {
-                                                apply_pref_patch(false, draft.get_untracked());
-                                            }),
-                                        ),
-                                        d::btn("btn sm ghost", "Cancel", move || {
-                                            dry_preview.set(Value::Null);
-                                        }),
-                                    ],
-                                ),
-                            ],
-                        ));
-                    } else if pending_cnt > 0 {
-                        out.push(d::el(
-                            "banner info",
-                            vec![
-                                d::span_t(
-                                    "f-1 mw-0",
-                                    crate::api::fmt_suf(
-                                        &(pending_cnt),
-                                        " staged preference change(s).",
-                                    ),
-                                ),
-                                d::el(
-                                    "flex wrap g-6 shrink-0",
-                                    vec![
-                                        d::btn("btn sm ghost", "Discard", move || {
-                                            draft.set(BTreeMap::new());
-                                        }),
-                                        d::btn_busy_lbl(
-                                            "btn sm primary",
-                                            "Dry-Run Preview",
-                                            "Validating...",
-                                            Box::new(move || busy.get()),
-                                            Box::new(move || {
-                                                apply_pref_patch(true, draft.get_untracked());
-                                            }),
-                                        ),
-                                    ],
-                                ),
-                            ],
-                        ));
-                    }
-
-                    if pv.is_null() {
-                        out.push(d::div_t(
-                            "field-hint",
-                            "Loading qBittorrent preferences...".to_string(),
-                        ));
-                    } else {
-                        out.push(d::input_aria(
-                            "search",
-                            "input-sm",
-                            "Filter preferences by name or key (e.g. scheduler, send_buffer, ip_filter, disk)...",
-                            "Filter preferences",
-                            pref_filter,
-                            None,
-                        ));
-                        let q = pref_filter.get().trim().to_ascii_lowercase();
-                        let rows: Vec<AnyView> = PREF_SPEC
-                            .iter()
-                            .filter(|&&(key, label, _)| {
-                                q.is_empty()
-                                    || key.to_ascii_lowercase().contains(&q)
-                                    || label.to_ascii_lowercase().contains(&q)
-                            })
-                            .map(|&(key, label, kind)| {
-                                let lookup_key = if key == "banned_IPs" {
-                                    "banned_ips"
-                                } else {
-                                    key
-                                };
-                                let cur_val = pv
-                                    .get(key)
-                                    .or_else(|| pv.get(lookup_key))
-                                    .cloned()
-                                    .unwrap_or(Value::Null);
-                                let ctrl = match kind {
-                                    PrefKind::Bool => {
-                                        let base = cur_val.as_bool().unwrap_or(false);
-                                        d::check_ex(
-                                            "",
-                                            Box::new(move || {
-                                                draft
-                                                    .get()
-                                                    .get(key)
-                                                    .and_then(Value::as_bool)
-                                                    .unwrap_or(base)
-                                            }),
-                                            Box::new(|| false),
-                                            Box::new(move |checked| {
-                                                draft.update(|m| {
-                                                    if checked == base {
-                                                        m.remove(key);
-                                                    } else {
-                                                        m.insert(key.to_string(), json!(checked));
-                                                    }
-                                                });
-                                            }),
-                                        )
-                                    }
-                                    PrefKind::Layout
-                                    | PrefKind::ShareMode
-                                    | PrefKind::ResumeStorage => {
-                                        let (def_val, opts_list): (&str, &'static [&'static str]) =
-                                            match kind {
-                                                PrefKind::Layout => (
-                                                    "Original",
-                                                    &["Original", "Subfolder", "NoSubfolder"],
+                                        } else {
+                                            preview_kids.extend(diff_lines);
+                                        }
+                                        out.push(d::el(
+                                            "banner warn",
+                                            vec![
+                                                d::el("stack g-4 f-1 mw-0", preview_kids),
+                                                d::el(
+                                                    "flex wrap g-6 shrink-0",
+                                                    vec![
+                                                        busy_btn(
+                                                            "btn sm primary",
+                                                            "Confirm & Apply",
+                                                            "Applying...",
+                                                            busy,
+                                                            Box::new(move || {
+                                                                apply_pref_patch(
+                                                                    app,
+                                                                    patch_sigs,
+                                                                    false,
+                                                                    draft.get_untracked(),
+                                                                );
+                                                            }),
+                                                        ),
+                                                        d::btn(
+                                                            "btn sm ghost",
+                                                            "Cancel",
+                                                            move || {
+                                                                dry_preview.set(Value::Null);
+                                                            },
+                                                        ),
+                                                    ],
                                                 ),
-                                                PrefKind::ShareMode => (
-                                                    "Default",
-                                                    &["Default", "MatchAny", "MatchAll"],
+                                            ],
+                                        ));
+                                    } else if !locked && pending_cnt > 0 {
+                                        out.push(d::el(
+                                            "banner info",
+                                            vec![
+                                                d::span_t(
+                                                    "f-1 mw-0",
+                                                    crate::api::fmt_suf(
+                                                        &(pending_cnt),
+                                                        " staged preference change(s).",
+                                                    ),
                                                 ),
-                                                _ => ("SQLite", &["SQLite", "Legacy"]),
-                                            };
-                                        let base = cur_val.as_str().unwrap_or(def_val).to_string();
-                                        let b1 = base.clone();
-                                        let b2 = base;
-                                        d::select_ex(
-                                            "",
-                                            "input-sm",
-                                            label,
-                                            Box::new(move || {
-                                                draft
-                                                    .get()
-                                                    .get(key)
-                                                    .and_then(Value::as_str)
-                                                    .map(ToString::to_string)
-                                                    .unwrap_or_else(|| b1.clone())
-                                            }),
-                                            Box::new(move |val| {
-                                                draft.update(|m| {
-                                                    if val == b2 {
-                                                        m.remove(key);
-                                                    } else {
-                                                        m.insert(key.to_string(), json!(val));
-                                                    }
-                                                });
-                                            }),
-                                            Box::new(move || {
-                                                opts_list
-                                                    .iter()
-                                                    .map(|&s| (s.to_string(), s.to_string()))
-                                                    .collect()
-                                            }),
-                                        )
+                                                d::el(
+                                                    "flex wrap g-6 shrink-0",
+                                                    vec![
+                                                        d::btn(
+                                                            "btn sm ghost",
+                                                            "Discard",
+                                                            move || {
+                                                                draft.set(BTreeMap::new());
+                                                            },
+                                                        ),
+                                                        busy_btn(
+                                                            "btn sm primary",
+                                                            "Preview changes",
+                                                            "Validating...",
+                                                            busy,
+                                                            Box::new(move || {
+                                                                apply_pref_patch(
+                                                                    app,
+                                                                    patch_sigs,
+                                                                    true,
+                                                                    draft.get_untracked(),
+                                                                );
+                                                            }),
+                                                        ),
+                                                    ],
+                                                ),
+                                            ],
+                                        ));
                                     }
-                                    PrefKind::Int | PrefKind::Float | PrefKind::Str => {
-                                        let base_str = match &cur_val {
-                                            Value::Null => String::new(),
-                                            Value::String(s) => s.clone(),
-                                            other => other.to_string(),
-                                        };
-                                        let b1 = base_str.clone();
-                                        let b2 = base_str;
-                                        d::input_ex(d::InputCfg {
-                                            id: "",
-                                            cls: if matches!(kind, PrefKind::Str) {
-                                                "input-sm sensitive-text"
-                                            } else {
-                                                "input-sm mono"
-                                            },
-                                            min: "",
-                                            step: if matches!(kind, PrefKind::Float) {
-                                                "0.1"
-                                            } else {
-                                                ""
-                                            },
-                                            ty: Box::new(move || {
-                                                if matches!(kind, PrefKind::Str) {
-                                                    "text"
-                                                } else {
-                                                    "number"
-                                                }
-                                            }),
-                                            placeholder: Box::new(String::new),
-                                            value: Box::new(move || {
-                                                draft
-                                                    .get()
-                                                    .get(key)
-                                                    .map(|v| match v {
-                                                        Value::String(s) => s.clone(),
-                                                        other => other.to_string(),
-                                                    })
-                                                    .unwrap_or_else(|| b1.clone())
-                                            }),
-                                            on_input: Box::new(move |raw| {
-                                                let t = raw.trim().to_string();
-                                                draft.update(|m| {
-                                                    if t == b2 {
-                                                        m.remove(key);
-                                                        return;
-                                                    }
-                                                    match kind {
-                                                        PrefKind::Int => {
-                                                            if let Ok(n) = t.parse::<i64>() {
-                                                                m.insert(key.to_string(), json!(n));
-                                                            }
-                                                        }
-                                                        PrefKind::Float => {
-                                                            if let Ok(f) = t.parse::<f64>() {
-                                                                m.insert(key.to_string(), json!(f));
-                                                            }
-                                                        }
-                                                        _ => {
-                                                            m.insert(key.to_string(), json!(raw));
-                                                        }
-                                                    }
-                                                });
-                                            }),
-                                            on_enter: None,
-                                        })
-                                    }
-                                };
-                                d::tr_cells(vec![
-                                    d::td_t("fw-600", label.to_string()),
-                                    d::td_t("mono field-hint fs-12", key.to_string()),
-                                    d::td_v("", ctrl),
-                                ])
-                            })
-                            .collect();
-                        out.push(d::table_wrap(
-                            &["Preference", "Key", "Value"],
-                            "scroll-md",
-                            rows,
-                        ));
-                    }
-                }
-                "ops" => {
-                    out.extend(render_qbit_ops_tab(app, id, ops));
-                }
-                "logs" => {
-                    let entries = log_entries.get();
-                    out.push(d::el(
-                        "row",
-                        vec![
-                            d::segmented(
-                                vec![("main", "Main Log"), ("peers", "Peer Log")],
-                                log_kind,
-                            ),
-                            d::span_t(
-                                "badge mono",
-                                crate::api::fmt_suf(&(entries.len()), " entries"),
-                            ),
-                        ],
-                    ));
-                    if entries.is_empty() {
-                        out.push(d::div_t(
-                            "field-hint",
-                            "No log entries returned.".to_string(),
-                        ));
-                    } else if log_kind.get() == "peers" {
-                        let rows: Vec<AnyView> = entries
-                            .into_iter()
-                            .rev()
-                            .take(200)
-                            .map(|e| {
-                                let eid = i_field(&e, &["id"]);
-                                let ip = s_field(&e, &["ip"]).to_string();
-                                let blk = b_field(&e, &["blocked"]);
-                                let reason = s_field(&e, &["reason"]).to_string();
-                                d::tr_cells(vec![
-                                    d::td_t("mono", eid.to_string()),
-                                    d::td_t("mono sensitive-text", ip),
-                                    d::td_v(
-                                        "",
-                                        d::status_badge(
-                                            if blk { "danger" } else { "info" },
-                                            if blk { "Blocked" } else { "Peer" }.to_string(),
-                                        ),
-                                    ),
-                                    d::td_t("sensitive-text", reason),
-                                ])
-                            })
-                            .collect();
-                        out.push(d::table_wrap(
-                            &["ID", "Peer", "Status", "Reason"],
-                            "scroll-md",
-                            rows,
-                        ));
-                    } else {
-                        let rows: Vec<AnyView> = entries
-                            .into_iter()
-                            .rev()
-                            .take(200)
-                            .map(|e| {
-                                let eid = i_field(&e, &["id"]);
-                                let kind = s_field(&e, &["kind"]).to_string();
-                                let msg = s_field(&e, &["message"]).to_string();
-                                let tone = match kind.to_ascii_lowercase().as_str() {
-                                    "critical" => "danger",
-                                    "warning" => "warn",
-                                    "info" => "accent",
-                                    _ => "info",
-                                };
-                                d::tr_cells(vec![
-                                    d::td_t("mono", eid.to_string()),
-                                    d::td_v("", d::status_badge(tone, kind)),
-                                    d::td_t("sensitive-text fs-12", msg),
-                                ])
-                            })
-                            .collect();
-                        out.push(d::table_wrap(
-                            &["ID", "Level", "Message (Redacted)"],
-                            "scroll-md",
-                            rows,
-                        ));
-                    }
-                }
-                _ => {
-                    // VPN & Diagnostics tab
-                    let vpn = snap.get("vpn").cloned().unwrap_or(Value::Null);
-                    let ss = snap.get("server_state").cloned().unwrap_or(Value::Null);
-                    let (v_tone, v_lbl) = qbit_vpn_visual(&vpn);
-                    let ext_ip = s_field(&vpn, &["external_ipv4"]).trim().to_string();
-                    let port = i_field(&vpn, &["listen_port"]);
-                    let free_b = i_field(&ss, &["free_space_on_disk"]).max(0) as u64;
-                    let io_q = i_field(&ss, &["queued_io_jobs"]).max(0);
-                    let r_ov_raw = s_field(&ss, &["read_cache_overload"]).trim();
-                    let w_ov_raw = s_field(&ss, &["write_cache_overload"]).trim();
-                    let r_ov = if r_ov_raw.is_empty() {
-                        "—".to_string()
-                    } else {
-                        crate::api::fmt_suf(&r_ov_raw, "%")
-                    };
-                    let w_ov = if w_ov_raw.is_empty() {
-                        "—".to_string()
-                    } else {
-                        crate::api::fmt_suf(&w_ov_raw, "%")
-                    };
-                    let warnings = arr_field(&vpn, &["warnings"]);
 
-                    let mut iface_opts =
-                        vec![(String::new(), "Any Interface (Unbound)".to_string())];
-                    for net in ifaces.get() {
-                        let nid = s_field(&net, &["id"]).to_string();
-                        let nm = s_field(&net, &["name"]).to_string();
-                        if !nid.is_empty() {
-                            let lbl = if nm.is_empty() || nm == nid {
-                                nid.clone()
-                            } else {
-                                crate::api::sbuf!(nm, " (", nid, ")")
-                            };
-                            iface_opts.push((nid, lbl));
-                        }
-                    }
-
-                    let mut vpn_kids = vec![
-                        d::el(
-                            "row",
-                            vec![
-                                d::strong_t("VPN Kill-Switch & Connectability".to_string()),
-                                d::badge_icon(v_tone, v_lbl, IconKind::Shield),
-                            ],
-                        ),
-                        d::kv_grid(vec![
-                            (
-                                "External IPv4",
-                                if ext_ip.is_empty() {
-                                    "—".to_string()
+                                    d::el("stack", out)
+                                }));
+                                if pv.is_null() {
+                                    out.push(d::div_t(
+                                        "field-hint",
+                                        "Loading qBittorrent preferences...".to_string(),
+                                    ));
+                                } else if pv.get("load_error").is_some() {
+                                    out.push(d::div_t(
+                                        "banner warn",
+                                        s_field(&pv, &["load_error"]).into(),
+                                    ));
                                 } else {
-                                    ext_ip
-                                },
-                                "kv-val mono sensitive-text",
-                            ),
-                            (
-                                "Listen Port",
-                                if port > 0 {
-                                    port.to_string()
-                                } else {
-                                    "—".to_string()
-                                },
-                                "kv-val mono",
-                            ),
-                            ("Free Disk", fmt_bytes(free_b), "kv-val mono"),
-                            (
-                                "I/O Queue / Cache",
-                                crate::api::sbuf!(io_q, " jobs · R:", r_ov, " W:", w_ov),
-                                "kv-val mono",
-                            ),
-                        ]),
-                    ];
-                    for w in warnings {
-                        if let Some(ws) = w.as_str() {
-                            vpn_kids.push(d::div_t("banner warn fs-12", ws.to_string()));
-                        }
-                    }
-                    vpn_kids.push(d::el(
-                        "flex wrap g-6 ai-c",
-                        vec![
-                            d::span_t("field-label", "Bind Interface:".to_string()),
-                            d::select_sig("input-sm", iface_opts, bind_iface),
-                            d::btn_busy_lbl(
-                                "btn sm primary",
-                                "Preview VPN Bind",
-                                "Validating...",
-                                Box::new(move || busy.get()),
-                                Box::new(move || {
-                                    let chosen = bind_iface.get_untracked();
-                                    let mut map = BTreeMap::new();
-                                    map.insert(
-                                        "current_network_interface".to_string(),
-                                        json!(chosen),
-                                    );
-                                    draft.set(map.clone());
-                                    apply_pref_patch(true, map);
-                                    tab.set("prefs".to_string());
-                                }),
-                            ),
-                        ],
-                    ));
-                    out.push(d::el("subbox stack g-8", vpn_kids));
-                    out.push(render_qbit_stats_panel(&ss));
-                    let id_fs = id.clone();
-                    let fs_val = fs_res.get();
-                    out.push(d::el(
-                        "subbox flex wrap g-6 ai-c",
-                        vec![
-                            d::span_t("field-label", "Free Space Probe:".to_string()),
-                            d::input_sig(
-                                "text",
-                                "input-sm sensitive-text f-1",
-                                "Path (e.g. /data/downloads)",
-                                fs_path,
-                            ),
-                            d::btn_busy_lbl(
-                                "btn xs",
-                                "Check Path",
-                                "...",
-                                Box::new(move || busy.get()),
-                                Box::new(move || {
-                                    let p = fs_path.get_untracked().trim().to_string();
-                                    if p.is_empty() || p.contains("..") {
-                                        app.toast("warn", "Enter a valid path without '..'");
-                                        return;
-                                    }
-                                    let ep = crate::api::sbuf!(
-                                        "/api/v1/qbit/instances/",
-                                        url_encode(&id_fs),
-                                        "/free-space?path=",
-                                        url_encode(&p)
-                                    );
-                                    spawn_req_cb(
-                                        app,
-                                        "GET",
-                                        ep,
+                                    out.push(d::select_static(
+                                        "input-sm",
+                                        "Task",
+                                        task,
+                                        &[
+                                            ("all", "All settings"),
+                                            ("network", "Network & peers"),
+                                            ("speed", "Speed & scheduling"),
+                                            ("queue", "Queue & seeding"),
+                                            ("storage", "Storage & files"),
+                                        ],
+                                    ));
+                                    out.push(d::input_aria(
+                                        "search",
+                                        "input-sm",
+                                        "Filter by name or key",
+                                        "Filter preferences",
+                                        pref_filter,
                                         None,
-                                        Some(busy),
-                                        "Free-space check failed",
-                                        Box::new(move |v| {
-                                            let _ = fs_res.try_set(v);
-                                        }),
-                                    );
-                                }),
-                            ),
-                            if fs_val.is_null() {
-                                d::empty()
-                            } else {
-                                let fb =
-                                    i_field(&fs_val, &["free_bytes", "free_space"]).max(0) as u64;
-                                d::status_badge("ok", crate::api::fmt_pre("Free: ", &fmt_bytes(fb)))
-                            },
-                        ],
-                    ));
-                    out.push(render_instance_diag(&diag.get()));
+                                    ));
+                                    out.push(d::dyn_v(move || {
+                                        preference_table(&pv, pref_filter, task, draft, locked)
+                                    }));
+                                }
+                            }
+                            "ops" => {
+                                if !locked {
+                                    out.push(d::div_t("field-hint","Disk space is a read-only check. Path testing can create temporary files and hardlinks.".into()));
+                                    out.extend(render_storage_tools(
+                                        app,
+                                        inst_id,
+                                        id.clone(),
+                                        busy,
+                                        fs_path,
+                                        fs_res,
+                                        path_rep,
+                                    ));
+                                    out.extend(render_qbit_ops_tab(app, id, ops));
+                                }
+                            }
+                            "logs" => {
+                                out.extend(log_view.render(
+                                    id,
+                                    log_kind,
+                                    &logs.get(),
+                                    &rules.get(),
+                                ));
+                            }
+                            _ => {
+                                // VPN & Diagnostics tab
+                                let vpn = snap.get("vpn").cloned().unwrap_or(Value::Null);
+                                let ss = snap.get("server_state").cloned().unwrap_or(Value::Null);
+                                let configured = s_field(&vpn, &["configured_interface"]);
+                                let advice = if stale {
+                                    "Check client connectivity before relying on these figures."
+                                } else if vpn.is_null() {
+                                    "Network interface information is unavailable."
+                                } else if configured.is_empty() {
+                                    "Any interface selected. If you require a VPN, review which interface qBittorrent should use."
+                                } else {
+                                    "An interface is selected. Check routing and VPN protection on the client host."
+                                };
+                                out.push(d::strong_t(advice.into()));
+                                out.push(d::div_t(
+                                    "field-hint",
+                                    "This snapshot cannot verify routing or a VPN kill switch."
+                                        .into(),
+                                ));
+                                let port = i_field(&vpn, &["listen_port"]);
+                                let free_b = i_field(&ss, &["free_space_on_disk"]).max(0) as u64;
+                                let disk = if ss["free_space_on_disk"].is_null() || stale {
+                                    "Unknown".to_string()
+                                } else {
+                                    fmt_bytes(free_b)
+                                };
+                                let warnings = arr_field(&vpn, &["warnings"]);
 
-                    let id_vp = id.clone();
-                    out.push(d::el(
-                        "flex wrap g-6",
-                        vec![d::btn_busy_lbl(
-                            "btn sm",
-                            "Verify Paths & Hardlinks (EXDEV)",
-                            "Verifying...",
-                            Box::new(move || busy.get()),
-                            Box::new(move || {
-                                let enc = url_encode(&id_vp);
-                                spawn_req_cb(
-                                    app,
-                                    "POST",
-                                    crate::api::fmt_wrap(
-                                        "/api/v1/qbit/instances/",
-                                        &(enc),
-                                        "/verify-paths",
-                                    ),
-                                    Some(json!({})),
-                                    Some(busy),
-                                    "Path verification failed",
-                                    Box::new(move |v| {
-                                        let _ = path_rep.try_set(v);
-                                    }),
+                                let iface_opts = id_name_opts(
+                                    &ifaces.get(),
+                                    "Any Interface (Unbound)",
+                                    "id",
+                                    "name",
+                                    true,
                                 );
-                            }),
-                        )],
-                    ));
-                    out.push(render_path_verify_report(&path_rep.get()));
-                }
-            }
-            out
+
+                                let mut vpn_kids = vec![
+                                    d::el(
+                                        "row",
+                                        vec![d::strong_t("Network and storage".to_string())],
+                                    ),
+                                    d::kv_grid(vec![
+                                        ("Free disk", disk, "kv-val mono"),
+                                        (
+                                            "Interface",
+                                            if vpn.is_null() {
+                                                "Unknown".into()
+                                            } else if configured.is_empty() {
+                                                "Any".into()
+                                            } else {
+                                                configured.into()
+                                            },
+                                            "kv-val mono sensitive-text",
+                                        ),
+                                        (
+                                            "Listen Port",
+                                            if port > 0 {
+                                                port.to_string()
+                                            } else {
+                                                "—".to_string()
+                                            },
+                                            "kv-val mono",
+                                        ),
+                                        (
+                                            "Transfers",
+                                            u64_or_dash(&snap, "torrent_count"),
+                                            "kv-val mono",
+                                        ),
+                                    ]),
+                                ];
+                                let mut notes = vec![d::div_t("field-hint","Version compatibility is checked locally. Tracker connectivity and account status are unknown.".into())];
+                                notes.extend(render_whitelist_badges(&snap["capabilities"]));
+                                push_warn_banners(&mut notes, warnings);
+                                let detail = diag.get();
+                                if detail.get("load_error").is_some() {
+                                    notes.push(d::div_t(
+                                        "field-hint",
+                                        s_field(&detail, &["load_error"]).into(),
+                                    ));
+                                } else {
+                                    notes.push(render_instance_diag(&detail));
+                                }
+                                if !locked && !ifaces.get().is_empty() {
+                                    vpn_kids.push(d::el(
+                                        "flex wrap g-6 ai-c",
+                                        vec![
+                                            d::span_t("field-label", "Bind Interface:".to_string()),
+                                            d::select_sig("input-sm", iface_opts, bind_iface),
+                                            busy_btn(
+                                                "btn sm primary",
+                                                "Preview VPN Bind",
+                                                "Validating...",
+                                                busy,
+                                                Box::new(move || {
+                                                    let chosen = bind_iface.get_untracked();
+                                                    let mut map = draft.get_untracked();
+                                                    map.insert(
+                                                        "current_network_interface".to_string(),
+                                                        json!(chosen),
+                                                    );
+                                                    draft.set(map.clone());
+                                                    apply_pref_patch(app, patch_sigs, true, map);
+                                                    tab.set("prefs".to_string());
+                                                }),
+                                            ),
+                                        ],
+                                    ));
+                                }
+                                out.push(d::el("subbox stack g-8", vpn_kids));
+                                out.push(d::details_box(
+                                    "subbox stack",
+                                    "",
+                                    d::text("Peer discovery, client version and diagnostics"),
+                                    notes,
+                                ));
+                                out.push(d::details_box(
+                                    "subbox stack",
+                                    "",
+                                    d::text("Performance counters"),
+                                    vec![
+                                        render_qbit_stats_panel(&ss),
+                                        d::kv_grid(vec![
+                                            (
+                                                "I/O queue",
+                                                u64_or_dash(&ss, "queued_io_jobs"),
+                                                "kv-val mono",
+                                            ),
+                                            (
+                                                "Read overload",
+                                                pct_or_dash(s_field(&ss, &["read_cache_overload"])),
+                                                "kv-val mono",
+                                            ),
+                                            (
+                                                "Write overload",
+                                                pct_or_dash(s_field(
+                                                    &ss,
+                                                    &["write_cache_overload"],
+                                                )),
+                                                "kv-val mono",
+                                            ),
+                                        ]),
+                                    ],
+                                ));
+                            }
+                        }
+                        d::el("stack qbit-content", out)
+                    }),
+                ),
+            ]
         }),
         Box::new(move || {
             vec![d::btn("btn sm", "Refresh", move || {
+                if busy.get_untracked() {
+                    return;
+                }
+                dry_preview.set(Value::Null);
+                problem.set(String::new());
                 fetch_qbit_instances(app);
                 load_tab_data(
-                    inst_id.get_untracked(),
-                    tab.get_untracked(),
-                    log_kind.get_untracked(),
+                    app,
+                    &inst_id.get_untracked(),
+                    &tab.get_untracked(),
+                    &log_kind.get_untracked(),
+                    load_sigs,
                 );
             })]
         }),
@@ -3204,7 +3697,24 @@ pub fn render_qbit_fleet_drawer(app: AppState) -> AnyView {
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_qbit_api_key_fmt;
+    use super::{
+        dry_run_json, id_name_opts, inst_query, is_valid_qbit_api_key_fmt, or_dash, pct_or_dash,
+        qbit_inst_ep, u64_or_dash,
+    };
+    use crate::json_lite::json;
+
+    #[test]
+    fn reviewed_settings_must_match_the_client_and_exact_proposal() {
+        let patch = json!({"listen_port": 4999});
+        let review = json!({"ok":true,"dry_run":true,"instance_id":"primary",
+            "expected_current":{"listen_port":4200},"patch":patch.clone()});
+        assert!(super::reviewed_patch(&review,"primary",&patch));
+        assert!(!super::reviewed_patch(&review,"secondary",&patch));
+        assert!(!super::reviewed_patch(&review,"primary",&json!({"listen_port":5200})));
+        let mut stale = review;
+        stale["expected_current"] = json!({});
+        assert!(!super::reviewed_patch(&stale,"primary",&patch));
+    }
 
     #[test]
     fn validates_qbit_api_key_format() {
@@ -3218,5 +3728,43 @@ mod tests {
         assert!(!is_valid_qbit_api_key_fmt(
             "qbt_AbCdEfGhIjKlMnOpQrStUvWxYz0-"
         ));
+    }
+
+    #[test]
+    fn formats_qbit_drawer_helpers() {
+        assert_eq!(or_dash(""), "—");
+        assert_eq!(or_dash("1.2.3.4"), "1.2.3.4");
+        assert_eq!(pct_or_dash(""), "—");
+        assert_eq!(pct_or_dash("12.5"), "12.5%");
+        assert_eq!(u64_or_dash(&json!({"pid": 42}), "pid"), "42");
+        assert_eq!(u64_or_dash(&json!({}), "pid"), "—");
+        assert_eq!(
+            qbit_inst_ep("main/1", "/managed"),
+            "/api/v1/qbit/instances/main%2F1/managed"
+        );
+        assert_eq!(inst_query(""), "");
+        assert_eq!(inst_query("a b"), "?instance_id=a%20b");
+        assert_eq!(dry_run_json(true), json!({"dry_run": true}));
+        assert_eq!(dry_run_json(false), json!({"dry_run": false}));
+    }
+
+    #[test]
+    fn builds_id_name_opts_with_and_without_dedup() {
+        let items = vec![
+            json!({"id": "wg0", "name": "wg0"}),
+            json!({"id": "eth0", "name": "LAN"}),
+            json!({"id": "", "name": "Ignored"}),
+        ];
+        let deduped = id_name_opts(&items, "Any", "id", "name", true);
+        assert_eq!(
+            deduped,
+            vec![
+                (String::new(), "Any".to_string()),
+                ("wg0".to_string(), "wg0".to_string()),
+                ("eth0".to_string(), "LAN (eth0)".to_string()),
+            ]
+        );
+        let raw = id_name_opts(&items, "Default", "id", "name", false);
+        assert_eq!(raw[1], ("wg0".to_string(), "wg0 (wg0)".to_string()));
     }
 }

@@ -1,17 +1,19 @@
+mod preferences;
+
 use crate::api::{
-    api_delete, api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, f_field,
-    fmt_fixed1, format_local_time_parts, i_field, s_field, spawn_mutation, url_encode,
+    api_req, arr_field, b_field, copy_to_clipboard, f_field, fmt_fixed1, format_local_time_parts,
+    i_field, s_field, spawn_mutation, spawn_req_res, url_encode,
 };
 use crate::components::dom as sk;
-use crate::json_lite::{json, Map, Value};
+use crate::json_lite::{Map, Value};
 use crate::state::AppState;
 use leptos::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen_futures::spawn_local;
 
-#[inline(never)]
+#[inline]
 fn sig_str(s: &str) -> RwSignal<String> {
-    RwSignal::new(s.to_string())
+    sk::sig_str(s)
 }
 
 #[inline(never)]
@@ -19,19 +21,19 @@ fn sig_str_owned(s: String) -> RwSignal<String> {
     RwSignal::new(s)
 }
 
-#[inline(never)]
+#[inline]
 fn sig_bool(v: bool) -> RwSignal<bool> {
-    RwSignal::new(v)
+    sk::sig_bool(v)
 }
 
-#[inline(never)]
+#[inline]
 fn sig_vals() -> RwSignal<Vec<Value>> {
-    RwSignal::new(Vec::new())
+    sk::sig_vals()
 }
 
-#[inline(never)]
+#[inline]
 fn sig_null() -> RwSignal<Value> {
-    RwSignal::new(Value::Null)
+    sk::sig_null()
 }
 
 #[inline(never)]
@@ -51,6 +53,76 @@ fn j_s(s: String) -> Value {
 #[inline(never)]
 fn j_b(b: bool) -> Value {
     Value::Bool(b)
+}
+
+#[inline(never)]
+fn parse_i32(sig: RwSignal<String>, def: i32) -> i32 {
+    sig.get_untracked().trim().parse().unwrap_or(def)
+}
+
+#[inline(never)]
+fn parse_u32(sig: RwSignal<String>, def: u32) -> u32 {
+    sig.get_untracked().trim().parse().unwrap_or(def)
+}
+
+#[inline(never)]
+fn sig_terms(sig: RwSignal<String>) -> Value {
+    Value::from(split_terms(&sig.get_untracked()))
+}
+
+#[inline(never)]
+fn join_arr(v: &Value, key: &str, sep: &str) -> String {
+    arr_field(v, &[key])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+#[inline(never)]
+fn profile_inner(row: &Value) -> &Value {
+    row.get("profile_json")
+        .filter(|v| v.is_object())
+        .unwrap_or(row)
+}
+
+#[inline(never)]
+fn kind_or_fallback(v: &Value, fallback: &str) -> String {
+    str_or_fallback(s_field(v, &["kind"]), fallback)
+}
+
+#[inline(never)]
+fn set_empty_strs(sigs: &[RwSignal<String>]) {
+    for sig in sigs {
+        sig.set(String::new());
+    }
+}
+
+#[inline(never)]
+fn wrap_profile_payload(
+    id: &str,
+    name: String,
+    kind: String,
+    extra: (&'static str, Value),
+    pj_fields: &[(&str, Value)],
+) -> Value {
+    let pj_id = if id.is_empty() { "new" } else { id };
+    let mut pj = Map::with_capacity(3 + pj_fields.len());
+    pj.insert("id".to_string(), j_s(pj_id.to_string()));
+    pj.insert("name".to_string(), j_s(name.clone()));
+    pj.insert("kind".to_string(), j_s(kind.clone()));
+    for (k, v) in pj_fields {
+        pj.insert((*k).to_string(), v.clone());
+    }
+    let mut body = Map::with_capacity(5);
+    body.insert("name".to_string(), j_s(name));
+    body.insert("kind".to_string(), j_s(kind));
+    body.insert(extra.0.to_string(), extra.1);
+    body.insert("profile_json".to_string(), Value::Object(pj));
+    if !id.is_empty() {
+        body.insert("id".to_string(), j_s(id.to_string()));
+    }
+    Value::Object(body)
 }
 
 #[derive(Clone, Copy)]
@@ -468,14 +540,6 @@ const MONITOR_MODES: &[(&str, &str)] = &[
     ("none", "Unmonitored"),
 ];
 
-const SUB_SECTIONS: &[(&str, &str)] = &[
-    ("quality", "Quality Profiles"),
-    ("cf", "Custom Formats"),
-    ("rules", "Definitions & Rules"),
-    ("naming", "Media Naming"),
-    ("lists", "Import Lists"),
-];
-
 fn pair_opts(slice: &[(&str, &str)]) -> Vec<(String, String)> {
     slice
         .iter()
@@ -613,8 +677,8 @@ impl QpItemRow {
         self.quality.is_none() || !self.items.is_empty()
     }
 
-    fn display_name_untracked(&self) -> String {
-        let n = self.name.get_untracked();
+    #[inline(never)]
+    fn display_name_with(&self, n: String) -> String {
         if !n.trim().is_empty() {
             return n;
         }
@@ -629,20 +693,12 @@ impl QpItemRow {
         crate::api::fmt_pre("Item ", &(self.id))
     }
 
+    fn display_name_untracked(&self) -> String {
+        self.display_name_with(self.name.get_untracked())
+    }
+
     fn display_name_tracked(&self) -> String {
-        let n = self.name.get();
-        if !n.trim().is_empty() {
-            return n;
-        }
-        if let Some(ref q) = self.quality {
-            return lookup_quality_by_key(q)
-                .map(|m| m.title.to_string())
-                .unwrap_or_else(|| q.clone());
-        }
-        if !self.items.is_empty() {
-            return crate::api::fmt_pre("Group ", &(self.id));
-        }
-        crate::api::fmt_pre("Item ", &(self.id))
+        self.display_name_with(self.name.get())
     }
 
     fn matches_cutoff(&self, kind: &str, cutoff_id: u32) -> bool {
@@ -664,16 +720,23 @@ impl QpItemRow {
 
     fn to_json(&self) -> Value {
         let n = self.name.get_untracked();
-        json!({
-            "id": self.id,
-            "name": if n.trim().is_empty() { Value::Null } else { Value::String(n) },
-            "quality": self.quality,
-            "items": self.items,
-            "allowed": self.allowed.get_untracked(),
-            "min_size": self.min_size,
-            "max_size": self.max_size,
-            "preferred_size": self.preferred_size,
-        })
+        j_obj(&[
+            ("id", Value::from(self.id)),
+            (
+                "name",
+                if n.trim().is_empty() {
+                    Value::Null
+                } else {
+                    j_s(n)
+                },
+            ),
+            ("quality", Value::from(self.quality.clone())),
+            ("items", Value::from(self.items.clone())),
+            ("allowed", j_b(self.allowed.get_untracked())),
+            ("min_size", Value::from(self.min_size)),
+            ("max_size", Value::from(self.max_size)),
+            ("preferred_size", Value::from(self.preferred_size)),
+        ])
     }
 }
 
@@ -913,6 +976,8 @@ fn cf_score_lookup(scores: &BTreeMap<String, i32>, cf: &Value) -> i32 {
 
 #[derive(Clone, Copy)]
 struct QpForm {
+    // Signals must survive the option list or group row which created them.
+    rows: StoredValue<Owner>,
     open: RwSignal<bool>,
     id: RwSignal<String>,
     name: RwSignal<String>,
@@ -939,6 +1004,7 @@ struct QpForm {
 impl QpForm {
     fn new() -> Self {
         Self {
+            rows: StoredValue::new(Owner::new()),
             open: sig_bool(false),
             id: sig_str(""),
             name: sig_str(""),
@@ -973,7 +1039,10 @@ impl QpForm {
             }
             let sc = cf_score_lookup(raw_scores, cf);
             used.insert(cid.clone());
-            map.insert(cid, RwSignal::new(sc.to_string()));
+            map.insert(
+                cid,
+                self.rows.get_value().with(|| RwSignal::new(sc.to_string())),
+            );
         }
         let mut extra = BTreeMap::new();
         for (k, &v) in raw_scores {
@@ -985,8 +1054,11 @@ impl QpForm {
         self.extra_scores.set(extra);
     }
 
-    fn open_blank(&self, kind: &str, cfs: &[Value]) {
-        let items = default_qp_items(kind);
+    fn prepare(&self, kind: &str, cfs: &[Value]) {
+        let items = self
+            .rows
+            .get_value()
+            .with_cleanup(|| default_qp_items(kind));
         let cut = quality_id_for(kind, "bluray2160p");
         self.id.set(String::new());
         self.name.set(String::new());
@@ -1007,22 +1079,16 @@ impl QpForm {
         self.init_cf_scores(cfs, &BTreeMap::new());
         self.cf_search.set(String::new());
         self.cf_filter.set("all".to_string());
-        self.open.set(true);
     }
 
     fn open_from_row(&self, row: &Value, fallback_kind: &str, clone_mode: bool, cfs: &[Value]) {
-        let pj = row
-            .get("profile_json")
-            .filter(|v| v.is_object())
-            .unwrap_or(row);
-        let k_raw = s_field(row, &["kind"]);
-        let kind = if k_raw.is_empty() {
-            fallback_kind.to_string()
-        } else {
-            k_raw.to_string()
-        };
+        let pj = profile_inner(row);
+        let kind = kind_or_fallback(row, fallback_kind);
         let orig_name = s_field(row, &["name"]);
-        let items = parse_qp_items(pj, &kind);
+        let items = self
+            .rows
+            .get_value()
+            .with_cleanup(|| parse_qp_items(pj, &kind));
         let cut = resolve_cutoff_id(pj, &items);
         let raw_scores = extract_format_scores(pj);
 
@@ -1114,36 +1180,32 @@ impl QpForm {
         } else {
             raw_id.clone()
         };
-        let min_fs: i32 = self
-            .min_format_score
-            .get_untracked()
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        let cut_fs: i32 = self
-            .cutoff_format_score
-            .get_untracked()
-            .trim()
-            .parse()
-            .unwrap_or(0);
-        let upg_fs: i32 = self
-            .min_upgrade_format_score
-            .get_untracked()
-            .trim()
-            .parse()
-            .unwrap_or(1);
-
+        let number = |sig: RwSignal<String>| {
+            sig.get_untracked()
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| "Enter a whole number for each format score".to_string())
+        };
+        let min_fs = number(self.min_format_score)?;
+        let cut_fs = number(self.cutoff_format_score)?;
+        let upg_fs = number(self.min_upgrade_format_score)?;
+        let items = self.items.get_untracked();
+        let cutoff = self.cutoff_id.get_untracked();
+        if !items.iter().any(|it| it.allowed.get_untracked()) {
+            return Err("Allow at least one quality".into());
+        }
+        if self.upgrade_allowed.get_untracked()
+            && !items
+                .iter()
+                .any(|it| it.allowed.get_untracked() && it.matches_cutoff(&kind, cutoff))
+        {
+            return Err("Choose an allowed quality as the upgrade target".into());
+        }
         let mut scores = self.extra_scores.get_untracked();
         for (cid, sig) in self.cf_scores.get_untracked() {
-            let n: i32 = sig.get_untracked().trim().parse().unwrap_or(0);
-            scores.insert(cid, n);
+            scores.insert(cid, number(sig)?);
         }
-        let items_json: Vec<Value> = self
-            .items
-            .get_untracked()
-            .iter()
-            .map(QpItemRow::to_json)
-            .collect();
+        let items_json: Vec<Value> = items.iter().map(QpItemRow::to_json).collect();
         let src_app = self.source_app.get_untracked();
         let pj = j_obj(&[
             ("id", j_s(eff_id)),
@@ -1181,19 +1243,19 @@ impl QpForm {
         ]);
         if let Some(o) = body.as_object_mut() {
             if !raw_id.is_empty() {
-                o.insert("id".to_string(), json!(raw_id));
+                o.insert("id".to_string(), j_s(raw_id));
+            } else {
+                o.insert("create_only".into(), j_b(true));
             }
-            if let Some(sa) = src_app {
-                o.insert("source_app".to_string(), json!(sa));
-            }
-            if let Some(tid) = self.trash_id.get_untracked() {
-                o.insert("trash_id".to_string(), json!(tid));
-            }
-            if let Some(ss) = self.score_set.get_untracked() {
-                o.insert("score_set".to_string(), json!(ss));
-            }
-            if let Some(mb) = self.managed_by.get_untracked() {
-                o.insert("managed_by".to_string(), json!(mb));
+            for (k, val) in [
+                ("source_app", src_app),
+                ("trash_id", self.trash_id.get_untracked()),
+                ("score_set", self.score_set.get_untracked()),
+                ("managed_by", self.managed_by.get_untracked()),
+            ] {
+                if let Some(s) = val {
+                    o.insert(k.to_string(), j_s(s));
+                }
             }
         }
         Ok(body)
@@ -1555,103 +1617,88 @@ impl CfSpecRow {
         if name.is_empty() {
             return Err("Each condition needs a non-empty name".to_string());
         }
+        let cond_err = |msg: &str| Err(crate::api::sbuf!("Condition '", name, "': ", msg));
         let kind = self.kind.get_untracked();
-        let spec_obj = match kind.as_str() {
-            "release_title" | "release_group" | "edition" => {
-                let pat = self.pattern.get_untracked();
-                let p = pat.trim();
-                if p.is_empty() {
-                    return Err(crate::api::fmt_wrap(
-                        "Condition '",
-                        &(name),
-                        "' needs a regex pattern",
-                    ));
+        let spec_obj =
+            match kind.as_str() {
+                "release_title" | "release_group" | "edition" => {
+                    let pat = self.pattern.get_untracked();
+                    let p = pat.trim();
+                    if p.is_empty() {
+                        return Err(crate::api::fmt_wrap(
+                            "Condition '",
+                            &(name),
+                            "' needs a regex pattern",
+                        ));
+                    }
+                    j_obj(&[("kind", j_s(kind)), ("pattern", j_s(p.to_string()))])
                 }
-                j_obj(&[("kind", j_s(kind)), ("pattern", j_s(p.to_string()))])
-            }
-            "source" => j_obj(&[
-                ("kind", j_s("source".to_string())),
-                ("source", j_s(self.source.get_untracked())),
-            ]),
-            "resolution" => {
-                let res: u32 = self
-                    .resolution
-                    .get_untracked()
-                    .trim()
-                    .parse()
-                    .unwrap_or(1080);
-                j_obj(&[
-                    ("kind", j_s("resolution".to_string())),
-                    ("resolution", Value::from(res)),
-                ])
-            }
-            "quality_modifier" => j_obj(&[
-                ("kind", j_s("quality_modifier".to_string())),
-                ("modifier", j_s(self.modifier.get_untracked())),
-            ]),
-            "language" => j_obj(&[
-                ("kind", j_s("language".to_string())),
-                ("language", j_s(self.language.get_untracked())),
-                ("except_language", j_b(self.except_language.get_untracked())),
-            ]),
-            "indexer_flag" => {
-                let flag: u32 = self.flag.get_untracked().trim().parse().unwrap_or(1);
-                j_obj(&[
-                    ("kind", j_s("indexer_flag".to_string())),
-                    ("flag", Value::from(flag)),
-                ])
-            }
-            "size" => {
-                let min_gb: f64 = self.min_gb.get_untracked().trim().parse().map_err(|_| {
-                    crate::api::fmt_wrap("Condition '", &(name), "': invalid Min GB")
-                })?;
-                let max_gb: f64 = self.max_gb.get_untracked().trim().parse().map_err(|_| {
-                    crate::api::fmt_wrap("Condition '", &(name), "': invalid Max GB")
-                })?;
-                if min_gb < 0.0 || max_gb < 0.0 || (max_gb > 0.0 && min_gb > max_gb) {
-                    return Err(crate::api::fmt_wrap(
-                        "Condition '",
-                        &(name),
-                        "': invalid size bounds",
-                    ));
+                "source" => j_obj(&[
+                    ("kind", j_s(kind)),
+                    ("source", j_s(self.source.get_untracked())),
+                ]),
+                "resolution" => j_obj(&[
+                    ("kind", j_s(kind)),
+                    ("resolution", Value::from(parse_u32(self.resolution, 1080))),
+                ]),
+                "quality_modifier" => j_obj(&[
+                    ("kind", j_s(kind)),
+                    ("modifier", j_s(self.modifier.get_untracked())),
+                ]),
+                "language" => j_obj(&[
+                    ("kind", j_s(kind)),
+                    ("language", j_s(self.language.get_untracked())),
+                    ("except_language", j_b(self.except_language.get_untracked())),
+                ]),
+                "indexer_flag" => j_obj(&[
+                    ("kind", j_s(kind)),
+                    ("flag", Value::from(parse_u32(self.flag, 1))),
+                ]),
+                "size" => {
+                    let min_gb: f64 =
+                        self.min_gb.get_untracked().trim().parse().map_err(|_| {
+                            crate::api::sbuf!("Condition '", name, "': invalid Min GB")
+                        })?;
+                    let max_gb: f64 =
+                        self.max_gb.get_untracked().trim().parse().map_err(|_| {
+                            crate::api::sbuf!("Condition '", name, "': invalid Max GB")
+                        })?;
+                    if min_gb < 0.0 || max_gb < 0.0 || (max_gb > 0.0 && min_gb > max_gb) {
+                        return cond_err("invalid size bounds");
+                    }
+                    j_obj(&[
+                        ("kind", j_s(kind)),
+                        ("min_gb", Value::from(min_gb)),
+                        ("max_gb", Value::from(max_gb)),
+                    ])
                 }
-                j_obj(&[
-                    ("kind", j_s("size".to_string())),
-                    ("min_gb", Value::from(min_gb)),
-                    ("max_gb", Value::from(max_gb)),
-                ])
-            }
-            "release_type" => j_obj(&[
-                ("kind", j_s("release_type".to_string())),
-                ("release_type", j_s(self.release_type.get_untracked())),
-            ]),
-            "year" => {
-                let min: u16 = self.year_min.get_untracked().trim().parse().map_err(|_| {
-                    crate::api::fmt_wrap("Condition '", &(name), "': invalid min year")
-                })?;
-                let max: u16 = self.year_max.get_untracked().trim().parse().map_err(|_| {
-                    crate::api::fmt_wrap("Condition '", &(name), "': invalid max year")
-                })?;
-                if min > max {
-                    return Err(crate::api::fmt_wrap(
-                        "Condition '",
-                        &(name),
-                        "': min year > max year",
-                    ));
+                "release_type" => j_obj(&[
+                    ("kind", j_s(kind)),
+                    ("release_type", j_s(self.release_type.get_untracked())),
+                ]),
+                "year" => {
+                    let min: u16 = self.year_min.get_untracked().trim().parse().map_err(|_| {
+                        crate::api::sbuf!("Condition '", name, "': invalid min year")
+                    })?;
+                    let max: u16 = self.year_max.get_untracked().trim().parse().map_err(|_| {
+                        crate::api::sbuf!("Condition '", name, "': invalid max year")
+                    })?;
+                    if min > max {
+                        return cond_err("min year > max year");
+                    }
+                    j_obj(&[
+                        ("kind", j_s(kind)),
+                        ("min", Value::from(min)),
+                        ("max", Value::from(max)),
+                    ])
                 }
-                j_obj(&[
-                    ("kind", j_s("year".to_string())),
-                    ("min", Value::from(min)),
-                    ("max", Value::from(max)),
-                ])
-            }
-            other => {
-                return Err(crate::api::fmt_pre(
-                    "Unsupported condition kind: ",
-                    &(other),
-                ))
-            }
-        };
+                other => {
+                    return Err(crate::api::fmt_pre(
+                        "Unsupported condition kind: ",
+                        &(other),
+                    ))
+                }
+            };
         Ok(j_obj(&[
             ("name", j_s(name.to_string())),
             ("negate", j_b(self.negate.get_untracked())),
@@ -1702,12 +1749,7 @@ impl CfForm {
     }
 
     fn apply_value(&self, v: &Value, fallback_kind: &str, clone_mode: bool, keep_id: bool) {
-        let k_raw = s_field(v, &["kind"]);
-        let kind = if k_raw.is_empty() {
-            fallback_kind.to_string()
-        } else {
-            k_raw.to_string()
-        };
+        let kind = kind_or_fallback(v, fallback_kind);
         let is_movie = kind == "movie";
         let mut specs: Vec<CfSpecRow> = arr_field(v, &["specs_json", "specifications", "specs"])
             .iter()
@@ -1771,18 +1813,18 @@ impl CfForm {
             let n: i32 = def_score
                 .parse()
                 .map_err(|_| "Default score must be a whole integer".to_string())?;
-            json!(n)
+            Value::from(n)
         };
         let mut obj = Map::new();
         let raw_id = self.id.get_untracked();
         if !raw_id.trim().is_empty() {
-            obj.insert("id".to_string(), json!(raw_id.trim()));
+            obj.insert("id".to_string(), j_s(raw_id.trim().to_string()));
         }
-        obj.insert("name".to_string(), json!(name));
-        obj.insert("kind".to_string(), json!(self.kind.get_untracked()));
+        obj.insert("name".to_string(), j_s(name.to_string()));
+        obj.insert("kind".to_string(), j_s(self.kind.get_untracked()));
         obj.insert(
             "include_when_renaming".to_string(),
-            json!(self.include_when_renaming.get_untracked()),
+            j_b(self.include_when_renaming.get_untracked()),
         );
         obj.insert("default_score".to_string(), score_val);
         obj.insert("specifications".to_string(), Value::Array(specs_json));
@@ -1791,19 +1833,21 @@ impl CfForm {
 
     fn refresh_json(&self) {
         let v = self.to_payload().unwrap_or_else(|_| {
-            json!({
-                "name": self.name.get_untracked(),
-                "kind": self.kind.get_untracked(),
-                "include_when_renaming": self.include_when_renaming.get_untracked(),
-                "specifications": []
-            })
+            j_obj(&[
+                ("name", j_s(self.name.get_untracked())),
+                ("kind", j_s(self.kind.get_untracked())),
+                (
+                    "include_when_renaming",
+                    j_b(self.include_when_renaming.get_untracked()),
+                ),
+                ("specifications", Value::Array(Vec::new())),
+            ])
         });
-        self.raw_json
-            .set(crate::json_lite::to_string_pretty(&v).unwrap_or_default());
+        set_pretty(self.raw_json, &v);
     }
 }
 
-fn str_or_fallback(s: &str, fallback: &'static str) -> String {
+fn str_or_fallback(s: &str, fallback: &str) -> String {
     if s.is_empty() {
         fallback.to_string()
     } else {
@@ -1889,15 +1933,17 @@ impl RelForm {
     }
 
     fn open_blank(&self, kind: &str) {
-        self.id.set(String::new());
-        self.name.set(String::new());
+        set_empty_strs(&[
+            self.id,
+            self.name,
+            self.required,
+            self.ignored,
+            self.tags,
+            self.excluded_tags,
+            self.indexer_ids,
+        ]);
         self.kind.set(kind.to_string());
         self.enabled.set(true);
-        self.required.set(String::new());
-        self.ignored.set(String::new());
-        self.tags.set(String::new());
-        self.excluded_tags.set(String::new());
-        self.indexer_ids.set(String::new());
         self.air_date_restriction.set(false);
         self.air_date_grace_hours.set("0".to_string());
         self.allow_season_pack.set(false);
@@ -1905,42 +1951,20 @@ impl RelForm {
     }
 
     fn open_from_row(&self, row: &Value, fallback_kind: &str) {
-        let pj = row
-            .get("profile_json")
-            .filter(|v| v.is_object())
-            .unwrap_or(row);
-        let k_raw = s_field(row, &["kind"]);
-        let join_lines = |v: &Value, key: &str| -> String {
-            arr_field(v, &[key])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let join_csv = |v: &Value, key: &str| -> String {
-            arr_field(v, &[key])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let pj = profile_inner(row);
         self.id.set(s_field(row, &["id"]).to_string());
         self.name.set(s_field(row, &["name"]).to_string());
-        self.kind.set(if k_raw.is_empty() {
-            fallback_kind.to_string()
-        } else {
-            k_raw.to_string()
-        });
+        self.kind.set(kind_or_fallback(row, fallback_kind));
         self.enabled.set(
             row.get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| pj.get("enabled").and_then(Value::as_bool).unwrap_or(true)),
         );
-        self.required.set(join_lines(pj, "required"));
-        self.ignored.set(join_lines(pj, "ignored"));
-        self.tags.set(join_csv(pj, "tags"));
-        self.excluded_tags.set(join_csv(pj, "excluded_tags"));
-        self.indexer_ids.set(join_csv(pj, "indexer_ids"));
+        self.required.set(join_arr(pj, "required", "\n"));
+        self.ignored.set(join_arr(pj, "ignored", "\n"));
+        self.tags.set(join_arr(pj, "tags", ", "));
+        self.excluded_tags.set(join_arr(pj, "excluded_tags", ", "));
+        self.indexer_ids.set(join_arr(pj, "indexer_ids", ", "));
         self.air_date_restriction
             .set(b_field(pj, &["air_date_restriction"]));
         self.air_date_grace_hours
@@ -1950,6 +1974,41 @@ impl RelForm {
             &["allow_season_pack_without_all_episodes_aired"],
         ));
         self.open.set(true);
+    }
+
+    fn build_payload(&self) -> Result<(String, Value), String> {
+        let name = self.name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            return Err("Enter a release profile name".to_string());
+        }
+        let id = self.id.get_untracked().trim().to_string();
+        let kind = self.kind.get_untracked();
+        let enabled = self.enabled.get_untracked();
+        let grace = parse_i32(self.air_date_grace_hours, 0);
+        let body = wrap_profile_payload(
+            &id,
+            name,
+            kind,
+            ("enabled", j_b(enabled)),
+            &[
+                ("enabled", j_b(enabled)),
+                ("required", sig_terms(self.required)),
+                ("ignored", sig_terms(self.ignored)),
+                (
+                    "air_date_restriction",
+                    j_b(self.air_date_restriction.get_untracked()),
+                ),
+                ("air_date_grace_period_hours", Value::from(grace)),
+                (
+                    "allow_season_pack_without_all_episodes_aired",
+                    j_b(self.allow_season_pack.get_untracked()),
+                ),
+                ("indexer_ids", sig_terms(self.indexer_ids)),
+                ("tags", sig_terms(self.tags)),
+                ("excluded_tags", sig_terms(self.excluded_tags)),
+            ],
+        );
+        Ok((id, body))
     }
 }
 
@@ -1992,8 +2051,7 @@ impl DelForm {
     }
 
     fn open_blank(&self, kind: &str) {
-        self.id.set(String::new());
-        self.name.set(String::new());
+        set_empty_strs(&[self.id, self.name, self.tags]);
         self.kind.set(kind.to_string());
         self.order_index.set("10".to_string());
         self.preferred_protocol.set("torrent".to_string());
@@ -2004,29 +2062,15 @@ impl DelForm {
         self.bypass_highest.set(true);
         self.bypass_cf.set(false);
         self.min_cf_score.set("0".to_string());
-        self.tags.set(String::new());
         self.open.set(true);
     }
 
     fn open_from_row(&self, row: &Value, fallback_kind: &str) {
-        let pj = row
-            .get("profile_json")
-            .filter(|v| v.is_object())
-            .unwrap_or(row);
-        let k_raw = s_field(row, &["kind"]);
-        let tags = arr_field(pj, &["tags"])
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let pj = profile_inner(row);
         let pref = s_field(pj, &["preferred_protocol", "preferredProtocol"]);
         self.id.set(s_field(row, &["id"]).to_string());
         self.name.set(s_field(row, &["name"]).to_string());
-        self.kind.set(if k_raw.is_empty() {
-            fallback_kind.to_string()
-        } else {
-            k_raw.to_string()
-        });
+        self.kind.set(kind_or_fallback(row, fallback_kind));
         self.order_index.set(
             row.get("order_index")
                 .or_else(|| pj.get("order"))
@@ -2079,8 +2123,49 @@ impl DelForm {
             )
             .to_string(),
         );
-        self.tags.set(tags);
+        self.tags.set(join_arr(pj, "tags", ", "));
         self.open.set(true);
+    }
+
+    fn build_payload(&self) -> Result<(String, Value), String> {
+        let name = self.name.get_untracked().trim().to_string();
+        if name.is_empty() {
+            return Err("Enter a delay profile name".to_string());
+        }
+        let order_idx = parse_i32(self.order_index, 0);
+        let t_delay = parse_u32(self.torrent_delay_mins, 0);
+        let u_delay = parse_u32(self.usenet_delay_mins, 0);
+        let min_cf = parse_i32(self.min_cf_score, 0);
+        let id = self.id.get_untracked().trim().to_string();
+        let kind = self.kind.get_untracked();
+        let body = wrap_profile_payload(
+            &id,
+            name,
+            kind,
+            ("order_index", Value::from(order_idx)),
+            &[
+                ("enable_usenet", j_b(self.enable_usenet.get_untracked())),
+                ("enable_torrent", j_b(self.enable_torrent.get_untracked())),
+                (
+                    "preferred_protocol",
+                    j_s(self.preferred_protocol.get_untracked()),
+                ),
+                ("usenet_delay_mins", Value::from(u_delay)),
+                ("torrent_delay_mins", Value::from(t_delay)),
+                ("order", Value::from(order_idx)),
+                (
+                    "bypass_if_highest_quality",
+                    j_b(self.bypass_highest.get_untracked()),
+                ),
+                (
+                    "bypass_if_above_custom_format_score",
+                    j_b(self.bypass_cf.get_untracked()),
+                ),
+                ("minimum_custom_format_score", Value::from(min_cf)),
+                ("tags", sig_terms(self.tags)),
+            ],
+        );
+        Ok((id, body))
     }
 }
 
@@ -2181,160 +2266,168 @@ impl NamingForm {
         } else {
             multi.to_ascii_lowercase()
         });
-        self.standard_episode.set(pick(
-            &["standard_episode_format", "standardEpisodeFormat"],
-            DEF_STD_EP,
-        ));
-        self.daily_episode.set(pick(
-            &["daily_episode_format", "dailyEpisodeFormat"],
-            DEF_DAILY_EP,
-        ));
-        self.anime_episode.set(pick(
-            &["anime_episode_format", "animeEpisodeFormat"],
-            DEF_ANIME_EP,
-        ));
-        self.series_folder.set(pick(
-            &["series_folder_format", "seriesFolderFormat"],
-            DEF_SERIES_DIR,
-        ));
-        self.season_folder.set(pick(
-            &["season_folder_format", "seasonFolderFormat"],
-            DEF_SEASON_DIR,
-        ));
-        self.specials_folder.set(pick(
-            &["specials_folder_format", "specialsFolderFormat"],
-            DEF_SPECIALS_DIR,
-        ));
-        self.movie_folder.set(pick(
-            &["movie_folder_format", "movieFolderFormat"],
-            DEF_MOVIE_DIR,
-        ));
-        self.standard_movie.set(pick(
-            &["standard_movie_format", "standardMovieFormat"],
-            DEF_STD_MOVIE,
-        ));
+        for &(snake, camel, sig, fallback) in &[
+            (
+                "standard_episode_format",
+                "standardEpisodeFormat",
+                self.standard_episode,
+                DEF_STD_EP,
+            ),
+            (
+                "daily_episode_format",
+                "dailyEpisodeFormat",
+                self.daily_episode,
+                DEF_DAILY_EP,
+            ),
+            (
+                "anime_episode_format",
+                "animeEpisodeFormat",
+                self.anime_episode,
+                DEF_ANIME_EP,
+            ),
+            (
+                "series_folder_format",
+                "seriesFolderFormat",
+                self.series_folder,
+                DEF_SERIES_DIR,
+            ),
+            (
+                "season_folder_format",
+                "seasonFolderFormat",
+                self.season_folder,
+                DEF_SEASON_DIR,
+            ),
+            (
+                "specials_folder_format",
+                "specialsFolderFormat",
+                self.specials_folder,
+                DEF_SPECIALS_DIR,
+            ),
+            (
+                "movie_folder_format",
+                "movieFolderFormat",
+                self.movie_folder,
+                DEF_MOVIE_DIR,
+            ),
+            (
+                "standard_movie_format",
+                "standardMovieFormat",
+                self.standard_movie,
+                DEF_STD_MOVIE,
+            ),
+        ] {
+            sig.set(pick(&[snake, camel], fallback));
+        }
     }
 
     #[inline(never)]
     fn build_naming_json(self, kind: &str, camel: bool) -> Value {
-        let mut pairs = vec![
-            (
-                if kind == "movie" {
-                    if camel {
-                        "renameMovies"
-                    } else {
-                        "rename_movies"
-                    }
-                } else if camel {
-                    "renameEpisodes"
-                } else {
-                    "rename_episodes"
-                },
-                j_b(self.rename_enabled.get_untracked()),
-            ),
-            (
-                if camel {
-                    "replaceIllegalCharacters"
-                } else {
-                    "replace_illegal_characters"
-                },
-                j_b(self.replace_illegal.get_untracked()),
-            ),
-            (
-                if camel {
-                    "colonReplacementFormat"
-                } else {
-                    "colon_replacement_format"
-                },
-                j_s(self.colon_mode.get_untracked()),
-            ),
-            (
-                if camel {
-                    "customColonReplacementFormat"
-                } else {
-                    "custom_colon_replacement_format"
-                },
-                j_s(self.custom_colon.get_untracked()),
-            ),
-        ];
-        if kind == "movie" {
-            pairs.push((
-                if camel {
-                    "movieFolderFormat"
-                } else {
-                    "movie_folder_format"
-                },
-                j_s(self.movie_folder.get_untracked()),
-            ));
-            pairs.push((
-                if camel {
-                    "standardMovieFormat"
-                } else {
-                    "standard_movie_format"
-                },
-                j_s(self.standard_movie.get_untracked()),
-            ));
+        let is_movie = kind == "movie";
+        let mut m = Map::new();
+        let ins_b = |m: &mut Map, snake: &str, cam: &str, sig: RwSignal<bool>| {
+            m.insert(
+                (if camel { cam } else { snake }).to_string(),
+                j_b(sig.get_untracked()),
+            );
+        };
+        let ins_s = |m: &mut Map, fields: &[(&str, &str, RwSignal<String>)]| {
+            for &(snake, cam, sig) in fields {
+                m.insert(
+                    (if camel { cam } else { snake }).to_string(),
+                    j_s(sig.get_untracked()),
+                );
+            }
+        };
+        if is_movie {
+            ins_b(&mut m, "rename_movies", "renameMovies", self.rename_enabled);
         } else {
-            pairs.extend([
-                (
-                    if camel {
-                        "multiEpisodeStyle"
-                    } else {
-                        "multi_episode_style"
-                    },
-                    j_s(self.multi_ep_style.get_untracked()),
-                ),
-                (
-                    if camel {
-                        "standardEpisodeFormat"
-                    } else {
-                        "standard_episode_format"
-                    },
-                    j_s(self.standard_episode.get_untracked()),
-                ),
-                (
-                    if camel {
-                        "dailyEpisodeFormat"
-                    } else {
-                        "daily_episode_format"
-                    },
-                    j_s(self.daily_episode.get_untracked()),
-                ),
-                (
-                    if camel {
-                        "animeEpisodeFormat"
-                    } else {
-                        "anime_episode_format"
-                    },
-                    j_s(self.anime_episode.get_untracked()),
-                ),
-                (
-                    if camel {
-                        "seriesFolderFormat"
-                    } else {
-                        "series_folder_format"
-                    },
-                    j_s(self.series_folder.get_untracked()),
-                ),
-                (
-                    if camel {
-                        "seasonFolderFormat"
-                    } else {
-                        "season_folder_format"
-                    },
-                    j_s(self.season_folder.get_untracked()),
-                ),
-                (
-                    if camel {
-                        "specialsFolderFormat"
-                    } else {
-                        "specials_folder_format"
-                    },
-                    j_s(self.specials_folder.get_untracked()),
-                ),
-            ]);
+            ins_b(
+                &mut m,
+                "rename_episodes",
+                "renameEpisodes",
+                self.rename_enabled,
+            );
         }
-        j_obj(&pairs)
+        ins_b(
+            &mut m,
+            "replace_illegal_characters",
+            "replaceIllegalCharacters",
+            self.replace_illegal,
+        );
+        ins_s(
+            &mut m,
+            &[
+                (
+                    "colon_replacement_format",
+                    "colonReplacementFormat",
+                    self.colon_mode,
+                ),
+                (
+                    "custom_colon_replacement_format",
+                    "customColonReplacementFormat",
+                    self.custom_colon,
+                ),
+            ],
+        );
+        if is_movie {
+            ins_s(
+                &mut m,
+                &[
+                    (
+                        "movie_folder_format",
+                        "movieFolderFormat",
+                        self.movie_folder,
+                    ),
+                    (
+                        "standard_movie_format",
+                        "standardMovieFormat",
+                        self.standard_movie,
+                    ),
+                ],
+            );
+        } else {
+            ins_s(
+                &mut m,
+                &[
+                    (
+                        "multi_episode_style",
+                        "multiEpisodeStyle",
+                        self.multi_ep_style,
+                    ),
+                    (
+                        "standard_episode_format",
+                        "standardEpisodeFormat",
+                        self.standard_episode,
+                    ),
+                    (
+                        "daily_episode_format",
+                        "dailyEpisodeFormat",
+                        self.daily_episode,
+                    ),
+                    (
+                        "anime_episode_format",
+                        "animeEpisodeFormat",
+                        self.anime_episode,
+                    ),
+                    (
+                        "series_folder_format",
+                        "seriesFolderFormat",
+                        self.series_folder,
+                    ),
+                    (
+                        "season_folder_format",
+                        "seasonFolderFormat",
+                        self.season_folder,
+                    ),
+                    (
+                        "specials_folder_format",
+                        "specialsFolderFormat",
+                        self.specials_folder,
+                    ),
+                ],
+            );
+        }
+        Value::Object(m)
     }
 
     fn to_canonical_json(self, kind: &str) -> Value {
@@ -2398,91 +2491,72 @@ impl ImportListForm {
     }
 
     fn open_blank(&self, kind: &str, default_qp: &str) {
-        self.id.set(String::new());
-        self.name.set(String::new());
+        set_empty_strs(&[
+            self.id,
+            self.name,
+            self.tags,
+            self.vault_secret_key,
+            self.cfg_url,
+            self.cfg_user,
+            self.cfg_slug,
+            self.cfg_list_id,
+            self.cfg_client_id,
+        ]);
         self.kind.set(kind.to_string());
         self.provider.set("trakt".to_string());
         self.enabled.set(true);
         self.enable_auto_add.set(true);
         self.search_on_add.set(false);
         self.monitor_mode.set("all".to_string());
-        self.quality_profile.set(if default_qp.is_empty() {
-            "HD-1080p".to_string()
-        } else {
-            default_qp.to_string()
-        });
+        self.quality_profile
+            .set(str_or_fallback(default_qp, "HD-1080p"));
         self.root_path.set(if kind == "movie" {
             "/media/movies".to_string()
         } else {
             "/media/tv".to_string()
         });
-        self.tags.set(String::new());
         self.sync_interval_mins.set("360".to_string());
-        self.vault_secret_key.set(String::new());
-        self.cfg_url.set(String::new());
-        self.cfg_user.set(String::new());
-        self.cfg_slug.set(String::new());
-        self.cfg_list_id.set(String::new());
         self.cfg_endpoint.set(if kind == "movie" {
             "movies/trending".to_string()
         } else {
             "shows/trending".to_string()
         });
-        self.cfg_client_id.set(String::new());
         self.open.set(true);
     }
 
     fn open_from_value(&self, v: &Value, fallback_kind: &str) {
         let cfg = v.get("config_json").unwrap_or(&Value::Null);
-        let k_raw = s_field(v, &["kind"]);
         let secs = i_field(v, &["sync_interval_secs"]).max(300);
-        let tags = arr_field(v, &["tags"])
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mon = s_field(v, &["monitor_mode"]);
-        let prov = s_field(v, &["provider"]);
-        let qp = s_field(v, &["quality_profile"]);
 
         self.id.set(s_field(v, &["id"]).to_string());
         self.name.set(s_field(v, &["name"]).to_string());
-        self.kind.set(if k_raw.is_empty() {
-            fallback_kind.to_string()
-        } else {
-            k_raw.to_string()
-        });
-        self.provider.set(if prov.is_empty() {
-            "trakt".to_string()
-        } else {
-            prov.to_string()
-        });
+        self.kind.set(kind_or_fallback(v, fallback_kind));
+        self.provider
+            .set(str_or_fallback(s_field(v, &["provider"]), "trakt"));
         self.enabled.set(b_field(v, &["enabled"]));
         self.enable_auto_add.set(b_field(v, &["enable_auto_add"]));
         self.search_on_add.set(b_field(v, &["search_on_add"]));
-        self.monitor_mode.set(if mon.is_empty() {
-            "all".to_string()
-        } else {
-            mon.to_string()
-        });
-        self.quality_profile.set(if qp.is_empty() {
-            "HD-1080p".to_string()
-        } else {
-            qp.to_string()
-        });
+        self.monitor_mode
+            .set(str_or_fallback(s_field(v, &["monitor_mode"]), "all"));
+        self.quality_profile.set(str_or_fallback(
+            s_field(v, &["quality_profile"]),
+            "HD-1080p",
+        ));
         self.root_path.set(s_field(v, &["root_path"]).to_string());
-        self.tags.set(tags);
+        self.tags.set(join_arr(v, "tags", ", "));
         self.sync_interval_mins.set((secs / 60).max(5).to_string());
         self.vault_secret_key
             .set(s_field(v, &["vault_secret_key"]).to_string());
-        self.cfg_url.set(s_field(cfg, &["url"]).to_string());
-        self.cfg_user.set(s_field(cfg, &["user"]).to_string());
-        self.cfg_slug.set(s_field(cfg, &["slug"]).to_string());
-        self.cfg_list_id.set(s_field(cfg, &["list_id"]).to_string());
-        self.cfg_endpoint
-            .set(s_field(cfg, &["endpoint"]).to_string());
-        self.cfg_client_id
-            .set(s_field(cfg, &["client_id"]).to_string());
+        for (k, sig) in [
+            ("url", self.cfg_url),
+            ("user", self.cfg_user),
+            ("slug", self.cfg_slug),
+            ("list_id", self.cfg_list_id),
+            ("endpoint", self.cfg_endpoint),
+            ("client_id", self.cfg_client_id),
+        ] {
+            sig.set(s_field(cfg, &[k]).to_string());
+        }
         self.open.set(true);
     }
 
@@ -2500,50 +2574,50 @@ impl ImportListForm {
             .unwrap_or(360);
         let secs = (mins * 60).max(300);
         let mut cfg = Map::new();
-        for (k, v) in [
-            ("url", self.cfg_url.get_untracked()),
-            ("user", self.cfg_user.get_untracked()),
-            ("slug", self.cfg_slug.get_untracked()),
-            ("list_id", self.cfg_list_id.get_untracked()),
-            ("endpoint", self.cfg_endpoint.get_untracked()),
-            ("client_id", self.cfg_client_id.get_untracked()),
+        for (k, sig) in [
+            ("url", self.cfg_url),
+            ("user", self.cfg_user),
+            ("slug", self.cfg_slug),
+            ("list_id", self.cfg_list_id),
+            ("endpoint", self.cfg_endpoint),
+            ("client_id", self.cfg_client_id),
         ] {
+            let v = sig.get_untracked();
             let trimmed = v.trim();
             if !trimmed.is_empty() {
-                cfg.insert(k.to_string(), json!(trimmed));
+                cfg.insert(k.to_string(), j_s(trimmed.to_string()));
             }
         }
-        let tags: Vec<String> = split_terms(&self.tags.get_untracked());
         let mut obj = Map::new();
         let id_owned = self.id.get_untracked();
         if !id_owned.trim().is_empty() {
-            obj.insert("id".to_string(), json!(id_owned.trim()));
+            obj.insert("id".to_string(), j_s(id_owned.trim().to_string()));
         }
-        obj.insert("name".to_string(), json!(name));
-        obj.insert("kind".to_string(), json!(self.kind.get_untracked()));
-        obj.insert("provider".to_string(), json!(self.provider.get_untracked()));
-        obj.insert("enabled".to_string(), json!(self.enabled.get_untracked()));
+        obj.insert("name".to_string(), j_s(name.to_string()));
+        obj.insert("kind".to_string(), j_s(self.kind.get_untracked()));
+        obj.insert("provider".to_string(), j_s(self.provider.get_untracked()));
+        obj.insert("enabled".to_string(), j_b(self.enabled.get_untracked()));
         obj.insert(
             "enable_auto_add".to_string(),
-            json!(self.enable_auto_add.get_untracked()),
+            j_b(self.enable_auto_add.get_untracked()),
         );
         obj.insert(
             "search_on_add".to_string(),
-            json!(self.search_on_add.get_untracked()),
+            j_b(self.search_on_add.get_untracked()),
         );
         obj.insert(
             "monitor_mode".to_string(),
-            json!(self.monitor_mode.get_untracked()),
+            j_s(self.monitor_mode.get_untracked()),
         );
         obj.insert(
             "quality_profile".to_string(),
-            json!(self.quality_profile.get_untracked().trim()),
+            j_s(self.quality_profile.get_untracked().trim().to_string()),
         );
         obj.insert(
             "root_path".to_string(),
-            json!(self.root_path.get_untracked().trim()),
+            j_s(self.root_path.get_untracked().trim().to_string()),
         );
-        obj.insert("tags".to_string(), json!(tags));
+        obj.insert("tags".to_string(), sig_terms(self.tags));
         obj.insert("config_json".to_string(), Value::Object(cfg));
         let vsk_owned = self.vault_secret_key.get_untracked();
         let vsk = vsk_owned.trim();
@@ -2552,10 +2626,10 @@ impl ImportListForm {
             if vsk.is_empty() {
                 Value::Null
             } else {
-                json!(vsk)
+                j_s(vsk.to_string())
             },
         );
-        obj.insert("sync_interval_secs".to_string(), json!(secs));
+        obj.insert("sync_interval_secs".to_string(), Value::from(secs));
         Ok(Value::Object(obj))
     }
 }
@@ -2666,11 +2740,6 @@ fn raw_json(value: Value, label: &'static str) -> AnyView {
 }
 
 #[inline(never)]
-fn tablist(aria: &'static str, kids: Vec<AnyView>) -> AnyView {
-    sk::el_role("segmented", "tablist", aria.to_string(), false, kids)
-}
-
-#[inline(never)]
 fn focus_mono_input(ph: &'static str, sig: RwSignal<String>, on_focus: Box<dyn Fn()>) -> AnyView {
     let on_focus = std::rc::Rc::new(on_focus);
     let f1 = on_focus.clone();
@@ -2702,30 +2771,23 @@ fn modal_shell(
 ) -> AnyView {
     let on_close = std::rc::Rc::new(on_close);
     let c1 = on_close.clone();
-    let sub_v = if sub.is_empty() {
-        sk::empty()
-    } else {
-        sk::div_t("card-sub", sub)
-    };
-    let foot_v = foot
-        .map(|fv| sk::el("modal-foot", vec![fv]))
-        .unwrap_or_else(sk::empty);
-    view! {
-        <div class=backdrop_cls on:click=move |_| c1()>
-            <div class=card_cls role="dialog" aria-modal="true" on:click=move |ev| ev.stop_propagation()>
-                <div class="modal-head">
-                    <div class="mw-0">
-                        <h3 class="trunc">{title}</h3>
-                        {sub_v}
-                    </div>
-                    {sk::btn("btn sm", "Close", move || on_close())}
-                </div>
-                <div class="modal-body">{body}</div>
-                {foot_v}
-            </div>
-        </div>
+    let mut title_kids = vec![sk::h3_t("trunc", title)];
+    if !sub.is_empty() {
+        title_kids.push(sk::div_t("card-sub", sub));
     }
-    .into_any()
+    let head = vec![
+        sk::el("mw-0", title_kids),
+        sk::btn("btn sm", "Close", move || on_close()),
+    ];
+    crate::components::modals::ui_kit::modal_shell(
+        backdrop_cls,
+        card_cls,
+        String::new(),
+        Box::new(move || c1()),
+        head,
+        vec![body],
+        foot.map(|fv| vec![fv]),
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -2742,6 +2804,7 @@ struct ProfilesCtx {
     import_lists: RwSignal<Vec<Value>>,
     bundles: RwSignal<Vec<Value>>,
     qp_form: QpForm,
+    quality: preferences::QualityState,
     cf_search: RwSignal<String>,
     cf_form: CfForm,
     cf_import_open: RwSignal<bool>,
@@ -2782,6 +2845,7 @@ pub fn profiles_workspace() -> AnyView {
         import_lists: RwSignal::new(Vec::new()),
         bundles: RwSignal::new(Vec::new()),
         qp_form: QpForm::new(),
+        quality: preferences::QualityState::new(),
         cf_search: sig_str(""),
         cf_form: CfForm::new(),
         cf_import_open: sig_bool(false),
@@ -2807,172 +2871,109 @@ pub fn profiles_workspace() -> AnyView {
         delete_err: sig_str(""),
     };
 
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let _lt = ctx.local_tick.get();
         let k = ctx.kind.get();
-        if k == "subtitles" {
-            return;
-        }
+        let version = ctx.quality.begin(&k);
+        let current = move || ctx.quality.request.try_get_untracked() == Some(version);
         ctx.active_naming_field.set(if k == "movie" {
             "standard_movie"
         } else {
             "standard_episode"
         });
         ctx.naming_preview.set(Value::Null);
-        spawn_local(async move {
-            type ListEndpoint = (&'static str, &'static [&'static str], RwSignal<Vec<Value>>);
-            let endpoints: [ListEndpoint; 5] = [
-                (
-                    "/api/v1/profiles/quality?kind=",
-                    &["profiles", "items"],
-                    ctx.qp,
-                ),
-                (
-                    "/api/v1/profiles/custom-formats?kind=",
-                    &["custom_formats", "items"],
-                    ctx.cfs,
-                ),
-                (
-                    "/api/v1/profiles/release?kind=",
-                    &["profiles", "items"],
-                    ctx.release_profiles,
-                ),
-                (
-                    "/api/v1/profiles/delay?kind=",
-                    &["profiles", "items"],
-                    ctx.delay_profiles,
-                ),
-                (
-                    "/api/v1/import-lists?kind=",
-                    &["items", "import_lists"],
-                    ctx.import_lists,
-                ),
-            ];
-            for (prefix, keys, dst) in endpoints {
-                if let Ok(v) = api_get(&crate::api::sbuf!(prefix, k)).await {
-                    dst.set(arr_field(&v, keys).to_vec());
-                }
-            }
-            if let Ok(v) = api_get(&crate::api::fmt_pre(
-                "/api/v1/profiles/quality-definitions?kind=",
-                &(k),
-            ))
-            .await
-            {
-                let rows: Vec<QdRowData> = arr_field(&v, &["definitions", "items"])
-                    .iter()
-                    .map(QdRowData::from_value)
-                    .collect();
-                ctx.qdefs.set(rows);
-            }
-            if let Ok(v) = api_get(&crate::api::fmt_pre("/api/v1/naming/", &(k))).await {
-                ctx.naming_form.apply_value(&v, &k);
-                ctx.naming_raw
-                    .set(crate::json_lite::to_string_pretty(&v).unwrap_or_default());
-            }
-        });
-    });
-
-    let kind_btn = move |val: &'static str, lbl: &'static str| {
-        sk::btn_dyn(
-            move || {
-                if ctx.kind.get() == val {
-                    "seg-btn active"
-                } else {
-                    "seg-btn"
-                }
-            },
-            || false,
-            move || lbl.to_string(),
-            move || ctx.kind.set(val.to_string()),
-        )
-    };
-    let kind_tabs = tablist(
-        "Media Kind",
-        vec![
-            kind_btn("tv", "TV Series"),
-            kind_btn("movie", "Movies"),
-            sk::show_if(
-                move || app.is_module_compiled("media-subtitles"),
-                move || kind_btn("subtitles", "Subtitles"),
+        type ListEndpoint = (&'static str, &'static [&'static str], RwSignal<Vec<Value>>);
+        let endpoints: [ListEndpoint; 5] = [
+            (
+                "/api/v1/profiles/quality?kind=",
+                &["profiles", "items"],
+                ctx.qp,
             ),
-        ],
-    );
-    let sub_tabs = sk::show_if(
-        move || ctx.kind.get() != "subtitles",
-        move || {
-            let btns: Vec<AnyView> = SUB_SECTIONS
-                .iter()
-                .map(|&(id, lbl)| {
-                    sk::btn_dyn(
-                        move || {
-                            if ctx.sub_tab.get() == id {
-                                "seg-btn active"
-                            } else {
-                                "seg-btn"
-                            }
-                        },
-                        || false,
-                        move || lbl.to_string(),
-                        move || ctx.sub_tab.set(id.to_string()),
-                    )
-                })
-                .collect();
-            tablist("Profile Section", btns)
-        },
-    );
-    let right_actions = sk::show_if(
-        move || ctx.kind.get() != "subtitles",
-        move || {
-            sk::el(
-                "toolbar-group",
-                vec![
-                    sk::btn("btn sm", "Sync TRaSH Guides", move || {
-                        ctx.trash_result.set(Value::Null);
-                        ctx.trash_open.set(true);
-                        spawn_local(async move {
-                            if let Ok(v) = api_get("/api/v1/policy/bundles").await {
-                                ctx.bundles
-                                    .set(arr_field(&v, &["bundles", "items"]).to_vec());
-                            }
-                        });
-                    }),
-                    sk::btn("btn sm primary", "Import Recyclarr YAML", move || {
-                        ctx.yaml_result.set(Value::Null);
-                        ctx.yaml_open.set(true);
-                    }),
-                ],
-            )
-        },
-    );
+            (
+                "/api/v1/profiles/custom-formats?kind=",
+                &["custom_formats", "items"],
+                ctx.cfs,
+            ),
+            (
+                "/api/v1/profiles/release?kind=",
+                &["profiles", "items"],
+                ctx.release_profiles,
+            ),
+            (
+                "/api/v1/profiles/delay?kind=",
+                &["profiles", "items"],
+                ctx.delay_profiles,
+            ),
+            (
+                "/api/v1/import-lists?kind=",
+                &["items", "import_lists"],
+                ctx.import_lists,
+            ),
+        ];
+        for (idx, (prefix, keys, dst)) in endpoints.into_iter().enumerate() {
+            spawn_req_res(
+                "GET",
+                crate::api::sbuf!(prefix, k),
+                None,
+                Box::new(move |res| {
+                    if !current() {
+                        return;
+                    }
+                    if idx < 2 {
+                        ctx.quality.receive(idx, res, keys, dst);
+                    } else if let Ok(v) = res {
+                        dst.set(arr_field(&v, keys).to_vec());
+                    }
+                }),
+            );
+        }
+        spawn_req_res(
+            "GET",
+            crate::api::fmt_pre("/api/v1/profiles/quality-definitions?kind=", &(k)),
+            None,
+            Box::new(move |res| {
+                if !current() {
+                    return;
+                }
+                if let Ok(v) = res {
+                    let rows: Vec<QdRowData> = arr_field(&v, &["definitions", "items"])
+                        .iter()
+                        .map(QdRowData::from_value)
+                        .collect();
+                    ctx.qdefs.set(rows);
+                }
+            }),
+        );
+        let k_name = k.clone();
+        spawn_req_res(
+            "GET",
+            crate::api::fmt_pre("/api/v1/naming/", &(k)),
+            None,
+            Box::new(move |res| {
+                if !current() {
+                    return;
+                }
+                if let Ok(v) = res {
+                    ctx.naming_form.apply_value(&v, &k_name);
+                    set_pretty(ctx.naming_raw, &v);
+                }
+            }),
+        );
+    }));
 
     sk::el(
-        "page-wrap",
+        "page-wrap preferences",
         vec![
-            sk::el(
-                "toolbar",
-                vec![
-                    sk::el("toolbar-group", vec![kind_tabs, sub_tabs]),
-                    right_actions,
-                ],
-            ),
-            sk::show_if_boxed(
-                Box::new(move || {
-                    ctx.kind.get() == "subtitles" && app.is_module_compiled("media-subtitles")
-                }),
-                Box::new(move || render_subtitles_profiles_panel(app)),
-            ),
-            sk::show_if_boxed(
-                Box::new(move || ctx.kind.get() != "subtitles"),
-                Box::new(move || match ctx.sub_tab.get().as_str() {
-                    "cf" => render_custom_formats_tab(ctx),
-                    "rules" => render_definitions_rules_tab(ctx),
-                    "naming" => render_naming_tab(ctx),
-                    "lists" => render_import_lists_tab(ctx),
-                    _ => render_quality_profiles_tab(ctx),
-                }),
-            ),
+            preferences::header(ctx),
+            sk::dyn_v(move || match ctx.sub_tab.get().as_str() {
+                "subtitles" => render_subtitles_profiles_panel(app),
+                "cf" => render_custom_formats_tab(ctx),
+                "rules" => render_definitions_rules_tab(ctx),
+                "naming" => render_naming_tab(ctx),
+                "lists" => render_import_lists_tab(ctx),
+                _ => render_quality_profiles_tab(ctx),
+            }),
             render_qp_editor_modal(ctx),
             render_cf_editor_modal(ctx),
             render_cf_import_modal(ctx),
@@ -2987,6 +2988,30 @@ pub fn profiles_workspace() -> AnyView {
 }
 
 #[inline(never)]
+fn spawn_batch_req(
+    method: &'static str,
+    ep: &'static str,
+    items: Vec<Value>,
+    on_done: Box<dyn FnOnce(usize, Option<String>)>,
+) {
+    spawn_local(async move {
+        let mut ok_n = 0usize;
+        let mut first_err: Option<String> = None;
+        for item in items {
+            match api_req(method, ep, Some(item)).await {
+                Ok(_) => ok_n += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        on_done(ok_n, first_err);
+    });
+}
+
+#[inline(never)]
 fn save_modal_req(
     ctx: ProfilesCtx,
     open: RwSignal<bool>,
@@ -2995,71 +3020,131 @@ fn save_modal_req(
     body: Value,
     ok_msg: &'static str,
 ) {
-    spawn_local(async move {
-        let res = if use_put {
-            api_put(&ep, body).await
-        } else {
-            api_post(&ep, body).await
-        };
-        match res {
+    spawn_req_res(
+        if use_put { "PUT" } else { "POST" },
+        ep,
+        Some(body),
+        Box::new(move |res| match res {
             Ok(_) => {
                 open.set(false);
                 ctx.app.toast("ok", ok_msg);
-                ctx.local_tick.update(|n| *n += 1);
+                bump_local_tick(ctx);
             }
-            Err(e) => ctx.app.toast("danger", e.to_string()),
-        }
-    });
+            Err(e) => toast_api_err(ctx.app, e),
+        }),
+    );
+}
+
+#[inline(never)]
+fn save_by_id(
+    ctx: ProfilesCtx,
+    open: RwSignal<bool>,
+    base_ep: &'static str,
+    id: &str,
+    body: Value,
+    ok_msg: &'static str,
+) {
+    let is_new = id.is_empty();
+    let ep = if is_new {
+        base_ep.to_string()
+    } else {
+        crate::api::sbuf!(base_ep, "/", url_encode(id))
+    };
+    save_modal_req(ctx, open, !is_new, ep, body, ok_msg);
+}
+
+#[inline(never)]
+fn set_pretty(sig: RwSignal<String>, v: &Value) {
+    sig.set(crate::json_lite::to_string_pretty(v).unwrap_or_default());
+}
+
+#[inline(never)]
+fn bump_local_tick(ctx: ProfilesCtx) {
+    ctx.local_tick.update(|n| *n += 1);
+}
+
+#[inline(never)]
+fn toast_api_err(app: AppState, err: crate::api::ApiError) {
+    app.toast("danger", err.to_string());
+}
+
+#[inline(never)]
+fn toast_json_err(app: AppState, err: String) {
+    app.toast("danger", crate::api::fmt_pre("Invalid JSON: ", &err));
+}
+
+#[inline(never)]
+fn reload_trash_bundles(ctx: ProfilesCtx) {
+    spawn_req_res(
+        "GET",
+        "/api/v1/policy/bundles".into(),
+        None,
+        Box::new(move |res| {
+            if let Ok(v) = res {
+                ctx.bundles
+                    .set(arr_field(&v, &["bundles", "items"]).to_vec());
+            }
+        }),
+    );
 }
 
 #[inline(never)]
 fn run_trash_sync(ctx: ProfilesCtx, bid: String, dry_run: bool) {
     ctx.trash_syncing.set(bid.clone());
-    spawn_local(async move {
-        let res = api_post(
-            &crate::api::fmt_wrap("/api/v1/policy/bundles/", &(url_encode(&bid)), "/sync"),
-            json!({ "dry_run": dry_run }),
-        )
-        .await;
-        ctx.trash_syncing.set(String::new());
-        match res {
-            Ok(v) => {
-                ctx.trash_result.set(v);
-                if !dry_run {
-                    ctx.app.toast("ok", "TRaSH bundle synced");
-                    if let Ok(b_v) = api_get("/api/v1/policy/bundles").await {
-                        ctx.bundles
-                            .set(arr_field(&b_v, &["bundles", "items"]).to_vec());
+    let mut body = j_obj(&[("dry_run", j_b(dry_run))]);
+    if !dry_run {
+        let prev = ctx.trash_result.get_untracked();
+        if s_field(&prev, &["bundle_id"]) == bid {
+            if let Some(o) = body.as_object_mut() {
+                for k in ["review_id", "local_preview_revision", "content_digest"] {
+                    let v = s_field(&prev, &[k]);
+                    if !v.is_empty() {
+                        o.insert(k.to_owned(), j_s(v.to_owned()));
                     }
-                    ctx.local_tick.update(|n| *n += 1);
                 }
             }
-            Err(e) => ctx.app.toast("danger", e.to_string()),
         }
-    });
+    }
+    spawn_req_res(
+        "POST",
+        crate::api::fmt_wrap("/api/v1/policy/bundles/", &(url_encode(&bid)), "/sync"),
+        Some(body),
+        Box::new(move |res| {
+            ctx.trash_syncing.set(String::new());
+            match res {
+                Ok(v) => {
+                    ctx.trash_result.set(v);
+                    if !dry_run {
+                        ctx.app.toast("ok", "TRaSH bundle synced");
+                        reload_trash_bundles(ctx);
+                        bump_local_tick(ctx);
+                    }
+                }
+                Err(e) => toast_api_err(ctx.app, e),
+            }
+        }),
+    );
 }
 
 #[inline(never)]
 fn run_yaml_import(ctx: ProfilesCtx, dry_run: bool) {
     let y = ctx.yaml_txt.get_untracked();
-    spawn_local(async move {
-        match api_post(
-            "/api/v1/policy/import-yaml",
-            json!({ "yaml": y, "dry_run": dry_run }),
-        )
-        .await
-        {
+    spawn_req_res(
+        "POST",
+        "/api/v1/policy/import-yaml".into(),
+        Some(j_obj(&[("yaml", j_s(y)), ("dry_run", j_b(dry_run))])),
+        Box::new(move |res| match res {
             Ok(v) => {
                 ctx.yaml_result.set(v);
                 if !dry_run {
                     ctx.yaml_open.set(false);
                     ctx.app.toast("ok", "Recyclarr YAML imported");
-                    ctx.local_tick.update(|n| *n += 1);
+                    bump_local_tick(ctx);
                 }
             }
-            Err(e) => ctx.app.toast("danger", e.to_string()),
-        }
-    });
+            Err(e) => toast_api_err(ctx.app, e),
+        }),
+    );
 }
 
 fn open_qp_delete(ctx: ProfilesCtx, id: String, label: String) {
@@ -3158,43 +3243,39 @@ fn modal_wrap_boxed(
 #[inline(never)]
 fn render_quality_profiles_tab(ctx: ProfilesCtx) -> AnyView {
     sk::dyn_v(move || {
+        if let Some(state) = preferences::pending(ctx) {
+            return state;
+        }
         let profiles = ctx.qp.get();
         let kind = ctx.kind.get();
         let cfs = ctx.cfs.get();
-
-        let k_add = kind.clone();
-        let head = sk::card_head(
-            if kind == "movie" {
-                "Radarr Quality Profiles"
-            } else {
-                "Sonarr Quality Profiles"
-            },
-            "Qualities, upgrade cutoffs, and Custom Format score thresholds",
-            vec![sk::btn(
-                "btn sm primary",
-                "+ Add Quality Profile",
-                move || {
-                    let cur_cfs = ctx.cfs.get_untracked();
-                    ctx.qp_form.open_blank(&k_add, &cur_cfs);
-                },
-            )],
+        if profiles.is_empty() || ctx.quality.creating.get() {
+            return preferences::starter(ctx, !profiles.is_empty());
+        }
+        let head = sk::el(
+            "card-head",
+            vec![
+                sk::h3_t(
+                    "card-title",
+                    if kind == "movie" {
+                        "Movie profiles"
+                    } else {
+                        "TV profiles"
+                    }
+                    .into(),
+                ),
+                sk::btn("btn primary", "New profile", move || {
+                    ctx.quality.creating.set(true)
+                }),
+            ],
         );
-
-        let body = if profiles.is_empty() {
-            sk::empty_state(
-                "No quality profiles configured",
-                "Create a profile or sync a TRaSH Guides bundle above.",
-            )
-        } else {
+        let body = {
             let cards: Vec<AnyView> = profiles
                 .iter()
                 .map(|row| {
                     let id = s_field(row, &["id"]).to_string();
                     let name = s_field(row, &["name"]).to_string();
-                    let pj = row
-                        .get("profile_json")
-                        .filter(|v| v.is_object())
-                        .unwrap_or(row);
+                    let pj = profile_inner(row);
                     let items = parse_qp_items(pj, &kind);
                     let upgrade_allowed = pj
                         .get("upgrade_allowed")
@@ -3238,9 +3319,10 @@ fn render_quality_profiles_tab(ctx: ProfilesCtx) -> AnyView {
                         pills.push(sk::span_t("badge warn", "No qualities enabled".to_string()));
                     }
 
-                    let row_edit = row.clone();
-                    let row_clone = row.clone();
-                    let row_click = row.clone();
+                    let row_rc = std::rc::Rc::new(row.clone());
+                    let row_edit = row_rc.clone();
+                    let row_clone = row_rc.clone();
+                    let row_click = row_rc;
                     let k_edit = kind.clone();
                     let k_clone = kind.clone();
                     let k_click = kind.clone();
@@ -3333,7 +3415,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
         move || {
             let n = f.name.get();
             if f.id.get().trim().is_empty() {
-                "Add Quality Profile".to_string()
+                "Customize quality profile".to_string()
             } else {
                 crate::api::fmt_pre("Edit Quality Profile — ", &(n))
             }
@@ -3341,11 +3423,11 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
         move || {
             crate::api::fmt_suf(
                 &(if f.kind.get() == "movie" {
-                    "Radarr Movie"
+                    "Movie"
                 } else {
-                    "Sonarr TV"
+                    "TV series"
                 }),
-                " profile · Priority ordering & Custom Format scoring",
+                " · Review allowed sources and upgrade rules",
             )
         },
         move || {
@@ -3495,15 +3577,19 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                     } else {
                         right_bits.push(sk::btn("btn xs", "Ungroup", move || {
                             f.items.update(|list| {
-                                if vec_idx >= list.len() {
+                                let Some(vec_idx) = list.iter().position(|r| r.id == item_id)
+                                else {
                                     return;
-                                }
+                                };
                                 let grp = list.remove(vec_idx);
                                 let grp_allowed = grp.allowed.get_untracked();
                                 let mut first_id = 0u32;
                                 let k = f.kind.get_untracked();
                                 for (offset, qk) in grp.items.into_iter().enumerate() {
-                                    let row = QpItemRow::new_single(&k, &qk, grp_allowed);
+                                    let row = f
+                                        .rows
+                                        .get_value()
+                                        .with(|| QpItemRow::new_single(&k, &qk, grp_allowed));
                                     if offset == 0 {
                                         first_id = row.id;
                                     }
@@ -3530,6 +3616,10 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         vec_idx + 1 >= len,
                         move || {
                             f.items.update(|list| {
+                                let Some(vec_idx) = list.iter().position(|r| r.id == item_id)
+                                else {
+                                    return;
+                                };
                                 if vec_idx + 1 < list.len() {
                                     list.swap(vec_idx, vec_idx + 1);
                                 }
@@ -3542,6 +3632,10 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                         vec_idx == 0,
                         move || {
                             f.items.update(|list| {
+                                let Some(vec_idx) = list.iter().position(|r| r.id == item_id)
+                                else {
+                                    return;
+                                };
                                 if vec_idx > 0 {
                                     list.swap(vec_idx, vec_idx - 1);
                                 }
@@ -3631,12 +3725,14 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                         };
                                         list.insert(
                                             insert_at.min(list.len()),
-                                            QpItemRow::new_group(
-                                                next_gid,
-                                                gname,
-                                                member_keys,
-                                                any_allowed,
-                                            ),
+                                            f.rows.get_value().with(|| {
+                                                QpItemRow::new_group(
+                                                    next_gid,
+                                                    gname,
+                                                    member_keys,
+                                                    any_allowed,
+                                                )
+                                            }),
                                         );
                                         if had_cutoff {
                                             f.cutoff_id.set(next_gid);
@@ -3679,7 +3775,11 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                 }
                                 let k = f.kind.get_untracked();
                                 f.items.update(|list| {
-                                    list.push(QpItemRow::new_single(&k, &qk, true));
+                                    list.push(
+                                        f.rows
+                                            .get_value()
+                                            .with(|| QpItemRow::new_single(&k, &qk, true)),
+                                    );
                                 });
                             }),
                         )
@@ -3824,19 +3924,7 @@ fn render_qp_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 "flex wrap",
                 vec![
                     sk::btn("btn", "Cancel", move || f.open.set(false)),
-                    sk::btn("btn primary", "Save Quality Profile", move || {
-                        match f.build_payload() {
-                            Ok(body) => save_modal_req(
-                                ctx,
-                                f.open,
-                                false,
-                                "/api/v1/profiles/quality".to_string(),
-                                body,
-                                "Quality profile saved",
-                            ),
-                            Err(msg) => ctx.app.toast("warn", msg),
-                        }
-                    }),
+                    preferences::save_button(ctx, false),
                 ],
             ))
         },
@@ -3916,9 +4004,10 @@ fn render_custom_formats_tab(ctx: ProfilesCtx) -> AnyView {
                     })
                     .collect();
 
-                let c_edit = c.clone();
-                let c_clone = c.clone();
-                let c_click = c.clone();
+                let c_rc = std::rc::Rc::new(c);
+                let c_edit = c_rc.clone();
+                let c_clone = c_rc.clone();
+                let c_click = c_rc;
                 let k_edit = kind.clone();
                 let k_clone = kind.clone();
                 let k_click = kind.clone();
@@ -4138,7 +4227,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                         f.apply_value(&v, &k, false, true);
                                         ctx.app.toast("ok", "Applied JSON to builder");
                                     }
-                                    Err(e) => ctx.app.toast("danger", crate::api::fmt_pre("Invalid JSON: ", &(e))),
+                                    Err(e) => toast_json_err(ctx.app, e),
                                 }
                             }),
                         ],
@@ -4257,7 +4346,7 @@ fn render_cf_editor_modal(ctx: ProfilesCtx) -> AnyView {
                                 Ok(mut v) => {
                                     if let Some(o) = v.as_object_mut() {
                                         o.entry("kind".to_string())
-                                            .or_insert_with(|| json!(f.kind.get_untracked()));
+                                            .or_insert_with(|| j_s(f.kind.get_untracked()));
                                     }
                                     Ok(v)
                                 }
@@ -4320,8 +4409,7 @@ fn render_cf_import_modal(ctx: ProfilesCtx) -> AnyView {
                         let parsed = match crate::json_lite::from_str(&raw) {
                             Ok(v) => v,
                             Err(e) => {
-                                ctx.app
-                                    .toast("danger", crate::api::fmt_pre("Invalid JSON: ", &(e)));
+                                toast_json_err(ctx.app, e);
                                 return;
                             }
                         };
@@ -4334,36 +4422,36 @@ fn render_cf_import_modal(ctx: ProfilesCtx) -> AnyView {
                             ctx.app.toast("warn", "JSON array is empty");
                             return;
                         }
-                        spawn_local(async move {
-                            let mut ok_n = 0usize;
-                            let mut first_err: Option<String> = None;
-                            for mut item in items {
-                                if let Some(o) = item.as_object_mut() {
-                                    o.insert("kind".to_string(), json!(kind));
-                                }
-                                match api_post("/api/v1/profiles/custom-formats", item).await {
-                                    Ok(_) => ok_n += 1,
-                                    Err(e) => {
-                                        if first_err.is_none() {
-                                            first_err = Some(e.to_string());
-                                        }
-                                    }
-                                }
+                        let mut items = items;
+                        for item in &mut items {
+                            if let Some(o) = item.as_object_mut() {
+                                o.insert("kind".to_string(), j_s(kind.clone()));
                             }
-                            if let Some(err) = first_err {
-                                ctx.app.toast(
-                                    "danger",
-                                    crate::api::sbuf!("Imported ", ok_n, "; error: ", err),
-                                );
-                            } else {
-                                ctx.cf_import_open.set(false);
-                                ctx.app.toast(
-                                    "ok",
-                                    crate::api::fmt_wrap("Imported ", &(ok_n), " custom format(s)"),
-                                );
-                            }
-                            ctx.local_tick.update(|n| *n += 1);
-                        });
+                        }
+                        spawn_batch_req(
+                            "POST",
+                            "/api/v1/profiles/custom-formats",
+                            items,
+                            Box::new(move |ok_n, first_err| {
+                                if let Some(err) = first_err {
+                                    ctx.app.toast(
+                                        "danger",
+                                        crate::api::sbuf!("Imported ", ok_n, "; error: ", err),
+                                    );
+                                } else {
+                                    ctx.cf_import_open.set(false);
+                                    ctx.app.toast(
+                                        "ok",
+                                        crate::api::fmt_wrap(
+                                            "Imported ",
+                                            &(ok_n),
+                                            " custom format(s)",
+                                        ),
+                                    );
+                                }
+                                bump_local_tick(ctx);
+                            }),
+                        );
                     }),
                 ],
             ))
@@ -4377,18 +4465,20 @@ fn qd_input(
     dirty: RwSignal<bool>,
     ph: &'static str,
 ) -> AnyView {
-    view! {
-        <input
-            type=ty
-            placeholder=ph
-            prop:value=move || sig.get()
-            on:input=move |ev| {
-                sig.set(event_target_value(&ev));
-                dirty.set(true);
-            }
-        />
-    }
-    .into_any()
+    sk::input_ex(sk::InputCfg {
+        id: "",
+        cls: "",
+        min: "",
+        step: "",
+        ty: Box::new(move || ty),
+        placeholder: Box::new(move || ph.to_string()),
+        value: Box::new(move || sig.get()),
+        on_input: Box::new(move |val| {
+            sig.set(val);
+            dirty.set(true);
+        }),
+        on_enter: None,
+    })
 }
 
 #[inline(never)]
@@ -4404,7 +4494,7 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                         || "btn sm",
                         move || !ctx.qdefs.get().iter().any(|r| r.dirty.get()),
                         || "Reset".to_string(),
-                        move || ctx.local_tick.update(|n| *n += 1),
+                        move || bump_local_tick(ctx),
                     ),
                     sk::btn_dyn(
                         || "btn sm primary",
@@ -4430,38 +4520,27 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                             }
                             let mut payloads = Vec::with_capacity(dirty_rows.len());
                             for r in &dirty_rows {
-                                let Ok(min_sz) = r.min_size.get_untracked().trim().parse::<f64>()
-                                else {
-                                    ctx.app.toast(
-                                        "warn",
-                                        crate::api::fmt_pre(
-                                            "Invalid Min size for ",
-                                            &(r.quality_name),
-                                        ),
-                                    );
+                                let parse_qd =
+                                    |sig: RwSignal<String>, lbl: &str| -> Result<f64, ()> {
+                                        sig.get_untracked().trim().parse::<f64>().map_err(|_| {
+                                            ctx.app.toast(
+                                                "warn",
+                                                crate::api::sbuf!(
+                                                    "Invalid ",
+                                                    lbl,
+                                                    " size for ",
+                                                    r.quality_name
+                                                ),
+                                            );
+                                        })
+                                    };
+                                let Ok(min_sz) = parse_qd(r.min_size, "Min") else {
                                     return;
                                 };
-                                let Ok(pref_sz) =
-                                    r.preferred_size.get_untracked().trim().parse::<f64>()
-                                else {
-                                    ctx.app.toast(
-                                        "warn",
-                                        crate::api::fmt_pre(
-                                            "Invalid Preferred size for ",
-                                            &(r.quality_name),
-                                        ),
-                                    );
+                                let Ok(pref_sz) = parse_qd(r.preferred_size, "Preferred") else {
                                     return;
                                 };
-                                let Ok(max_sz) = r.max_size.get_untracked().trim().parse::<f64>()
-                                else {
-                                    ctx.app.toast(
-                                        "warn",
-                                        crate::api::fmt_pre(
-                                            "Invalid Max size for ",
-                                            &(r.quality_name),
-                                        ),
-                                    );
+                                let Ok(max_sz) = parse_qd(r.max_size, "Max") else {
                                     return;
                                 };
                                 if min_sz < 0.0
@@ -4478,46 +4557,39 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                                     );
                                     return;
                                 }
-                                payloads.push(json!({
-                                    "kind": k_cur,
-                                    "id": r.id,
-                                    "quality": { "id": r.id },
-                                    "title": r.title.get_untracked().trim(),
-                                    "minSize": min_sz,
-                                    "preferredSize": pref_sz,
-                                    "maxSize": max_sz,
-                                }));
+                                payloads.push(j_obj(&[
+                                    ("kind", j_s(k_cur.clone())),
+                                    ("id", Value::from(r.id)),
+                                    ("quality", j_obj(&[("id", Value::from(r.id))])),
+                                    ("title", j_s(r.title.get_untracked().trim().to_string())),
+                                    ("minSize", Value::from(min_sz)),
+                                    ("preferredSize", Value::from(pref_sz)),
+                                    ("maxSize", Value::from(max_sz)),
+                                ]));
                             }
-                            spawn_local(async move {
-                                let mut saved = 0usize;
-                                let mut first_err: Option<String> = None;
-                                for p in payloads {
-                                    match api_put("/api/v1/profiles/quality-definitions", p).await {
-                                        Ok(_) => saved += 1,
-                                        Err(e) => {
-                                            if first_err.is_none() {
-                                                first_err = Some(e.to_string());
-                                            }
-                                        }
+                            spawn_batch_req(
+                                "PUT",
+                                "/api/v1/profiles/quality-definitions",
+                                payloads,
+                                Box::new(move |saved, first_err| {
+                                    if let Some(err) = first_err {
+                                        ctx.app.toast(
+                                            "danger",
+                                            crate::api::sbuf!("Saved ", saved, "; error: ", err),
+                                        );
+                                    } else {
+                                        ctx.app.toast(
+                                            "ok",
+                                            crate::api::fmt_wrap(
+                                                "Saved ",
+                                                &(saved),
+                                                " quality definition(s)",
+                                            ),
+                                        );
                                     }
-                                }
-                                if let Some(err) = first_err {
-                                    ctx.app.toast(
-                                        "danger",
-                                        crate::api::sbuf!("Saved ", saved, "; error: ", err),
-                                    );
-                                } else {
-                                    ctx.app.toast(
-                                        "ok",
-                                        crate::api::fmt_wrap(
-                                            "Saved ",
-                                            &(saved),
-                                            " quality definition(s)",
-                                        ),
-                                    );
-                                }
-                                ctx.local_tick.update(|n| *n += 1);
-                            });
+                                    bump_local_tick(ctx);
+                                }),
+                            );
                         },
                     ),
                 ],
@@ -4609,10 +4681,7 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                         .map(|r| {
                             let id = s_field(&r, &["id"]).to_string();
                             let name = s_field(&r, &["name"]).to_string();
-                            let pj = r
-                                .get("profile_json")
-                                .filter(|v| v.is_object())
-                                .unwrap_or(&r);
+                            let pj = profile_inner(&r);
                             let enabled =
                                 r.get("enabled")
                                     .and_then(Value::as_bool)
@@ -4709,10 +4778,7 @@ fn render_definitions_rules_tab(ctx: ProfilesCtx) -> AnyView {
                             let id = s_field(&d, &["id"]).to_string();
                             let name = s_field(&d, &["name"]).to_string();
                             let order = i_field(&d, &["order_index"]);
-                            let pj = d
-                                .get("profile_json")
-                                .filter(|v| v.is_object())
-                                .unwrap_or(&d);
+                            let pj = profile_inner(&d);
                             let pref_raw =
                                 s_field(pj, &["preferred_protocol", "preferredProtocol"]);
                             let pref = if pref_raw.is_empty() {
@@ -4870,77 +4936,17 @@ fn render_release_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 vec![
                     sk::btn("btn", "Cancel", move || f.open.set(false)),
                     sk::btn("btn primary", "Save Release Profile", move || {
-                        let name = f.name.get_untracked().trim().to_string();
-                        if name.is_empty() {
-                            ctx.app.toast("warn", "Enter a release profile name");
-                            return;
+                        match f.build_payload() {
+                            Ok((id, body)) => save_by_id(
+                                ctx,
+                                f.open,
+                                "/api/v1/profiles/release",
+                                &id,
+                                body,
+                                "Release profile saved",
+                            ),
+                            Err(msg) => ctx.app.toast("warn", msg),
                         }
-                        let grace: i32 = f
-                            .air_date_grace_hours
-                            .get_untracked()
-                            .trim()
-                            .parse()
-                            .unwrap_or(0);
-                        let id = f.id.get_untracked().trim().to_string();
-                        let kind = f.kind.get_untracked();
-                        let enabled = f.enabled.get_untracked();
-                        let pj = j_obj(&[
-                            (
-                                "id",
-                                j_s(if id.is_empty() {
-                                    "new".to_string()
-                                } else {
-                                    id.clone()
-                                }),
-                            ),
-                            ("name", j_s(name.clone())),
-                            ("kind", j_s(kind.clone())),
-                            ("enabled", j_b(enabled)),
-                            (
-                                "required",
-                                Value::from(split_terms(&f.required.get_untracked())),
-                            ),
-                            (
-                                "ignored",
-                                Value::from(split_terms(&f.ignored.get_untracked())),
-                            ),
-                            (
-                                "air_date_restriction",
-                                j_b(f.air_date_restriction.get_untracked()),
-                            ),
-                            ("air_date_grace_period_hours", Value::from(grace)),
-                            (
-                                "allow_season_pack_without_all_episodes_aired",
-                                j_b(f.allow_season_pack.get_untracked()),
-                            ),
-                            (
-                                "indexer_ids",
-                                Value::from(split_terms(&f.indexer_ids.get_untracked())),
-                            ),
-                            ("tags", Value::from(split_terms(&f.tags.get_untracked()))),
-                            (
-                                "excluded_tags",
-                                Value::from(split_terms(&f.excluded_tags.get_untracked())),
-                            ),
-                        ]);
-                        let mut body = j_obj(&[
-                            ("name", j_s(name)),
-                            ("kind", j_s(kind)),
-                            ("enabled", j_b(enabled)),
-                            ("profile_json", pj),
-                        ]);
-                        if !id.is_empty() {
-                            if let Some(o) = body.as_object_mut() {
-                                o.insert("id".to_string(), json!(id));
-                            }
-                        }
-                        let is_new = id.is_empty();
-                        let ep = if is_new {
-                            "/api/v1/profiles/release".to_string()
-                        } else {
-                            crate::api::fmt_pre("/api/v1/profiles/release/", &(url_encode(&id)))
-                        };
-                        save_modal_req(ctx, f.open, !is_new, ep, body, "Release profile saved");
                     }),
                 ],
             ))
@@ -5025,78 +5031,17 @@ fn render_delay_editor_modal(ctx: ProfilesCtx) -> AnyView {
                 vec![
                     sk::btn("btn", "Cancel", move || f.open.set(false)),
                     sk::btn("btn primary", "Save Delay Profile", move || {
-                        let name = f.name.get_untracked().trim().to_string();
-                        if name.is_empty() {
-                            ctx.app.toast("warn", "Enter a delay profile name");
-                            return;
+                        match f.build_payload() {
+                            Ok((id, body)) => save_by_id(
+                                ctx,
+                                f.open,
+                                "/api/v1/profiles/delay",
+                                &id,
+                                body,
+                                "Delay profile saved",
+                            ),
+                            Err(msg) => ctx.app.toast("warn", msg),
                         }
-                        let order_idx: i32 =
-                            f.order_index.get_untracked().trim().parse().unwrap_or(0);
-                        let t_delay: u32 = f
-                            .torrent_delay_mins
-                            .get_untracked()
-                            .trim()
-                            .parse()
-                            .unwrap_or(0);
-                        let u_delay: u32 = f
-                            .usenet_delay_mins
-                            .get_untracked()
-                            .trim()
-                            .parse()
-                            .unwrap_or(0);
-                        let min_cf: i32 =
-                            f.min_cf_score.get_untracked().trim().parse().unwrap_or(0);
-                        let id = f.id.get_untracked().trim().to_string();
-                        let kind = f.kind.get_untracked();
-                        let pj = j_obj(&[
-                            (
-                                "id",
-                                j_s(if id.is_empty() {
-                                    "new".to_string()
-                                } else {
-                                    id.clone()
-                                }),
-                            ),
-                            ("name", j_s(name.clone())),
-                            ("kind", j_s(kind.clone())),
-                            ("enable_usenet", j_b(f.enable_usenet.get_untracked())),
-                            ("enable_torrent", j_b(f.enable_torrent.get_untracked())),
-                            (
-                                "preferred_protocol",
-                                j_s(f.preferred_protocol.get_untracked()),
-                            ),
-                            ("usenet_delay_mins", Value::from(u_delay)),
-                            ("torrent_delay_mins", Value::from(t_delay)),
-                            ("order", Value::from(order_idx)),
-                            (
-                                "bypass_if_highest_quality",
-                                j_b(f.bypass_highest.get_untracked()),
-                            ),
-                            (
-                                "bypass_if_above_custom_format_score",
-                                j_b(f.bypass_cf.get_untracked()),
-                            ),
-                            ("minimum_custom_format_score", Value::from(min_cf)),
-                            ("tags", Value::from(split_terms(&f.tags.get_untracked()))),
-                        ]);
-                        let mut body = j_obj(&[
-                            ("name", j_s(name)),
-                            ("kind", j_s(kind)),
-                            ("order_index", Value::from(order_idx)),
-                            ("profile_json", pj),
-                        ]);
-                        if !id.is_empty() {
-                            if let Some(o) = body.as_object_mut() {
-                                o.insert("id".to_string(), json!(id));
-                            }
-                        }
-                        let is_new = id.is_empty();
-                        let ep = if is_new {
-                            "/api/v1/profiles/delay".to_string()
-                        } else {
-                            crate::api::fmt_pre("/api/v1/profiles/delay/", &(url_encode(&id)))
-                        };
-                        save_modal_req(ctx, f.open, !is_new, ep, body, "Delay profile saved");
                     }),
                 ],
             ))
@@ -5174,29 +5119,29 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                 sk::btn("btn sm", "Preview Naming", move || {
                     let k = ctx.kind.get_untracked();
                     let body = nf.to_preview_json(&k);
-                    spawn_local(async move {
-                        match api_post(
-                            &crate::api::fmt_wrap("/api/v1/naming/", &(k), "/preview"),
-                            body,
-                        )
-                        .await
-                        {
+                    spawn_req_res(
+                        "POST",
+                        crate::api::fmt_wrap("/api/v1/naming/", &(k), "/preview"),
+                        Some(body),
+                        Box::new(move |res| match res {
                             Ok(v) => ctx.naming_preview.set(v),
-                            Err(e) => ctx.app.toast("danger", e.to_string()),
-                        }
-                    });
+                            Err(e) => toast_api_err(ctx.app, e),
+                        }),
+                    );
                 }),
                 sk::btn("btn sm primary", "Save Naming", move || {
                     let k = ctx.kind.get_untracked();
                     let body = nf.to_canonical_json(&k);
-                    ctx.naming_raw
-                        .set(crate::json_lite::to_string_pretty(&body).unwrap_or_default());
-                    spawn_local(async move {
-                        match api_put(&crate::api::fmt_pre("/api/v1/naming/", &(k)), body).await {
+                    set_pretty(ctx.naming_raw, &body);
+                    spawn_req_res(
+                        "PUT",
+                        crate::api::fmt_pre("/api/v1/naming/", &(k)),
+                        Some(body),
+                        Box::new(move |res| match res {
                             Ok(_) => ctx.app.toast("ok", "Media naming saved"),
-                            Err(e) => ctx.app.toast("danger", e.to_string()),
-                        }
-                    });
+                            Err(e) => toast_api_err(ctx.app, e),
+                        }),
+                    );
                 }),
             ],
         );
@@ -5401,10 +5346,7 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                                         nf.apply_value(&v, &k);
                                         ctx.app.toast("ok", "Applied JSON to naming form");
                                     }
-                                    Err(e) => ctx.app.toast(
-                                        "danger",
-                                        crate::api::fmt_pre("Invalid JSON: ", &(e)),
-                                    ),
+                                    Err(e) => toast_json_err(ctx.app, e),
                                 }
                             }),
                             sk::btn("btn xs primary", "Save Raw JSON", move || {
@@ -5412,25 +5354,21 @@ fn render_naming_tab(ctx: ProfilesCtx) -> AnyView {
                                 let k = ctx.kind.get_untracked();
                                 match crate::json_lite::from_str(&raw) {
                                     Ok(body) => {
-                                        spawn_local(async move {
-                                            match api_put(
-                                                &crate::api::fmt_pre("/api/v1/naming/", &(k)),
-                                                body,
-                                            )
-                                            .await
-                                            {
+                                        let ep = crate::api::fmt_pre("/api/v1/naming/", &(k));
+                                        spawn_req_res(
+                                            "PUT",
+                                            ep,
+                                            Some(body),
+                                            Box::new(move |res| match res {
                                                 Ok(v) => {
                                                     nf.apply_value(&v, &k);
                                                     ctx.app.toast("ok", "Raw naming JSON saved");
                                                 }
-                                                Err(e) => ctx.app.toast("danger", e.to_string()),
-                                            }
-                                        });
+                                                Err(e) => toast_api_err(ctx.app, e),
+                                            }),
+                                        );
                                     }
-                                    Err(e) => ctx.app.toast(
-                                        "danger",
-                                        crate::api::fmt_pre("Invalid JSON: ", &(e)),
-                                    ),
+                                    Err(e) => toast_json_err(ctx.app, e),
                                 }
                             }),
                         ],
@@ -5561,17 +5499,15 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                         vec![
                             sk::btn("btn xs primary", "Sync Now", move || {
                                 let lid = id_sync.clone();
-                                spawn_local(async move {
-                                    match api_post(
-                                        &crate::api::fmt_wrap(
-                                            "/api/v1/import-lists/",
-                                            &(url_encode(&lid)),
-                                            "/sync",
-                                        ),
-                                        json!({}),
-                                    )
-                                    .await
-                                    {
+                                spawn_req_res(
+                                    "POST",
+                                    crate::api::fmt_wrap(
+                                        "/api/v1/import-lists/",
+                                        &(url_encode(&lid)),
+                                        "/sync",
+                                    ),
+                                    Some(j_obj(&[])),
+                                    Box::new(move |res| match res {
                                         Ok(v) => {
                                             ctx.list_sync_report.set(v.clone());
                                             let fetched = i_field(&v, &["fetched_count"]);
@@ -5586,11 +5522,11 @@ fn render_import_lists_tab(ctx: ProfilesCtx) -> AnyView {
                                                     " added"
                                                 ),
                                             );
-                                            ctx.local_tick.update(|n| *n += 1);
+                                            bump_local_tick(ctx);
                                         }
-                                        Err(e) => ctx.app.toast("danger", e.to_string()),
-                                    }
-                                });
+                                        Err(e) => toast_api_err(ctx.app, e),
+                                    }),
+                                );
                             }),
                             sk::btn("btn xs", "Edit", move || {
                                 ctx.list_form.open_from_value(&l_edit, &k_edit);
@@ -5812,18 +5748,14 @@ fn render_import_list_editor_modal(ctx: ProfilesCtx) -> AnyView {
                     sk::btn("btn primary", "Save Import List", move || {
                         let existing_id = f.id.get_untracked().trim().to_string();
                         match f.to_payload() {
-                            Ok(body) => {
-                                let is_new = existing_id.is_empty();
-                                let ep = if is_new {
-                                    "/api/v1/import-lists".to_string()
-                                } else {
-                                    crate::api::fmt_pre(
-                                        "/api/v1/import-lists/",
-                                        &(url_encode(&existing_id)),
-                                    )
-                                };
-                                save_modal_req(ctx, f.open, !is_new, ep, body, "Import list saved");
-                            }
+                            Ok(body) => save_by_id(
+                                ctx,
+                                f.open,
+                                "/api/v1/import-lists",
+                                &existing_id,
+                                body,
+                                "Import list saved",
+                            ),
                             Err(msg) => ctx.app.toast("warn", msg),
                         }
                     }),
@@ -6152,21 +6084,25 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
                         };
                         ctx.delete_busy.set(true);
                         ctx.delete_err.set(String::new());
-                        spawn_local(async move {
-                            let res = api_delete(&ep).await;
-                            ctx.delete_busy.set(false);
-                            match res {
-                                Ok(_) => {
-                                    ctx.delete_target.set(None);
-                                    ctx.app.toast(
-                                        "ok",
-                                        crate::api::fmt_suf(&(kind_label), " deleted"),
-                                    );
-                                    ctx.local_tick.update(|n| *n += 1);
+                        spawn_req_res(
+                            "DELETE",
+                            ep,
+                            None,
+                            Box::new(move |res| {
+                                ctx.delete_busy.set(false);
+                                match res {
+                                    Ok(_) => {
+                                        ctx.delete_target.set(None);
+                                        ctx.app.toast(
+                                            "ok",
+                                            crate::api::fmt_suf(&(kind_label), " deleted"),
+                                        );
+                                        bump_local_tick(ctx);
+                                    }
+                                    Err(e) => ctx.delete_err.set(e.to_string()),
                                 }
-                                Err(e) => ctx.delete_err.set(e.to_string()),
-                            }
-                        });
+                            }),
+                        );
                     },
                 ),
             ],
@@ -6184,145 +6120,423 @@ fn render_delete_confirm_modal(ctx: ProfilesCtx) -> AnyView {
     })
 }
 
+// Keep the stored tag intact. Match the server's primary and Chinese extlang rules.
+fn language_code<'a>(catalog: &'a [Value], tag: &'a str) -> &'a str {
+    let mut parts = tag.trim().split(['-', '_']);
+    let mut base = parts.next().unwrap_or("");
+    for row in catalog {
+        let code = s_field(row, &["code"]);
+        if code.eq_ignore_ascii_case(base)
+            || arr_field(row, &["aliases"]).iter().any(|a| {
+                a.as_str()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(base))
+            })
+        {
+            base = code;
+            break;
+        }
+    }
+    if base.eq_ignore_ascii_case("zh") {
+        if let Some(ext) = parts.next() {
+            if matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "cmn"
+                    | "yue"
+                    | "nan"
+                    | "wuu"
+                    | "hak"
+                    | "gan"
+                    | "hsn"
+                    | "cdo"
+                    | "cjy"
+                    | "cpx"
+                    | "czh"
+            ) {
+                return ext;
+            }
+        }
+    }
+    base
+}
+
+fn language_display(catalog: &[Value], tag: &str) -> (String, String) {
+    let code = language_code(catalog, tag);
+    let name = catalog
+        .iter()
+        .find(|row| s_field(row, &["code"]).eq_ignore_ascii_case(code))
+        .map(|row| crate::api::sbuf!(s_field(row, &["name"]), " · ", tag))
+        .unwrap_or_else(|| tag.to_string());
+    (sk::language_symbol(code, tag), name)
+}
+
+fn slot_hi(item: &Value) -> &str {
+    item.get("hi").and_then(Value::as_str).unwrap_or("exclude")
+}
+
+fn has_slot(catalog: &[Value], items: &[Value], slot: &Value) -> bool {
+    let code = language_code(catalog, s_field(slot, &["lang"]));
+    items.iter().any(|item| {
+        b_field(item, &["forced"]) == b_field(slot, &["forced"])
+            && slot_hi(item) == slot_hi(slot)
+            && language_code(catalog, s_field(item, &["lang"])).eq_ignore_ascii_case(code)
+    })
+}
+
+fn language_matches(catalog: &[Value], raw: &str) -> Vec<(String, String)> {
+    let tag = raw.trim();
+    if tag.is_empty() {
+        return Vec::new();
+    }
+    let query = tag.to_ascii_lowercase();
+    let exact = language_code(catalog, tag);
+    let mut matches = Vec::new();
+    // Older servers omit the catalog. Keep code entry available there.
+    let mut parts = tag.split(['-', '_']);
+    let base = parts.next().unwrap_or("");
+    let valid_tag = (2..=3).contains(&base.len())
+        && base.bytes().all(|c| c.is_ascii_alphabetic())
+        && parts
+            .all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|c| c.is_ascii_alphanumeric()));
+    if catalog.is_empty() && valid_tag {
+        matches.push((tag.to_string(), tag.to_string()));
+    }
+    for row in catalog {
+        let code = s_field(row, &["code"]);
+        let name = s_field(row, &["name"]);
+        if valid_tag && code.eq_ignore_ascii_case(exact) {
+            let code = if tag.len() > base.len() { tag } else { code };
+            matches.insert(0, (code.to_string(), crate::api::sbuf!(name, " · ", code)));
+        } else if matches.len() < 6
+            && (code.starts_with(&query) || name.to_ascii_lowercase().contains(&query))
+        {
+            matches.push((code.to_string(), crate::api::sbuf!(name, " · ", code)));
+        }
+    }
+    matches
+}
+
+fn language_slot(tag: &str, hi: bool, audio: bool) -> Value {
+    j_obj(&[
+        ("lang", j_s(tag.to_string())),
+        ("forced", j_b(false)),
+        ("hi", j_s(if hi { "include" } else { "exclude" }.into())),
+        ("audio_exclude", j_b(audio)),
+    ])
+}
+
+#[derive(Clone, Copy)]
+struct SubtitleLanguages {
+    catalog: RwSignal<Vec<Value>>,
+    items: RwSignal<Vec<Value>>,
+    query: RwSignal<String>,
+    hi: RwSignal<bool>,
+    audio: RwSignal<bool>,
+    forced: RwSignal<bool>,
+}
+
+impl SubtitleLanguages {
+    fn new() -> Self {
+        Self {
+            catalog: sig_vals(),
+            items: sig_vals(),
+            query: sig_str(""),
+            hi: sig_bool(false),
+            audio: sig_bool(false),
+            forced: sig_bool(false),
+        }
+    }
+
+    fn load(self, items: Vec<Value>) {
+        self.query.set(String::new());
+        self.hi.set(items.iter().any(|it| slot_hi(it) != "exclude"));
+        self.audio
+            .set(!items.is_empty() && items.iter().all(|it| b_field(it, &["audio_exclude"])));
+        self.forced
+            .set(!items.is_empty() && items.iter().all(|it| b_field(it, &["forced"])));
+        self.items.set(items);
+    }
+
+    fn new_slot(self, tag: &str) -> Value {
+        let mut slot = language_slot(tag, self.hi.get(), self.audio.get());
+        slot["forced"] = j_b(self.forced.get());
+        slot
+    }
+
+    fn add(self, tag: &str) {
+        let slot = untrack(|| self.new_slot(tag));
+        self.catalog.with_untracked(|catalog| {
+            self.items.update(|items| {
+                if !has_slot(catalog, items, &slot) {
+                    items.push(slot);
+                }
+            });
+        });
+        self.query.set(String::new());
+    }
+
+    // Existing mixed preferences change only when the user explicitly toggles a control.
+    fn check(self, label: &'static str, key: &'static str, sig: RwSignal<bool>) -> AnyView {
+        sk::check_ex(
+            label,
+            Box::new(move || sig.get()),
+            Box::new(|| false),
+            Box::new(move |on| {
+                sig.set(on);
+                self.items.update(|items| {
+                    for item in items {
+                        item[key] = if key == "hi" {
+                            j_s(if on { "include" } else { "exclude" }.into())
+                        } else {
+                            j_b(on)
+                        };
+                    }
+                });
+            }),
+        )
+    }
+
+    fn picker(self) -> AnyView {
+        let input = sk::input_aria(
+            "search",
+            "",
+            "Search by name or code",
+            "Add subtitle language",
+            self.query,
+            Some(Box::new(move || {
+                let choices = self
+                    .catalog
+                    .with_untracked(|c| language_matches(c, &self.query.get_untracked()));
+                if let Some((tag, _)) = choices.first() {
+                    self.add(tag);
+                }
+            })),
+        );
+        sk::el(
+            "field",
+            vec![
+                field_label("Subtitle languages"),
+                sk::div_t(
+                    "field-hint",
+                    "Set a default for the library or assign this profile to a title.".into(),
+                ),
+                sk::dyn_v_boxed(Box::new(move || {
+                    let mut chips = Vec::new();
+                    for (i, item) in self.items.get().iter().enumerate() {
+                        let tag = s_field(item, &["lang"]);
+                        let (mut icon, mut label) = self.catalog.with(|c| language_display(c, tag));
+                        if b_field(item, &["forced"]) {
+                            label.push_str(" · Forced");
+                            icon.push_str(" F");
+                        }
+                        icon.push_str(match slot_hi(item) {
+                            "only" => " HI",
+                            "prefer" => " HI+",
+                            _ => "",
+                        });
+                        label.push_str(match slot_hi(item) {
+                            "only" => " · HI only",
+                            "prefer" => " · Prefer HI",
+                            "include" => " · Include HI",
+                            _ => "",
+                        });
+                        chips.push(sk::btn_aria(
+                            if icon.is_ascii() {
+                                "chip language-chip"
+                            } else {
+                                "chip language-chip has-flag"
+                            },
+                            icon,
+                            crate::api::fmt_pre("Remove ", &label),
+                            label,
+                            false,
+                            move || {
+                                self.items.update(|items| {
+                                    items.remove(i);
+                                });
+                            },
+                        ));
+                    }
+                    sk::el("chip-bar", chips)
+                })),
+                input,
+                sk::dyn_v_boxed(Box::new(move || {
+                    let q = self.query.get();
+                    self.catalog.with(|catalog| {
+                        if q.trim().is_empty() {
+                            return if catalog.is_empty() {
+                                sk::div_t(
+                                    "field-hint",
+                                    "Enter an ISO language code and press Enter.".into(),
+                                )
+                            } else {
+                                sk::empty()
+                            };
+                        }
+                        let mut choices = Vec::new();
+                        let items = self.items.get();
+                        for (tag, label) in language_matches(catalog, &q) {
+                            let selected = has_slot(catalog, &items, &self.new_slot(&tag));
+                            choices.push(sk::btn_boxed(
+                                "chip",
+                                crate::api::sbuf!(if selected { "✓ " } else { "+ " }, label),
+                                selected,
+                                Box::new(move || self.add(&tag)),
+                            ));
+                        }
+                        if choices.is_empty() {
+                            return sk::div_t("field-hint", "No matching language".into());
+                        }
+                        sk::el("chip-bar", choices)
+                    })
+                })),
+            ],
+        )
+    }
+}
+
 #[inline(never)]
 fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
     let profiles = sig_vals();
     let providers = sig_vals();
     let local_tick = RwSignal::new(0u64);
+    let saving = sig_bool(false);
 
     let edit_base = RwSignal::new(Option::<Value>::None);
     let p_name = sig_str("");
-    let p_langs = sig_str("en");
+    let languages = SubtitleLanguages::new();
     let p_cutoff = sig_str("");
     let p_min_ep = sig_str("70");
     let p_min_mv = sig_str("75");
     let p_default = sig_bool(false);
-    let p_forced = sig_bool(false);
-    let p_hi = sig_bool(false);
     let p_upgrade = sig_bool(true);
     let p_sync = sig_bool(false);
-
-    let cfg_prov = RwSignal::new(Option::<(String, bool)>::None);
-    let prov_key = sig_str("");
-    let prov_user = sig_str("");
-    let prov_pass = sig_str("");
 
     let reset_form = move || {
         edit_base.set(None);
         p_name.set(String::new());
-        p_langs.set("en".to_string());
+        languages.load(Vec::new());
         p_cutoff.set(String::new());
         p_min_ep.set("70".to_string());
         p_min_mv.set("75".to_string());
         p_default.set(false);
-        p_forced.set(false);
-        p_hi.set(false);
         p_upgrade.set(true);
         p_sync.set(false);
     };
 
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _t = app.refresh_tick.get();
         let _lt = local_tick.get();
         let running = app.is_module_running("media-subtitles");
-        spawn_local(async move {
-            if running {
-                match api_get("/api/v1/subtitles/profiles").await {
-                    Ok(v) => profiles.set(arr_field(&v, &["profiles", "items"]).to_vec()),
+        if running {
+            spawn_req_res(
+                "GET",
+                "/api/v1/subtitles/profiles".into(),
+                None,
+                Box::new(move |res| match res {
+                    Ok(v) => {
+                        languages.catalog.set(
+                            v.get("language_catalog")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default(),
+                        );
+                        profiles.set(arr_field(&v, &["profiles", "items"]).to_vec());
+                    }
                     Err(e) => app.toast(
                         "danger",
                         crate::api::fmt_pre("Subtitle profiles load failed: ", &(e)),
                     ),
-                }
-            } else {
-                profiles.set(Vec::new());
-            }
-            match api_get("/api/v1/subtitles/providers").await {
+                }),
+            );
+        } else {
+            profiles.set(Vec::new());
+        }
+        spawn_req_res(
+            "GET",
+            "/api/v1/subtitles/providers".into(),
+            None,
+            Box::new(move |res| match res {
                 Ok(v) => providers.set(arr_field(&v, &["providers", "items"]).to_vec()),
                 Err(e) => app.toast(
                     "danger",
                     crate::api::fmt_pre("Subtitle providers load failed: ", &(e)),
                 ),
-            }
-        });
-    });
+            }),
+        );
+    }));
 
     let save_profile = move || {
+        if saving.get_untracked() {
+            return;
+        }
         let name = p_name.get_untracked().trim().to_string();
         if name.is_empty() {
             app.toast("warn", "Enter a language profile name");
             return;
         }
-        let forced = p_forced.get_untracked();
-        let hi_val = if p_hi.get_untracked() {
-            "include"
-        } else {
-            "exclude"
-        };
-        let items: Vec<Value> = p_langs
-            .get_untracked()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|l| {
-                json!({
-                    "lang": l.to_ascii_lowercase(),
-                    "forced": forced,
-                    "hi": hi_val,
-                    "audio_exclude": false,
-                })
-            })
-            .collect();
+        let forced = languages.forced.get_untracked();
+        let items = languages.items.get_untracked();
         if items.is_empty() {
-            app.toast("warn", "Enter at least one ISO language code (e.g. en)");
+            app.toast("warn", "Select at least one subtitle language");
             return;
         }
-        let cutoff = p_cutoff.get_untracked().trim().to_ascii_lowercase();
-        let min_ep: i32 = p_min_ep.get_untracked().trim().parse().unwrap_or(70);
-        let min_mv: i32 = p_min_mv.get_untracked().trim().parse().unwrap_or(75);
+        if languages.catalog.with_untracked(|catalog| {
+            items
+                .iter()
+                .enumerate()
+                .any(|(i, item)| has_slot(catalog, &items[..i], item))
+        }) {
+            app.toast("warn", "Remove duplicate subtitle selections before saving");
+            return;
+        }
+        let cutoff = p_cutoff.get_untracked().trim().to_string();
+        let min_ep = parse_i32(p_min_ep, 70);
+        let min_mv = parse_i32(p_min_mv, 75);
         let editing_val = edit_base.get_untracked();
         let editing_id = editing_val
             .as_ref()
             .map(|v| s_field(v, &["id"]).to_string())
             .filter(|s| !s.is_empty());
-        let mut body = editing_val.unwrap_or_else(|| json!({}));
+        let mut body = editing_val.unwrap_or_else(|| j_obj(&[]));
         if let Some(o) = body.as_object_mut() {
-            o.insert("name".into(), json!(name));
-            o.insert("is_default".into(), json!(p_default.get_untracked()));
-            o.insert("items".into(), json!(items));
+            o.insert("name".into(), j_s(name));
+            o.insert("is_default".into(), j_b(p_default.get_untracked()));
+            o.insert("items".into(), Value::Array(items));
             o.insert(
                 "cutoff_lang".into(),
                 if cutoff.is_empty() {
                     Value::Null
                 } else {
-                    json!(cutoff)
+                    j_s(cutoff)
                 },
             );
-            o.insert("only_forced".into(), json!(forced));
-            o.insert("min_score_episode".into(), json!(min_ep));
-            o.insert("min_score_movie".into(), json!(min_mv));
-            o.insert("upgrade_enabled".into(), json!(p_upgrade.get_untracked()));
-            o.insert("auto_sync_enabled".into(), json!(p_sync.get_untracked()));
+            o.insert("only_forced".into(), j_b(forced));
+            o.insert("min_score_episode".into(), Value::from(min_ep));
+            o.insert("min_score_movie".into(), Value::from(min_mv));
+            o.insert("upgrade_enabled".into(), j_b(p_upgrade.get_untracked()));
+            o.insert("auto_sync_enabled".into(), j_b(p_sync.get_untracked()));
         }
-        reset_form();
-        match editing_id {
-            Some(id) => spawn_mutation(
-                app,
+        let (method, url) = match editing_id {
+            Some(id) => (
                 "PUT",
-                crate::api::fmt_pre("/api/v1/subtitles/profiles/", &(url_encode(&id))),
-                Some(body),
-                "Subtitle profile saved",
-                Some(local_tick),
+                crate::api::fmt_pre("/api/v1/subtitles/profiles/", &url_encode(&id)),
             ),
-            None => spawn_mutation(
-                app,
-                "POST",
-                "/api/v1/subtitles/profiles".to_string(),
-                Some(body),
-                "Subtitle profile saved",
-                Some(local_tick),
-            ),
-        }
+            None => ("POST", "/api/v1/subtitles/profiles".to_string()),
+        };
+        crate::api::spawn_req_cb(
+            app,
+            method,
+            url,
+            Some(body),
+            Some(saving),
+            "Couldn’t save subtitle profile",
+            Box::new(move |_| {
+                app.toast("ok", "Subtitle profile saved");
+                if local_tick.try_update(|n| *n += 1).is_some() {
+                    reset_form();
+                }
+            }),
+        );
     };
 
     let editor = sk::el(
@@ -6338,13 +6552,8 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                     },
                 )
             })),
-            sk::el(
-                "two-col",
-                vec![
-                    sk::field_input_ty("Name", "text", "English + Spanish", p_name),
-                    sk::field_input_ty("Languages (CSV ISO-639)", "text", "en, es, fr", p_langs),
-                ],
-            ),
+            sk::field_input_ty("Name", "text", "English + Spanish", p_name),
+            languages.picker(),
             sk::el(
                 "two-col",
                 vec![
@@ -6362,8 +6571,9 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                 "flex wrap",
                 vec![
                     sk::checkbox_row("check-row", "Default", p_default),
-                    sk::checkbox_row("check-row", "Forced only", p_forced),
-                    sk::checkbox_row("check-row", "Include HI", p_hi),
+                    languages.check("Forced only", "forced", languages.forced),
+                    languages.check("Include HI", "hi", languages.hi),
+                    languages.check("Skip matching audio", "audio_exclude", languages.audio),
                     sk::checkbox_row("check-row", "Upgrades", p_upgrade),
                     sk::checkbox_row("check-row", "Auto-Sync", p_sync),
                 ],
@@ -6371,11 +6581,12 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
             sk::el(
                 "flex",
                 vec![
-                    sk::btn_dis_fn(
+                    sk::btn_busy_dis(
                         "btn sm primary",
                         "Save Profile",
-                        Box::new(move || !app.is_module_running("media-subtitles")),
-                        "",
+                        "Saving…",
+                        Box::new(move || saving.get()),
+                        Box::new(move || saving.get() || !app.is_module_running("media-subtitles")),
                         Box::new(save_profile),
                     ),
                     sk::show_if_boxed(
@@ -6434,12 +6645,16 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                         let id = s_field(&p, &["id"]).to_string();
                         let name = s_field(&p, &["name"]).to_string();
                         let is_def = b_field(&p, &["is_default"]);
-                        let langs_str: String = arr_field(&p, &["items"])
-                            .iter()
-                            .map(|it| s_field(it, &["lang"]))
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(", ");
+                        let icons = languages.catalog.with(|c| {
+                            arr_field(&p, &["items"])
+                                .iter()
+                                .map(|it| {
+                                    let tag = s_field(it, &["lang"]);
+                                    let (icon, label) = language_display(c, tag);
+                                    sk::span_t_title("language-summary", label, icon)
+                                })
+                                .collect()
+                        });
                         let score_hint = crate::api::sbuf!(
                             "Min score EP ",
                             i_field(&p, &["min_score_episode"]),
@@ -6449,12 +6664,11 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                         );
                         let p_for_edit = p;
                         let id_del = id;
-                        let langs_e = langs_str.clone();
                         let mut tags = vec![sk::strong_t(name)];
                         if is_def {
                             tags.push(sk::span_t("badge accent", "Default".to_string()));
                         }
-                        tags.push(sk::span_t("badge mono", langs_str));
+                        tags.push(sk::el("flex wrap g-4", icons));
                         let acts = sk::el(
                             "flex",
                             vec![
@@ -6466,18 +6680,12 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                         let pf = &p_for_edit;
                                         edit_base.set(Some(pf.clone()));
                                         p_name.set(s_field(pf, &["name"]).to_string());
-                                        p_langs.set(langs_e.clone());
+                                        languages.load(arr_field(pf, &["items"]).to_vec());
                                         p_cutoff.set(s_field(pf, &["cutoff_lang"]).to_string());
                                         p_min_ep
                                             .set(i_field(pf, &["min_score_episode"]).to_string());
                                         p_min_mv.set(i_field(pf, &["min_score_movie"]).to_string());
                                         p_default.set(b_field(pf, &["is_default"]));
-                                        p_forced.set(b_field(pf, &["only_forced"]));
-                                        p_hi.set(
-                                            arr_field(pf, &["items"])
-                                                .iter()
-                                                .any(|it| s_field(it, &["hi"]) != "exclude"),
-                                        );
                                         p_upgrade.set(b_field(pf, &["upgrade_enabled"]));
                                         p_sync.set(b_field(pf, &["auto_sync_enabled"]));
                                     }),
@@ -6524,12 +6732,21 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
         ],
     );
 
+    // Freeze just this profile editor while the server accepts or rejects the
+    // submitted draft. A late response cannot clear edits to another profile.
+    let profiles_card = view! {
+        <fieldset class="subtitle-profile-editor" disabled=move || saving.get()>
+            {profiles_card}
+        </fieldset>
+    }
+    .into_any();
+
     let providers_card = sk::el(
         "card",
         vec![
             sk::div_t("card-title", "Subtitle Providers".to_string()),
             sk::dyn_v_boxed(Box::new(move || {
-                let mut items: Vec<AnyView> = providers
+                let items: Vec<AnyView> = providers
                     .get()
                     .into_iter()
                     .map(|pr| {
@@ -6537,10 +6754,19 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                         let pname = s_field(&pr, &["name"]).to_string();
                         let enabled = b_field(&pr, &["enabled"]);
                         let configured = b_field(&pr, &["configured"]);
-                        let needs_creds = matches!(pid.as_str(), "opensubtitles" | "subdl");
+                        let vault_service = match pid.as_str() {
+                            "opensubtitles" => Some("OpenSubtitles"),
+                            "subdl" => Some("SubDL"),
+                            _ => None,
+                        };
+                        let (key_style, key_status) = match vault_service {
+                            None => ("badge", "No key needed"),
+                            Some(_) if configured => ("badge info", "Key configured"),
+                            Some(_) if enabled => ("badge warn", "Key required"),
+                            Some(_) => ("badge", "No key saved"),
+                        };
                         let pid_tog = pid.clone();
-                        let pid_tst = pid.clone();
-                        let pid_cfg = pid.clone();
+                        let pid_tst = pid;
                         let mut acts = vec![sk::btn_boxed(
                             "btn xs",
                             if enabled { "Disable" } else { "Enable" }.to_string(),
@@ -6553,7 +6779,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                         "/api/v1/subtitles/providers/",
                                         &(url_encode(&pid_tog)),
                                     ),
-                                    Some(json!({ "enabled": !enabled })),
+                                    Some(j_obj(&[("enabled", j_b(!enabled))])),
                                     if enabled {
                                         "Provider disabled"
                                     } else {
@@ -6563,37 +6789,33 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                 );
                             }),
                         )];
-                        if needs_creds {
-                            acts.push(sk::btn_boxed(
+                        if let Some(service) = vault_service {
+                            acts.push(sk::btn_aria_boxed(
                                 "btn xs",
-                                "Configure".to_string(),
+                                "Open in Secrets Vault".into(),
+                                crate::api::fmt_pre("Open in Secrets Vault for ", service),
+                                String::new(),
                                 false,
-                                Box::new(move || {
-                                    prov_key.set(String::new());
-                                    prov_user.set(String::new());
-                                    prov_pass.set(String::new());
-                                    cfg_prov.set(Some((pid_cfg.clone(), enabled)));
-                                }),
+                                Box::new(move || crate::views::settings::open_vault(app, service)),
                             ));
                         }
                         acts.push(sk::btn_dis_fn(
                             "btn xs primary",
-                            "Test",
+                            "Test provider",
                             Box::new(move || !app.is_module_running("media-subtitles")),
-                            "",
+                            "Run a sample subtitle search",
                             Box::new(move || {
                                 let p = pid_tst.clone();
-                                spawn_local(async move {
-                                    match api_post(
-                                        &crate::api::fmt_wrap(
-                                            "/api/v1/subtitles/providers/",
-                                            &(url_encode(&p)),
-                                            "/test",
-                                        ),
-                                        json!({}),
-                                    )
-                                    .await
-                                    {
+                                let ep = crate::api::fmt_wrap(
+                                    "/api/v1/subtitles/providers/",
+                                    &(url_encode(&p)),
+                                    "/test",
+                                );
+                                spawn_req_res(
+                                    "POST",
+                                    ep,
+                                    Some(j_obj(&[])),
+                                    Box::new(move |res| match res {
                                         Ok(v) if b_field(&v, &["ok"]) => app.toast(
                                             "ok",
                                             crate::api::sbuf!(
@@ -6616,18 +6838,15 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                                 },
                                             );
                                         }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                });
+                                        Err(e) => toast_api_err(app, e),
+                                    }),
+                                );
                             }),
                         ));
                         let left = sk::el(
                             "",
                             vec![
-                                sk::el(
-                                    "flex wrap",
-                                    vec![sk::strong_t(pname), sk::span_t("badge mono", pid)],
-                                ),
+                                sk::strong_t(pname),
                                 sk::el(
                                     "flex wrap",
                                     vec![
@@ -6639,14 +6858,12 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                                 "Disabled".to_string()
                                             },
                                         ),
-                                        sk::span_t(
-                                            if configured { "badge ok" } else { "badge warn" },
-                                            if configured {
-                                                "Configured".to_string()
-                                            } else {
-                                                "Needs Key".to_string()
-                                            },
-                                        ),
+                                        sk::span_t(key_style, key_status.to_string()),
+                                        if vault_service == Some("OpenSubtitles") {
+                                            crate::views::settings::opensubtitles_badges(&pr)
+                                        } else {
+                                            sk::empty()
+                                        },
                                     ],
                                 ),
                             ],
@@ -6655,91 +6872,6 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                     })
                     .collect();
 
-                if let Some((pid, cur_enabled)) = cfg_prov.get() {
-                    let is_os = pid == "opensubtitles";
-                    let pid_save = pid.clone();
-                    let mut fields = vec![
-                        sk::el(
-                            "card-head",
-                            vec![
-                                sk::div_t(
-                                    "field-label",
-                                    crate::api::fmt_wrap(
-                                        "Configure ",
-                                        &(pid),
-                                        " Credentials (Vault write-only)",
-                                    ),
-                                ),
-                                sk::btn_boxed(
-                                    "btn xs",
-                                    "Close".to_string(),
-                                    false,
-                                    Box::new(move || cfg_prov.set(None)),
-                                ),
-                            ],
-                        ),
-                        sk::field_input_ty(
-                            "",
-                            "password",
-                            "API Key (leave blank to keep)",
-                            prov_key,
-                        ),
-                    ];
-                    if is_os {
-                        fields.push(sk::el(
-                            "two-col",
-                            vec![
-                                sk::field_input_ty("", "text", "OpenSubtitles Username", prov_user),
-                                sk::field_input_ty(
-                                    "",
-                                    "password",
-                                    "OpenSubtitles Password",
-                                    prov_pass,
-                                ),
-                            ],
-                        ));
-                    }
-                    fields.push(sk::btn_boxed(
-                        "btn sm primary",
-                        "Save Credentials".to_string(),
-                        false,
-                        Box::new(move || {
-                            let mut body = json!({ "enabled": cur_enabled });
-                            if let Some(o) = body.as_object_mut() {
-                                let k = prov_key.get_untracked();
-                                if !k.trim().is_empty() {
-                                    o.insert("api_key".into(), json!(k.trim()));
-                                }
-                                if is_os {
-                                    let u = prov_user.get_untracked();
-                                    if !u.trim().is_empty() {
-                                        o.insert("username".into(), json!(u.trim()));
-                                    }
-                                    let pw = prov_pass.get_untracked();
-                                    if !pw.is_empty() {
-                                        o.insert("password".into(), json!(pw));
-                                    }
-                                }
-                            }
-                            prov_key.set(String::new());
-                            prov_user.set(String::new());
-                            prov_pass.set(String::new());
-                            cfg_prov.set(None);
-                            spawn_mutation(
-                                app,
-                                "PATCH",
-                                crate::api::fmt_pre(
-                                    "/api/v1/subtitles/providers/",
-                                    &(url_encode(&pid_save)),
-                                ),
-                                Some(body),
-                                "Provider credentials saved",
-                                Some(local_tick),
-                            );
-                        }),
-                    ));
-                    items.push(sk::el("subbox stack", fields));
-                }
                 sk::el("stack", items)
             })),
         ],
@@ -6764,4 +6896,208 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
             sk::el("two-col", vec![profiles_card, providers_card]),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_picker_keeps_regional_tags_and_flags_and_rejects_alias_duplicates() {
+        use crate::json_lite::json;
+        Owner::new().with(|| {
+            let picker = SubtitleLanguages::new();
+            assert!(picker.items.get_untracked().is_empty());
+            picker.load(vec![
+                json!({"lang":"es","forced":true,"audio_exclude":true}),
+            ]);
+            picker.add("de");
+            let added = &picker.items.get_untracked()[1];
+            assert!(b_field(added, &["forced"]) && b_field(added, &["audio_exclude"]));
+            let catalog = vec![
+                json!({"name":"French","code":"fr","aliases":["fra","fre"]}),
+                json!({"name":"Spanish","code":"es","aliases":["spa"]}),
+                json!({"name":"Chinese","code":"zh","aliases":["zho","chi"]}),
+                json!({"name":"Cantonese","code":"yue"}),
+                json!({"name":"Mandarin Chinese","code":"cmn"}),
+            ];
+            assert_eq!(language_matches(&catalog, "SPAN")[0].0, "es");
+            assert_eq!(language_matches(&catalog, "FRE")[0].0, "fr");
+            assert_eq!(language_matches(&catalog, "es-MX")[0].0, "es-MX");
+            assert_eq!(language_matches(&[], "pt-BR")[0].0, "pt-BR");
+            assert!(language_matches(&[], "Spanish").is_empty());
+            assert_eq!(
+                language_matches(&catalog, "ZH_YUE_HK")[0].1,
+                "Cantonese · ZH_YUE_HK"
+            );
+            assert_eq!(language_code(&catalog, "zho-cmn-Hans"), "cmn");
+            assert_eq!(language_code(&catalog, "zh-Hant"), "zh");
+            assert_eq!(language_code(&catalog, "en-yue"), "en");
+            assert_eq!(language_display(&catalog, "fre").0, "🇫🇷");
+            assert_eq!(language_display(&catalog, "fr-CA").0, "🇨🇦 FR");
+            assert_eq!(language_display(&catalog, "zh-yue-HK").0, "🇭🇰 YUE");
+            assert_eq!(language_display(&catalog, "zho-cmn").0, "🇨🇳 CMN");
+            assert_eq!(language_display(&catalog, "eo").0, "EO");
+            let mixed = vec![
+                json!({"lang":"fr-CA","forced":true,"hi":"prefer","audio_exclude":true}),
+                json!({"lang":"fr","forced":false,"hi":"prefer","audio_exclude":true}),
+                language_slot("fra", true, true),
+            ];
+            for (i, slot) in mixed.iter().enumerate() {
+                assert!(!has_slot(&catalog, &mixed[..i], slot));
+            }
+            picker.catalog.set(catalog);
+            picker.load(mixed.clone());
+            picker.add("fra");
+            picker.add("fr-FR");
+            picker.add("es");
+            picker.add("zh-yue-HK");
+            picker.add("YUE");
+            picker.add("zh-cmn");
+            picker.add("cmn");
+            picker.add("zh");
+            let saved = picker.items.get_untracked();
+            assert_eq!(&saved[..3], mixed.as_slice());
+            assert_eq!(
+                &saved[3..],
+                &["es", "zh-yue-HK", "zh-cmn", "zh"].map(|tag| language_slot(tag, true, true))
+            );
+        });
+    }
+
+    #[test]
+    fn naming_form_canonical_and_preview_wire_shape() {
+        Owner::new().with(|| {
+            let nf = NamingForm::new();
+            let tv_snake = nf.to_canonical_json("tv");
+            assert_eq!(
+                tv_snake.get("rename_episodes").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                tv_snake
+                    .get("standard_episode_format")
+                    .and_then(Value::as_str),
+                Some(DEF_STD_EP)
+            );
+            assert!(tv_snake.get("standard_movie_format").is_none());
+
+            let tv_camel = nf.to_preview_json("tv");
+            assert_eq!(
+                tv_camel.get("renameEpisodes").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                tv_camel
+                    .get("standardEpisodeFormat")
+                    .and_then(Value::as_str),
+                Some(DEF_STD_EP)
+            );
+
+            let mv_snake = nf.to_canonical_json("movie");
+            assert_eq!(
+                mv_snake.get("rename_movies").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                mv_snake.get("movie_folder_format").and_then(Value::as_str),
+                Some(DEF_MOVIE_DIR)
+            );
+            assert!(mv_snake.get("standard_episode_format").is_none());
+
+            let mv_camel = nf.to_preview_json("movie");
+            assert_eq!(
+                mv_camel.get("renameMovies").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                mv_camel.get("standardMovieFormat").and_then(Value::as_str),
+                Some(DEF_STD_MOVIE)
+            );
+        });
+    }
+
+    #[test]
+    fn rel_form_and_del_form_wrapped_payload_wire_shape() {
+        Owner::new().with(|| {
+            let rf = RelForm::new();
+            rf.name.set("Avoid LQ".to_string());
+            rf.required.set("x265\nhevc".to_string());
+            let (id_new, body_new) = rf.build_payload().expect("rel new payload");
+            assert!(id_new.is_empty());
+            assert!(body_new.get("id").is_none());
+            assert_eq!(body_new.get("enabled").and_then(Value::as_bool), Some(true));
+            assert_eq!(
+                body_new.pointer("/profile_json/id").and_then(Value::as_str),
+                Some("new")
+            );
+            assert_eq!(
+                body_new
+                    .pointer("/profile_json/required")
+                    .and_then(Value::as_array)
+                    .map(Vec::len),
+                Some(2)
+            );
+
+            rf.id.set("rel-1".to_string());
+            let (id_edit, body_edit) = rf.build_payload().expect("rel edit payload");
+            assert_eq!(id_edit, "rel-1");
+            assert_eq!(body_edit.get("id").and_then(Value::as_str), Some("rel-1"));
+            assert_eq!(
+                body_edit
+                    .pointer("/profile_json/id")
+                    .and_then(Value::as_str),
+                Some("rel-1")
+            );
+
+            let df = DelForm::new();
+            df.name.set("Default".to_string());
+            df.order_index.set("5".to_string());
+            let (did_new, dbody_new) = df.build_payload().expect("del new payload");
+            assert!(did_new.is_empty());
+            assert!(dbody_new.get("id").is_none());
+            assert_eq!(
+                dbody_new.get("order_index").and_then(Value::as_i64),
+                Some(5)
+            );
+            assert_eq!(
+                dbody_new
+                    .pointer("/profile_json/id")
+                    .and_then(Value::as_str),
+                Some("new")
+            );
+
+            df.id.set("del-1".to_string());
+            let (did_edit, dbody_edit) = df.build_payload().expect("del edit payload");
+            assert_eq!(did_edit, "del-1");
+            assert_eq!(dbody_edit.get("id").and_then(Value::as_str), Some("del-1"));
+            assert_eq!(
+                dbody_edit
+                    .pointer("/profile_json/id")
+                    .and_then(Value::as_str),
+                Some("del-1")
+            );
+        });
+    }
+
+    #[test]
+    fn import_list_form_payload_wire_shape() {
+        Owner::new().with(|| {
+            let lf = ImportListForm::new();
+            lf.open_blank("tv", "");
+            lf.name.set("Trakt Trending".to_string());
+            let body = lf.to_payload().expect("import list payload");
+            assert!(body.get("id").is_none());
+            assert_eq!(
+                body.get("name").and_then(Value::as_str),
+                Some("Trakt Trending")
+            );
+            assert_eq!(
+                body.pointer("/config_json/endpoint")
+                    .and_then(Value::as_str),
+                Some("shows/trending")
+            );
+            assert_eq!(body.get("vault_secret_key"), Some(&Value::Null));
+        });
+    }
 }

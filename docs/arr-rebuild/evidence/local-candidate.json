@@ -1,0 +1,113 @@
+{
+  "discovered": 25,
+  "workflows": 95,
+  "workflows_with_tests": 31,
+  "api": 1015,
+  "baseline_path_candidates": 196,
+  "path_candidates": 200,
+  "unmatched": 815,
+  "case_sensitive": 200,
+  "routers": {
+    "Sonarr": {
+      "operations": 226,
+      "case_sensitive": 81
+    },
+    "Radarr": {
+      "operations": 228,
+      "case_sensitive": 72
+    },
+    "Seerr": {
+      "operations": 217,
+      "case_sensitive": 17
+    },
+    "Lidarr": {
+      "operations": 226,
+      "case_sensitive": 0
+    },
+    "Prowlarr": {
+      "operations": 118,
+      "case_sensitive": 30
+    }
+  },
+  "candidate": {
+    "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+    "dirty": true,
+    "rustc": [
+      "rustc 1.88.0 (6b00bc388 2025-06-23)",
+      "binary: rustc",
+      "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+      "commit-date: 2025-06-23",
+      "host: aarch64-apple-darwin",
+      "release: 1.88.0",
+      "LLVM version: 20.1.5"
+    ],
+    "source_sha256": "d36afe68b33917c8abe579d7eb49ff4280e85e1cccc5ce419f5ad0dd8bebec45",
+    "lock_sha256": "59de55fc6ea8f03f8cdfa39c0384a60712d082a046a2a56dd6da8274d6580e64",
+    "declared_features": {
+      "default": [
+        "bt-external",
+        "collections",
+        "crossseed",
+        "default",
+        "full",
+        "guardian",
+        "horizon",
+        "indexers",
+        "integrity",
+        "live-tv",
+        "maker",
+        "mcp",
+        "media-feeds",
+        "media-movies",
+        "media-subtitles",
+        "media-tv",
+        "mediaserver",
+        "notifications",
+        "plex",
+        "policy-sync",
+        "racer",
+        "requests",
+        "retention",
+        "transcode",
+        "usenet",
+        "web"
+      ],
+      "nas-mediacenter": [
+        "bt-external",
+        "collections",
+        "crossseed",
+        "guardian",
+        "horizon",
+        "indexers",
+        "live-tv",
+        "mcp",
+        "media-feeds",
+        "media-movies",
+        "media-subtitles",
+        "media-tv",
+        "nas-mediacenter",
+        "plex",
+        "policy-sync",
+        "racer",
+        "requests",
+        "retention",
+        "web"
+      ],
+      "arr-ecosystem": [
+        "arr-ecosystem",
+        "collections",
+        "integrity",
+        "live-tv",
+        "media-feeds",
+        "notifications",
+        "policy-sync",
+        "requests",
+        "retention",
+        "transcode"
+      ],
+      "web": [
+        "web"
+      ]
+    }
+  }
+}

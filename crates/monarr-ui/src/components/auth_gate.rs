@@ -1,7 +1,7 @@
 use crate::api::{api_get, api_post, b_field, s_field, set_token};
 use crate::components::dom::{self, IconKind};
 use crate::json_lite::json;
-use crate::state::{AppState, AuthSession, Route};
+use crate::state::{AppState, AuthSession};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -27,6 +27,15 @@ fn parse_invite_query() -> Option<String> {
                     .unwrap_or_else(|| v.to_string());
                 let code = decoded.trim().to_string();
                 if !code.is_empty() {
+                    let window = crate::api::window();
+                    if let Ok(history) = window.history() {
+                        let path = window.location().pathname().unwrap_or_default();
+                        let _ = history.replace_state_with_url(
+                            &wasm_bindgen::JsValue::NULL,
+                            "",
+                            Some(&path),
+                        );
+                    }
                     return Some(code);
                 }
             }
@@ -40,35 +49,70 @@ fn finish_unlock(
     on_unlocked: &std::sync::Arc<dyn Fn() + Send + Sync>,
     me: crate::json_lite::Value,
 ) {
-    let is_admin = b_field(&me, &["is_admin"]);
-    let role = s_field(&me, &["role"]).to_string();
-    let username = s_field(&me, &["username"]).to_string();
-    app.auth.set(AuthSession {
-        checked: true,
-        unlocked: true,
-        auth_required: true,
-        is_admin,
-        role: if role.is_empty() {
-            "admin".to_string()
-        } else {
-            role
-        },
-        username: if username.is_empty() {
-            "user".to_string()
-        } else {
-            username
-        },
-        portal_preview: false,
-    });
-    if !is_admin {
-        app.navigate(Route::Requests(crate::state::RequestsTab::Discover));
-    }
+    app.toasts.set(Vec::new());
+    app.auth.set(AuthSession::verified(&me));
     on_unlocked();
+}
+
+pub const LOGOUT_PENDING: &str = "monarr_logout_pending";
+
+fn sign_out_gate(app: AppState) -> AnyView {
+    let busy = RwSignal::new(false);
+    let retry = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        spawn_local(async move {
+            let logged_out = api_post("/api/v1/auth/logout", json!({})).await.is_ok()
+                && api_get("/api/v1/auth/me").await.is_ok_and(|me| {
+                    me.get("authenticated")
+                        .and_then(crate::json_lite::Value::as_bool)
+                        == Some(false)
+                });
+            if logged_out {
+                crate::api::remove_stored(LOGOUT_PENDING);
+                app.auth.update(|auth| auth.logout_pending = false);
+            } else {
+                let _ = busy.try_set(false);
+            }
+        });
+    };
+    retry();
+    dom::el(
+        "auth-gate",
+        vec![dom::el(
+            "auth-card",
+            vec![
+                dom::div_t("brand-title", "Session locked".into()),
+                dom::dyn_v(move || {
+                    if busy.get() {
+                        dom::div_t("field-hint", "Confirming sign-out…".into())
+                    } else {
+                        dom::el(
+                            "stack",
+                            vec![
+                                dom::div_t(
+                                    "banner danger",
+                                    "Sign-out was not confirmed. Retry before leaving this device."
+                                        .into(),
+                                ),
+                                dom::btn("btn primary", "Retry sign-out", retry),
+                            ],
+                        )
+                    }
+                }),
+            ],
+        )],
+    )
 }
 
 #[inline(never)]
 pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView {
     let app = expect_context::<AppState>();
+    if app.auth.get_untracked().logout_pending {
+        return sign_out_gate(app);
+    }
     let initial_invite = parse_invite_query();
     let invite_prefilled = RwSignal::new(initial_invite.is_some());
     let mode = RwSignal::new(
@@ -97,6 +141,10 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
 
     let on_tok = on_unlocked.clone();
     let submit_token = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        crate::api::clear_token();
         let tok = token_in.get_untracked().trim().to_string();
         if tok.is_empty() {
             error_msg.set("Enter an access token.".to_string());
@@ -104,13 +152,19 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
         }
         busy.set(true);
         error_msg.set(String::new());
-        set_token(&tok, remember.get_untracked());
+        let persist = remember.get_untracked();
         let cb = on_tok.clone();
         spawn_local(async move {
-            let res = api_get("/api/v1/auth/me").await;
+            let res = crate::api::verify_access_token(&tok).await;
             busy.set(false);
             match res {
-                Ok(v) if b_field(&v, &["authenticated"]) => finish_unlock(app, &cb, v),
+                Ok(v)
+                    if b_field(&v, &["authenticated"])
+                        && s_field(&v, &["kind"]) == "admin_token" =>
+                {
+                    set_token(&tok, persist);
+                    finish_unlock(app, &cb, v);
+                }
                 Ok(_) => error_msg.set("Invalid access token.".to_string()),
                 Err(e) => error_msg.set(e.message),
             }
@@ -119,6 +173,10 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
 
     let on_pwd = on_unlocked.clone();
     let submit_password = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        crate::api::clear_token();
         let u = user_in.get_untracked().trim().to_string();
         let p = pass_in.get_untracked();
         if u.is_empty() || p.is_empty() {
@@ -134,15 +192,18 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                 json!({ "username": u, "password": p }),
             )
             .await;
+            let me = match res {
+                Ok(_) => api_get("/api/v1/auth/me").await,
+                Err(e) => Err(e),
+            };
             busy.set(false);
-            match res {
-                Ok(_) => match api_get("/api/v1/auth/me").await {
-                    Ok(me) if b_field(&me, &["authenticated"]) => finish_unlock(app, &cb, me),
-                    Ok(_) => {
-                        error_msg.set("Sign-in succeeded, but session check failed.".to_string())
-                    }
-                    Err(e) => error_msg.set(e.message),
-                },
+            match me {
+                Ok(me)
+                    if b_field(&me, &["authenticated"]) && s_field(&me, &["kind"]) == "session" =>
+                {
+                    finish_unlock(app, &cb, me)
+                }
+                Ok(_) => error_msg.set("Sign-in succeeded, but session check failed.".to_string()),
                 Err(e) => error_msg.set(e.message),
             }
         });
@@ -150,6 +211,10 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
 
     let on_plex = on_unlocked.clone();
     let start_plex = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        crate::api::clear_token();
         busy.set(true);
         error_msg.set(String::new());
         plex_status.set("Creating Plex PIN...".to_string());
@@ -172,6 +237,11 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                     }
                     for _ in 0..40 {
                         gloo_wait_ms(2500).await;
+                        if mode.try_get_untracked().as_deref() != Some("plex")
+                            || plex_code.try_get_untracked().as_ref() != Some(&code)
+                        {
+                            return;
+                        }
                         if let Ok(chk) =
                             api_get(&crate::api::fmt_pre("/api/v1/auth/plex/pin/", &(id))).await
                         {
@@ -197,6 +267,10 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
 
     let on_inv = on_unlocked;
     let submit_invite = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        crate::api::clear_token();
         let code = invite_code.get_untracked().trim().to_string();
         let u = invite_user.get_untracked().trim().to_string();
         let p = invite_pass.get_untracked();
@@ -213,14 +287,24 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                 json!({ "code": code, "username": u, "password": p }),
             )
             .await;
+            let me = match res {
+                Ok(_) => {
+                    invite_code.set(String::new());
+                    invite_prefilled.set(false);
+                    api_get("/api/v1/auth/me").await
+                }
+                Err(e) => Err(e),
+            };
             busy.set(false);
-            match res {
-                Ok(_) => match api_get("/api/v1/auth/me").await {
-                    Ok(me) if b_field(&me, &["authenticated"]) => finish_unlock(app, &cb, me),
-                    _ => {
-                        error_msg.set("Invite redeemed; sign in with your new account.".to_string())
-                    }
-                },
+            match me {
+                Ok(me)
+                    if b_field(&me, &["authenticated"]) && s_field(&me, &["kind"]) == "session" =>
+                {
+                    finish_unlock(app, &cb, me)
+                }
+                Ok(_) => {
+                    error_msg.set("Invite redeemed. Sign in with your new account.".to_string())
+                }
                 Err(e) => error_msg.set(e.message),
             }
         });
@@ -244,9 +328,18 @@ pub fn auth_gate(on_unlocked: std::sync::Arc<dyn Fn() + Send + Sync>) -> AnyView
                         "seg-btn"
                     }
                 },
-                || false,
+                move || busy.get(),
                 move || lbl.to_string(),
-                move || mode.set(m.to_string()),
+                move || {
+                    error_msg.set(String::new());
+                    if m != "invite" && mode.get_untracked() == "invite" {
+                        invite_code.set(String::new());
+                        invite_prefilled.set(false);
+                        invite_user.set(String::new());
+                        invite_pass.set(String::new());
+                    }
+                    mode.set(m.to_string());
+                },
             )
         })
         .collect(),

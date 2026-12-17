@@ -48,3 +48,35 @@
 .portal-bottom-nav {
   display: none;
 }
+
+@media (max-width: 640px) {
+  .portal-main .table-wrap table,
+  .portal-main .table-wrap tbody { display: block; min-width: 0; }
+  .portal-main .table-wrap thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .portal-main .table-wrap tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 8px;
+    align-items: center;
+    padding: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .portal-main .table-wrap td {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 0;
+    border: 0;
+  }
+  .portal-main .table-wrap td:first-child { font-weight: 600; }
+  .portal-main .table-wrap td:nth-child(4) { grid-area: 1 / 2; }
+  .portal-main .table-wrap td:nth-child(2) { grid-area: 2 / 2; }
+  .portal-main .table-wrap td:nth-child(3) { color: var(--ink-2); }
+  .portal-main .table-wrap td:last-child { grid-column: 1 / -1; }
+}

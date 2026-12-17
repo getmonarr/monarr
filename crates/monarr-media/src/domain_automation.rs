@@ -1,44 +1,584 @@
-use crate::sonarr_radarr::{
-    parse_quality_definition_v3, quality_def_row_to_scoring, InteractiveSearchRequest,
-};
-use crate::tv_automation::{deterministic_compat_id, title_slug};
-use crate::{
-    build_safety_verdict, collect_importable_media_files, extract_arr_artwork_urls,
-    MediaImportResult, MediaManager,
-};
-use chrono::{DateTime, Duration, Utc};
+#[cfg(feature = "movies")]
+use crate::sonarr_radarr::InteractiveSearchRequest;
+use crate::sonarr_radarr::{parse_quality_definition_v3, quality_def_row_to_scoring};
+use crate::tv_automation::deterministic_compat_id;
+#[cfg(feature = "movies")]
+use crate::tv_automation::title_slug;
+#[cfg(feature = "movies")]
+use crate::{build_safety_verdict, extract_arr_artwork_urls, MediaImportResult};
+use crate::{collect_importable_media_files, MediaManager};
+#[cfg(feature = "movies")]
+use chrono::Duration;
+use chrono::{DateTime, Utc};
 #[cfg(feature = "movies")]
 use monarr_arr::domains::radarr::{
     normalize_whitelisted_subs, MinimumAvailability, RadarrDomain, RadarrMovieMeta,
 };
 #[cfg(feature = "tv")]
 use monarr_arr::domains::sonarr::{SonarrDomain, SonarrSeriesMeta};
+#[cfg(feature = "movies")]
+use monarr_core::TransferBackend;
+#[cfg(feature = "movies")]
 use monarr_core::{
-    classify_movie_availability_state, redact_embedded_urls, CatalogItem, DeletePolicy,
-    DiskSpaceInfo, ExternalIdRef, ExternalIdScheme, MediaInfoSummary, MediaKind, MonarrError,
-    MonarrEvent, ReleaseCandidate, Result, SearchQuery, TransferAction, TransferBackend,
-    TransferBinding, TransferBindingState,
+    classify_movie_availability_state, redact_embedded_urls, ExternalIdRef, ExternalIdScheme,
+    IndexerSearchIntent, ReleaseCandidate, SearchQuery, TransferBindingState,
 };
-use monarr_db::rusqlite::{params, OptionalExtension};
+use monarr_core::{
+    CatalogItem, CatalogNode, CatalogNodeKind, DiskSpaceInfo, MediaInfoSummary, MediaKind,
+    MonarrError, MonarrEvent, Result, TransferBinding,
+};
+use monarr_db::rusqlite::params;
+#[cfg(feature = "movies")]
+use monarr_db::rusqlite::OptionalExtension;
 use monarr_db::{
-    ArrCommandRow, BlocklistEntryRow, CustomFormatRow, Database, ImportExclusionRow,
-    MediaFileDetailsRow, MediaFileEntry, MovieCollectionRow, QualityDefinitionRow,
-    QualityProfileRow,
+    ArrCommandRow, CustomFormatRow, Database, ImportExclusionRow, MediaFileDetailsRow,
+    MediaFileEntry, QualityDefinitionRow,
 };
+#[cfg(feature = "movies")]
+use monarr_db::{BlocklistEntryRow, MovieCollectionRow, QualityProfileRow};
 use monarr_scoring::{
-    canonical_title_matches, normalize_search_title, parse_episode_title, parse_movie_title,
-    parse_release, ArrQuality, ArrQualityProfile, CustomFormat, CustomFormatHit, CustomFormatInput,
-    CustomFormatSpecKind, CustomFormatSpecification, DelayProfile, DownloadDecision,
-    ExistingMediaSnapshot, IndexerFlags, Language, QualityDefinition, QualityModel, ReleaseType,
-    ScoreExplanation, UpgradableSpecification,
+    canonical_title_matches, parse_episode_title, parse_movie_title, ArrQuality, ArrQualityProfile,
+    CustomFormat, CustomFormatSpecKind, CustomFormatSpecification, Language, QualityDefinition,
+    QualityModel, Revision,
+};
+#[cfg(feature = "movies")]
+use monarr_scoring::{
+    normalize_search_title, parse_release, CustomFormatHit, CustomFormatInput, DelayProfile,
+    DownloadDecision, ExistingMediaSnapshot, IndexerFlags, ReleaseType, ScoreExplanation,
+    UpgradableSpecification,
 };
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "movies")]
 use std::time::Instant;
+#[cfg(feature = "movies")]
 use uuid::Uuid;
+
+#[cfg(all(test, unix, feature = "tv", feature = "movies"))]
+mod backup_tests;
+
+pub(crate) const MAX_FILE_UPDATE_BATCH: usize = 200;
+
+pub(crate) struct ImmutableFileExpectations<'a> {
+    pub(crate) path: &'a str,
+    pub(crate) relative_path: Option<&'a str>,
+    pub(crate) original_file_path: Option<&'a str>,
+    pub(crate) size: u64,
+    pub(crate) series_id: Option<u64>,
+    pub(crate) movie_id: Option<u64>,
+    pub(crate) artist_id: Option<u64>,
+    pub(crate) album_id: Option<u64>,
+    pub(crate) season_number: Option<i32>,
+    pub(crate) episode_ids: Option<&'a [u64]>,
+    pub(crate) media_info: Option<&'a Value>,
+    pub(crate) audio_tags: Option<&'a Value>,
+}
+
+pub(crate) fn validate_file_update_batch_envelope(updates: &[(u64, Value)]) -> Result<()> {
+    if updates.is_empty() {
+        return Err(MonarrError::Parse(
+            "file update batch must contain at least one entry".into(),
+        ));
+    }
+    if updates.len() > MAX_FILE_UPDATE_BATCH {
+        return Err(MonarrError::Parse(format!(
+            "file update batch exceeds maximum of {MAX_FILE_UPDATE_BATCH} entries"
+        )));
+    }
+    let mut seen = HashSet::with_capacity(updates.len());
+    for (id, payload) in updates {
+        if *id == 0 {
+            return Err(MonarrError::Parse("file id must be positive".into()));
+        }
+        if !seen.insert(*id) {
+            return Err(MonarrError::Parse(format!(
+                "duplicate file id {id} in update batch"
+            )));
+        }
+        let Some(obj) = payload.as_object() else {
+            return Err(MonarrError::Parse(format!(
+                "file update payload for id {id} must be a JSON object"
+            )));
+        };
+        if let Some(body_id) = obj.get("id").filter(|v| !v.is_null()) {
+            let parsed = body_id
+                .as_u64()
+                .filter(|&v| v > 0)
+                .ok_or_else(|| MonarrError::Parse("invalid 'id' in file update payload".into()))?;
+            if parsed != *id {
+                return Err(MonarrError::Parse(format!(
+                    "payload 'id' ({parsed}) does not match target file id ({id})"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_optional_file_meta_string(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    max_len: usize,
+) -> Result<Option<Option<String>>> {
+    let Some(raw_val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if raw_val.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(raw) = raw_val.as_str() else {
+        return Err(MonarrError::Parse(format!(
+            "field '{key}' must be a string or null"
+        )));
+    };
+    if raw.chars().any(|c| c.is_control()) {
+        return Err(MonarrError::Parse(format!(
+            "field '{key}' must not contain control characters"
+        )));
+    }
+    if raw.contains('/') || raw.contains('\\') || raw.contains("..") {
+        return Err(MonarrError::Parse(format!(
+            "field '{key}' must not contain path separators or traversal"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(None));
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(MonarrError::Parse(format!(
+            "field '{key}' exceeds maximum length of {max_len} characters"
+        )));
+    }
+    Ok(Some(Some(trimmed.to_owned())))
+}
+
+pub(crate) fn validate_optional_indexer_flags(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<u32>> {
+    let Some(val) = obj.get("indexerFlags").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let raw = val
+        .as_i64()
+        .filter(|&v| v >= 0 && v <= i64::from(i32::MAX))
+        .ok_or_else(|| {
+            MonarrError::Parse("field 'indexerFlags' must be a non-negative 32-bit integer".into())
+        })?;
+    Ok(Some(raw as u32))
+}
+
+fn parse_validated_revision(parent: &serde_json::Map<String, Value>) -> Result<Revision> {
+    let Some(rev_val) = parent.get("revision").filter(|v| !v.is_null()) else {
+        return Ok(Revision::default());
+    };
+    let Some(rev_obj) = rev_val.as_object() else {
+        return Err(MonarrError::Parse(
+            "field 'quality.revision' must be an object".into(),
+        ));
+    };
+    let version = match rev_obj.get("version").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .filter(|&x| x >= 0 && x <= i64::from(i32::MAX))
+                .ok_or_else(|| {
+                    MonarrError::Parse(
+                        "field 'quality.revision.version' must be non-negative".into(),
+                    )
+                })?;
+            n as u32
+        }
+        None => 1,
+    };
+    let real = match rev_obj.get("real").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let n = v
+                .as_i64()
+                .filter(|&x| x >= 0 && x <= i64::from(i32::MAX))
+                .ok_or_else(|| {
+                    MonarrError::Parse("field 'quality.revision.real' must be non-negative".into())
+                })?;
+            n as u32
+        }
+        None => 0,
+    };
+    let is_repack = match rev_obj.get("isRepack").filter(|v| !v.is_null()) {
+        Some(v) => v.as_bool().ok_or_else(|| {
+            MonarrError::Parse("field 'quality.revision.isRepack' must be a boolean".into())
+        })?,
+        None => false,
+    };
+    Ok(Revision {
+        version,
+        real,
+        is_repack,
+    })
+}
+
+#[cfg(any(feature = "tv", feature = "movies"))]
+pub(crate) fn parse_validated_video_quality(val: &Value, is_movie: bool) -> Result<QualityModel> {
+    let Some(outer) = val.as_object() else {
+        return Err(MonarrError::Parse(
+            "field 'quality' must be an object".into(),
+        ));
+    };
+    let Some(inner) = outer.get("quality").and_then(Value::as_object) else {
+        return Err(MonarrError::Parse(
+            "field 'quality.quality' must be an object".into(),
+        ));
+    };
+    let parsed_by_id = match inner.get("id").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let id_i64 = v
+                .as_i64()
+                .filter(|&x| x > 0 && x <= i64::from(u32::MAX))
+                .ok_or_else(|| {
+                    MonarrError::Parse(
+                        "field 'quality.quality.id' must be a positive integer".into(),
+                    )
+                })?;
+            let id = id_i64 as u32;
+            let q = if is_movie {
+                ArrQuality::from_radarr_id(id)
+            } else {
+                ArrQuality::from_sonarr_id(id)
+            };
+            if q == ArrQuality::Unknown {
+                return Err(MonarrError::Parse(format!("unsupported quality id {id}")));
+            }
+            Some(q)
+        }
+        None => None,
+    };
+    let parsed_by_name = match inner.get("name").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                MonarrError::Parse("field 'quality.quality.name' must be a string".into())
+            })?;
+            if raw.chars().any(|c| c.is_control()) {
+                return Err(MonarrError::Parse(
+                    "field 'quality.quality.name' must not contain control characters".into(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                return Err(MonarrError::Parse(
+                    "field 'quality.quality.name' must be 1..=128 characters".into(),
+                ));
+            }
+            let q = ArrQuality::from_name(trimmed);
+            if q == ArrQuality::Unknown {
+                return Err(MonarrError::Parse(format!(
+                    "unsupported quality name '{trimmed}'"
+                )));
+            }
+            Some((q, trimmed))
+        }
+        None => None,
+    };
+
+    let quality = match (parsed_by_id, parsed_by_name) {
+        (Some(by_id), Some((by_name, raw_name))) => {
+            if by_name != by_id && !raw_name.eq_ignore_ascii_case(by_id.title()) {
+                return Err(MonarrError::Parse(format!(
+                    "quality id and name mismatch ('{raw_name}' vs '{}')",
+                    by_id.title()
+                )));
+            }
+            by_id
+        }
+        (Some(by_id), None) => by_id,
+        (None, Some((by_name, _))) => by_name,
+        (None, None) => {
+            return Err(MonarrError::Parse(
+                "field 'quality.quality' must specify 'id' or 'name'".into(),
+            ));
+        }
+    };
+    let revision = parse_validated_revision(outer)?;
+    Ok(QualityModel { quality, revision })
+}
+
+fn lidarr_audio_quality_name(id: u32) -> Option<&'static str> {
+    match id {
+        1 => Some("MP3-192"),
+        2 => Some("MP3-320"),
+        3 => Some("MP3-256"),
+        4 => Some("MP3-VBR-V0"),
+        5 => Some("MP3-VBR-V2"),
+        6 => Some("FLAC"),
+        7 => Some("ALAC"),
+        8 => Some("MP3-128"),
+        9 => Some("AAC-256"),
+        10 => Some("AAC-320"),
+        11 => Some("OGG Vorbis Q10"),
+        12 => Some("AAC-VBR"),
+        13 => Some("OGG Vorbis Q8"),
+        14 => Some("MP3-160"),
+        15 => Some("MP3-224"),
+        16 => Some("WMA"),
+        17 => Some("WAV"),
+        18 => Some("APE"),
+        19 => Some("WavPack"),
+        20 => Some("FLAC 24bit"),
+        21 => Some("ALAC 24bit"),
+        22 => Some("Opus"),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_validated_audio_quality(val: &Value) -> Result<Value> {
+    let Some(outer) = val.as_object() else {
+        return Err(MonarrError::Parse(
+            "field 'quality' must be an object".into(),
+        ));
+    };
+    let Some(inner) = outer.get("quality").and_then(Value::as_object) else {
+        return Err(MonarrError::Parse(
+            "field 'quality.quality' must be an object".into(),
+        ));
+    };
+    let qid = inner
+        .get("id")
+        .and_then(Value::as_i64)
+        .filter(|&x| (1..=1000).contains(&x))
+        .ok_or_else(|| {
+            MonarrError::Parse("field 'quality.quality.id' must be a positive integer".into())
+        })? as u32;
+    let qname = match inner.get("name").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                MonarrError::Parse("field 'quality.quality.name' must be a string".into())
+            })?;
+            if raw.chars().any(|c| c.is_control())
+                || raw.contains('/')
+                || raw.contains('\\')
+                || raw.contains("..")
+            {
+                return Err(MonarrError::Parse(
+                    "field 'quality.quality.name' contains invalid characters".into(),
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 128 {
+                return Err(MonarrError::Parse(
+                    "field 'quality.quality.name' must be 1..=128 characters".into(),
+                ));
+            }
+            trimmed.to_owned()
+        }
+        None => lidarr_audio_quality_name(qid)
+            .ok_or_else(|| {
+                MonarrError::Parse(format!("unsupported audio quality id {qid} without name"))
+            })?
+            .to_owned(),
+    };
+    let revision = parse_validated_revision(outer)?;
+    Ok(json!({
+        "quality": {
+            "id": qid,
+            "name": qname,
+        },
+        "revision": {
+            "version": revision.version,
+            "real": revision.real,
+            "isRepack": revision.is_repack,
+        }
+    }))
+}
+
+pub(crate) fn parse_validated_languages(val: &Value) -> Result<Value> {
+    let Some(arr) = val.as_array() else {
+        return Err(MonarrError::Parse(
+            "field 'languages' must be a non-empty array".into(),
+        ));
+    };
+    if arr.is_empty() || arr.len() > 32 {
+        return Err(MonarrError::Parse(
+            "field 'languages' must contain between 1 and 32 entries".into(),
+        ));
+    }
+    let mut normalized = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            return Err(MonarrError::Parse(
+                "each entry in 'languages' must be an object".into(),
+            ));
+        };
+        let raw_id = match obj.get("id").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let n = v
+                    .as_i64()
+                    .filter(|&x| x >= 0 && x <= i64::from(i32::MAX))
+                    .ok_or_else(|| {
+                        MonarrError::Parse("language 'id' must be a non-negative integer".into())
+                    })?;
+                Some(n as i32)
+            }
+            None => None,
+        };
+        let raw_name = match obj.get("name").filter(|v| !v.is_null()) {
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| MonarrError::Parse("language 'name' must be a string".into()))?;
+                if s.chars().any(|c| c.is_control())
+                    || s.contains('/')
+                    || s.contains('\\')
+                    || s.contains("..")
+                {
+                    return Err(MonarrError::Parse(
+                        "language 'name' contains invalid characters".into(),
+                    ));
+                }
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.chars().count() > 64 {
+                    return Err(MonarrError::Parse(
+                        "language 'name' must be 1..=64 characters".into(),
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let (final_id, final_name) = match (raw_id, raw_name) {
+            (Some(id), Some(name)) => {
+                if id == 0 && !name.eq_ignore_ascii_case("unknown") {
+                    let from_name = Language::from_name(&name);
+                    if from_name == Language::Unknown {
+                        return Err(MonarrError::Parse(format!(
+                            "invalid language id 0 with name '{name}'"
+                        )));
+                    }
+                    (from_name.to_arr_id(), from_name.arr_name().to_owned())
+                } else {
+                    let by_id = Language::from_arr_id(id);
+                    if by_id != Language::Unknown
+                        && !by_id.arr_name().eq_ignore_ascii_case(&name)
+                        && Language::from_name(&name) != by_id
+                    {
+                        return Err(MonarrError::Parse(format!(
+                            "language id {id} does not match name '{name}'"
+                        )));
+                    }
+                    (id, name)
+                }
+            }
+            (Some(id), None) => {
+                let by_id = Language::from_arr_id(id);
+                if by_id == Language::Unknown {
+                    return Err(MonarrError::Parse(format!("unsupported language id {id}")));
+                }
+                (by_id.to_arr_id(), by_id.arr_name().to_owned())
+            }
+            (None, Some(name)) => {
+                let by_name = Language::from_name(&name);
+                if by_name == Language::Unknown {
+                    return Err(MonarrError::Parse(format!(
+                        "unsupported language name '{name}'"
+                    )));
+                }
+                (by_name.to_arr_id(), by_name.arr_name().to_owned())
+            }
+            (None, None) => {
+                return Err(MonarrError::Parse(
+                    "language entry must specify 'id' or 'name'".into(),
+                ));
+            }
+        };
+        normalized.push(json!({ "id": final_id, "name": final_name }));
+    }
+    Ok(Value::Array(normalized))
+}
+
+fn reject_immutable_field(key: &str) -> MonarrError {
+    MonarrError::Parse(format!("mutating '{key}' is not supported"))
+}
+
+pub(crate) fn validate_immutable_file_fields(
+    obj: &serde_json::Map<String, Value>,
+    exp: &ImmutableFileExpectations<'_>,
+) -> Result<()> {
+    if let Some(val) = obj.get("path").filter(|v| !v.is_null()) {
+        if val.as_str() != Some(exp.path) {
+            return Err(reject_immutable_field("path"));
+        }
+    }
+    if let Some(val) = obj.get("relativePath").filter(|v| !v.is_null()) {
+        match exp.relative_path {
+            Some(expected) if val.as_str() == Some(expected) => {}
+            _ => return Err(reject_immutable_field("relativePath")),
+        }
+    }
+    if let Some(val) = obj.get("originalFilePath").filter(|v| !v.is_null()) {
+        match (exp.original_file_path, val.as_str()) {
+            (Some(expected), Some(got)) if got == expected => {}
+            (None, Some("")) => {}
+            _ => return Err(reject_immutable_field("originalFilePath")),
+        }
+    }
+    if let Some(val) = obj.get("size").filter(|v| !v.is_null()) {
+        if val.as_u64() != Some(exp.size) {
+            return Err(reject_immutable_field("size"));
+        }
+    }
+    for (key, expected) in [
+        ("seriesId", exp.series_id),
+        ("movieId", exp.movie_id),
+        ("artistId", exp.artist_id),
+        ("albumId", exp.album_id),
+    ] {
+        if let Some(val) = obj.get(key).filter(|v| !v.is_null()) {
+            if expected.is_none() || val.as_u64() != expected {
+                return Err(reject_immutable_field(key));
+            }
+        }
+    }
+    if let Some(val) = obj.get("seasonNumber").filter(|v| !v.is_null()) {
+        let got = val.as_i64().and_then(|n| i32::try_from(n).ok());
+        if exp.season_number.is_none() || got != exp.season_number {
+            return Err(reject_immutable_field("seasonNumber"));
+        }
+    }
+    if let Some(val) = obj.get("episodeIds").filter(|v| !v.is_null()) {
+        let Some(expected) = exp.episode_ids else {
+            return Err(reject_immutable_field("episodeIds"));
+        };
+        let Some(arr) = val.as_array() else {
+            return Err(reject_immutable_field("episodeIds"));
+        };
+        let mut got: Vec<u64> = Vec::with_capacity(arr.len());
+        for elem in arr {
+            let Some(n) = elem.as_u64() else {
+                return Err(reject_immutable_field("episodeIds"));
+            };
+            got.push(n);
+        }
+        got.sort_unstable();
+        got.dedup();
+        let mut exp_sorted = expected.to_vec();
+        exp_sorted.sort_unstable();
+        exp_sorted.dedup();
+        if got != exp_sorted {
+            return Err(reject_immutable_field("episodeIds"));
+        }
+    }
+    if let Some(val) = obj.get("mediaInfo").filter(|v| !v.is_null()) {
+        if exp.media_info != Some(val) {
+            return Err(reject_immutable_field("mediaInfo"));
+        }
+    }
+    if let Some(val) = obj.get("audioTags").filter(|v| !v.is_null()) {
+        if exp.audio_tags != Some(val) {
+            return Err(reject_immutable_field("audioTags"));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MovieRssSyncReport {
@@ -143,6 +683,8 @@ pub struct CollectionSyncReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MovieImportScoringContext {
     pub canonical_score: i32,
+    #[serde(default)]
+    pub custom_format_score: i32,
     pub matched_cf_ids: Vec<String>,
     pub matched_cf_names: Vec<String>,
     pub rename_cf_names: Vec<String>,
@@ -241,16 +783,140 @@ fn quality_json_for_compat(kind: MediaKind, qm: &QualityModel) -> Value {
     })
 }
 
+fn is_valid_video_history_event_type(kind: MediaKind, event_type: &str) -> bool {
+    match kind {
+        MediaKind::Tv => matches!(
+            event_type,
+            "unknown"
+                | "grabbed"
+                | "seriesFolderImported"
+                | "downloadFolderImported"
+                | "downloadFailed"
+                | "episodeFileDeleted"
+                | "episodeFileRenamed"
+                | "downloadIgnored"
+        ),
+        MediaKind::Movie => matches!(
+            event_type,
+            "unknown"
+                | "grabbed"
+                | "downloadFolderImported"
+                | "downloadFailed"
+                | "movieFileDeleted"
+                | "movieFolderImported"
+                | "movieFileRenamed"
+                | "downloadIgnored"
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn command_preview(body: &Value, command: &str) -> Result<bool> {
+    let mut requested = false;
+    for key in ["dryRun", "dry_run", "preview"] {
+        if let Some(value) = body.get(key) {
+            requested |= value
+                .as_bool()
+                .ok_or_else(|| MonarrError::Parse(format!("invalid {key} flag")))?;
+        }
+    }
+    if requested
+        && !matches!(
+            command,
+            "rsssync"
+                | "downloadedepisodesscan"
+                | "downloadedmoviesscan"
+                | "renamemovie"
+                | "renameseries"
+                | "rescanseries"
+                | "rescanmovie"
+        )
+    {
+        return Err(MonarrError::Parse(format!(
+            "unsupported preview for {command}"
+        )));
+    }
+    Ok(requested)
+}
+
+pub(crate) fn command_target_ids(body: &Value, single: &str, many: &str) -> Result<Vec<u64>> {
+    let invalid = || MonarrError::Parse(format!("expected positive {single} or nonempty {many}"));
+    let values = match (body.get(single), body.get(many)) {
+        (Some(one), None) => std::slice::from_ref(one),
+        (None, Some(Value::Array(ids))) if !ids.is_empty() => ids.as_slice(),
+        _ => return Err(invalid()),
+    };
+    let mut seen = HashSet::new();
+    values
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .filter(|id| *id > 0 && seen.insert(*id))
+                .ok_or_else(invalid)
+        })
+        .collect()
+}
+
+/// Scrub `RescanSeries` and `RescanMovie` command receipts down to an allowlist of
+/// safe typed scope fields so rejected `path` values, tokens, or unknown inputs
+/// are never persisted or serialized.
+fn sanitize_arr_command_body(cmd_name: &str, body: &Value) -> Value {
+    let cmd_norm = cmd_name.trim().to_ascii_lowercase();
+    let (single_key, many_key) = match cmd_norm.as_str() {
+        "rescanseries" => ("seriesId", "seriesIds"),
+        "rescanmovie" => ("movieId", "movieIds"),
+        _ => return body.clone(),
+    };
+    let mut sanitized = serde_json::Map::new();
+    let name_val = body
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cmd_name.trim());
+    if !name_val.is_empty() {
+        sanitized.insert("name".to_string(), json!(name_val));
+    }
+    if let Some(id) = body
+        .get(single_key)
+        .and_then(Value::as_u64)
+        .filter(|&id| id > 0)
+    {
+        sanitized.insert(single_key.to_string(), json!(id));
+    }
+    if let Some(ids) = body
+        .get(many_key)
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            if arr.is_empty() {
+                return None;
+            }
+            arr.iter()
+                .map(|v| v.as_u64().filter(|&id| id > 0))
+                .collect::<Option<Vec<u64>>>()
+        })
+    {
+        sanitized.insert(many_key.to_string(), json!(ids));
+    }
+    for key in ["dryRun", "dry_run", "preview"] {
+        if let Some(flag) = body.get(key).and_then(Value::as_bool) {
+            sanitized.insert(key.to_string(), json!(flag));
+        }
+    }
+    Value::Object(sanitized)
+}
+
 fn command_row_to_arr_json(row: &ArrCommandRow) -> Value {
+    let body = sanitize_arr_command_body(&row.name, &row.body_json);
     let mut out = json!({
         "id": row.id,
         "name": row.name,
         "commandName": row.name,
-        "message": row.message.clone().unwrap_or_else(|| "Completed".to_string()),
-        "body": row.body_json,
+        "message": row.message,
+        "body": body,
         "priority": "normal",
         "status": row.status,
-        "result": row.result.clone().unwrap_or_else(|| "successful".to_string()),
+        "result": row.result,
         "queued": row.queued_at.to_rfc3339(),
         "trigger": "manual",
     });
@@ -264,6 +930,130 @@ fn command_row_to_arr_json(row: &ArrCommandRow) -> Value {
         out["monarrResult"] = res.clone();
     }
     out
+}
+
+fn command_payload_has_errors(v: &Value) -> bool {
+    ["error", "errors", "failed"]
+        .iter()
+        .any(|key| match v.get(*key) {
+            Some(Value::Object(m)) => !m.is_empty(),
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_f64() != Some(0.0),
+            _ => false,
+        })
+}
+
+/// Classify a command execution payload into `(status, result, message, outcome)`.
+///
+/// Queued, in-progress, partial, unsupported, or error-bearing payloads must never
+/// be reported as `completed`/`successful`, while valid synchronous replies keep
+/// their existing `completed`/`successful` or `preview` classification.
+fn classify_arr_command_outcome(
+    res: &Value,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    // Inspect only command envelopes. Metadata inside a search hit may
+    // contain an unrelated catalog status such as "wanted".
+    let reports = || {
+        std::iter::once(res)
+            .chain(res.get("rss_sync"))
+            .chain(res.get("execute"))
+            .chain(res["refreshed"].as_array().into_iter().flatten())
+    };
+    let has_failed_payload = !res.is_object()
+        || res.as_object().is_some_and(|obj| obj.is_empty())
+        || reports().any(command_payload_has_errors);
+    let states = || {
+        reports().flat_map(|report| {
+            ["status", "outcome", "result"]
+                .into_iter()
+                .filter_map(move |key| report.get(key).and_then(Value::as_str))
+        })
+    };
+    let has_state = |expected: &[&str]| {
+        states().any(|raw| {
+            expected
+                .iter()
+                .any(|cand| raw.trim().eq_ignore_ascii_case(cand))
+        })
+    };
+    let flag =
+        |key: &str| reports().any(|report| report.get(key).and_then(Value::as_bool) == Some(true));
+
+    if has_failed_payload
+        || has_state(&[
+            "failed",
+            "error",
+            "unsuccessful",
+            "aborted",
+            "cancelled",
+            "canceled",
+            "rejected",
+            "skipped",
+        ])
+    {
+        return (
+            "failed",
+            "unsuccessful",
+            "Command reported failures",
+            "failed",
+        );
+    }
+
+    if has_state(&["unsupported"]) || flag("unsupported") {
+        return (
+            "failed",
+            "unsuccessful",
+            "Unsupported command",
+            "unsupported",
+        );
+    }
+
+    if has_state(&["partial", "partially_completed", "partiallycompleted"])
+        || res.get("partial").and_then(Value::as_bool) == Some(true)
+    {
+        return (
+            "partial",
+            "partial",
+            "Command partially completed",
+            "partial",
+        );
+    }
+
+    if has_state(&["queued"]) || flag("queued") {
+        return ("queued", "queued", "Command queued", "queued");
+    }
+
+    if has_state(&["started", "in_progress", "inprogress", "running", "pending"])
+        || flag("in_progress")
+        || flag("inProgress")
+    {
+        return (
+            "started",
+            "in_progress",
+            "Command in progress",
+            "in_progress",
+        );
+    }
+    if has_state(&["preview"]) || flag("dry_run") || flag("preview") {
+        return ("preview", "preview", "Preview only", "preview");
+    }
+    if states().any(|s| {
+        !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "completed" | "executed" | "ok" | "success" | "successful" | "done"
+        )
+    }) {
+        return (
+            "failed",
+            "unsuccessful",
+            "Command did not complete",
+            "failed",
+        );
+    }
+
+    ("completed", "successful", "Completed", "executed")
 }
 
 #[cfg(feature = "movies")]
@@ -300,6 +1090,7 @@ pub fn score_explanation_from_radarr_decision(
         .map(|r| r.message.clone())
         .collect();
     ScoreExplanation {
+        policy_revision: decision.policy_revision.clone(),
         parsed,
         profile: profile.name.clone(),
         accepted: decision.approved,
@@ -329,7 +1120,7 @@ pub async fn recompute_movie_status(
         "available"
     } else if !item.monitored {
         "unmonitored"
-    } else if RadarrDomain::is_movie_available_with_policy(&meta, now) {
+    } else if RadarrDomain::can_search_missing(&meta, now) {
         "wanted"
     } else {
         let mut probe = item.clone();
@@ -522,57 +1313,6 @@ fn custom_format_to_arr_v3_json(row: &CustomFormatRow, compat_id: u64) -> Value 
     })
 }
 
-async fn rename_sidecar_subtitles_for_video(
-    old_video: &Path,
-    new_video: &Path,
-) -> Vec<(PathBuf, PathBuf)> {
-    let (Some(old_dir), Some(old_stem), Some(new_dir), Some(new_stem)) = (
-        old_video.parent(),
-        old_video.file_stem().and_then(|s| s.to_str()),
-        new_video.parent(),
-        new_video.file_stem().and_then(|s| s.to_str()),
-    ) else {
-        return Vec::new();
-    };
-    let mut moved = Vec::new();
-    let Ok(mut rd) = tokio::fs::read_dir(old_dir).await else {
-        return moved;
-    };
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let p = entry.path();
-        if !p.is_file() {
-            continue;
-        }
-        let ext = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if !matches!(ext.as_str(), "srt" | "ass" | "vtt" | "sub" | "idx" | "sup") {
-            continue;
-        }
-        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let without_ext_len = fname.len().saturating_sub(ext.len() + 1);
-        let Some(without_ext) = fname.get(..without_ext_len) else {
-            continue;
-        };
-        if !without_ext.starts_with(old_stem) {
-            continue;
-        }
-        let suffix = &without_ext[old_stem.len()..];
-        if !suffix.is_empty() && !suffix.starts_with('.') {
-            continue;
-        }
-        let dest = new_dir.join(format!("{new_stem}{suffix}.{ext}"));
-        if dest != p && tokio::fs::rename(&p, &dest).await.is_ok() {
-            moved.push((p, dest));
-        }
-    }
-    moved
-}
-
 /// Lightweight pure-Rust MediaInfo summary extraction from filename/container metadata (zero subprocesses).
 fn probe_movie_mediainfo_lightweight(
     path: &Path,
@@ -710,7 +1450,11 @@ fn collect_movie_manual_import_candidates(folder: &Path, max_count: usize) -> Ve
                 .and_then(|n| n.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if name_l.starts_with('.') || name_l.contains("sample") {
+            if name_l.starts_with('.')
+                || name_l.contains("sample")
+                || crate::is_restricted_catalog_component(&name_l)
+                || p.is_symlink()
+            {
                 continue;
             }
             if p.is_file() {
@@ -770,108 +1514,32 @@ fn collect_movie_manual_import_candidates(folder: &Path, max_count: usize) -> Ve
     out
 }
 
+#[cfg(feature = "movies")]
+#[derive(Debug)]
+struct MovieReservations(monarr_db::video_reservations::VideoReservations);
+
+#[cfg(feature = "movies")]
+impl MovieReservations {
+    fn blocks_candidate(&self, release_title: &str, target_node_ids: &[String]) -> bool {
+        let quality = parse_movie_title(release_title).quality.quality;
+        let incoming_uhd =
+            (quality != ArrQuality::Unknown).then(|| quality.resolution_px() >= 2160);
+        self.0
+            .blocks_movie(release_title, target_node_ids, incoming_uhd)
+    }
+}
+
 impl MediaManager {
-    // -------------------------------------------------------------------------
-    // Shared Unbound Completion & Movie Domain Automation
-    // -------------------------------------------------------------------------
-
-    /// Try binding a completed external transfer to TV first, then Movies (filtered by active kinds when provided).
-    pub(crate) async fn try_bind_unbound_completion_for_kinds(
-        &self,
-        info_hash: &str,
-        allowed_kinds: Option<&std::collections::HashSet<MediaKind>>,
-    ) -> Result<Option<TransferBinding>> {
-        if allowed_kinds.is_none_or(|k| k.contains(&MediaKind::Tv)) {
-            if let Some(tv_binding) = self.try_bind_unbound_tv_completion(info_hash).await? {
-                return Ok(Some(tv_binding));
-            }
-        }
-        if allowed_kinds.is_none_or(|k| k.contains(&MediaKind::Movie)) {
-            return self.try_bind_unbound_movie_completion(info_hash).await;
-        }
-        Ok(None)
-    }
-
     #[cfg(feature = "movies")]
-    pub(crate) async fn try_bind_unbound_movie_completion(
-        &self,
-        info_hash: &str,
-    ) -> Result<Option<TransferBinding>> {
-        let cfg = self.media_cfg();
-        if cfg.movie_download_category.trim().is_empty() {
-            return Ok(None);
-        }
-        let Some(transfer) = self.transfers.get_transfer(info_hash).await? else {
-            return Ok(None);
-        };
-        let cat_matches = transfer
-            .category
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case(&cfg.movie_download_category));
-        if !cat_matches {
-            return Ok(None);
-        }
-
-        self.ensure_domain_mutation_allowed(MediaKind::Movie, "try_bind_unbound_movie_completion")?;
-
-        let parsed = parse_movie_title(&transfer.name);
-        if parsed.movie_titles.is_empty() {
-            return Ok(None);
-        }
-
-        let items = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
-        let canary_active = !cfg.movie_canary_item_ids.is_empty();
-        let matched_item = items.into_iter().find(|item| {
-            if !item.monitored {
-                return false;
-            }
-            if canary_active && !cfg.movie_canary_item_ids.contains(&item.id) {
-                return false;
-            }
-            let meta = RadarrMovieMeta::from_catalog_item(item);
-            RadarrDomain::title_matches_movie(&parsed, None, None, item, &meta)
-        });
-        let Some(item) = matched_item else {
-            return Ok(None);
-        };
-
-        let now = Utc::now();
-        let binding = TransferBinding {
-            id: Uuid::new_v4().to_string(),
-            info_hash: transfer.info_hash.to_ascii_lowercase(),
-            catalog_item_id: item.id.clone(),
-            node_ids: Vec::new(),
-            indexer_id: transfer.tracker_domain.clone(),
-            release_title: transfer.name.clone(),
-            grab_score: None,
-            grab_cf_score: 0,
-            grab_explanation: json!({
-                "source": "external_category_match",
-                "category": cfg.movie_download_category,
-            }),
-            state: TransferBindingState::Snatched,
-            hnr_protected: transfer.is_private,
-            blocklisted: false,
-            blocklist_reason: None,
-            created_at: now,
-            updated_at: now,
-        };
-        self.db.upsert_transfer_binding(&binding).await?;
-        tracing::info!(
-            info_hash = %binding.info_hash,
-            movie = %item.title,
-            category = %cfg.movie_download_category,
-            "bound unbound completed Movie transfer for auto-import"
-        );
-        Ok(Some(binding))
-    }
-
-    #[cfg(not(feature = "movies"))]
-    pub(crate) async fn try_bind_unbound_movie_completion(
-        &self,
-        _info_hash: &str,
-    ) -> Result<Option<TransferBinding>> {
-        Ok(None)
+    async fn movie_rss_reserved(&self, item_id: &str) -> Result<MovieReservations> {
+        let item_id = item_id.to_owned();
+        let reservations = self
+            .db
+            .with_conn(move |conn| {
+                monarr_db::video_reservations::VideoReservations::read(conn, &item_id)
+            })
+            .await?;
+        Ok(MovieReservations(reservations))
     }
 
     #[cfg(feature = "movies")]
@@ -879,6 +1547,8 @@ impl MediaManager {
         &self,
         dry_run_override: Option<bool>,
     ) -> Result<MovieRssSyncReport> {
+        let guard = self.automation_guard(MediaKind::Movie);
+        let _rss = self.rss_locks[1].lock().await;
         let started = Instant::now();
         let domain_cfg = self.media_cfg().domain_automation(MediaKind::Movie);
         let dry_run = dry_run_override.unwrap_or(domain_cfg.dry_run);
@@ -892,7 +1562,19 @@ impl MediaManager {
             limit: Some(150),
             ..Default::default()
         };
-        let search_rep = self.indexers.search(&query).await;
+        let sources = self.rss_sources().await?;
+        let search_rep = self
+            .indexers
+            .search_with_intent(&query, monarr_core::IndexerSearchIntent::RssSync)
+            .await;
+        let mut pending = self
+            .pending_releases(
+                MediaKind::Movie,
+                sources,
+                &search_rep.queried_indexers,
+                &search_rep.errors,
+            )
+            .await?;
         let rss_candidates = search_rep.results.len();
         let errors = search_rep.errors;
 
@@ -907,16 +1589,8 @@ impl MediaManager {
         let custom_formats = self.load_custom_formats_for(MediaKind::Movie).await;
         let delay_profiles = self.load_delay_profiles_for(MediaKind::Movie).await;
         let release_profiles = self.load_release_profiles_for(MediaKind::Movie).await;
-        let blocklist_rows = self
-            .db
-            .list_all_blocklist_entries()
-            .await
-            .unwrap_or_default();
-        let all_bindings = self
-            .db
-            .list_all_transfer_bindings()
-            .await
-            .unwrap_or_default();
+        let blocklist_rows = self.db.list_all_blocklist_entries().await?;
+        let all_bindings = self.db.list_all_transfer_bindings().await?;
         let mut bl_hashes = HashSet::new();
         let mut bl_titles = HashSet::new();
         for b in &blocklist_rows {
@@ -949,32 +1623,23 @@ impl MediaManager {
                 )
             } else {
                 let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
-                for f in self.db.list_media_files(None).await.unwrap_or_default() {
+                for f in self.db.list_media_files(None).await? {
                     f_map.entry(f.catalog_item_id.clone()).or_default().push(f);
                 }
-                let d_map = self
-                    .db
-                    .list_all_media_file_details()
-                    .await
-                    .unwrap_or_default();
-                let t_map = self.db.list_all_item_tags().await.unwrap_or_default();
+                let d_map = self.db.list_all_media_file_details().await?;
+                let t_map = self.db.list_all_item_tags().await?;
                 let profs = self
                     .db
                     .list_quality_profiles(Some(MediaKind::Movie))
-                    .await
-                    .unwrap_or_default();
-                let qdefs = self
-                    .db
-                    .list_quality_definitions(MediaKind::Movie)
-                    .await
-                    .unwrap_or_default();
+                    .await?;
+                let qdefs = self.db.list_quality_definitions(MediaKind::Movie).await?;
                 (f_map, d_map, t_map, profs, qdefs)
             };
 
         for item in &monitored {
             let meta = RadarrMovieMeta::from_catalog_item(item);
             let files = files_by_item.remove(&item.id).unwrap_or_default();
-            if files.is_empty() && !RadarrDomain::is_movie_available_with_policy(&meta, now) {
+            if files.is_empty() && !RadarrDomain::can_search_missing(&meta, now) {
                 skipped.push(json!({
                     "catalog_item_id": item.id,
                     "title": item.title,
@@ -983,7 +1648,7 @@ impl MediaManager {
                 continue;
             }
 
-            let matching_cands: Vec<ReleaseCandidate> = search_rep
+            let mut matching_cands: Vec<ReleaseCandidate> = search_rep
                 .results
                 .iter()
                 .filter(|c| {
@@ -998,6 +1663,7 @@ impl MediaManager {
                 })
                 .cloned()
                 .collect();
+            pending.merge(&item.id, &mut matching_cands);
             if matching_cands.is_empty() {
                 continue;
             }
@@ -1012,23 +1678,6 @@ impl MediaManager {
                 &movie_qdefs,
             );
             let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
-
-            let existing_disk = files.first().map(|f| {
-                let det = file_details.iter().find(|d| d.media_file_id == f.id);
-                let parsed = parse_movie_title(&f.path.to_string_lossy());
-                let qm = det
-                    .and_then(|d| {
-                        serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok()
-                    })
-                    .unwrap_or(parsed.quality);
-                ExistingMediaSnapshot {
-                    quality: qm,
-                    custom_format_score: f.score,
-                    release_group: det
-                        .and_then(|d| d.release_group.clone())
-                        .or(parsed.release_group),
-                }
-            });
 
             let existing_queue: Vec<ExistingMediaSnapshot> = all_bindings
                 .iter()
@@ -1053,10 +1702,13 @@ impl MediaManager {
                 })
                 .collect();
 
+            let reserved = self.movie_rss_reserved(&item.id).await?;
             let policy = RadarrDomain::movie_decision_policy(&meta);
-            let decisions = RadarrDomain::evaluate_radarr_candidates(
+            let mut decisions = crate::sonarr_radarr::evaluate_movie_candidates_band_aware(
                 item,
                 &matching_cands,
+                &files,
+                &file_details,
                 &profile,
                 &custom_formats,
                 &delay_profile,
@@ -1064,7 +1716,6 @@ impl MediaManager {
                 &item_tags,
                 &bl_hashes,
                 &bl_titles,
-                existing_disk,
                 existing_queue,
                 policy.availability_delay_days,
                 policy.allow_hardcoded_subs,
@@ -1072,6 +1723,10 @@ impl MediaManager {
                 false,
             );
 
+            decisions.retain(|d| {
+                !reserved.blocks_candidate(&d.candidate.title, &[])
+                    && pending.consider(&item.id, &[], &d.candidate, &d.decision, &delay_profile)
+            });
             let Some(best) = decisions
                 .into_iter()
                 .find(|d| d.decision.approved && !d.decision.temporarily_rejected)
@@ -1092,6 +1747,7 @@ impl MediaManager {
                     "indexer_id": best.candidate.indexer_id,
                     "quality": best.decision.quality.quality.title(),
                     "custom_format_score": best.decision.custom_format_score,
+                    "policy_revision": best.decision.policy_revision,
                 }));
                 continue;
             }
@@ -1101,18 +1757,39 @@ impl MediaManager {
                 &best.decision,
                 &profile,
             );
-            match self
-                .grab_candidate_for_item(
-                    &item.id,
-                    Vec::new(),
-                    &best.candidate,
-                    &eval,
-                    Some(domain_cfg.download_category.clone()),
+            pending
+                .ensure_source(self, &best.candidate.indexer_id)
+                .await?;
+            let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
+            let fresh_reserved = self.movie_rss_reserved(&item.id).await?;
+            if fresh_reserved.blocks_candidate(&best.candidate.title, &[]) {
+                skipped.push(json!({
+                    "catalog_item_id": item.id,
+                    "title": item.title,
+                    "release_title": best.candidate.title,
+                    "reason": "reserved",
+                }));
+                continue;
+            }
+            match crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
+                .scope(
+                    IndexerSearchIntent::RssSync,
+                    self.grab_automated_candidate(
+                        guard,
+                        &item.id,
+                        Vec::new(),
+                        &best.candidate,
+                        &eval,
+                        Some(domain_cfg.download_category.clone()),
+                    ),
                 )
                 .await
             {
                 Ok(binding) => {
+                    pending.fulfilled(&item.id, &[]);
                     grabbed.push(json!({
+                        "policy_revision": eval.policy_revision,
+                        "custom_format_score": eval.custom_format_score,
                         "catalog_item_id": item.id,
                         "title": item.title,
                         "release_title": binding.release_title,
@@ -1131,6 +1808,7 @@ impl MediaManager {
             }
         }
 
+        pending.save(self, dry_run).await?;
         Ok(MovieRssSyncReport {
             dry_run,
             rss_candidates,
@@ -1254,6 +1932,7 @@ impl MediaManager {
         category_override: Option<&str>,
         at: DateTime<Utc>,
     ) -> Result<Option<TransferBinding>> {
+        let guard = self.automation_guard(MediaKind::Movie);
         let parsed = parse_movie_title(title);
         if parsed.movie_titles.is_empty() {
             return Ok(None);
@@ -1318,7 +1997,14 @@ impl MediaManager {
             .await
             .unwrap_or_default();
         let meta = RadarrMovieMeta::from_catalog_item(&item);
-        if files.is_empty() && !RadarrDomain::is_movie_available_with_policy(&meta, Utc::now()) {
+        if files.is_empty() && !RadarrDomain::can_search_missing(&meta, Utc::now()) {
+            return Ok(None);
+        }
+        if self
+            .movie_rss_reserved(&item.id)
+            .await?
+            .blocks_candidate(title, &[])
+        {
             return Ok(None);
         }
 
@@ -1361,20 +2047,6 @@ impl MediaManager {
             }
         }
 
-        let existing_disk = files.first().map(|f| {
-            let det = file_details.iter().find(|d| d.media_file_id == f.id);
-            let fp = parse_movie_title(&f.path.to_string_lossy());
-            let qm = det
-                .and_then(|d| serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok())
-                .unwrap_or(fp.quality);
-            ExistingMediaSnapshot {
-                quality: qm,
-                custom_format_score: f.score,
-                release_group: det
-                    .and_then(|d| d.release_group.clone())
-                    .or(fp.release_group),
-            }
-        });
         let existing_queue: Vec<ExistingMediaSnapshot> = all_bindings
             .iter()
             .filter(|tb| {
@@ -1427,9 +2099,11 @@ impl MediaManager {
         };
 
         let policy = RadarrDomain::movie_decision_policy(&meta);
-        let decisions = RadarrDomain::evaluate_radarr_candidates(
+        let decisions = crate::sonarr_radarr::evaluate_movie_candidates_band_aware(
             &item,
             &[cand.clone()],
+            &files,
+            &file_details,
             &profile,
             &custom_formats,
             &delay_profile,
@@ -1437,7 +2111,6 @@ impl MediaManager {
             &item_tags,
             &bl_hashes,
             &bl_titles,
-            existing_disk,
             existing_queue,
             policy.availability_delay_days,
             policy.allow_hardcoded_subs,
@@ -1458,13 +2131,25 @@ impl MediaManager {
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .unwrap_or(domain_cfg.download_category);
-        let binding = self
-            .grab_candidate_for_item(
-                &item.id,
-                Vec::new(),
-                &best.candidate,
-                &eval,
-                Some(effective_category),
+        let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
+        if self
+            .movie_rss_reserved(&item.id)
+            .await?
+            .blocks_candidate(&best.candidate.title, &[])
+        {
+            return Ok(None);
+        }
+        let binding = crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
+            .scope(
+                IndexerSearchIntent::RacerAnnounce,
+                self.grab_automated_candidate(
+                    guard,
+                    &item.id,
+                    Vec::new(),
+                    &best.candidate,
+                    &eval,
+                    Some(effective_category),
+                ),
             )
             .await?;
         Ok(Some(binding))
@@ -1494,6 +2179,9 @@ impl MediaManager {
                     .get_catalog_item(id)
                     .await?
                     .ok_or_else(|| MonarrError::NotFound(format!("movie '{id}' not found")))?;
+                if it.kind.is_restricted() {
+                    return Err(MonarrError::NotFound(format!("movie '{id}' not found")));
+                }
                 if it.kind != MediaKind::Movie {
                     return Err(MonarrError::Config(format!(
                         "catalog item '{id}' is {}, not movie",
@@ -1590,7 +2278,7 @@ impl MediaManager {
 
         let meta = RadarrMovieMeta::from_catalog_item(&it);
         let (avail_state, _) = classify_movie_availability_state(&it, now);
-        let is_avail = RadarrDomain::is_movie_available_with_policy(&meta, now);
+        let is_avail = RadarrDomain::can_search_missing(&meta, now);
         let files = self
             .db
             .list_media_files(Some(it.id.clone()))
@@ -2100,9 +2788,16 @@ impl MediaManager {
                 let meta = RadarrMovieMeta::from_catalog_item(&item);
                 if prefs.search_on_add
                     && item.monitored
-                    && RadarrDomain::is_movie_available_with_policy(&meta, now)
+                    && RadarrDomain::can_search_missing(&meta, now)
                 {
-                    if self.radarr_compat_search_movie(&item.id).await.is_ok() {
+                    if self
+                        .radarr_compat_search_movie_with_intent(
+                            &item.id,
+                            IndexerSearchIntent::BacklogHunt,
+                        )
+                        .await
+                        .is_ok()
+                    {
                         report.searches_triggered += 1;
                     }
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2187,6 +2882,12 @@ impl MediaManager {
         folder: &Path,
         kind_hint: Option<MediaKind>,
     ) -> Result<Value> {
+        if let Some(kind) = kind_hint {
+            kind.ensure_public_catalog()?;
+        }
+        if crate::is_restricted_catalog_path(folder) {
+            return Err(MonarrError::Policy("catalog scope unavailable".into()));
+        }
         let folder_owned = folder.to_path_buf();
         let files_with_sizes: Vec<(PathBuf, u64)> = tokio::task::spawn_blocking(move || {
             let paths = if kind_hint == Some(MediaKind::Movie) {
@@ -2196,6 +2897,7 @@ impl MediaManager {
             };
             paths
                 .into_iter()
+                .filter(|p| !crate::is_restricted_catalog_path(p))
                 .map(|p| {
                     let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                     (p, size)
@@ -2218,6 +2920,7 @@ impl MediaManager {
         } else {
             Vec::new()
         };
+        #[cfg(feature = "tv")]
         let all_scene_mappings = if tv_items.is_empty() {
             Vec::new()
         } else {
@@ -2257,7 +2960,10 @@ impl MediaManager {
                 || !parsed_ep.absolute_episode_numbers.is_empty();
 
             let mut matched_item: Option<&CatalogItem> = None;
+            #[cfg(feature = "tv")]
             let mut matched_node_ids: Vec<String> = Vec::new();
+            #[cfg(not(feature = "tv"))]
+            let matched_node_ids: Vec<String> = Vec::new();
             let mut quality = QualityModel::default();
             let mut rejections: Vec<String> = Vec::new();
 
@@ -2328,8 +3034,6 @@ impl MediaManager {
             } else {
                 None
             };
-            #[cfg(not(feature = "movies"))]
-            let variant: Option<Value> = None;
 
             let mediainfo = if eff_kind == MediaKind::Movie {
                 probe_movie_mediainfo_lightweight(path, Some(&mv_hint))
@@ -2337,7 +3041,7 @@ impl MediaManager {
                 None
             };
 
-            let mut rec = json!({
+            let rec = json!({
                 "id": idx + 1,
                 "path": path.to_string_lossy(),
                 "relativePath": name,
@@ -2352,13 +3056,17 @@ impl MediaManager {
                 "mediaInfo": mediainfo,
             });
             #[cfg(feature = "movies")]
-            if let Some(ref v) = variant {
-                rec["edition"] = json!(v.edition);
-                rec["releaseGroup"] = json!(v.release_group);
-                rec["partLabel"] = json!(v.part_label);
-                rec["partNumber"] = json!(v.part_number);
-                rec["discFormat"] = json!(v.disc_format);
-            }
+            let rec = {
+                let mut rec = rec;
+                if let Some(ref v) = variant {
+                    rec["edition"] = json!(v.edition);
+                    rec["releaseGroup"] = json!(v.release_group);
+                    rec["partLabel"] = json!(v.part_label);
+                    rec["partNumber"] = json!(v.part_number);
+                    rec["discFormat"] = json!(v.disc_format);
+                }
+                rec
+            };
             records.push(rec);
         }
 
@@ -2384,33 +3092,15 @@ impl MediaManager {
                 }
             };
             self.ensure_domain_mutation_allowed(item.kind, "manual_import_execute")?;
+            if let Some(hash) = &entry.info_hash {
+                crate::movie_owner_import::reject_claimed_hash(&self.db, hash.trim()).await?;
+            }
             let src_path = PathBuf::from(&entry.path);
             let rel_hint = entry
                 .release_title
                 .as_deref()
                 .or_else(|| src_path.file_stem().and_then(|s| s.to_str()))
                 .unwrap_or(&item.title);
-            #[cfg(feature = "movies")]
-            let res = if item.kind == MediaKind::Movie {
-                self.import_movie_file_canonical(
-                    &item.id,
-                    &src_path,
-                    rel_hint,
-                    entry.info_hash.clone(),
-                    None,
-                )
-                .await
-            } else {
-                self.import_file_with_nodes_and_safety(
-                    &item.id,
-                    &src_path,
-                    rel_hint,
-                    entry.info_hash.clone(),
-                    &entry.node_ids,
-                )
-                .await
-            };
-            #[cfg(not(feature = "movies"))]
             let res = self
                 .import_file_with_nodes_and_safety(
                     &item.id,
@@ -2440,6 +3130,7 @@ impl MediaManager {
     // -------------------------------------------------------------------------
 
     pub async fn arr_compat_root_folders(&self, kind: MediaKind) -> Result<Value> {
+        kind.ensure_public_catalog()?;
         let default_root = match kind {
             MediaKind::Tv => self.media_cfg().tv_root,
             _ => self.media_cfg().movie_root,
@@ -2524,6 +3215,7 @@ impl MediaManager {
     }
 
     pub async fn arr_compat_quality_profiles(&self, kind: MediaKind) -> Result<Value> {
+        kind.ensure_public_catalog()?;
         let prefix = if kind == MediaKind::Tv {
             "sonarr:"
         } else {
@@ -2575,6 +3267,7 @@ impl MediaManager {
     }
 
     pub async fn arr_compat_quality_definitions(&self, kind: MediaKind) -> Result<Value> {
+        kind.ensure_public_catalog()?;
         let rows = self.db.list_quality_definitions(kind).await?;
         let defaults = match kind {
             MediaKind::Movie => QualityDefinition::default_radarr_definitions(),
@@ -2625,6 +3318,7 @@ impl MediaManager {
     }
 
     pub async fn arr_compat_custom_formats(&self, kind: MediaKind) -> Result<Value> {
+        kind.ensure_public_catalog()?;
         let rows = self.db.list_custom_formats(Some(kind)).await?;
         let arr: Vec<Value> = rows
             .iter()
@@ -2660,6 +3354,7 @@ impl MediaManager {
         page: usize,
         page_size: usize,
     ) -> Result<Value> {
+        kind.ensure_public_catalog()?;
         let eff_page = page.max(1);
         let eff_size = page_size.clamp(1, 500);
         let offset = (eff_page - 1).saturating_mul(eff_size);
@@ -2668,25 +3363,156 @@ impl MediaManager {
             .db
             .list_grab_history_for_kind(kind, eff_size, offset)
             .await?;
-        if rows.is_empty() {
-            return Ok(json!({
-                "page": eff_page,
-                "pageSize": eff_size,
-                "sortKey": "date",
-                "sortDirection": "descending",
-                "totalRecords": total,
-                "records": [],
-            }));
+        let records = self
+            .project_arr_history_records(kind, rows, None, false, false)
+            .await?;
+        Ok(json!({
+            "page": eff_page,
+            "pageSize": eff_size,
+            "sortKey": "date",
+            "sortDirection": "descending",
+            "totalRecords": total,
+            "records": records,
+        }))
+    }
+
+    /// Native TV/Movie history read returning full projected `HistoryResource` rows.
+    pub async fn video_history(
+        &self,
+        kind: MediaKind,
+        query: monarr_core::VideoHistoryQuery,
+    ) -> Result<Value> {
+        if !matches!(kind, MediaKind::Tv | MediaKind::Movie) {
+            return Err(MonarrError::Parse(format!(
+                "video_history only supports tv or movie, got '{}'",
+                kind.as_str()
+            )));
         }
-        let row_item_ids: Vec<String> = rows
+        match (query.item_id, query.since) {
+            (Some(_), None) | (None, Some(_)) => {}
+            (Some(_), Some(_)) => {
+                return Err(MonarrError::Parse(
+                    "item_id and since filters are mutually exclusive".into(),
+                ));
+            }
+            (None, None) => {
+                return Err(MonarrError::Parse(
+                    "either item_id or since filter is required".into(),
+                ));
+            }
+        }
+        if query.season.is_some() && (kind != MediaKind::Tv || query.item_id.is_none()) {
+            return Err(MonarrError::Parse(
+                "season filter is only supported on a tv item".into(),
+            ));
+        }
+        if query.include_episode && kind != MediaKind::Tv {
+            return Err(MonarrError::Parse(
+                "include_episode is only supported for tv history".into(),
+            ));
+        }
+        if let Some(ref et) = query.event_type {
+            if !is_valid_video_history_event_type(kind, et) {
+                return Err(MonarrError::Parse(format!(
+                    "unsupported event_type '{et}' for {}",
+                    kind.as_str()
+                )));
+            }
+        }
+
+        #[cfg(not(feature = "tv"))]
+        if kind == MediaKind::Tv
+            && (query.item_id.is_some() || query.include_item || query.include_episode)
+        {
+            return Err(MonarrError::ModuleUnavailable("media-tv".into()));
+        }
+        #[cfg(not(feature = "movies"))]
+        if kind == MediaKind::Movie && (query.item_id.is_some() || query.include_item) {
+            return Err(MonarrError::ModuleUnavailable("media-movies".into()));
+        }
+
+        let resolved_item: Option<CatalogItem> = match (kind, query.item_id) {
+            (MediaKind::Tv, Some(sid)) => {
+                #[cfg(feature = "tv")]
+                {
+                    Some(self.resolve_sonarr_series_item(sid).await?)
+                }
+                #[cfg(not(feature = "tv"))]
+                {
+                    let _ = sid;
+                    return Err(MonarrError::ModuleUnavailable("media-tv".into()));
+                }
+            }
+            (MediaKind::Movie, Some(mid)) => {
+                #[cfg(feature = "movies")]
+                {
+                    Some(self.resolve_unambiguous_radarr_movie_item(mid).await?)
+                }
+                #[cfg(not(feature = "movies"))]
+                {
+                    let _ = mid;
+                    return Err(MonarrError::ModuleUnavailable("media-movies".into()));
+                }
+            }
+            (_, None) => None,
+            (other, Some(_)) => {
+                return Err(MonarrError::Policy(format!(
+                    "video_history only supports tv or movie, got '{}'",
+                    other.as_str()
+                )));
+            }
+        };
+
+        let rows = self
+            .db
+            .filtered_video_history(
+                kind,
+                resolved_item.as_ref().map(|it| it.id.as_str()),
+                &query,
+            )
+            .await?;
+        let records = self
+            .project_arr_history_records(
+                kind,
+                rows,
+                resolved_item.as_ref(),
+                query.include_item,
+                query.include_episode,
+            )
+            .await?;
+        Ok(Value::Array(records))
+    }
+
+    async fn project_arr_history_records(
+        &self,
+        kind: MediaKind,
+        rows: Vec<monarr_core::GrabHistoryRecord>,
+        resolved_item: Option<&CatalogItem>,
+        include_item: bool,
+        include_episode: bool,
+    ) -> Result<Vec<Value>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut item_map: HashMap<String, CatalogItem> = HashMap::new();
+        if let Some(it) = resolved_item {
+            item_map.insert(it.id.clone(), it.clone());
+        }
+        let missing_item_ids: Vec<String> = rows
             .iter()
-            .map(|r| r.catalog_item_id.clone())
+            .map(|r| &r.catalog_item_id)
+            .filter(|id| !item_map.contains_key(*id))
+            .cloned()
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let items = self.db.get_catalog_items_by_ids(&row_item_ids).await?;
-        let item_map: HashMap<String, CatalogItem> =
-            items.into_iter().map(|i| (i.id.clone(), i)).collect();
+        if !missing_item_ids.is_empty() {
+            for it in self.db.get_catalog_items_by_ids(&missing_item_ids).await? {
+                item_map.insert(it.id.clone(), it);
+            }
+        }
+
         let domain = if kind == MediaKind::Tv {
             "sonarr"
         } else {
@@ -2711,6 +3537,8 @@ impl MediaManager {
                 };
                 Some((it.id.clone(), Some(pref)))
             })
+            .collect::<HashMap<String, Option<u64>>>()
+            .into_iter()
             .collect();
         if !missing_entries.is_empty() {
             if let Ok(assigned) = self
@@ -2722,27 +3550,31 @@ impl MediaManager {
             }
         }
 
-        let unknown_item_ids: Vec<String> = rows
-            .iter()
-            .filter(|r| {
-                let parsed = if kind == MediaKind::Tv {
-                    parse_episode_title(&r.release_title).quality
-                } else {
-                    parse_movie_title(&r.release_title).quality
-                };
-                parsed.quality == ArrQuality::Unknown
-            })
-            .map(|r| r.catalog_item_id.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let (files_by_item, all_details) = if unknown_item_ids.is_empty() {
+        let need_all_item_files = include_item || (kind == MediaKind::Tv && include_episode);
+        let detail_item_ids: Vec<String> = if need_all_item_files {
+            item_map.keys().cloned().collect()
+        } else {
+            rows.iter()
+                .filter(|r| {
+                    let parsed = if kind == MediaKind::Tv {
+                        parse_episode_title(&r.release_title).quality
+                    } else {
+                        parse_movie_title(&r.release_title).quality
+                    };
+                    parsed.quality == ArrQuality::Unknown
+                })
+                .map(|r| r.catalog_item_id.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        let (files_by_item, all_details) = if detail_item_ids.is_empty() {
             (HashMap::new(), HashMap::new())
         } else {
             let mut f_map: HashMap<String, Vec<MediaFileEntry>> = HashMap::new();
             for f in self
                 .db
-                .list_media_files_for_items(&unknown_item_ids)
+                .list_media_files_for_items(&detail_item_ids)
                 .await
                 .unwrap_or_default()
             {
@@ -2750,13 +3582,100 @@ impl MediaManager {
             }
             let d_map = self
                 .db
-                .list_media_file_details_for_items(&unknown_item_ids)
+                .list_media_file_details_for_items(&detail_item_ids)
                 .await
                 .unwrap_or_default();
             (f_map, d_map)
         };
 
-        let mut records = Vec::new();
+        let mut nodes_by_item: HashMap<String, Vec<monarr_core::CatalogNode>> = HashMap::new();
+        if kind == MediaKind::Tv {
+            let node_item_ids: HashSet<String> = if include_item {
+                item_map.keys().cloned().collect()
+            } else {
+                rows.iter()
+                    .filter(|r| r.node_id.is_some() && item_map.contains_key(&r.catalog_item_id))
+                    .map(|r| r.catalog_item_id.clone())
+                    .collect()
+            };
+            for iid in node_item_ids {
+                let nodes = self.db.list_catalog_nodes(&iid).await.unwrap_or_default();
+                nodes_by_item.insert(iid, nodes);
+            }
+        }
+
+        #[cfg(feature = "tv")]
+        let series_json_by_item: HashMap<String, Value> = if kind == MediaKind::Tv && include_item {
+            let profiles = self.db.list_quality_profiles(Some(MediaKind::Tv)).await?;
+            let tags_rows = self.db.list_tags().await.unwrap_or_default();
+            let item_tags_map = if tags_rows.is_empty() {
+                HashMap::new()
+            } else {
+                self.db.list_all_item_tags().await.unwrap_or_default()
+            };
+            let mut map = HashMap::with_capacity(item_map.len());
+            for (iid, it) in &item_map {
+                let nodes = nodes_by_item.get(iid).map(Vec::as_slice).unwrap_or(&[]);
+                let files = files_by_item.get(iid).map(Vec::as_slice).unwrap_or(&[]);
+                let item_tags = item_tags_map.get(iid).map(Vec::as_slice).unwrap_or(&[]);
+                let mut dto = self.catalog_item_to_sonarr_json_with_data(
+                    it, &profiles, nodes, files, &tags_rows, item_tags,
+                );
+                let item_cid = compat_map
+                    .get(iid)
+                    .copied()
+                    .unwrap_or_else(|| crate::tv_automation::sonarr_compat_series_id(it));
+                dto["id"] = json!(item_cid);
+                map.insert(iid.clone(), dto);
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
+        #[cfg(feature = "tv")]
+        let files_by_id_by_item: HashMap<String, HashMap<String, MediaFileEntry>> =
+            if kind == MediaKind::Tv && include_episode {
+                files_by_item
+                    .iter()
+                    .map(|(iid, files)| {
+                        (
+                            iid.clone(),
+                            files.iter().map(|f| (f.id.clone(), f.clone())).collect(),
+                        )
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+        #[cfg(feature = "movies")]
+        let movie_json_by_item: HashMap<String, Value> = if kind == MediaKind::Movie && include_item
+        {
+            let profiles = self
+                .db
+                .list_quality_profiles(Some(MediaKind::Movie))
+                .await?;
+            let mut map = HashMap::with_capacity(item_map.len());
+            for (iid, it) in &item_map {
+                let files = files_by_item.get(iid).map(Vec::as_slice).unwrap_or(&[]);
+                let details = all_details.get(iid).map(Vec::as_slice).unwrap_or(&[]);
+                let mut dto = self
+                    .catalog_item_to_radarr_json(it, &profiles, files, details)
+                    .await;
+                let item_cid = compat_map
+                    .get(iid)
+                    .copied()
+                    .unwrap_or_else(|| radarr_compat_movie_id_preferred(it));
+                dto["id"] = json!(item_cid);
+                map.insert(iid.clone(), dto);
+            }
+            map
+        } else {
+            HashMap::new()
+        };
+
+        let mut records = Vec::with_capacity(rows.len());
         for r in rows {
             let Some(it) = item_map.get(&r.catalog_item_id) else {
                 continue;
@@ -2798,29 +3717,60 @@ impl MediaManager {
                 "sourceTitle": r.release_title,
                 "quality": quality_json_for_compat(kind, &qm),
                 "date": r.created_at.to_rfc3339(),
-                "eventType": if r.outcome == "imported" { "downloadFolderImported" } else { "grabbed" },
+                "eventType": monarr_core::arr::video_history_event_type(&r.outcome),
                 "downloadId": r.info_hash.unwrap_or_default().to_ascii_uppercase(),
             });
             if kind == MediaKind::Tv {
                 entry["seriesId"] = json!(item_cid);
-                entry["episodeId"] = json!(r
-                    .node_id
-                    .as_ref()
-                    .map(|n| deterministic_compat_id(n, 100_000_000))
-                    .unwrap_or(0));
+                let matched_node = r.node_id.as_deref().and_then(|nid| {
+                    nodes_by_item.get(&it.id).and_then(|nodes| {
+                        nodes
+                            .iter()
+                            .find(|n| n.id == nid && n.catalog_item_id == it.id)
+                    })
+                });
+                let episode_id = matched_node
+                    .map(crate::tv_automation::sonarr_compat_episode_id)
+                    .unwrap_or_else(|| {
+                        r.node_id
+                            .as_deref()
+                            .map(|n| deterministic_compat_id(n, 100_000_000))
+                            .unwrap_or(0)
+                    });
+                entry["episodeId"] = json!(episode_id);
+                #[cfg(feature = "tv")]
+                if include_item {
+                    if let Some(series_json) = series_json_by_item.get(&it.id) {
+                        entry["series"] = series_json.clone();
+                    }
+                }
+                #[cfg(feature = "tv")]
+                if include_episode {
+                    if let Some(node) = matched_node {
+                        let empty_files = HashMap::new();
+                        let files_map = files_by_id_by_item.get(&it.id).unwrap_or(&empty_files);
+                        let details = all_details.get(&it.id).map(Vec::as_slice).unwrap_or(&[]);
+                        if let Some(ep_json) =
+                            crate::tv_automation::sonarr_compat_episode_json_for_node(
+                                it, item_cid, node, files_map, details,
+                            )
+                        {
+                            entry["episode"] = ep_json;
+                        }
+                    }
+                }
             } else {
                 entry["movieId"] = json!(item_cid);
+                #[cfg(feature = "movies")]
+                if include_item {
+                    if let Some(movie_json) = movie_json_by_item.get(&it.id) {
+                        entry["movie"] = movie_json.clone();
+                    }
+                }
             }
             records.push(entry);
         }
-        Ok(json!({
-            "page": eff_page,
-            "pageSize": eff_size,
-            "sortKey": "date",
-            "sortDirection": "descending",
-            "totalRecords": total,
-            "records": records,
-        }))
+        Ok(records)
     }
 
     pub async fn arr_compat_commands_list(&self, domain: &str) -> Result<Value> {
@@ -2828,6 +3778,10 @@ impl MediaManager {
         Ok(Value::Array(
             rows.iter().map(command_row_to_arr_json).collect(),
         ))
+    }
+
+    pub async fn arr_compat_backups_list(&self, domain: &str) -> Result<Value> {
+        self.db.list_arr_backups(domain).await
     }
 
     pub async fn arr_compat_command_get(&self, domain: &str, id: u64) -> Result<Value> {
@@ -2948,8 +3902,36 @@ impl MediaManager {
             .and_then(Value::as_str)
             .ok_or_else(|| MonarrError::Parse("missing command 'name'".into()))?
             .to_string();
-        let row = self.db.insert_arr_command(domain, &cmd_name, &body).await?;
-
+        let supports_backup = match domain {
+            "sonarr" => cfg!(feature = "tv"),
+            "radarr" => cfg!(feature = "movies"),
+            _ => false,
+        };
+        let is_backup = cmd_name.trim().eq_ignore_ascii_case("backup");
+        if is_backup && !supports_backup {
+            return Err(MonarrError::ModuleUnavailable(domain.to_string()));
+        }
+        if is_backup {
+            // Finish both the SQLite operation and its receipt if the HTTP
+            // caller disconnects. Never echo arbitrary backup paths to history.
+            let manager = self.clone();
+            let domain = domain.to_owned();
+            return tokio::spawn(async move {
+                let row = manager
+                    .db
+                    .insert_arr_command(&domain, "Backup", &json!({"name":"Backup"}))
+                    .await?;
+                let result = manager.execute_arr_backup(&row, &body).await;
+                manager.finish_compat_command(row.id, result).await
+            })
+            .await
+            .map_err(|_| MonarrError::Internal("backup task interrupted".into()))?;
+        }
+        let stored_body = sanitize_arr_command_body(&cmd_name, &body);
+        let row = self
+            .db
+            .insert_arr_command(domain, &cmd_name, &stored_body)
+            .await?;
         let exec_res = match domain {
             #[cfg(feature = "tv")]
             "sonarr" => self.sonarr_compat_execute_command(&body).await,
@@ -2957,31 +3939,64 @@ impl MediaManager {
             "radarr" => self.radarr_compat_execute_command(&body).await,
             _ => Err(MonarrError::ModuleUnavailable(domain.to_string())),
         };
+        self.finish_compat_command(row.id, exec_res).await
+    }
 
+    async fn finish_compat_command(&self, id: u64, exec_res: Result<Value>) -> Result<Value> {
         match exec_res {
-            Ok(res) => {
+            Ok(mut res) => {
+                let (status, result, message, outcome) = classify_arr_command_outcome(&res);
+                res["outcome"] = json!(outcome);
                 let updated = self
                     .db
-                    .finish_arr_command(row.id, "completed", "successful", Some("Completed"), &res)
+                    .finish_arr_command(id, status, result, Some(message), &res)
                     .await?
-                    .unwrap_or(row);
+                    .ok_or_else(|| MonarrError::Database("command record disappeared".into()))?;
                 Ok(command_row_to_arr_json(&updated))
             }
             Err(e) => {
                 let err_msg = e.to_string();
-                let _ = self
-                    .db
+                let outcome = match &e {
+                    MonarrError::Parse(reason) if reason.starts_with("unsupported") => {
+                        "unsupported"
+                    }
+                    MonarrError::Parse(_) | MonarrError::NotFound(_) => "invalid",
+                    _ => "failed",
+                };
+                self.db
                     .finish_arr_command(
-                        row.id,
+                        id,
                         "failed",
                         "unsuccessful",
                         Some(&err_msg),
-                        &json!({ "error": err_msg }),
+                        &json!({ "error": err_msg, "outcome": outcome }),
                     )
-                    .await;
+                    .await?;
                 Err(e)
             }
         }
+    }
+
+    async fn execute_arr_backup(&self, command: &ArrCommandRow, body: &Value) -> Result<Value> {
+        command_preview(body, "backup")?;
+        // Accept only the manual command. The client never chooses an output,
+        // supplies backup bytes, or asks the running process to restore them.
+        if body.as_object().is_none_or(|body| {
+            body.keys()
+                .any(|key| !matches!(key.as_str(), "name" | "dryRun" | "dry_run" | "preview"))
+        }) {
+            return Err(MonarrError::Parse("unsupported backup options".into()));
+        }
+        if self.db.is_arr_backup_read_only(&command.domain).await? {
+            return Ok(json!({
+                "error": "private backup directory is read-only"
+            }));
+        }
+        let artifact = self
+            .db
+            .create_arr_backup(&command.domain, command.id)
+            .await?;
+        Ok(json!({"backup": artifact}))
     }
 
     // -------------------------------------------------------------------------
@@ -2998,6 +4013,53 @@ impl MediaManager {
     }
 
     #[cfg(feature = "movies")]
+    async fn resolve_unambiguous_radarr_movie_item(&self, compat_id: u64) -> Result<CatalogItem> {
+        if let Some(internal_id) = self
+            .db
+            .resolve_compat_id("radarr", "item", compat_id)
+            .await?
+        {
+            let item = self
+                .db
+                .get_catalog_item(&internal_id)
+                .await?
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("radarr compat movie {compat_id} not found"))
+                })?;
+            if item.kind != MediaKind::Movie || item.kind.is_restricted() {
+                return Err(MonarrError::NotFound(format!(
+                    "radarr compat movie {compat_id} not found"
+                )));
+            }
+            return Ok(item);
+        }
+        let items = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
+        let mut matches = items
+            .into_iter()
+            .filter(|it| radarr_compat_movie_id_preferred(it) == compat_id);
+        let Some(first) = matches.next() else {
+            return Err(MonarrError::NotFound(format!(
+                "radarr compat movie {compat_id} not found"
+            )));
+        };
+        if matches.next().is_some() {
+            return Err(MonarrError::Parse(format!(
+                "ambiguous radarr movie id {compat_id}"
+            )));
+        }
+        let assigned = self
+            .db
+            .get_or_assign_compat_id("radarr", "item", &first.id, Some(compat_id))
+            .await?;
+        if assigned != compat_id {
+            return Err(MonarrError::Parse(format!(
+                "ambiguous radarr movie id {compat_id}"
+            )));
+        }
+        Ok(first)
+    }
+
+    #[cfg(feature = "movies")]
     async fn resolve_radarr_movie_item(&self, compat_id: u64) -> Result<CatalogItem> {
         if let Some(internal_id) = self
             .db
@@ -3005,7 +4067,9 @@ impl MediaManager {
             .await?
         {
             if let Some(item) = self.db.get_catalog_item(&internal_id).await? {
-                return Ok(item);
+                if item.kind == MediaKind::Movie {
+                    return Ok(item);
+                }
             }
         }
         let items = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
@@ -3034,6 +4098,7 @@ impl MediaManager {
 
     #[cfg(feature = "movies")]
     fn radarr_movie_file_to_json_with_id(
+        monarr_verified: bool,
         fid: u64,
         movie_cid: u64,
         mf: &MediaFileEntry,
@@ -3057,6 +4122,7 @@ impl MediaManager {
             .to_string();
         json!({
             "id": fid,
+            "monarrVerified": monarr_verified,
             "movieId": movie_cid,
             "relativePath": rel_path,
             "path": mf.path.to_string_lossy(),
@@ -3085,6 +4151,7 @@ impl MediaManager {
         files: &[MediaFileEntry],
         details: &[MediaFileDetailsRow],
         file_compat_ids: Option<&HashMap<String, u64>>,
+        badges: &HashMap<String, MediaFileEntry>,
         tag_compat_ids: &[u64],
     ) -> Value {
         let meta = RadarrMovieMeta::from_catalog_item(item);
@@ -3129,7 +4196,14 @@ impl MediaManager {
             let fid = file_compat_ids
                 .and_then(|m| m.get(&mf.id).copied())
                 .unwrap_or_else(|| Self::radarr_movie_file_preferred_id(mf));
-            Self::radarr_movie_file_to_json_with_id(fid, cid, mf, det, &resolved_qp)
+            Self::radarr_movie_file_to_json_with_id(
+                mf.is_monarr_verified(badges),
+                fid,
+                cid,
+                mf,
+                det,
+                &resolved_qp,
+            )
         });
         let folder_name = item
             .root_path
@@ -3137,7 +4211,7 @@ impl MediaManager {
             .and_then(|s| s.to_str())
             .unwrap_or(&item.title)
             .to_string();
-        let is_avail = RadarrDomain::is_movie_available_with_policy(&meta, Utc::now());
+        let is_avail = RadarrDomain::can_search_missing(&meta, Utc::now());
         let status_s = item
             .metadata_json
             .get("movie_status")
@@ -3253,6 +4327,11 @@ impl MediaManager {
             file_compat_ids.insert(mf.id.clone(), fid);
         }
         let tag_ids = self.item_radarr_tag_ids(&item.id).await;
+        let badges = self
+            .db
+            .monarr_verified_files(&file_compat_ids.keys().cloned().collect::<Vec<_>>())
+            .await
+            .unwrap_or_default();
         self.catalog_item_to_radarr_json_with_data(
             cid,
             item,
@@ -3262,6 +4341,7 @@ impl MediaManager {
             files,
             details,
             Some(&file_compat_ids),
+            &badges,
             &tag_ids,
         )
     }
@@ -3543,6 +4623,15 @@ impl MediaManager {
                 )
             })
             .collect();
+        let badges = self
+            .db
+            .monarr_verified_files(
+                &file_compat_entries
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
         let file_compat_ids = self
             .db
             .get_or_assign_compat_ids_batch("radarr", "file", &file_compat_entries)
@@ -3576,6 +4665,7 @@ impl MediaManager {
                 item_files,
                 details,
                 Some(&file_compat_ids),
+                &badges,
                 &item_tag_ids,
             ));
         }
@@ -3800,7 +4890,12 @@ impl MediaManager {
             let mgr = self.clone();
             let id_clone = item.id.clone();
             tokio::spawn(async move {
-                let _ = mgr.radarr_compat_search_movie(&id_clone).await;
+                let _ = mgr
+                    .radarr_compat_search_movie_with_intent(
+                        &id_clone,
+                        IndexerSearchIntent::BacklogHunt,
+                    )
+                    .await;
             });
         }
 
@@ -3944,17 +5039,9 @@ impl MediaManager {
                     .await?;
 
                 if patch.move_files && new_dir != item.root_path {
-                    let files = self
-                        .db
-                        .list_media_files(Some(item.id.clone()))
-                        .await
-                        .unwrap_or_default();
-                    let bindings = self
-                        .db
-                        .list_transfer_bindings_for_item(&item.id)
-                        .await
-                        .unwrap_or_default();
-                    // Pre-flight check ALL active files before moving anything (zero partial moves!).
+                    let files = self.db.list_media_files(Some(item.id.clone())).await?;
+                    let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
+                    // Preflight every seed lock before publishing the first file set.
                     let mut planned_moves = Vec::with_capacity(files.len());
                     for mf in &files {
                         let fname = mf
@@ -3965,59 +5052,36 @@ impl MediaManager {
                         let dest_path = new_dir.join(fname);
                         let src_path = mf.path.clone();
                         let dest_clone = dest_path.clone();
-                        let (nlink, same_fs) = tokio::task::spawn_blocking(move || {
-                            let nlink = StorageEngine::inspect_file(&src_path)
-                                .map(|i| i.nlink)
-                                .unwrap_or(1);
-                            let same_fs = StorageEngine::same_filesystem(&src_path, &dest_clone)
-                                .unwrap_or(false);
-                            (nlink, same_fs)
+                        self.finish_pending_rename(mf, item.kind).await?;
+                        let (nlink, same_fs) = tokio::task::spawn_blocking(move || -> Result<_> {
+                            Ok((
+                                StorageEngine::inspect_file(&src_path)?.nlink,
+                                StorageEngine::same_filesystem(&src_path, &dest_clone)?,
+                            ))
                         })
                         .await
-                        .unwrap_or((1, false));
+                        .map_err(|e| MonarrError::Internal(e.to_string()))??;
                         let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
                             bindings
                                 .iter()
                                 .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
                         });
                         let verdict = build_safety_verdict(nlink, hnr_locked);
-                        if !verdict.safe_to_delete_file && !same_fs {
+                        if hnr_locked || (!verdict.safe_to_delete_file && !same_fs) {
                             return Err(MonarrError::Policy(format!(
-                                "cannot move protected file '{}' cross-device ({})",
+                                "cannot move protected file '{}' ({})",
                                 mf.path.display(),
                                 verdict.reasons.join("; ")
                             )));
                         }
-                        planned_moves.push((mf.clone(), dest_path, nlink, same_fs));
+                        planned_moves.push((mf.clone(), dest_path));
                     }
-
-                    tokio::fs::create_dir_all(&new_dir).await?;
-                    for (mf, dest_path, nlink, same_fs) in planned_moves {
+                    for (mf, dest_path) in planned_moves {
                         if mf.path == dest_path {
                             continue;
                         }
-                        if same_fs && nlink > 1 {
-                            let src_c = mf.path.clone();
-                            let dst_c = dest_path.clone();
-                            tokio::task::spawn_blocking(move || {
-                                StorageEngine::link_file_strict(
-                                    &src_c,
-                                    &dst_c,
-                                    monarr_core::CrossSeedLinkType::HardlinkStrict,
-                                )
-                            })
-                            .await
-                            .map_err(|e| MonarrError::Internal(e.to_string()))??;
-                            // Unlink ONLY the old library path; torrent seed hardlink stays untouched.
-                            let _ = tokio::fs::remove_file(&mf.path).await;
-                        } else if same_fs {
-                            tokio::fs::rename(&mf.path, &dest_path).await?;
-                        } else {
-                            tokio::fs::copy(&mf.path, &dest_path).await?;
-                            tokio::fs::remove_file(&mf.path).await?;
-                        }
-                        let _ = rename_sidecar_subtitles_for_video(&mf.path, &dest_path).await;
-                        self.db.update_media_file_path(&mf.id, &dest_path).await?;
+                        self.publish_video_rename(&item.id, &mf.id, &mf.path, &dest_path)
+                            .await?;
                         self.events.publish(MonarrEvent::FileRenamed {
                             catalog_item_id: item.id.clone(),
                             media_file_id: mf.id.clone(),
@@ -4176,77 +5240,23 @@ impl MediaManager {
         add_import_exclusion: bool,
     ) -> Result<Value> {
         let item = self.resolve_radarr_movie_item(id).await?;
-        let meta = RadarrMovieMeta::from_catalog_item(&item);
-
-        if add_import_exclusion {
-            if let Some(tid) = meta.tmdb_id {
-                let _ = self
-                    .add_movie_exclusion(tid, item.title.clone(), item.year)
-                    .await;
-            }
-        }
-
-        let mut files_deleted = 0usize;
-        let mut files_preserved = 0usize;
-        if delete_files {
-            let files = self
-                .db
-                .list_media_files(Some(item.id.clone()))
-                .await
-                .unwrap_or_default();
-            let bindings = self
-                .db
-                .list_transfer_bindings_for_item(&item.id)
-                .await
-                .unwrap_or_default();
-            let file_paths: Vec<PathBuf> = files.iter().map(|mf| mf.path.clone()).collect();
-            let nlinks: Vec<u64> = tokio::task::spawn_blocking(move || {
-                file_paths
-                    .into_iter()
-                    .map(|p| {
-                        StorageEngine::inspect_file(&p)
-                            .map(|i| i.nlink)
-                            .unwrap_or(1)
-                    })
-                    .collect()
-            })
-            .await
-            .unwrap_or_else(|_| vec![1; files.len()]);
-            for (mf, nlink) in files.into_iter().zip(nlinks.into_iter()) {
-                let hnr_locked = mf.source_info_hash.as_ref().is_some_and(|h| {
-                    bindings
-                        .iter()
-                        .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-                });
-                let verdict = build_safety_verdict(nlink, hnr_locked);
-                if verdict.safe_to_delete_file {
-                    if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
-                        let _ = tokio::fs::remove_file(&mf.path).await;
-                    }
-                    let _ = self.db.delete_media_file(&mf.id).await;
-                    files_deleted += 1;
-                } else {
-                    files_preserved += 1;
-                }
-            }
-        }
-
-        self.db.delete_catalog_item(&item.id).await?;
-        self.events.publish(MonarrEvent::CatalogItemDeleted {
-            catalog_item_id: item.id.clone(),
-            kind: MediaKind::Movie,
-            title: item.title.clone(),
-            deleted_files: files_deleted,
-            added_exclusion: add_import_exclusion && meta.tmdb_id.is_some(),
-            at: Utc::now(),
-        });
+        let report = self
+            .delete_catalog_item_with_files(
+                &item.id,
+                crate::tv_automation::CatalogDeleteOptions {
+                    delete_files,
+                    add_import_exclusion,
+                    ..Default::default()
+                },
+            )
+            .await?;
         Ok(json!({
-            "deleted": true,
+            "deleted": report.deleted,
             "id": id,
-            "catalog_item_id": item.id,
-            "files_deleted": files_deleted,
-            "files_preserved_for_safety": files_preserved,
-            "exclusion_added": add_import_exclusion && meta.tmdb_id.is_some(),
+            "catalog_item_id": report.catalog_item_id,
+            "files_deleted": report.files_deleted,
+            "files_preserved_for_safety": report.files_skipped_protected,
+            "exclusion_added": report.exclusion_added,
         }))
     }
 
@@ -4339,6 +5349,15 @@ impl MediaManager {
             per_item_data.push((it, mcid, files, details));
         }
 
+        let badges = self
+            .db
+            .monarr_verified_files(
+                &file_compat_entries
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .await?;
         let file_compat_ids = self
             .db
             .get_or_assign_compat_ids_batch("radarr", "file", &file_compat_entries)
@@ -4365,11 +5384,500 @@ impl MediaManager {
                     }
                 }
                 out.push(Self::radarr_movie_file_to_json_with_id(
-                    fid, mcid, &mf, det, &profile,
+                    mf.is_monarr_verified(&badges),
+                    fid,
+                    mcid,
+                    &mf,
+                    det,
+                    &profile,
                 ));
             }
         }
         Ok(Value::Array(out))
+    }
+
+    #[cfg(feature = "movies")]
+    pub async fn radarr_compat_movie_file_update_batch(
+        &self,
+        updates: Vec<(u64, Value)>,
+    ) -> Result<Vec<Value>> {
+        self.ensure_domain_mutation_allowed(
+            MediaKind::Movie,
+            "radarr_compat_movie_file_update_batch",
+        )?;
+        validate_file_update_batch_envelope(&updates)?;
+
+        let items = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
+        let item_by_id: HashMap<String, CatalogItem> = items
+            .into_iter()
+            .filter(|it| it.kind == MediaKind::Movie && !it.kind.is_restricted())
+            .map(|it| (it.id.clone(), it))
+            .collect();
+        let item_compat_entries: Vec<(String, Option<u64>)> = item_by_id
+            .values()
+            .map(|it| (it.id.clone(), Some(radarr_compat_movie_id_preferred(it))))
+            .collect();
+        let item_compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("radarr", "item", &item_compat_entries)
+            .await
+            .unwrap_or_default();
+
+        let profiles = self
+            .db
+            .list_quality_profiles(Some(MediaKind::Movie))
+            .await?;
+        let qdefs = self
+            .db
+            .list_quality_definitions(MediaKind::Movie)
+            .await
+            .unwrap_or_default();
+
+        let active_files = self.db.list_media_files_for_kind(MediaKind::Movie).await?;
+        let file_compat_entries: Vec<(String, Option<u64>)> = active_files
+            .iter()
+            .map(|mf| {
+                (
+                    mf.id.clone(),
+                    Some(Self::radarr_movie_file_preferred_id(mf)),
+                )
+            })
+            .collect();
+        let file_compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("radarr", "file", &file_compat_entries)
+            .await
+            .unwrap_or_default();
+        let files_by_internal_id: HashMap<String, MediaFileEntry> = active_files
+            .into_iter()
+            .map(|mf| (mf.id.clone(), mf))
+            .collect();
+        let details_by_item = self
+            .db
+            .list_media_file_details_for_kind(MediaKind::Movie)
+            .await
+            .unwrap_or_default();
+        let mut details_by_file_id: HashMap<String, MediaFileDetailsRow> = HashMap::new();
+        for rows in details_by_item.into_values() {
+            for row in rows {
+                details_by_file_id.insert(row.media_file_id.clone(), row);
+            }
+        }
+
+        let now = Utc::now();
+        struct PreparedMovieUpdate {
+            fid: u64,
+            movie_cid: u64,
+            mf: MediaFileEntry,
+            row: MediaFileDetailsRow,
+            profile: ArrQualityProfile,
+        }
+        let mut prepared = Vec::with_capacity(updates.len());
+        let mut rows_to_upsert = Vec::with_capacity(updates.len());
+
+        for (fid, payload) in updates {
+            let internal_id =
+                if let Some(mapped) = self.db.resolve_compat_id("radarr", "file", fid).await? {
+                    mapped
+                } else if let Some((iid, _)) = file_compat_ids.iter().find(|(_, &cid)| cid == fid) {
+                    iid.clone()
+                } else {
+                    files_by_internal_id
+                        .values()
+                        .find(|mf| Self::radarr_movie_file_preferred_id(mf) == fid)
+                        .map(|mf| mf.id.clone())
+                        .ok_or_else(|| {
+                            MonarrError::NotFound(format!("radarr moviefile {fid} not found"))
+                        })?
+                };
+            let mf = files_by_internal_id
+                .get(&internal_id)
+                .cloned()
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("radarr moviefile {fid} not found"))
+                })?;
+            let item = item_by_id.get(&mf.catalog_item_id).ok_or_else(|| {
+                MonarrError::NotFound(format!("radarr moviefile {fid} not found"))
+            })?;
+            let movie_cid = item_compat_ids
+                .get(&item.id)
+                .copied()
+                .unwrap_or_else(|| radarr_compat_movie_id_preferred(item));
+            let existing = details_by_file_id.get(&mf.id);
+            let path_str = mf.path.to_string_lossy().to_string();
+            let rel_path = mf
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let obj = payload
+                .as_object()
+                .ok_or_else(|| MonarrError::Parse("moviefile payload must be an object".into()))?;
+            validate_immutable_file_fields(
+                obj,
+                &ImmutableFileExpectations {
+                    path: &path_str,
+                    relative_path: Some(&rel_path),
+                    original_file_path: existing.and_then(|d| d.original_file_path.as_deref()),
+                    size: mf.size_bytes,
+                    series_id: None,
+                    movie_id: Some(movie_cid),
+                    artist_id: None,
+                    album_id: None,
+                    season_number: None,
+                    episode_ids: None,
+                    media_info: None,
+                    audio_tags: None,
+                },
+            )?;
+            let _ = validate_optional_indexer_flags(obj)?;
+
+            let mut row = existing.cloned().unwrap_or_else(|| {
+                let parsed = parse_movie_title(&path_str);
+                MediaFileDetailsRow {
+                    media_file_id: mf.id.clone(),
+                    node_ids: Vec::new(),
+                    quality_json: serde_json::to_value(&parsed.quality)
+                        .unwrap_or_else(|_| json!({})),
+                    custom_formats_json: json!([]),
+                    release_group: None,
+                    scene_name: None,
+                    edition: None,
+                    languages_json: json!([{ "id": 1, "name": "English" }]),
+                    original_file_path: None,
+                    updated_at: now,
+                }
+            });
+
+            if let Some(q_val) = obj.get("quality").filter(|v| !v.is_null()) {
+                let parsed_qm = parse_validated_video_quality(q_val, true)?;
+                row.quality_json = serde_json::to_value(&parsed_qm)
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+            }
+            if let Some(l_val) = obj.get("languages").filter(|v| !v.is_null()) {
+                row.languages_json = parse_validated_languages(l_val)?;
+            }
+            if let Some(rg) = validate_optional_file_meta_string(obj, "releaseGroup", 128)? {
+                row.release_group = rg;
+            }
+            if let Some(sn) = validate_optional_file_meta_string(obj, "sceneName", 256)? {
+                row.scene_name = sn;
+            }
+            if let Some(ed) = validate_optional_file_meta_string(obj, "edition", 128)? {
+                row.edition = ed;
+            }
+            row.updated_at = now;
+
+            let profile = Self::resolve_arr_quality_profile_from_rows(
+                MediaKind::Movie,
+                &item.quality_profile,
+                &profiles,
+                &qdefs,
+            );
+            rows_to_upsert.push(row.clone());
+            prepared.push(PreparedMovieUpdate {
+                fid,
+                movie_cid,
+                mf,
+                row,
+                profile,
+            });
+        }
+
+        self.db
+            .upsert_media_file_details_batch(&rows_to_upsert)
+            .await?;
+
+        let badges = self
+            .db
+            .monarr_verified_files(&prepared.iter().map(|p| p.mf.id.clone()).collect::<Vec<_>>())
+            .await?;
+        let out = prepared
+            .into_iter()
+            .map(|p| {
+                Self::radarr_movie_file_to_json_with_id(
+                    p.mf.is_monarr_verified(&badges),
+                    p.fid,
+                    p.movie_cid,
+                    &p.mf,
+                    Some(&p.row),
+                    &p.profile,
+                )
+            })
+            .collect();
+        Ok(out)
+    }
+
+    pub async fn lidarr_compat_track_file_update_batch(
+        &self,
+        updates: Vec<(u64, Value)>,
+    ) -> Result<Vec<Value>> {
+        self.ensure_domain_mutation_allowed(
+            MediaKind::Music,
+            "lidarr_compat_track_file_update_batch",
+        )?;
+        validate_file_update_batch_envelope(&updates)?;
+
+        let items = self.db.list_catalog_items(Some(MediaKind::Music)).await?;
+        let item_by_id: HashMap<String, CatalogItem> = items
+            .into_iter()
+            .filter(|it| it.kind == MediaKind::Music && !it.kind.is_restricted())
+            .map(|it| (it.id.clone(), it))
+            .collect();
+
+        let mut active_files = self.db.list_media_files_for_kind(MediaKind::Music).await?;
+        active_files.sort_by(|a, b| a.id.cmp(&b.id));
+        let file_compat_entries: Vec<(String, Option<u64>)> = active_files
+            .iter()
+            .map(|mf| (mf.id.clone(), None))
+            .collect();
+        let file_compat_ids = self
+            .db
+            .get_or_assign_compat_ids_batch("lidarr", "track_file", &file_compat_entries)
+            .await
+            .unwrap_or_default();
+        let files_by_internal_id: HashMap<String, MediaFileEntry> = active_files
+            .into_iter()
+            .map(|mf| (mf.id.clone(), mf))
+            .collect();
+        let details_by_item = self
+            .db
+            .list_media_file_details_for_kind(MediaKind::Music)
+            .await
+            .unwrap_or_default();
+        let mut details_by_file_id: HashMap<String, MediaFileDetailsRow> = HashMap::new();
+        for rows in details_by_item.into_values() {
+            for row in rows {
+                details_by_file_id.insert(row.media_file_id.clone(), row);
+            }
+        }
+
+        let mut nodes_by_item: HashMap<String, Vec<CatalogNode>> = HashMap::new();
+        let now = Utc::now();
+
+        struct PreparedTrackUpdate {
+            fid: u64,
+            artist_cid: u64,
+            album_cid: u64,
+            mf: MediaFileEntry,
+            row: MediaFileDetailsRow,
+            cutoff_met: bool,
+        }
+        let mut prepared = Vec::with_capacity(updates.len());
+        let mut rows_to_upsert = Vec::with_capacity(updates.len());
+
+        for (fid, payload) in updates {
+            let internal_id = if let Some(mapped) = self
+                .db
+                .resolve_compat_id("lidarr", "track_file", fid)
+                .await?
+            {
+                mapped
+            } else if let Some((iid, _)) = file_compat_ids.iter().find(|(_, &cid)| cid == fid) {
+                iid.clone()
+            } else {
+                return Err(MonarrError::NotFound(format!(
+                    "lidarr trackfile {fid} not found"
+                )));
+            };
+            let mf = files_by_internal_id
+                .get(&internal_id)
+                .cloned()
+                .ok_or_else(|| {
+                    MonarrError::NotFound(format!("lidarr trackfile {fid} not found"))
+                })?;
+            let item = item_by_id.get(&mf.catalog_item_id).ok_or_else(|| {
+                MonarrError::NotFound(format!("lidarr trackfile {fid} not found"))
+            })?;
+            let artist_cid = self
+                .db
+                .get_or_assign_compat_id("lidarr", "artist", &item.id, None)
+                .await?;
+            let existing = details_by_file_id.get(&mf.id);
+
+            if !nodes_by_item.contains_key(&item.id) {
+                let nodes = self
+                    .db
+                    .list_catalog_nodes(&item.id)
+                    .await
+                    .unwrap_or_default();
+                nodes_by_item.insert(item.id.clone(), nodes);
+            }
+            let item_nodes = nodes_by_item
+                .get(&item.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let node_by_id: HashMap<&str, &CatalogNode> =
+                item_nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+            let linked_track = existing
+                .and_then(|d| {
+                    d.node_ids
+                        .iter()
+                        .find_map(|nid| node_by_id.get(nid.as_str()).copied())
+                })
+                .filter(|n| n.node_kind == CatalogNodeKind::Track);
+            let linked_album = linked_track.and_then(|track| {
+                let mut cur = track.parent_node_id.as_deref();
+                while let Some(pid) = cur {
+                    let Some(parent) = node_by_id.get(pid).copied() else {
+                        break;
+                    };
+                    if parent.node_kind == CatalogNodeKind::Album {
+                        return Some(parent);
+                    }
+                    cur = parent.parent_node_id.as_deref();
+                }
+                None
+            });
+            let album_cid = match linked_album {
+                Some(album) => {
+                    self.db
+                        .get_or_assign_compat_id("lidarr", "album", &album.id, None)
+                        .await?
+                }
+                None => 0,
+            };
+            let cutoff_met = linked_track.map(|n| n.cutoff_met).unwrap_or(true);
+
+            let path_str = mf.path.to_string_lossy().to_string();
+            let rel_path = mf
+                .path
+                .strip_prefix(&item.root_path)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| {
+                    mf.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path_str.clone())
+                });
+            let obj = payload
+                .as_object()
+                .ok_or_else(|| MonarrError::Parse("trackfile payload must be an object".into()))?;
+            validate_immutable_file_fields(
+                obj,
+                &ImmutableFileExpectations {
+                    path: &path_str,
+                    relative_path: Some(&rel_path),
+                    original_file_path: existing.and_then(|d| d.original_file_path.as_deref()),
+                    size: mf.size_bytes,
+                    series_id: None,
+                    movie_id: None,
+                    artist_id: Some(artist_cid),
+                    album_id: Some(album_cid),
+                    season_number: None,
+                    episode_ids: None,
+                    media_info: None,
+                    audio_tags: None,
+                },
+            )?;
+            let _ = validate_optional_indexer_flags(obj)?;
+
+            let mut row = existing.cloned().unwrap_or_else(|| MediaFileDetailsRow {
+                media_file_id: mf.id.clone(),
+                node_ids: Vec::new(),
+                quality_json: json!({}),
+                custom_formats_json: json!([]),
+                release_group: None,
+                scene_name: None,
+                edition: None,
+                languages_json: json!([]),
+                original_file_path: None,
+                updated_at: now,
+            });
+            if let Some(q_val) = obj.get("quality").filter(|v| !v.is_null()) {
+                row.quality_json = parse_validated_audio_quality(q_val)?;
+            }
+            if let Some(l_val) = obj.get("languages").filter(|v| !v.is_null()) {
+                row.languages_json = parse_validated_languages(l_val)?;
+            }
+            if let Some(rg) = validate_optional_file_meta_string(obj, "releaseGroup", 128)? {
+                row.release_group = rg;
+            }
+            if let Some(sn) = validate_optional_file_meta_string(obj, "sceneName", 256)? {
+                row.scene_name = sn;
+            }
+            if let Some(ed) = validate_optional_file_meta_string(obj, "edition", 128)? {
+                row.edition = ed;
+            }
+            row.updated_at = now;
+
+            rows_to_upsert.push(row.clone());
+            prepared.push(PreparedTrackUpdate {
+                fid,
+                artist_cid,
+                album_cid,
+                mf,
+                row,
+                cutoff_met,
+            });
+        }
+
+        self.db
+            .upsert_media_file_details_batch(&rows_to_upsert)
+            .await?;
+
+        let mut out = Vec::with_capacity(prepared.len());
+        for p in prepared {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".to_owned(), json!(p.fid));
+            obj.insert("artistId".to_owned(), json!(p.artist_cid));
+            obj.insert("albumId".to_owned(), json!(p.album_cid));
+            obj.insert("path".to_owned(), json!(p.mf.path.to_string_lossy()));
+            obj.insert(
+                "size".to_owned(),
+                json!(i64::try_from(p.mf.size_bytes).unwrap_or(i64::MAX)),
+            );
+            obj.insert("dateAdded".to_owned(), json!(p.mf.imported_at.to_rfc3339()));
+            obj.insert(
+                "customFormats".to_owned(),
+                p.row.custom_formats_json.clone(),
+            );
+            obj.insert("qualityCutoffNotMet".to_owned(), json!(!p.cutoff_met));
+            if let Some(sn) = p
+                .row
+                .scene_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("sceneName".to_owned(), json!(sn));
+            }
+            if let Some(rg) = p
+                .row
+                .release_group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("releaseGroup".to_owned(), json!(rg));
+            }
+            if let Some(ed) = p
+                .row
+                .edition
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("edition".to_owned(), json!(ed));
+            }
+            if p.row
+                .quality_json
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+            {
+                obj.insert("quality".to_owned(), p.row.quality_json.clone());
+            }
+            if p.row
+                .languages_json
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            {
+                obj.insert("languages".to_owned(), p.row.languages_json.clone());
+            }
+            out.push(Value::Object(obj));
+        }
+        Ok(out)
     }
 
     #[cfg(feature = "movies")]
@@ -4386,11 +5894,12 @@ impl MediaManager {
             .ok_or_else(|| {
                 MonarrError::NotFound(format!("movie file '{media_file_id}' not found"))
             })?;
+        self.require_clear_catalog_identity(&mf.catalog_item_id)
+            .await?;
         let bindings = self
             .db
             .list_transfer_bindings_for_item(&mf.catalog_item_id)
-            .await
-            .unwrap_or_default();
+            .await?;
         let mf_path = mf.path.clone();
         let nlink = tokio::task::spawn_blocking(move || {
             StorageEngine::inspect_file(&mf_path)
@@ -4405,7 +5914,7 @@ impl MediaManager {
                 .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
         });
         let verdict = build_safety_verdict(nlink, hnr_locked);
-        if !verdict.safe_to_delete_file && !force_delete_protected {
+        if !verdict.safe_to_delete_file {
             return Err(MonarrError::Policy(format!(
                 "refusing protected movie file delete '{}': {}",
                 mf.path.display(),
@@ -4413,17 +5922,13 @@ impl MediaManager {
             )));
         }
         let roots = self.configured_media_roots(MediaKind::Movie);
-        if !crate::tv_automation::is_path_strictly_inside_roots(&mf.path, &roots) {
-            return Err(MonarrError::Policy(format!(
-                "refusing movie file delete outside configured media roots: '{}'",
-                mf.path.display()
-            )));
+        self.remove_catalog_output(&mf, &roots, force_delete_protected)
+            .await?;
+        if self.db.delete_media_file(&mf.id).await? != 1 {
+            return Err(MonarrError::Policy(
+                "movie ownership changed during removal".into(),
+            ));
         }
-        if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
-            let _ = tokio::fs::remove_file(&mf.path).await;
-        }
-        let _ = self.db.remove_inode(&mf.path).await;
-        self.db.delete_media_file(&mf.id).await?;
         if let Some(mut item) = self.db.get_catalog_item(&mf.catalog_item_id).await? {
             let _ = recompute_movie_status(&self.db, &mut item, Utc::now()).await?;
         }
@@ -4439,6 +5944,7 @@ impl MediaManager {
 
     #[cfg(feature = "movies")]
     pub async fn radarr_compat_movie_file_delete(&self, file_id: u64) -> Result<Value> {
+        self.ensure_domain_mutation_allowed(MediaKind::Movie, "movie_file_delete")?;
         let mf_id =
             if let Some(internal) = self.db.resolve_compat_id("radarr", "file", file_id).await? {
                 internal
@@ -4451,11 +5957,12 @@ impl MediaManager {
         let mf = files.into_iter().find(|f| f.id == mf_id).ok_or_else(|| {
             MonarrError::NotFound(format!("radarr moviefile {file_id} not found"))
         })?;
+        self.require_clear_catalog_identity(&mf.catalog_item_id)
+            .await?;
         let bindings = self
             .db
             .list_transfer_bindings_for_item(&mf.catalog_item_id)
-            .await
-            .unwrap_or_default();
+            .await?;
         let mf_path = mf.path.clone();
         let nlink = tokio::task::spawn_blocking(move || {
             StorageEngine::inspect_file(&mf_path)
@@ -4471,21 +5978,16 @@ impl MediaManager {
         });
         let verdict = build_safety_verdict(nlink, hnr_locked);
         let roots = self.configured_media_roots(MediaKind::Movie);
-        let inside_roots = crate::tv_automation::is_path_strictly_inside_roots(&mf.path, &roots);
-        if verdict.safe_to_delete_file {
-            if !inside_roots {
-                return Err(MonarrError::Policy(format!(
-                    "refusing movie file delete outside configured media roots: '{}'",
-                    mf.path.display()
-                )));
-            }
-            if tokio::fs::try_exists(&mf.path).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&mf.path).await;
-            }
-            let _ = self.db.remove_inode(&mf.path).await;
-            self.db.delete_media_file(&mf.id).await?;
+        let changed = if verdict.safe_to_delete_file {
+            self.remove_catalog_output(&mf, &roots, false).await?;
+            self.db.delete_media_file(&mf.id).await?
         } else {
-            self.db.mark_media_file_superseded(&mf.id).await?;
+            self.db.mark_media_file_superseded(&mf.id).await?
+        };
+        if changed != 1 {
+            return Err(MonarrError::Policy(
+                "movie ownership changed during removal".into(),
+            ));
         }
         let mut new_status = None;
         if let Some(mut item) = self.db.get_catalog_item(&mf.catalog_item_id).await? {
@@ -4690,9 +6192,13 @@ impl MediaManager {
             .list_all_transfer_bindings()
             .await
             .unwrap_or_default();
+        let transfer_holds = self.db.list_transfer_holds().await.unwrap_or_default();
         let mut binding_map: HashMap<String, Vec<&TransferBinding>> =
             HashMap::with_capacity(bindings.len());
         for b in &bindings {
+            if b.blocklisted || b.state == TransferBindingState::Blocklisted {
+                continue;
+            }
             binding_map
                 .entry(b.info_hash.to_ascii_lowercase())
                 .or_default()
@@ -4709,6 +6215,7 @@ impl MediaManager {
         let movie_cat = self.media_cfg().movie_download_category;
 
         let mut matched_rows = Vec::with_capacity(transfers.len());
+        let mut observations = Vec::new();
         let mut missing_compat: Vec<(String, Option<u64>)> = Vec::new();
         for t in transfers {
             let is_mv_cat = t
@@ -4719,7 +6226,20 @@ impl MediaManager {
             let binding = binding_map.get(&hash_key).and_then(|list| {
                 list.iter()
                     .copied()
-                    .find(|b| item_map.contains_key(&b.catalog_item_id))
+                    .find(|b| {
+                        b.state != TransferBindingState::Held
+                            && item_map.contains_key(&b.catalog_item_id)
+                    })
+                    .or_else(|| {
+                        list.iter()
+                            .copied()
+                            .find(|b| item_map.contains_key(&b.catalog_item_id))
+                    })
+                    .or_else(|| {
+                        list.iter()
+                            .copied()
+                            .find(|b| b.state != TransferBindingState::Held)
+                    })
                     .or_else(|| list.first().copied())
             });
             let matched_item = binding.and_then(|b| item_map.get(&b.catalog_item_id));
@@ -4737,7 +6257,16 @@ impl MediaManager {
                         .push((it.id.clone(), Some(radarr_compat_movie_id_preferred(it))));
                 }
             }
-            matched_rows.push((t, matched_item.map(|it| it.id.clone())));
+            let matched_binding = binding.filter(|_| matched_item.is_some());
+            observations.push(crate::tv_automation::QueueSelection::from_row(
+                &t,
+                matched_binding,
+            ));
+            matched_rows.push((
+                t,
+                matched_item.map(|it| it.id.clone()),
+                matched_binding.map(|b| (b.id.clone(), b.state)),
+            ));
         }
 
         if !missing_compat.is_empty() {
@@ -4751,7 +6280,7 @@ impl MediaManager {
         }
 
         let mut records = Vec::with_capacity(matched_rows.len());
-        for (t, matched_item_id) in matched_rows {
+        for (t, matched_item_id, matched_binding_meta) in matched_rows {
             let movie_cid = matched_item_id.as_deref().map(|iid| {
                 compat_map.get(iid).copied().unwrap_or_else(|| {
                     item_map
@@ -4762,22 +6291,55 @@ impl MediaManager {
             });
             let size_left = ((t.total_bytes as f64) * (1.0_f64 - t.progress).max(0.0)) as u64;
             let parsed = parse_movie_title(&t.name);
-            records.push(json!({
+            let durable_hold = matched_binding_meta
+                .as_ref()
+                .and_then(|(bid, _)| transfer_holds.get(bid));
+            let is_held = durable_hold.is_some()
+                || matched_binding_meta
+                    .as_ref()
+                    .is_some_and(|(_, st)| *st == TransferBindingState::Held);
+            let mut rec = json!({
                 "id": deterministic_compat_id(&t.info_hash, 1),
                 "movieId": movie_cid,
                 "title": t.name,
                 "size": t.total_bytes,
                 "sizeleft": size_left,
                 "status": if t.progress >= 1.0 { "completed" } else { "downloading" },
-                "trackedDownloadStatus": "ok",
-                "trackedDownloadState": if t.progress >= 1.0 { "importPending" } else { "downloading" },
-                "protocol": "torrent",
-                "downloadClient": "qBittorrent",
+                "trackedDownloadStatus": if is_held { "warning" } else { "ok" },
+                "trackedDownloadState": if is_held {
+                    "importBlocked"
+                } else if t.progress >= 1.0 {
+                    "importPending"
+                } else {
+                    "downloading"
+                },
+                "protocol": if t.backend == monarr_core::TransferBackendKind::Usenet {"usenet"} else {"torrent"},
+                "downloadClientInstance": t.instance_id,
                 "indexer": t.tracker_domain,
                 "downloadId": t.info_hash.to_ascii_uppercase(),
                 "quality": quality_json_for_compat(MediaKind::Movie, &parsed.quality),
-            }));
+            });
+            if is_held {
+                let code = durable_hold
+                    .and_then(|h| h.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("import_held");
+                let reason = durable_hold
+                    .and_then(|h| h.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Import held pending operator review.");
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.insert("errorMessage".to_owned(), json!(reason));
+                    obj.insert(
+                        "statusMessages".to_owned(),
+                        json!([{ "title": code, "messages": [reason] }]),
+                    );
+                }
+            }
+            records.push(rec);
         }
+        self.assign_queue_ids(MediaKind::Movie, &mut records, observations)
+            .await?;
         let total = records.len();
         Ok(json!({
             "page": 1,
@@ -4801,26 +6363,39 @@ impl MediaManager {
         page: usize,
         page_size: usize,
     ) -> Result<Value> {
+        let records = self.wanted_movie_records(cutoff).await?;
+        let eff_page = page.max(1);
+        let eff_size = page_size.max(1);
+        let offset = (eff_page - 1).saturating_mul(eff_size);
+        let total = records.len();
+        let paged: Vec<Value> = records.into_iter().skip(offset).take(eff_size).collect();
+        Ok(json!({
+            "page": eff_page,
+            "pageSize": eff_size,
+            "sortKey": "digitalRelease",
+            "sortDirection": "descending",
+            "totalRecords": total,
+            "records": paged,
+        }))
+    }
+
+    #[cfg(feature = "movies")]
+    async fn wanted_movie_records(&self, cutoff: bool) -> Result<Vec<Value>> {
         let profiles = self
             .db
             .list_quality_profiles(Some(MediaKind::Movie))
             .await?;
         let mut records = Vec::new();
         if cutoff {
-            let rows = self.db.list_wanted_cutoff_movies().await?;
-            for row in rows {
-                let qp = self
-                    .resolve_arr_quality_profile(MediaKind::Movie, &row.item.quality_profile)
-                    .await;
-                let parsed = parse_movie_title(&row.media_file.path.to_string_lossy());
-                let qm: QualityModel = row
-                    .details
-                    .as_ref()
-                    .and_then(|d| serde_json::from_value(d.quality_json.clone()).ok())
-                    .unwrap_or(parsed.quality);
-                if !UpgradableSpecification::quality_cutoff_not_met(&qp, &qm, None) {
-                    continue;
-                }
+            let rows = self.db.list_wanted_cutoff_movie_files().await?;
+            let qdefs = self
+                .db
+                .list_quality_definitions(MediaKind::Movie)
+                .await
+                .unwrap_or_default();
+            for (row, _) in
+                crate::sonarr_radarr::select_unmet_cutoff_movie_rows(rows, &profiles, &qdefs)
+            {
                 let details = row.details.into_iter().collect::<Vec<_>>();
                 records.push(
                     self.catalog_item_to_radarr_json(
@@ -4838,8 +6413,7 @@ impl MediaManager {
             let items_with_files: HashSet<String> = self
                 .db
                 .list_media_files(None)
-                .await
-                .unwrap_or_default()
+                .await?
                 .into_iter()
                 .map(|f| f.catalog_item_id)
                 .collect();
@@ -4848,7 +6422,7 @@ impl MediaManager {
                     continue;
                 }
                 let meta = RadarrMovieMeta::from_catalog_item(&it);
-                if !RadarrDomain::is_movie_available_with_policy(&meta, now) {
+                if !RadarrDomain::can_search_missing(&meta, now) {
                     continue;
                 }
                 if items_with_files.contains(&it.id) {
@@ -4860,19 +6434,7 @@ impl MediaManager {
                 );
             }
         }
-        let eff_page = page.max(1);
-        let eff_size = page_size.max(1);
-        let offset = (eff_page - 1).saturating_mul(eff_size);
-        let total = records.len();
-        let paged: Vec<Value> = records.into_iter().skip(offset).take(eff_size).collect();
-        Ok(json!({
-            "page": eff_page,
-            "pageSize": eff_size,
-            "sortKey": "digitalRelease",
-            "sortDirection": "descending",
-            "totalRecords": total,
-            "records": paged,
-        }))
+        Ok(records)
     }
 
     #[cfg(feature = "movies")]
@@ -4881,6 +6443,16 @@ impl MediaManager {
         start: Option<DateTime<Utc>>,
         end: Option<DateTime<Utc>>,
     ) -> Result<Value> {
+        self.radarr_compat_calendar_filtered(start, end, true).await
+    }
+
+    #[cfg(feature = "movies")]
+    pub async fn radarr_compat_calendar_filtered(
+        &self,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        include_unmonitored: bool,
+    ) -> Result<Value> {
         let items = self.db.list_catalog_items(Some(MediaKind::Movie)).await?;
         let profiles = self
             .db
@@ -4888,6 +6460,9 @@ impl MediaManager {
             .await?;
         let mut out = Vec::new();
         for it in items {
+            if !include_unmonitored && !it.monitored {
+                continue;
+            }
             let meta = RadarrMovieMeta::from_catalog_item(&it);
             let rel = RadarrDomain::effective_release_date(&meta);
             let in_window = match (rel, start, end) {
@@ -4923,8 +6498,18 @@ impl MediaManager {
 
     #[cfg(feature = "movies")]
     pub async fn radarr_compat_search_movie(&self, item_id: &str) -> Result<Value> {
-        let rep = self
-            .interactive_search(
+        self.radarr_compat_search_movie_with_intent(item_id, IndexerSearchIntent::Interactive)
+            .await
+    }
+
+    #[cfg(feature = "movies")]
+    pub async fn radarr_compat_search_movie_with_intent(
+        &self,
+        item_id: &str,
+        intent: IndexerSearchIntent,
+    ) -> Result<Value> {
+        let rep = if intent == IndexerSearchIntent::Interactive {
+            self.interactive_search(
                 item_id,
                 InteractiveSearchRequest {
                     node_id: None,
@@ -4934,73 +6519,47 @@ impl MediaManager {
                     ..Default::default()
                 },
             )
-            .await?;
-        if let Some(best) = rep.results.into_iter().find(|r| r.approved) {
-            let profile = self
-                .resolve_arr_quality_profile(MediaKind::Movie, &rep.item.quality_profile)
-                .await;
-            let custom_formats = self.load_custom_formats_for(MediaKind::Movie).await;
-            let delay_profiles = self.load_delay_profiles_for(MediaKind::Movie).await;
-            let item_tags = self
-                .db
-                .list_item_tags(&rep.item.id)
-                .await
-                .unwrap_or_default();
-            let delay_profile = DelayProfile::best_for_tags(&delay_profiles, &item_tags).clone();
-            let release_profiles = self.load_release_profiles_for(MediaKind::Movie).await;
-            let meta = RadarrMovieMeta::from_catalog_item(&rep.item);
-            let policy = RadarrDomain::movie_decision_policy(&meta);
-            let eval = if let Some(dec) = RadarrDomain::evaluate_radarr_candidates(
-                &rep.item,
-                std::slice::from_ref(&best.candidate),
-                &profile,
-                &custom_formats,
-                &delay_profile,
-                &release_profiles,
-                &item_tags,
-                &HashSet::new(),
-                &HashSet::new(),
-                None,
-                Vec::new(),
-                policy.availability_delay_days,
-                policy.allow_hardcoded_subs,
-                &policy.whitelisted_hardcoded_subs,
-                false,
+            .await?
+        } else {
+            self.backlog_search(
+                item_id,
+                InteractiveSearchRequest {
+                    node_id: None,
+                    season: None,
+                    profile: None,
+                    user_invoked: Some(false),
+                    ..Default::default()
+                },
             )
+            .await?
+        };
+        let reserved = self.movie_rss_reserved(&rep.item.id).await?;
+        if let Some(best) = rep
+            .results
             .into_iter()
-            .next()
+            .find(|r| r.approved && !reserved.blocks_candidate(&r.candidate.title, &[]))
+        {
+            let (_, eval) = self
+                .review_manual_grab(&rep.item.id, &best.candidate, None, Vec::new(), false)
+                .await?;
+            let _dispatch_guard = self.lock_item_dispatch(&rep.item.id).await;
+            if self
+                .movie_rss_reserved(&rep.item.id)
+                .await?
+                .blocks_candidate(&best.candidate.title, &[])
             {
-                score_explanation_from_radarr_decision(
-                    &best.candidate.title,
-                    &dec.decision,
-                    &profile,
-                )
-            } else {
-                let mut parsed = parse_release(&best.candidate.title);
-                parsed.quality_label = best.quality_label.clone();
-                let base_quality_score = profile
-                    .get_index(best.quality.quality, true)
-                    .index
-                    .saturating_mul(100);
-                ScoreExplanation {
-                    parsed,
-                    profile: profile.name.clone(),
-                    accepted: true,
-                    meets_cutoff: true,
-                    base_quality_score,
-                    custom_format_score: best.custom_format_score,
-                    total_score: base_quality_score.saturating_add(best.custom_format_score),
-                    hits: Vec::new(),
-                    reject_reasons: Vec::new(),
-                }
-            };
-            let binding = self
-                .grab_candidate_for_item(
-                    &rep.item.id,
-                    Vec::new(),
-                    &best.candidate,
-                    &eval,
-                    Some(self.media_cfg().movie_download_category),
+                return Ok(json!({ "grabbed": false, "reason": "reserved" }));
+            }
+            let binding = crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
+                .scope(
+                    intent,
+                    self.grab_candidate_for_item(
+                        &rep.item.id,
+                        Vec::new(),
+                        &best.candidate,
+                        &eval,
+                        Some(self.media_cfg().movie_download_category),
+                    ),
                 )
                 .await?;
             return Ok(json!({
@@ -5065,21 +6624,6 @@ impl MediaManager {
             .list_media_file_details_for_item(&item.id)
             .await
             .unwrap_or_default();
-        let existing_disk = files.first().map(|f| {
-            let det = file_details.iter().find(|d| d.media_file_id == f.id);
-            let fp = parse_movie_title(&f.path.to_string_lossy());
-            let qm = det
-                .and_then(|d| serde_json::from_value::<QualityModel>(d.quality_json.clone()).ok())
-                .unwrap_or(fp.quality);
-            ExistingMediaSnapshot {
-                quality: qm,
-                custom_format_score: f.score,
-                release_group: det
-                    .and_then(|d| d.release_group.clone())
-                    .or(fp.release_group),
-            }
-        });
-
         let meta = RadarrMovieMeta::from_catalog_item(&item);
         let policy = RadarrDomain::movie_decision_policy(&meta);
 
@@ -5212,9 +6756,11 @@ impl MediaManager {
             blocklisted_titles.insert(cand.title.to_ascii_lowercase());
         }
 
-        let decisions = RadarrDomain::evaluate_radarr_candidates(
+        let decisions = crate::sonarr_radarr::evaluate_movie_candidates_band_aware(
             &item,
             &[cand.clone()],
+            &files,
+            &file_details,
             &profile,
             &custom_formats,
             &delay_profile,
@@ -5222,7 +6768,6 @@ impl MediaManager {
             &item_tags,
             &blocklisted_hashes,
             &blocklisted_titles,
-            existing_disk,
             active_queue,
             policy.availability_delay_days,
             policy.allow_hardcoded_subs,
@@ -5242,6 +6787,17 @@ impl MediaManager {
             return Ok(json!([{ "approved": false, "rejections": rejs }]));
         }
         let eval = score_explanation_from_radarr_decision(&cand.title, &dec.decision, &profile);
+        let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
+        if self
+            .movie_rss_reserved(&item.id)
+            .await?
+            .blocks_candidate(&cand.title, &[])
+        {
+            return Ok(json!([{
+                "approved": false,
+                "rejections": ["Release already reserved or in queue"],
+            }]));
+        }
         let binding = self
             .grab_candidate_for_item(
                 &item.id,
@@ -5258,39 +6814,57 @@ impl MediaManager {
         }]))
     }
 
-    pub(crate) async fn execute_shared_arr_periodic_command(
-        &self,
-        name: &str,
-    ) -> Option<Result<Value>> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "refreshmonitoreddownloads" => {
-                let (transfers_checked, reachable) = match tokio::time::timeout(
-                    std::time::Duration::from_secs(3),
-                    self.transfers.list_transfers(),
-                )
-                .await
-                {
-                    Ok(Ok(list)) => (list.len(), true),
-                    _ => (0, false),
-                };
-                Some(Ok(json!({
-                    "status": "completed",
-                    "command": name,
-                    "transfers_checked": transfers_checked,
-                    "reachable": reachable,
-                })))
-            }
-            "checkhealth" => Some(Ok(json!({ "health": "ok" }))),
-            "messagingcleanup"
-            | "housekeeping"
-            | "backup"
-            | "cleanuprecyclebin"
-            | "applicationupdatecheck" => Some(Ok(json!({
-                "status": "completed",
-                "command": name,
-            }))),
-            _ => None,
+    pub(crate) fn command_scan_path(&self, body: &Value, name: &str) -> Result<PathBuf> {
+        let path = body
+            .get("path")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .ok_or_else(|| MonarrError::Parse(format!("{name} missing 'path'")))?;
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(MonarrError::Policy(format!(
+                "{name} requires an absolute path without '..'"
+            )));
         }
+        let path_str = path.to_string_lossy();
+        const FORBIDDEN_PREFIXES: &[&str] = &[
+            "/etc",
+            "/proc",
+            "/sys",
+            "/dev",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/lib",
+            "/boot",
+            "/root",
+            "/System",
+            "/Library",
+            "/private/etc",
+        ];
+        if path == Path::new("/")
+            || FORBIDDEN_PREFIXES
+                .iter()
+                .any(|p| path_str.as_ref() == *p || path_str.starts_with(&format!("{p}/")))
+        {
+            return Err(MonarrError::Policy(format!(
+                "{name} rejected restricted path '{}'",
+                path.display()
+            )));
+        }
+        if path.is_symlink() || !path.exists() {
+            return Err(MonarrError::Policy(format!(
+                "{name} requires an existing, non-link path"
+            )));
+        }
+        let roots = self.storage_download_roots();
+        if !roots.is_empty() {
+            crate::ensure_path_within_roots_sync(&path, &roots, name)?;
+        }
+        Ok(path)
     }
 
     #[cfg(feature = "movies")]
@@ -5300,112 +6874,101 @@ impl MediaManager {
             .and_then(Value::as_str)
             .ok_or_else(|| MonarrError::Parse("missing command 'name'".into()))?;
         let cmd_norm = name.trim().to_ascii_lowercase();
+        let preview_only = command_preview(body, &cmd_norm)?;
         match cmd_norm.as_str() {
             "rsssync" => {
-                let rep = self.run_movie_rss_sync_cycle(None).await?;
+                let rep = self
+                    .run_movie_rss_sync_cycle(preview_only.then_some(true))
+                    .await?;
                 Ok(json!({ "rss_sync": rep }))
             }
-            "refreshmovie" | "rescanmovie" => {
-                let ids: Vec<u64> = body
-                    .get("movieIds")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_u64).collect())
-                    .or_else(|| {
-                        body.get("movieId")
-                            .and_then(Value::as_u64)
-                            .map(|id| vec![id])
-                    })
-                    .unwrap_or_default();
-                if ids.is_empty() {
-                    return self.refresh_movie_metadata(None).await;
-                }
-                let mut out = Vec::new();
+            "refreshmovie" | "moviessearch" | "renamemovie" => {
+                let ids = command_target_ids(body, "movieId", "movieIds")?;
+                let mut targets = Vec::new();
                 for id in ids {
-                    let it = self.resolve_radarr_movie_item(id).await?;
-                    out.push(self.refresh_movie_metadata(Some(&it.id)).await?);
+                    if cmd_norm == "renamemovie" {
+                        targets.push(self.resolve_unambiguous_radarr_movie_item(id).await?);
+                    } else {
+                        targets.push(self.resolve_radarr_movie_item(id).await?);
+                    }
                 }
-                Ok(json!({ "refreshed": out }))
-            }
-            "moviessearch" => {
-                let ids: Vec<u64> = body
-                    .get("movieIds")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_u64).collect())
-                    .or_else(|| {
-                        body.get("movieId")
-                            .and_then(Value::as_u64)
-                            .map(|id| vec![id])
-                    })
-                    .unwrap_or_default();
                 let mut results = Vec::new();
-                for id in ids {
-                    let it = self.resolve_radarr_movie_item(id).await?;
-                    results.push(self.radarr_compat_search_movie(&it.id).await?);
+                match cmd_norm.as_str() {
+                    "refreshmovie" => {
+                        for it in targets {
+                            results.push(self.refresh_movie_metadata(Some(&it.id)).await?);
+                        }
+                        Ok(json!({ "refreshed": results }))
+                    }
+                    "moviessearch" => {
+                        for it in targets {
+                            results.push(self.radarr_compat_search_movie(&it.id).await?);
+                        }
+                        Ok(json!({ "results": results }))
+                    }
+                    _ if preview_only
+                        && body.get("files").is_none()
+                        && body.get("fileIds").is_none() =>
+                    {
+                        for it in targets {
+                            results.push(self.preview_rename(&it.id).await?);
+                        }
+                        Ok(json!({ "status": "preview", "preview": results }))
+                    }
+                    _ if !preview_only
+                        && body.get("dryRun").and_then(Value::as_bool) == Some(false)
+                        && body.get("files").is_none()
+                        && body.get("fileIds").is_none() =>
+                    {
+                        self.ensure_domain_mutation_allowed(
+                            MediaKind::Movie,
+                            "rename_movie_files",
+                        )?;
+                        for it in targets {
+                            results
+                                .push(self.rename_movie_files_with_sidecars(&it.id, false).await?);
+                        }
+                        Ok(json!({ "results": results }))
+                    }
+                    _ => Err(MonarrError::Parse(
+                        "unsupported live or partial movie rename".into(),
+                    )),
                 }
-                Ok(json!({ "results": results }))
             }
             "missingmoviessearch" | "cutoffunmetmoviessearch" => {
                 let cutoff = cmd_norm == "cutoffunmetmoviessearch";
-                let wanted = self.arr_compat_wanted_movies(cutoff, 25).await?;
-                let mut results = Vec::new();
-                if let Some(recs) = wanted.get("records").and_then(Value::as_array) {
-                    for rec in recs {
-                        if let Some(id) = rec.get("id").and_then(Value::as_u64) {
-                            if let Ok(it) = self.resolve_radarr_movie_item(id).await {
-                                results.push(self.radarr_compat_search_movie(&it.id).await?);
-                            }
-                        }
-                    }
+                // Snapshot all targets before grabs can change the wanted list.
+                let records = self.wanted_movie_records(cutoff).await?;
+                let mut results = Vec::with_capacity(records.len());
+                for rec in records {
+                    let id = rec["id"].as_u64().ok_or_else(|| {
+                        MonarrError::Database("wanted movie missing compatibility ID".into())
+                    })?;
+                    let it = self.resolve_radarr_movie_item(id).await?;
+                    results.push(
+                        self.radarr_compat_search_movie_with_intent(
+                            &it.id,
+                            IndexerSearchIntent::BacklogHunt,
+                        )
+                        .await?,
+                    );
                 }
                 Ok(json!({ "results": results }))
             }
             "downloadedmoviesscan" => {
-                self.ensure_domain_mutation_allowed(MediaKind::Movie, "downloaded_movies_scan")?;
-                let path = body
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map(PathBuf::from)
-                    .ok_or_else(|| {
-                        MonarrError::Parse("DownloadedMoviesScan missing 'path'".into())
-                    })?;
-                if !path.is_absolute()
-                    || path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir))
-                {
-                    return Err(MonarrError::Policy(
-                        "DownloadedMoviesScan requires an absolute path without '..'".into(),
-                    ));
+                if !preview_only {
+                    self.ensure_domain_mutation_allowed(
+                        MediaKind::Movie,
+                        "downloaded_movies_scan",
+                    )?;
                 }
-                let path_str = path.to_string_lossy();
-                const FORBIDDEN_PREFIXES: &[&str] = &[
-                    "/etc",
-                    "/proc",
-                    "/sys",
-                    "/dev",
-                    "/bin",
-                    "/sbin",
-                    "/usr",
-                    "/lib",
-                    "/boot",
-                    "/root",
-                    "/System",
-                    "/Library",
-                    "/private/etc",
-                ];
-                if path == Path::new("/")
-                    || FORBIDDEN_PREFIXES
-                        .iter()
-                        .any(|p| path_str.as_ref() == *p || path_str.starts_with(&format!("{p}/")))
-                {
-                    return Err(MonarrError::Policy(format!(
-                        "DownloadedMoviesScan rejected restricted path '{}'",
-                        path.display()
-                    )));
-                }
+                let path = self.command_scan_path(body, name)?;
                 let preview = self
                     .manual_import_preview(&path, Some(MediaKind::Movie))
                     .await?;
+                if preview_only {
+                    return Ok(json!({ "status": "preview", "scan": preview }));
+                }
                 let items_to_import: Vec<ManualImportExecuteItem> = preview
                     .as_array()
                     .into_iter()
@@ -5448,28 +7011,32 @@ impl MediaManager {
                     "execute": exec_res,
                 }))
             }
-            "renamemovie" | "renamefiles" => {
-                let ids: Vec<u64> = body
-                    .get("movieIds")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_u64).collect())
-                    .or_else(|| {
-                        body.get("movieId")
-                            .and_then(Value::as_u64)
-                            .map(|id| vec![id])
-                    })
-                    .unwrap_or_default();
-                let mut renamed = Vec::new();
-                for id in ids {
-                    let it = self.resolve_radarr_movie_item(id).await?;
-                    renamed.push(self.rename_movie_files_with_sidecars(&it.id, false).await?);
+            "rescanmovie" => {
+                if body.get("path").is_some()
+                    || (body.get("movieId").is_none() && body.get("movieIds").is_none())
+                {
+                    return Err(MonarrError::Parse(format!(
+                        "unsupported radarr command '{name}'"
+                    )));
                 }
-                Ok(json!({ "renamed": renamed }))
+                let ids = command_target_ids(body, "movieId", "movieIds")?;
+                if ids.len() != 1 {
+                    return Err(MonarrError::Parse(format!(
+                        "unsupported radarr command '{name}'"
+                    )));
+                }
+                let item = self.resolve_unambiguous_radarr_movie_item(ids[0]).await?;
+                if !preview_only && crate::movie_owner_import::pilot(&item)? {
+                    return Err(monarr_core::movie_owner::denied());
+                }
+                let scan = self.rescan_video_item(&item, preview_only).await?;
+                if preview_only {
+                    Ok(json!({ "status": "preview", "scan": scan }))
+                } else {
+                    Ok(json!({ "scan": scan }))
+                }
             }
             _ => {
-                if let Some(res) = self.execute_shared_arr_periodic_command(name).await {
-                    return res;
-                }
                 tracing::warn!(command = %name, "unsupported *arr compat command");
                 Err(MonarrError::Parse(format!(
                     "unsupported radarr command '{name}'"
@@ -5531,6 +7098,7 @@ impl MediaManager {
         let quality_label = parsed.quality.quality.title().to_string();
         MovieImportScoringContext {
             canonical_score,
+            custom_format_score: cf_score,
             matched_cf_ids,
             matched_cf_names,
             rename_cf_names,
@@ -5555,6 +7123,27 @@ impl MediaManager {
         source_info_hash: Option<String>,
         mediainfo_override: Option<MediaInfoSummary>,
     ) -> Result<MediaImportResult> {
+        self.import_movie_with_nodes(
+            item_id,
+            source_path,
+            release_title,
+            source_info_hash,
+            mediainfo_override,
+            &[],
+        )
+        .await
+    }
+
+    #[cfg(feature = "movies")]
+    pub(crate) async fn import_movie_with_nodes(
+        &self,
+        item_id: &str,
+        source_path: &Path,
+        release_title: &str,
+        source_info_hash: Option<String>,
+        mediainfo_override: Option<MediaInfoSummary>,
+        node_ids: &[String],
+    ) -> Result<MediaImportResult> {
         let mut item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
@@ -5571,7 +7160,36 @@ impl MediaManager {
                 .await;
         }
         self.ensure_domain_mutation_allowed(MediaKind::Movie, "import_movie_file_canonical")?;
+        let pilot = crate::movie_owner_import::pilot(&item)?;
+        if pilot && crate::IMPORT_BINDING.try_with(|_| ()).is_err() {
+            return Err(MonarrError::Policy(
+                "the reserved movie requires its verified download".into(),
+            ));
+        }
 
+        if !node_ids.is_empty() {
+            let nodes = self.db.list_catalog_nodes(item_id).await?;
+            if node_ids.len() != 1
+                || !nodes.iter().any(|n| {
+                    n.id == node_ids[0] && n.node_kind == monarr_core::CatalogNodeKind::Edition
+                })
+            {
+                return Err(MonarrError::Policy(
+                    "ambiguous movie edition mapping".into(),
+                ));
+            }
+        }
+        let source_stamp = self.catalog_source(item.kind, source_path).await?;
+        let mediainfo_override = match mediainfo_override {
+            Some(mi) => Some(mi),
+            // A header-only fallback lacks stream data. Keep the canonical
+            // parser's codec and dynamic-range hints in that case.
+            None => self
+                .probe_mediainfo_with_manager_admission(source_path)
+                .await
+                .ok()
+                .filter(|mi| mi.probe_source != "container_header" || mi.video_codec.is_some()),
+        };
         let ctx = self
             .evaluate_movie_import_context(&item, source_path, release_title, mediainfo_override)
             .await;
@@ -5584,88 +7202,56 @@ impl MediaManager {
             &ctx.rename_cf_names,
             ctx.mediainfo.as_ref(),
         );
+        // Naming templates may propose a new folder. Keep the reviewed
+        // movie directory fixed, retaining normal collision-safe naming.
+        let dest_path =
+            if pilot {
+                item.root_path.join(dest_path.file_name().ok_or_else(|| {
+                    MonarrError::Policy("movie naming produced no filename".into())
+                })?)
+            } else {
+                dest_path
+            };
 
-        let existing_before = self.db.list_media_files(Some(item.id.clone())).await?;
-        let is_upgrade = !existing_before.is_empty();
+        let profile = self
+            .resolve_arr_quality_profile(item.kind, &item.quality_profile)
+            .await;
+        let mut details = MediaFileDetailsRow {
+            media_file_id: String::new(),
+            node_ids: node_ids.to_vec(),
+            quality_json: json!(ctx.quality),
+            custom_formats_json: json!(ctx.matched_cf_names),
+            release_group: ctx.release_group.clone(),
+            scene_name: ctx.scene_name.clone(),
+            edition: ctx.edition.clone(),
+            languages_json: json!(ctx.languages),
+            original_file_path: Some(source_path.to_string_lossy().to_string()),
+            updated_at: Utc::now(),
+        };
+        let covered = self
+            .plan_replacements(&item, &details, &profile, ctx.custom_format_score)
+            .await?;
 
-        let dest_existed_before = tokio::fs::try_exists(&dest_path).await.unwrap_or(true);
-        let outcome = self
-            .import_file_confined(
-                MediaKind::Movie,
+        let dest_path = self
+            .catalog_destination(&item, source_path, dest_path, source_info_hash.as_deref())
+            .await?;
+        let manual = source_info_hash.is_none();
+        let (mf_id, outcome) = self
+            .publish_video_import(
+                &item,
                 source_path,
-                &dest_path,
-                source_info_hash.clone(),
+                source_stamp,
+                dest_path.clone(),
+                source_info_hash,
+                ctx.quality_label.clone(),
+                ctx.custom_format_score,
             )
             .await?;
-
         let now = Utc::now();
-        let mf_entry = MediaFileEntry {
-            id: Uuid::new_v4().to_string(),
-            catalog_item_id: item.id.clone(),
-            path: dest_path.clone(),
-            size_bytes: outcome.identity.size_bytes,
-            dev: outcome.identity.dev,
-            ino: outcome.identity.ino,
-            quality_label: ctx.quality_label.clone(),
-            score: ctx.canonical_score,
-            source_info_hash,
-            imported_at: now,
-        };
-        let mf_id = self
-            .insert_media_file_or_rollback(&mf_entry, dest_existed_before)
-            .await?;
 
-        let bindings = self.db.list_transfer_bindings_for_item(&item.id).await?;
-        for old_f in existing_before {
-            if old_f.id == mf_id || old_f.path == dest_path {
-                continue;
-            }
-            let nlink = match StorageEngine::inspect_file(&old_f.path) {
-                Ok(id) => id.nlink,
-                Err(_) if old_f.path.exists() => u64::MAX,
-                Err(_) => 1,
-            };
-            let hnr_locked = old_f.source_info_hash.as_ref().is_some_and(|h| {
-                bindings
-                    .iter()
-                    .any(|b| b.info_hash.eq_ignore_ascii_case(h) && b.hnr_protected)
-            });
-            let verdict = build_safety_verdict(nlink, hnr_locked);
-            if verdict.safe_to_delete_file {
-                if old_f.path.exists() {
-                    let _ = tokio::fs::remove_file(&old_f.path).await;
-                }
-                let _ = self.db.delete_media_file(&old_f.id).await;
-                self.events.publish(MonarrEvent::MediaFileDeleted {
-                    catalog_item_id: item.id.clone(),
-                    media_file_id: old_f.id,
-                    old_path: old_f.path.to_string_lossy().to_string(),
-                    replaced_by_upgrade: true,
-                    at: now,
-                });
-            } else {
-                let _ = self.db.mark_media_file_superseded(&old_f.id).await;
-            }
-        }
-
-        self.db
-            .upsert_media_file_details(&MediaFileDetailsRow {
-                media_file_id: mf_id.clone(),
-                node_ids: Vec::new(),
-                quality_json: serde_json::to_value(&ctx.quality).unwrap_or_default(),
-                custom_formats_json: serde_json::to_value(&ctx.matched_cf_names)
-                    .unwrap_or_default(),
-                release_group: ctx.release_group.clone(),
-                scene_name: ctx.scene_name.clone(),
-                edition: ctx.edition.clone(),
-                languages_json: serde_json::to_value(&ctx.languages).unwrap_or_default(),
-                original_file_path: Some(source_path.to_string_lossy().to_string()),
-                updated_at: now,
-            })
-            .await?;
+        details.media_file_id = mf_id.clone();
 
         if let Some(ref mi) = ctx.mediainfo {
-            let mi_json = serde_json::to_string(mi).unwrap_or_else(|_| "{}".to_string());
             let mtime = std::fs::metadata(&dest_path)
                 .ok()
                 .and_then(|m| m.modified().ok())
@@ -5678,25 +7264,24 @@ impl MediaManager {
                 outcome.identity.size_bytes,
                 mtime,
             );
-            let mf_id_clone = mf_id.clone();
-            let now_iso = now.to_rfc3339();
-            let _ = self
-                .db
-                .with_conn(move |conn| {
-                    conn.execute(
-                        "UPDATE media_file_details
-                         SET mediainfo_json = ?2, mediainfo_probed_at = ?3, mediainfo_fingerprint = ?4
-                         WHERE media_file_id = ?1",
-                        params![mf_id_clone, mi_json, now_iso, fp],
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))
-                })
-                .await;
+            self.db.save_verified_mediainfo(&mf_id, mi, &fp).await?;
         }
+        self.db.upsert_media_file_details(&details).await?;
 
         recompute_movie_status(&self.db, &mut item, now).await?;
 
-        self.events.publish(MonarrEvent::FileImported {
+        // Keep downgrade checks above. A pilot must preserve earlier editions.
+        let is_upgrade = if pilot {
+            false
+        } else {
+            self.supersede_covered_files(&item, details, covered, &profile)
+                .await?
+        };
+        if manual {
+            self.finish_manual_import(&item, source_path, &mf_id)
+                .await?;
+        }
+        let event = MonarrEvent::FileImported {
             catalog_item_id: item.id.clone(),
             kind: item.kind,
             source_path: source_path.to_path_buf(),
@@ -5706,11 +7291,13 @@ impl MediaManager {
             is_upgrade,
             quality_label: Some(ctx.quality_label.clone()),
             release_group: ctx.release_group,
-            custom_format_score: Some(ctx.canonical_score),
+            custom_format_score: Some(ctx.custom_format_score),
             season: None,
             episode: None,
             at: now,
-        });
+        };
+        self.db.record_import_event(&event).await?;
+        self.events.publish(event);
 
         Ok(MediaImportResult {
             media_file_id: mf_id,
@@ -5735,6 +7322,11 @@ impl MediaManager {
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
             })?;
+        if item.kind.is_restricted() {
+            return Err(MonarrError::NotFound(format!(
+                "catalog item '{item_id}' not found"
+            )));
+        }
         if !dry_run {
             self.ensure_domain_mutation_allowed(MediaKind::Movie, "rename_movie_files")?;
         }
@@ -5751,6 +7343,9 @@ impl MediaManager {
         let mut renamed_count = 0usize;
         let mut sidecars_renamed = 0usize;
         for f in &files {
+            if !dry_run {
+                self.finish_pending_rename(f, item.kind).await?;
+            }
             let det = details.iter().find(|d| d.media_file_id == f.id);
             let rel_title = det.and_then(|d| d.scene_name.clone()).unwrap_or_else(|| {
                 f.path
@@ -5823,10 +7418,7 @@ impl MediaManager {
             let verdict = build_safety_verdict(nlink, hnr_locked);
             let safe_to_rename = !hnr_locked && verdict.safe_to_delete_file || nlink > 1;
             let same_fs = match (f.path.parent(), proposed.parent()) {
-                (Some(a), Some(b)) => {
-                    let _ = tokio::fs::create_dir_all(b).await;
-                    StorageEngine::same_filesystem(a, b).unwrap_or(false)
-                }
+                (Some(a), Some(b)) => StorageEngine::same_filesystem(a, b).unwrap_or(false),
                 _ => false,
             };
             let can_rename = proposed != f.path && (!hnr_locked && (nlink <= 1 || same_fs));
@@ -5841,15 +7433,12 @@ impl MediaManager {
             };
 
             let mut applied = false;
-            let mut moved_sidecars = Vec::new();
-            if !dry_run && can_rename && f.path.exists() {
-                if let Some(parent) = proposed.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-                tokio::fs::rename(&f.path, &proposed).await?;
-                self.db.update_media_file_path(&f.id, &proposed).await?;
-                moved_sidecars = rename_sidecar_subtitles_for_video(&f.path, &proposed).await;
-                sidecars_renamed += moved_sidecars.len();
+            let mut moved_sidecars = 0usize;
+            if !dry_run && can_rename {
+                moved_sidecars = self
+                    .publish_video_rename(&item.id, &f.id, &f.path, &proposed)
+                    .await?;
+                sidecars_renamed += moved_sidecars;
                 renamed_count += 1;
                 applied = true;
                 self.events.publish(MonarrEvent::FileRenamed {
@@ -5868,7 +7457,7 @@ impl MediaManager {
                 "safeToRename": can_rename,
                 "blockReason": block_reason,
                 "applied": applied,
-                "sidecarsRenamed": moved_sidecars.len(),
+                "sidecarsRenamed": moved_sidecars,
             }));
         }
 
@@ -5903,15 +7492,23 @@ impl MediaManager {
             return Ok(MovieTransferFailedOutcome::default());
         };
 
+        let bindings = self.db.find_transfer_bindings_by_hash(info_hash).await?;
+        let mut bound_items: HashSet<&str> = bindings
+            .iter()
+            .map(|b| b.catalog_item_id.as_str())
+            .collect();
+        if bound_items.len() > 1 {
+            return Ok(MovieTransferFailedOutcome::default());
+        }
         let resolved_item_id: Option<String> = if let Some(cid) = catalog_item_id {
+            if let Some(&bound_cid) = bound_items.iter().next() {
+                if bound_cid != cid {
+                    return Ok(MovieTransferFailedOutcome::default());
+                }
+            }
             Some(cid.clone())
         } else {
-            self.db
-                .find_transfer_bindings_by_hash(info_hash)
-                .await?
-                .into_iter()
-                .next()
-                .map(|b| b.catalog_item_id)
+            bound_items.drain().next().map(ToOwned::to_owned)
         };
         let Some(item_id) = resolved_item_id else {
             return Ok(MovieTransferFailedOutcome::default());
@@ -5922,107 +7519,88 @@ impl MediaManager {
         if item.kind != MediaKind::Movie || kind.is_some_and(|k| k != MediaKind::Movie) {
             return Ok(MovieTransferFailedOutcome::default());
         }
+        self.ensure_domain_mutation_allowed(MediaKind::Movie, "handle_movie_transfer_failed")?;
 
         let mut outcome = MovieTransferFailedOutcome {
             handled: true,
             catalog_item_id: Some(item.id.clone()),
             ..Default::default()
         };
+        if !self.failed_search_root_available(&item).await {
+            outcome.retry_skipped_reason = Some("library_root_unavailable".to_string());
+            return Ok(outcome);
+        }
 
         let now = Utc::now();
-        if *should_blocklist && !*already_blocklisted {
-            let exists = self
-                .db
-                .is_release_blocklisted(Some(info_hash), release_title)
-                .await
-                .unwrap_or(false);
-            if !exists {
-                let _ = self
-                    .db
-                    .insert_blocklist_entry(&BlocklistEntryRow {
-                        id: Uuid::new_v4().to_string(),
-                        catalog_item_id: Some(item.id.clone()),
-                        node_ids: Vec::new(),
-                        source_title: release_title.clone(),
-                        info_hash: Some(info_hash.clone()),
-                        protocol: "torrent".to_string(),
-                        indexer: None,
-                        quality_json: json!({}),
-                        languages_json: json!([]),
-                        message: Some(reason.clone()),
-                        created_at: now,
-                    })
-                    .await;
-                outcome.blocklisted_inserted = true;
-                self.events.publish(MonarrEvent::ReleaseBlocklisted {
-                    info_hash: info_hash.clone(),
-                    catalog_item_id: Some(item.id.clone()),
-                    release_title: release_title.clone(),
-                    reason: reason.clone(),
-                    at: now,
-                });
-            }
-        }
-        if *should_blocklist || *already_blocklisted {
-            let _ = self
-                .db
-                .mark_transfer_binding_blocklisted(info_hash, reason)
-                .await;
-        }
-
-        if !*auto_retry {
-            outcome.retry_skipped_reason = Some("auto_retry_disabled".to_string());
-            return Ok(outcome);
-        }
-        if let Err(e) =
-            self.ensure_domain_mutation_allowed(MediaKind::Movie, "transfer_failed_retry")
-        {
-            outcome.retry_skipped_reason = Some(e.to_string());
-            return Ok(outcome);
-        }
-        if !item.monitored {
-            outcome.retry_skipped_reason = Some("movie_unmonitored".to_string());
-            return Ok(outcome);
-        }
-        let meta = RadarrMovieMeta::from_catalog_item(&item);
-        if !RadarrDomain::is_movie_available_with_policy(&meta, now) {
-            outcome.retry_skipped_reason = Some("movie_not_available".to_string());
-            return Ok(outcome);
-        }
-
-        const RETRY_KV_KEY: &str = "radarr:failed_retry_window";
-        let cutoff = now - Duration::hours(24);
-        let mut window_map: BTreeMap<String, Vec<DateTime<Utc>>> = self
+        let need_mark_bindings =
+            (*should_blocklist || *already_blocklisted) && bindings.iter().any(|b| !b.blocklisted);
+        let blocklist_entry =
+            (*should_blocklist && !*already_blocklisted).then(|| BlocklistEntryRow {
+                id: Uuid::new_v4().to_string(),
+                catalog_item_id: Some(item.id.clone()),
+                node_ids: Vec::new(),
+                source_title: release_title.clone(),
+                info_hash: Some(info_hash.clone()),
+                protocol: "torrent".to_string(),
+                indexer: None,
+                quality_json: json!({}),
+                languages_json: json!([]),
+                message: Some(reason.clone()),
+                created_at: now,
+            });
+        outcome.retry_skipped_reason = if !*auto_retry {
+            Some("auto_retry_disabled".into())
+        } else if !item.monitored {
+            Some("movie_unmonitored".into())
+        } else if !RadarrDomain::can_search_missing(
+            &RadarrMovieMeta::from_catalog_item(&item),
+            now,
+        ) {
+            Some("movie_not_available".into())
+        } else if !self.torrent_repair_enabled(&item) {
+            Some("automation_disabled_or_out_of_scope".into())
+        } else {
+            None
+        };
+        let (inserted, _, plan) = self
             .db
-            .get_kv(RETRY_KV_KEY)
-            .await?
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
-        for timestamps in window_map.values_mut() {
-            timestamps.retain(|ts| *ts >= cutoff);
+            .commit_catalog_failure(
+                blocklist_entry,
+                info_hash,
+                &item.id,
+                release_title,
+                reason,
+                need_mark_bindings,
+                if outcome.retry_skipped_reason.is_none() {
+                    vec![None]
+                } else {
+                    Vec::new()
+                },
+            )
+            .await?;
+        if inserted {
+            outcome.blocklisted_inserted = true;
+            self.events.publish(MonarrEvent::ReleaseBlocklisted {
+                info_hash: info_hash.clone(),
+                catalog_item_id: Some(item.id.clone()),
+                release_title: release_title.clone(),
+                reason: reason.clone(),
+                at: now,
+            });
         }
-        window_map.retain(|_, v| !v.is_empty());
-        while window_map.len() > 512 {
-            if let Some(first_key) = window_map.keys().next().cloned() {
-                window_map.remove(&first_key);
-            } else {
-                break;
-            }
+        outcome.retries_in_window = plan.used;
+        if let Some(id) = plan.id {
+            outcome.retry_triggered = Box::pin(self.run_torrent_repair(&id)).await?;
+        } else if outcome.retry_skipped_reason.is_none() {
+            outcome.retry_skipped_reason = Some(
+                if plan.skipped_cap > 0 {
+                    "retry_budget_exhausted"
+                } else {
+                    "duplicate_failed_transfer"
+                }
+                .to_string(),
+            );
         }
-        let count_in_window = window_map.get(&item.id).map(|v| v.len()).unwrap_or(0);
-        outcome.retries_in_window = count_in_window;
-        if count_in_window >= 2 {
-            outcome.retry_skipped_reason = Some("retry_budget_exhausted".to_string());
-            let _ = self.db.set_kv(RETRY_KV_KEY, &json!(window_map)).await;
-            return Ok(outcome);
-        }
-
-        window_map.entry(item.id.clone()).or_default().push(now);
-        outcome.retries_in_window = count_in_window + 1;
-        let _ = self.db.set_kv(RETRY_KV_KEY, &json!(window_map)).await;
-
-        let res = self.radarr_compat_search_movie(&item.id).await?;
-        outcome.retry_triggered = res.get("grabbed").and_then(Value::as_bool).unwrap_or(false);
         Ok(outcome)
     }
 
@@ -6032,6 +7610,16 @@ impl MediaManager {
     pub async fn provision_requested_movie(
         &self,
         req: ProvisionMovieRequest,
+    ) -> Result<ProvisionMovieOutcome> {
+        self.provision_requested_movie_with_intent(req, IndexerSearchIntent::BacklogHunt)
+            .await
+    }
+
+    #[cfg(feature = "movies")]
+    pub async fn provision_requested_movie_with_intent(
+        &self,
+        req: ProvisionMovieRequest,
+        search_intent: IndexerSearchIntent,
     ) -> Result<ProvisionMovieOutcome> {
         self.ensure_domain_mutation_allowed(MediaKind::Movie, "provision_requested_movie")?;
         if !req.bypass_exclusion
@@ -6069,16 +7657,18 @@ impl MediaManager {
                     .eq_ignore_ascii_case(&target_profile)
                 {
                     existing.quality_profile = target_profile;
+                    upgraded_profile = true;
+                }
+                if upgraded_profile || existing.metadata_json["allow_dual_version"] != true {
                     existing.metadata_json["allow_dual_version"] = json!(true);
                     existing.updated_at = Utc::now();
                     self.db.upsert_catalog_item(&existing).await?;
-                    upgraded_profile = true;
                 }
             }
             let meta = RadarrMovieMeta::from_catalog_item(&existing);
-            let available_now = RadarrDomain::is_movie_available_with_policy(&meta, Utc::now());
+            let available_now = RadarrDomain::can_search_missing(&meta, Utc::now());
             let search_triggered = if req.search_now && available_now && upgraded_profile {
-                self.radarr_compat_search_movie(&existing.id)
+                self.radarr_compat_search_movie_with_intent(&existing.id, search_intent)
                     .await
                     .ok()
                     .and_then(|v| v.get("grabbed").and_then(Value::as_bool))
@@ -6131,7 +7721,7 @@ impl MediaManager {
                     .map(|_| format!("radarr:{}", req.tmdb_id))
             })
             .ok_or_else(|| MonarrError::Internal("radarr_compat_movie_add missing id".into()))?;
-        let item = match self.db.get_catalog_item(&catalog_item_id).await? {
+        let mut item = match self.db.get_catalog_item(&catalog_item_id).await? {
             Some(it) => it,
             None => {
                 let cid = added
@@ -6141,10 +7731,15 @@ impl MediaManager {
                 self.resolve_radarr_movie_item(cid).await?
             }
         };
+        if req.is_4k {
+            item.metadata_json["allow_dual_version"] = json!(true);
+            item.updated_at = Utc::now();
+            self.db.upsert_catalog_item(&item).await?;
+        }
         let meta = RadarrMovieMeta::from_catalog_item(&item);
-        let available_now = RadarrDomain::is_movie_available_with_policy(&meta, Utc::now());
+        let available_now = RadarrDomain::can_search_missing(&meta, Utc::now());
         let search_triggered = if req.search_now && available_now {
-            self.radarr_compat_search_movie(&item.id)
+            self.radarr_compat_search_movie_with_intent(&item.id, search_intent)
                 .await
                 .ok()
                 .and_then(|v| v.get("grabbed").and_then(Value::as_bool))
@@ -6164,6 +7759,7 @@ impl MediaManager {
     #[cfg(feature = "movies")]
     pub async fn sync_movie_import_lists(&self, list_id: Option<&str>) -> Result<Value> {
         self.ensure_domain_mutation_allowed(MediaKind::Movie, "sync_movie_import_lists")?;
+        let is_full_sweep = list_id.is_none();
         let target_list = list_id.map(ToOwned::to_owned);
         /// `(id, name, provider, enabled, enable_auto_add, search_on_add,
         ///   quality_profile, root_path, config_json)` from `import_lists`.
@@ -6229,6 +7825,35 @@ impl MediaManager {
                 continue;
             }
             let started_at = Utc::now();
+            let backoff_key = format!("movie_import_list.backoff.{id}");
+            let prev_failures: u32 = if let Some(val) = self.db.get_kv(&backoff_key).await? {
+                let next_retry = val
+                    .get("next_retry_after")
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+                let failures = val
+                    .get("failures")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(0);
+                if is_full_sweep && next_retry.is_some_and(|until| until > started_at) {
+                    runs.push(json!({
+                        "listId": id,
+                        "name": name,
+                        "provider": provider,
+                        "fetched": 0,
+                        "added": 0,
+                        "excluded": 0,
+                        "skippedBackoff": true,
+                        "backoffUntil": next_retry.map(|dt| dt.to_rfc3339()),
+                    }));
+                    continue;
+                }
+                failures
+            } else {
+                0
+            };
             let mut fetch_error: Option<String> = None;
             let mut entries: Vec<(u64, String, Option<u16>, Option<String>)> = cfg
                 .get("items")
@@ -6314,8 +7939,7 @@ impl MediaManager {
             let list_id_c = id.clone();
             let entries_for_db = entries.clone();
             let now_iso = Utc::now().to_rfc3339();
-            let _ = self
-                .db
+            self.db
                 .with_conn(move |conn| {
                     for (rank, (tid, title, year, _)) in entries_for_db.iter().enumerate() {
                         conn.execute(
@@ -6336,8 +7960,9 @@ impl MediaManager {
                     }
                     Ok(())
                 })
-                .await;
+                .await?;
 
+            let mut add_errors = Vec::new();
             for (tid, title, year, imdb) in entries {
                 if self.is_movie_excluded(tid).await?
                     || match imdb.as_deref() {
@@ -6371,14 +7996,50 @@ impl MediaManager {
                     search_now: search_on_add,
                     minimum_availability: None,
                 };
-                if self.provision_requested_movie(req).await.is_ok() {
-                    owned_tmdb.insert(tid);
-                    remaining_budget -= 1;
-                    added_count += 1;
+                match self
+                    .provision_requested_movie_with_intent(req, IndexerSearchIntent::BacklogHunt)
+                    .await
+                {
+                    Ok(_) => {
+                        owned_tmdb.insert(tid);
+                        remaining_budget -= 1;
+                        added_count += 1;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            list_id = %id,
+                            tmdb_id = tid,
+                            error = %err,
+                            "movie import list item provisioning failed"
+                        );
+                        add_errors.push(format!("tmdb:{tid}: {err}"));
+                    }
                 }
+            }
+            if fetch_error.is_none() && !add_errors.is_empty() {
+                fetch_error = Some(add_errors.join("; "));
             }
 
             let finished_at = Utc::now();
+            if fetch_error.is_some() {
+                let failures = prev_failures.saturating_add(1);
+                let shift = failures.saturating_sub(1).min(5);
+                let backoff_secs = 300i64.saturating_mul(1i64 << shift);
+                let next_retry = finished_at + Duration::seconds(backoff_secs);
+                self.db
+                    .set_kv(
+                        &backoff_key,
+                        &json!({
+                            "failures": failures,
+                            "next_retry_after": next_retry.to_rfc3339(),
+                            "last_error": fetch_error,
+                        }),
+                    )
+                    .await?;
+            } else if prev_failures > 0 {
+                self.db.delete_kv(&backoff_key).await?;
+            }
+
             let lid_upd = id.clone();
             let fin_iso = finished_at.to_rfc3339();
             let st_iso = started_at.to_rfc3339();
@@ -6389,8 +8050,7 @@ impl MediaManager {
                 "completed"
             };
             let run_err = fetch_error.clone();
-            let _ = self
-                .db
+            self.db
                 .with_conn(move |conn| {
                     conn.execute(
                         "UPDATE import_lists SET last_synced_at = ?2, last_error = ?3, updated_at = ?2 WHERE id = ?1",
@@ -6415,7 +8075,7 @@ impl MediaManager {
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                     Ok(())
                 })
-                .await;
+                .await?;
 
             let mut run_obj = json!({
                 "listId": id,
@@ -6424,7 +8084,11 @@ impl MediaManager {
                 "fetched": fetched_count,
                 "added": added_count,
                 "excluded": excluded_count,
+                "failedAdds": add_errors.len(),
             });
+            if !add_errors.is_empty() {
+                run_obj["addErrors"] = json!(add_errors);
+            }
             if let Some(err_msg) = fetch_error {
                 run_obj["error"] = json!(err_msg);
             }
@@ -6716,6 +8380,7 @@ impl MediaManager {
         .next()
         .map(|d| score_explanation_from_radarr_decision(&cand.title, &d.decision, &profile))
         .unwrap_or_else(|| ScoreExplanation {
+            policy_revision: None,
             parsed: parse_release(&cand.title),
             profile: profile.name.clone(),
             accepted: true,
@@ -6751,80 +8416,18 @@ impl MediaManager {
         blocklist: bool,
         skip_redownload: bool,
     ) -> Result<Value> {
-        let queue = self.radarr_compat_queue().await?;
-        let rec = queue
-            .get("records")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|r| r.get("id").and_then(Value::as_u64) == Some(queue_id))
-            })
-            .cloned()
-            .ok_or_else(|| MonarrError::NotFound(format!("queue id {queue_id} not found")))?;
-        let info_hash = rec
-            .get("downloadId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| MonarrError::Parse("queue item missing downloadId".into()))?;
-        let title = rec
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or(&info_hash)
-            .to_string();
-        let movie_id = rec.get("movieId").and_then(Value::as_u64);
-        let cat_id = match movie_id {
-            Some(mid) => self.resolve_radarr_movie_item(mid).await.ok().map(|i| i.id),
-            None => None,
+        let item = self
+            .compat_queue_action(MediaKind::Movie, queue_id, remove_from_client, blocklist)
+            .await?;
+        let redownload_triggered = if skip_redownload {
+            false
+        } else {
+            self.radarr_compat_search_movie(&item)
+                .await?
+                .get("grabbed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
         };
-        if blocklist {
-            let _ = self
-                .db
-                .insert_blocklist_entry(&BlocklistEntryRow {
-                    id: Uuid::new_v4().to_string(),
-                    catalog_item_id: cat_id.clone(),
-                    node_ids: Vec::new(),
-                    source_title: title.clone(),
-                    info_hash: Some(info_hash.clone()),
-                    protocol: "torrent".to_string(),
-                    indexer: None,
-                    quality_json: json!({}),
-                    languages_json: json!([]),
-                    message: Some("Removed from Radarr compat queue".to_string()),
-                    created_at: Utc::now(),
-                })
-                .await;
-            let _ = self
-                .db
-                .mark_transfer_binding_blocklisted(&info_hash, "Removed from Radarr compat queue")
-                .await;
-        }
-        if remove_from_client {
-            self.ensure_domain_mutation_allowed(MediaKind::Movie, "queue_delete_transfer")?;
-            let _ = self
-                .transfers
-                .control_transfer(
-                    &info_hash,
-                    TransferAction::Remove,
-                    DeletePolicy::SafeHardlink,
-                )
-                .await;
-        }
-        let mut redownload_triggered = false;
-        if !skip_redownload {
-            if let Some(ref cid) = cat_id {
-                if self
-                    .ensure_domain_mutation_allowed(MediaKind::Movie, "queue_redownload")
-                    .is_ok()
-                {
-                    redownload_triggered = self
-                        .radarr_compat_search_movie(cid)
-                        .await
-                        .ok()
-                        .and_then(|v| v.get("grabbed").and_then(Value::as_bool))
-                        .unwrap_or(false);
-                }
-            }
-        }
         Ok(json!({
             "id": queue_id,
             "removedFromClient": remove_from_client,
@@ -7281,7 +8884,7 @@ mod tests {
         }
         async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo> {
             let idx = self.transfers.lock().unwrap().len() + 1;
-            let ih = format!("feedbeef0000{idx:04}");
+            let ih = TransferRouter::extract_info_hash_from_request(&req).unwrap();
             let info = TransferInfo {
                 id: format!("mv-{idx}"),
                 info_hash: ih,
@@ -7363,6 +8966,276 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn movie_rss_delay_survives_reopen_and_rechecks_current_policy_and_feed() -> Result<()> {
+        movie_rss_delay_fixture(&[MovieDelay::BetterFeed, MovieDelay::EmptyFeed]).await
+    }
+
+    #[tokio::test]
+    async fn movie_rss_delay_age_rollover_serializes_concurrent_cycles() -> Result<()> {
+        movie_rss_delay_fixture(&[MovieDelay::AgeRollover]).await
+    }
+
+    enum MovieDelay {
+        BetterFeed,
+        EmptyFeed,
+        AgeRollover,
+    }
+
+    async fn movie_rss_delay_fixture(cases: &[MovieDelay]) -> Result<()> {
+        let now = Utc::now();
+        let feed = |resolution: &str, hash: &str| {
+            format!(
+                r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel><item>
+            <title>Arrival.2016.{resolution}.WEB-DL.DDP5.1.H.264-GRP</title>
+            <guid>{resolution}</guid><pubDate>{}</pubDate><link>magnet:?xt=urn:btih:{hash}</link>
+            <enclosure url="magnet:?xt=urn:btih:{hash}" length="2500000000" type="application/x-bittorrent" />
+            <torznab:attr name="seeders" value="25"/><torznab:attr name="tmdbid" value="329865"/>
+            </item></channel></rss>"#,
+                (now - Duration::minutes(10)).to_rfc2822()
+            )
+        };
+        let low = "1111222233334444111122223333444411112222";
+        let high = "5555666677778888555566667777888855556666";
+        let key = "rss.pending.v1.movie";
+        let vault = monarr_core::SecretVault::from_raw_key([42; 32]);
+        for case in cases {
+            let dir = tempdir()?;
+            let path = dir.path().join("state.db");
+            let current = Arc::new(Mutex::new(feed("720p", low)));
+            let rss = current.clone();
+            let app = Router::new().route(
+                "/api",
+                get(move || async move { rss.lock().unwrap().clone() }),
+            );
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}/api", listener.local_addr()?);
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            let backend = Arc::new(MockMovieBackend {
+                transfers: Mutex::new(Vec::new()),
+                save_root: dir.path().join("downloads"),
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+            let reopen = || -> Result<(Database, MediaManager)> {
+                let db = Database::open(&path)?;
+                let events = EventBus::default();
+                let mgr = MediaManager::new(
+                    MediaConfig {
+                        movie_root: dir.path().join("library"),
+                        movie_automation_enabled: true,
+                        ..Default::default()
+                    },
+                    ImportMode::Copy,
+                    db.clone(),
+                    StorageEngine::new(db.clone()),
+                    IndexerHub::from_configs(
+                        &[build_torznab_indexer(url.clone())],
+                        db.clone(),
+                        events.clone(),
+                    )?,
+                    router.clone(),
+                    events,
+                );
+                mgr.set_pending_release_vault(vault.clone());
+                Ok((db, mgr))
+            };
+            let (db, mgr) = reopen()?;
+            db.upsert_catalog_item(&CatalogItem{
+                id:"arrival".into(),kind:MediaKind::Movie,title:"Arrival".into(),year:Some(2016),external_id:Some("tt2543164".into()),
+                monitored:true,quality_profile:"hd-1080p".into(),root_path:dir.path().join("library/Arrival (2016)"),status:"wanted".into(),
+                metadata_json:json!({"tmdb_id":329865,"imdb_id":"tt2543164","minimum_availability":"released",
+                    "digital_release":(now-Duration::days(30)).to_rfc3339(),"runtime":116}),
+                created_at:now,updated_at:now,
+            }).await?;
+            let delay = |mins| monarr_db::DelayProfileRow {
+                id: "wait".into(),
+                name: "wait".into(),
+                kind: MediaKind::Movie,
+                order_index: 0,
+                profile_json: json!(DelayProfile {
+                    kind: MediaKind::Movie,
+                    torrent_delay_mins: mins,
+                    bypass_if_highest_quality: false,
+                    ..Default::default()
+                }),
+                updated_at: now,
+            };
+            db.upsert_delay_profile(&delay(60)).await?;
+            assert!(mgr
+                .run_movie_rss_sync_cycle(Some(false))
+                .await?
+                .grabbed
+                .is_empty());
+            let stored = db.get_kv(key).await?.expect("retained minimum-age release");
+            assert!(!stored.to_string().contains("magnet:"));
+            drop((db, mgr));
+            let (db, mgr) = reopen()?;
+            if matches!(case, MovieDelay::AgeRollover) {
+                *current.lock().unwrap() = "<rss><channel></channel></rss>".to_owned();
+                assert_movie_delay_rollover(&db, &mgr, &backend, &vault, low).await?;
+                server.abort();
+                continue;
+            }
+            let better = matches!(case, MovieDelay::BetterFeed);
+            *current.lock().unwrap() = feed("1080p", high);
+            db.upsert_delay_profile(&delay(5)).await?;
+            let preview = mgr.run_movie_rss_sync_cycle(Some(true)).await?;
+            assert_eq!(preview.would_grab.len(), 1, "{preview:?}");
+            assert!(preview.would_grab[0]["release_title"]
+                .as_str()
+                .unwrap()
+                .contains("1080p"));
+            assert_eq!(db.get_kv(key).await?, Some(stored));
+            if !better {
+                *current.lock().unwrap() = "<rss><channel></channel></rss>".to_owned();
+            }
+            let result = mgr.run_movie_rss_sync_cycle(Some(false)).await?;
+            assert_eq!(result.grabbed.len(), 1, "{result:?}");
+            assert_eq!(
+                result.grabbed[0]["info_hash"],
+                if better { high } else { low }
+            );
+            assert_eq!(backend.list_transfers().await?.len(), 1);
+            server.abort();
+        }
+        Ok(())
+    }
+
+    async fn assert_movie_delay_rollover(
+        db: &Database,
+        mgr: &MediaManager,
+        backend: &MockMovieBackend,
+        vault: &monarr_core::SecretVault,
+        hash: &str,
+    ) -> Result<()> {
+        let key = "rss.pending.v1.movie";
+        let decrypt = |stored: Value| -> Result<Value> {
+            let (bytes, nonce): (Vec<u8>, Vec<u8>) = serde_json::from_value(stored).unwrap();
+            let raw = vault.open(key, &bytes, &nonce)?;
+            Ok(serde_json::from_str(raw.expose_secret()).unwrap())
+        };
+        let mut held = decrypt(db.get_kv(key).await?.unwrap())?;
+        assert_eq!(held.as_array().unwrap().len(), 1);
+        assert_eq!(held[0]["item"], "arrival");
+        let original_revision = held[0]["policy_revision"]
+            .as_str()
+            .expect("held release should record initial policy_revision")
+            .to_string();
+        assert!(!original_revision.is_empty());
+        for eligible in [false, true] {
+            if eligible {
+                // Radarr reads UTC directly. Age this one persisted release by an
+                // hour with its original lifetime and 60-minute policy intact.
+                for path in ["/0/candidate/published_at", "/0/due", "/0/expires"] {
+                    let stamp = held.pointer_mut(path).expect("held release timestamp");
+                    let time: DateTime<Utc> = serde_json::from_value(stamp.clone()).unwrap();
+                    *stamp = json!(time - Duration::hours(1));
+                }
+                db.set_kv(key, &json!(vault.seal(key, &held.to_string())?))
+                    .await?;
+                mgr.radarr_compat_custom_format_upsert(
+                    &json!({
+                        "name": "DDP5.1",
+                        "includeCustomFormatWhenRenaming": false,
+                        "specifications": [{
+                            "name": "DDP5.1",
+                            "implementation": "ReleaseTitleSpecification",
+                            "negate": false,
+                            "required": true,
+                            "fields": [{ "name": "value", "value": "DDP5\\.1" }]
+                        }]
+                    }),
+                    Some(50),
+                )
+                .await?;
+                let mut profile = ArrQualityProfile::preset("hd-1080p", MediaKind::Movie);
+                profile.format_scores.insert("50".into(), 150);
+                profile.format_scores.insert("DDP5.1".into(), 150);
+                db.upsert_quality_profile(&QualityProfileRow {
+                    id: "radarr:hd-1080p".into(),
+                    name: "hd-1080p".into(),
+                    kind: MediaKind::Movie,
+                    source_app: Some("radarr".into()),
+                    profile_json: serde_json::to_value(&profile).unwrap(),
+                    updated_at: Utc::now(),
+                })
+                .await?;
+            }
+            let before = db.get_kv(key).await?;
+            let preview = mgr.run_movie_rss_sync_cycle(Some(true)).await?;
+            assert!(preview.dry_run && preview.errors.is_empty());
+            assert_eq!(preview.rss_candidates, 0);
+            assert_eq!(preview.matched_movies, 1);
+            assert_eq!(preview.would_grab.len(), usize::from(eligible));
+            if eligible {
+                let rev = preview.would_grab[0]["policy_revision"]
+                    .as_str()
+                    .expect("would_grab should include policy_revision");
+                assert_ne!(rev, original_revision);
+                assert_eq!(preview.would_grab[0]["custom_format_score"], 150);
+            }
+            assert!(preview.grabbed.is_empty());
+            assert_eq!(db.get_kv(key).await?, before);
+            assert!(backend.list_transfers().await?.is_empty());
+            assert!(db.torrent_attempts_for_hash(hash).await?.is_empty());
+            assert!(db.list_all_transfer_bindings().await?.is_empty());
+
+            let (a, b) = tokio::join!(
+                mgr.run_movie_rss_sync_cycle(Some(false)),
+                mgr.run_movie_rss_sync_cycle(Some(false))
+            );
+            let (a, b) = (a?, b?);
+            assert!(a.errors.is_empty() && b.errors.is_empty(), "{a:?} {b:?}");
+            assert_eq!(a.rss_candidates + b.rss_candidates, 0);
+            let grabs: Vec<_> = a.grabbed.iter().chain(&b.grabbed).collect();
+            assert_eq!(grabs.len(), usize::from(eligible), "{a:?} {b:?}");
+            let remaining = decrypt(db.get_kv(key).await?.unwrap())?;
+            if !eligible {
+                assert_eq!(a.matched_movies + b.matched_movies, 2);
+                assert!(
+                    remaining == held,
+                    "delayed reference changed before maturity"
+                );
+                assert!(backend.list_transfers().await?.is_empty());
+                assert!(db.torrent_attempts_for_hash(hash).await?.is_empty());
+                continue;
+            }
+            // The second cycle must find no work, even if the durable
+            // submission fence could also prevent a duplicate request.
+            assert_eq!(a.matched_movies + b.matched_movies, 1);
+            let changed_revision = preview.would_grab[0]["policy_revision"]
+                .as_str()
+                .expect("would_grab should include policy_revision");
+            assert_ne!(changed_revision, original_revision);
+            assert_eq!(grabs[0]["info_hash"], hash);
+            assert_eq!(
+                grabs[0]["release_title"],
+                preview.would_grab[0]["release_title"]
+            );
+            assert_eq!(grabs[0]["policy_revision"], changed_revision);
+            assert_eq!(grabs[0]["custom_format_score"], 150);
+            assert_eq!(remaining, json!([]));
+            let transfers = backend.list_transfers().await?;
+            let bindings = db.list_all_transfer_bindings().await?;
+            let attempts = db.torrent_attempts_for_hash(hash).await?;
+            assert_eq!((transfers.len(), bindings.len(), attempts.len()), (1, 1, 1));
+            assert_eq!(bindings[0].catalog_item_id, "arrival");
+            assert_eq!(
+                bindings[0].grab_explanation["policy_revision"],
+                changed_revision
+            );
+            assert_eq!(bindings[0].grab_cf_score, 150);
+            assert_eq!(bindings[0].grab_explanation["custom_format_score"], 150);
+            assert_eq!(attempts[0].job_id, bindings[0].id);
+            assert_eq!(attempts[0].remote_id.as_ref(), Some(&transfers[0].id));
+            assert!(transfers[0].tags.contains(&attempts[0].marker()));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn movie_rss_sync_dry_run_live_canary_availability_and_mutation_policy() {
         let dir = tempdir().unwrap();
         let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -7371,8 +9244,8 @@ mod tests {
     <item>
       <title>Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-GRP</title>
       <guid>m1</guid>
-      <link>magnet:?xt=urn:btih:1111222233334444</link>
-      <enclosure url="magnet:?xt=urn:btih:1111222233334444" length="4500000000" type="application/x-bittorrent" />
+      <link>magnet:?xt=urn:btih:1111222233334444111122223333444411112222</link>
+      <enclosure url="magnet:?xt=urn:btih:1111222233334444111122223333444411112222" length="4500000000" type="application/x-bittorrent" />
       <torznab:attr name="seeders" value="25" />
       <torznab:attr name="imdb" value="2543164" />
       <torznab:attr name="tmdbid" value="329865" />
@@ -7380,8 +9253,8 @@ mod tests {
     <item>
       <title>Future.Film.2028.1080p.WEB-DL-GRP</title>
       <guid>m2</guid>
-      <link>magnet:?xt=urn:btih:5555666677778888</link>
-      <enclosure url="magnet:?xt=urn:btih:5555666677778888" length="4500000000" type="application/x-bittorrent" />
+      <link>magnet:?xt=urn:btih:5555666677778888555566667777888855556666</link>
+      <enclosure url="magnet:?xt=urn:btih:5555666677778888555566667777888855556666" length="4500000000" type="application/x-bittorrent" />
       <torznab:attr name="seeders" value="25" />
     </item>
   </channel>
@@ -7563,7 +9436,7 @@ mod tests {
                 "racer:catalog",
                 "ptp",
                 "Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-GRP",
-                "magnet:?xt=urn:btih:aaaa2222bbbb3333",
+                "magnet:?xt=urn:btih:aaaa2222bbbb3333aaaa2222bbbb3333aaaa2222",
                 4_000_000_000,
                 true,
                 now,
@@ -7584,7 +9457,7 @@ mod tests {
                 "racer:catalog",
                 "ptp",
                 "Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-GRP",
-                "magnet:?xt=urn:btih:aaaa2222bbbb3333",
+                "magnet:?xt=urn:btih:aaaa2222bbbb3333aaaa2222bbbb3333aaaa2222",
                 4_000_000_000,
                 true,
                 now,
@@ -7593,6 +9466,126 @@ mod tests {
             .unwrap();
         assert!(dup.is_none());
         assert_eq!(backend.transfers.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn movie_rss_sync_config_withdrawn_during_search_refuses_grab() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempdir().unwrap();
+        let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-GRP</title>
+      <guid>m1</guid>
+      <link>magnet:?xt=urn:btih:1111222233334444111122223333444411112222</link>
+      <enclosure url="magnet:?xt=urn:btih:1111222233334444111122223333444411112222" length="4500000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="25" />
+      <torznab:attr name="imdb" value="2543164" />
+      <torznab:attr name="tmdbid" value="329865" />
+    </item>
+  </channel>
+</rss>"#;
+        let gated = Arc::new(AtomicBool::new(false));
+        let search_started = Arc::new(tokio::sync::Notify::new());
+        let allow_response = Arc::new(tokio::sync::Notify::new());
+        let app = Router::new().route(
+            "/api",
+            get({
+                let gated = gated.clone();
+                let search_started = search_started.clone();
+                let allow_response = allow_response.clone();
+                move || async move {
+                    if !gated.swap(true, Ordering::SeqCst) {
+                        search_started.notify_one();
+                        allow_response.notified().await;
+                    }
+                    rss_xml
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers =
+            IndexerHub::from_configs(&[build_torznab_indexer(url)], db.clone(), events.clone())
+                .unwrap();
+        let backend = Arc::new(MockMovieBackend {
+            transfers: Mutex::new(Vec::new()),
+            save_root: dir.path().join("Downloads"),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let movie_root = dir.path().join("Library/movies");
+        let initial_cfg = MediaConfig {
+            movie_root: movie_root.clone(),
+            movie_automation_enabled: true,
+            movie_automation_dry_run: false,
+            movie_canary_item_ids: vec!["radarr:329865".into()],
+            movie_download_category: "movies".into(),
+            ..Default::default()
+        };
+        let mgr = MediaManager::new(
+            initial_cfg.clone(),
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "radarr:329865".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            external_id: Some("tt2543164".into()),
+            monitored: true,
+            quality_profile: "hd-1080p".into(),
+            root_path: movie_root.join("Arrival (2016)"),
+            status: "wanted".into(),
+            metadata_json: json!({
+                "tmdb_id": 329865,
+                "imdb_id": "tt2543164",
+                "minimum_availability": "released",
+                "digital_release": (now - Duration::days(30)).to_rfc3339(),
+                "runtime": 116,
+            }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let sync_task = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.run_movie_rss_sync_cycle(None).await }
+        });
+
+        search_started.notified().await;
+        let mut withdrawn_cfg = initial_cfg;
+        withdrawn_cfg.movie_automation_enabled = false;
+        withdrawn_cfg.movie_canary_item_ids.clear();
+        mgr.update_media_config(withdrawn_cfg);
+        allow_response.notify_one();
+
+        let report = sync_task.await.unwrap().unwrap();
+        assert!(!report.dry_run);
+        assert!(report.grabbed.is_empty(), "{report:?}");
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert!(backend.list_transfers().await.unwrap().is_empty());
+        assert!(db.list_all_transfer_bindings().await.unwrap().is_empty());
+        server.abort();
     }
 
     #[tokio::test]
@@ -7635,7 +9628,13 @@ mod tests {
                 seed_time_secs: 60,
                 added_at: Utc::now(),
                 completed_at: Some(Utc::now()),
-                files: Vec::new(),
+                files: vec![monarr_core::TransferFile {
+                    path: src_v1.clone(),
+                    size_bytes: src_v1.metadata().unwrap().len(),
+                    verified_bytes: src_v1.metadata().unwrap().len(),
+                    progress: 1.0,
+                    ..Default::default()
+                }],
                 last_activity_at: None,
                 ratio_limit: None,
                 seeding_time_limit_mins: None,
@@ -7681,7 +9680,16 @@ mod tests {
         .await
         .unwrap();
 
-        // Unbound completion binds via `movie_download_category = "movies"` and imports v1 hardlink.
+        // A matching title and category alone cannot take ownership.
+        assert!(mgr
+            .process_completed_transfer("cafe000011112222", &dl_v1)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db.list_media_files(None).await.unwrap().is_empty());
+        mgr.bind_transfer_files("cafe000011112222", "radarr:329865", vec![], vec![])
+            .await
+            .unwrap();
         let imported1 = mgr
             .process_completed_transfer("cafe000011112222", &dl_v1)
             .await
@@ -7848,6 +9856,8 @@ mod tests {
         let mgr = MediaManager::new(
             MediaConfig {
                 movie_root: movie_root.clone(),
+                movie_automation_enabled: true,
+                movie_automation_dry_run: false,
                 movie_download_category: "movies".into(),
                 ..Default::default()
             },
@@ -7885,7 +9895,7 @@ mod tests {
         let push = mgr
             .radarr_compat_release_push(json!({
                 "title": "Arrival.2016.1080p.WEB-DL-GRP",
-                "downloadUrl": "magnet:?xt=urn:btih:bbbb111122223333",
+                "downloadUrl": "magnet:?xt=urn:btih:bbbb111122223333bbbb111122223333bbbb1111",
                 "imdbId": "tt2543164",
                 "tmdbId": 329865,
                 "size": 4_000_000_000_u64,
@@ -8139,31 +10149,64 @@ mod tests {
             .unwrap();
         assert_eq!(added["title"], "Dune");
 
-        // Standard periodic commands succeed cleanly; unsupported command returns explicit error.
-        let rmd = mgr
-            .arr_compat_command_execute("radarr", json!({ "name": "RefreshMonitoredDownloads" }))
-            .await
-            .unwrap();
-        assert_eq!(rmd["status"], "completed");
-        let health = mgr
-            .arr_compat_command_execute("radarr", json!({ "name": "CheckHealth" }))
-            .await
-            .unwrap();
-        assert_eq!(health["status"], "completed");
+        // No backup, unscoped rename or partial target may claim completion.
         for cmd in [
+            "RefreshMonitoredDownloads",
+            "CheckHealth",
             "MessagingCleanup",
             "Housekeeping",
             "Backup",
+            "Backup",
             "CleanUpRecycleBin",
             "ApplicationUpdateCheck",
-            "RenameMovie",
+            "RescanMovie",
+            "RenameFiles",
         ] {
             let res = mgr
-                .radarr_compat_execute_command(&json!({ "name": cmd }))
-                .await
-                .unwrap();
-            assert!(res.is_object());
+                .arr_compat_command_execute("radarr", json!({ "name": cmd }))
+                .await;
+            assert!(
+                matches!(res, Err(MonarrError::Parse(reason)) if reason.starts_with("unsupported"))
+            );
         }
+        for body in [
+            json!({"name":"RenameMovie"}),
+            json!({"name":"MoviesSearch", "movieIds":[]}),
+            json!({"name":"RefreshMovie", "movieIds":[added["id"],"bad"]}),
+        ] {
+            assert!(matches!(
+                mgr.arr_compat_command_execute("radarr", body).await,
+                Err(MonarrError::Parse(_))
+            ));
+        }
+        let failed = mgr.arr_compat_commands_list("radarr").await.unwrap();
+        let failed = failed.as_array().unwrap();
+        assert_eq!(failed.len(), 13);
+        assert!(failed
+            .iter()
+            .all(|v| v["status"] == "failed" && v["result"] == "unsuccessful"));
+        assert_eq!(
+            failed
+                .iter()
+                .filter(|v| v["name"] == "Backup" && v["monarrResult"]["outcome"] == "unsupported")
+                .count(),
+            2
+        );
+        assert_eq!(failed[0]["monarrResult"]["outcome"], "invalid");
+        let preview = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({
+                    "name":"RenameMovie", "movieId":added["id"], "dryRun":true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(preview["monarrResult"]["outcome"], "preview");
+        assert!(matches!(mgr.arr_compat_command_execute("radarr", json!({
+            "name":"RenameMovie", "movieId":added["id"]
+        })).await, Err(MonarrError::Parse(reason)) if reason.starts_with("unsupported")));
         let cmd_err = mgr
             .arr_compat_command_execute("radarr", json!({ "name": "BogusCommand" }))
             .await;
@@ -8569,6 +10612,10 @@ mod tests {
         tokio::fs::write(&src_mkv, b"fake-mkv-payload")
             .await
             .unwrap();
+        let source_track = src_mkv.with_extension("en.srt");
+        tokio::fs::write(&source_track, b"source subtitle")
+            .await
+            .unwrap();
 
         let res = mgr
             .import_movie_file_canonical(&item.id, &src_mkv, rel_title, None, None)
@@ -8623,17 +10670,80 @@ mod tests {
             } if s >= 150
         ));
 
-        // Add sidecar subtitle & rename via updated format
+        // Changing a library subtitle must not change the seed's companion.
         let sidecar = res.dest_path.with_extension("en.srt");
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"source subtitle");
         tokio::fs::write(&sidecar, b"1\n00:00:01,000 --> 00:00:02,000\nHi\n")
             .await
             .unwrap();
+        assert_eq!(std::fs::read(&source_track).unwrap(), b"source subtitle");
         let mut naming2 = naming;
         naming2.standard_movie_format = "{Movie Title} ({Release Year}) - {Release Group}".into();
         db.upsert_naming_config(MediaKind::Movie, &serde_json::to_value(&naming2).unwrap())
             .await
             .unwrap();
 
+        let preview = mgr
+            .rename_movie_files_with_sidecars(&item.id, true)
+            .await
+            .unwrap();
+        let next = PathBuf::from(preview["items"][0]["newPath"].as_str().unwrap());
+        let next_track = next.with_extension("en.srt");
+        std::fs::write(&next_track, b"foreign track").unwrap();
+        assert!(mgr
+            .rename_movie_files_with_sidecars(&item.id, false)
+            .await
+            .is_err());
+        assert!(!next.exists());
+        assert_eq!(std::fs::read(&next_track).unwrap(), b"foreign track");
+        std::fs::remove_file(&next_track).unwrap();
+        let seed = dl_root.join("seed.mkv");
+        std::fs::hard_link(&res.dest_path, &seed).unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER interrupt_rename BEFORE UPDATE OF path ON media_files
+             BEGIN SELECT RAISE(ABORT,'interrupted rename'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(mgr
+            .rename_movie_files_with_sidecars(&item.id, false)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_media_file(&res.media_file_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .path,
+            res.dest_path
+        );
+        assert_eq!(
+            std::fs::read(&res.dest_path).unwrap(),
+            std::fs::read(&next).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            std::fs::read(&next_track).unwrap()
+        );
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER interrupt_rename")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let original = next_track.with_extension("saved");
+        std::fs::rename(&next_track, &original).unwrap();
+        std::fs::copy(&original, &next_track).unwrap();
+        assert!(mgr
+            .rename_movie_files_with_sidecars(&item.id, false)
+            .await
+            .is_err());
+        assert!(sidecar.exists() && res.dest_path.exists());
+        std::fs::remove_file(&next_track).unwrap();
+        std::fs::rename(original, &next_track).unwrap();
         let rename_res = mgr
             .rename_movie_files_with_sidecars(&item.id, false)
             .await
@@ -8644,6 +10754,20 @@ mod tests {
         let expected_sidecar = PathBuf::from(rename_res["items"][0]["newPath"].as_str().unwrap())
             .with_extension("en.srt");
         assert!(expected_sidecar.exists());
+        assert!(!res.dest_path.exists());
+        assert_eq!(std::fs::read(&seed).unwrap(), b"fake-mkv-payload");
+        assert_eq!(
+            StorageEngine::inspect_file(&seed).unwrap().ino,
+            StorageEngine::inspect_file(&next).unwrap().ino
+        );
+        assert_eq!(
+            db.verified_media_file(&res.media_file_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .path,
+            next
+        );
     }
 
     #[tokio::test]
@@ -8717,6 +10841,22 @@ mod tests {
         let dl_file = dl_root.join("The.Matrix.1999.1080p.BluRay.x264-GROUP.mkv");
         tokio::fs::write(&dl_file, b"matrix-stream").await.unwrap();
 
+        let preview = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({
+                    "name": "DownloadedMoviesScan", "path": dl_root, "dryRun": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(preview["monarrResult"]["scan"].as_array().unwrap().len(), 1);
+        assert!(db
+            .list_media_files(Some("radarr:603".into()))
+            .await
+            .unwrap()
+            .is_empty());
         let scan_res = mgr
             .radarr_compat_execute_command(&json!({
                 "name": "DownloadedMoviesScan",
@@ -8743,16 +10883,16 @@ mod tests {
     <item>
       <title>Arrival.2016.1080p.BluRay.DDP5.1.H.264-ALT2</title>
       <guid>m-alt2</guid>
-      <link>magnet:?xt=urn:btih:8888000011112222</link>
-      <enclosure url="magnet:?xt=urn:btih:8888000011112222" length="5500000000" type="application/x-bittorrent" />
+      <link>magnet:?xt=urn:btih:8888000011112222888800001111222288880000</link>
+      <enclosure url="magnet:?xt=urn:btih:8888000011112222888800001111222288880000" length="5500000000" type="application/x-bittorrent" />
       <torznab:attr name="seeders" value="30" />
       <torznab:attr name="tmdbid" value="329865" />
     </item>
     <item>
       <title>Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-ALT</title>
       <guid>m-alt</guid>
-      <link>magnet:?xt=urn:btih:9999000011112222</link>
-      <enclosure url="magnet:?xt=urn:btih:9999000011112222" length="4500000000" type="application/x-bittorrent" />
+      <link>magnet:?xt=urn:btih:9999000011112222999900001111222299990000</link>
+      <enclosure url="magnet:?xt=urn:btih:9999000011112222999900001111222299990000" length="4500000000" type="application/x-bittorrent" />
       <torznab:attr name="seeders" value="25" />
       <torznab:attr name="tmdbid" value="329865" />
     </item>
@@ -8817,7 +10957,7 @@ mod tests {
             catalog_item_id: Some("radarr:329865".into()),
             node_ids: Vec::new(),
             source_title: "Arrival.2016.1080p.WEB-DL-BAD".into(),
-            info_hash: Some("deadbeefcafebabe".into()),
+            info_hash: Some("deadbeefcafebabedeadbeefcafebabedeadbeef".into()),
             protocol: "torrent".into(),
             indexer: Some("ptp".into()),
             quality_json: json!({}),
@@ -8832,8 +10972,8 @@ mod tests {
         let push_rej = mgr
             .radarr_compat_release_push(json!({
                 "title": "Arrival.2016.1080p.WEB-DL-BAD",
-                "downloadUrl": "magnet:?xt=urn:btih:deadbeefcafebabe",
-                "infoHash": "deadbeefcafebabe",
+                "downloadUrl": "magnet:?xt=urn:btih:deadbeefcafebabedeadbeefcafebabedeadbeef",
+                "infoHash": "deadbeefcafebabedeadbeefcafebabedeadbeef",
                 "tmdbId": 329865,
                 "size": 4_000_000_000_u64,
                 "seeders": 12
@@ -8858,6 +10998,43 @@ mod tests {
             at: now,
         };
 
+        assert!(!mv_root.exists());
+        assert!(!mv_root.join("Arrival (2016)").exists());
+        let out_missing_root = mgr
+            .handle_movie_transfer_failed(&fail_ev("hashfail1", false))
+            .await
+            .unwrap();
+        assert!(out_missing_root.handled);
+        assert_eq!(
+            out_missing_root.catalog_item_id.as_deref(),
+            Some("radarr:329865")
+        );
+        assert!(!out_missing_root.blocklisted_inserted);
+        assert!(!out_missing_root.retry_triggered);
+        assert_eq!(out_missing_root.retries_in_window, 0);
+        assert_eq!(
+            out_missing_root.retry_skipped_reason.as_deref(),
+            Some("library_root_unavailable")
+        );
+        assert!(!mv_root.exists());
+        assert_eq!(backend.transfers.lock().unwrap().len(), 0);
+        let bl_before = db
+            .list_blocklist_entries(Some("radarr:329865"))
+            .await
+            .unwrap();
+        assert_eq!(bl_before.len(), 1);
+        assert!(bl_before
+            .iter()
+            .all(|b| b.info_hash.as_deref() != Some("hashfail1")));
+        assert!(db
+            .find_transfer_bindings_by_hash("hashfail1")
+            .await
+            .unwrap()
+            .is_empty());
+
+        std::fs::create_dir_all(&mv_root).unwrap();
+        assert!(!mv_root.join("Arrival (2016)").exists());
+
         let out1 = mgr
             .handle_movie_transfer_failed(&fail_ev("hashfail1", false))
             .await
@@ -8865,6 +11042,22 @@ mod tests {
         assert!(out1.blocklisted_inserted);
         assert!(out1.retry_triggered);
         assert_eq!(out1.retries_in_window, 1);
+        assert_eq!(backend.transfers.lock().unwrap().len(), 1);
+
+        // Duplicate failure replay for the same hash within the window does not consume a second
+        // retry or trigger another search.
+        let out_dup = mgr
+            .handle_movie_transfer_failed(&fail_ev("hashfail1", false))
+            .await
+            .unwrap();
+        assert!(!out_dup.blocklisted_inserted);
+        assert!(!out_dup.retry_triggered);
+        assert_eq!(out_dup.retries_in_window, 1);
+        assert_eq!(
+            out_dup.retry_skipped_reason.as_deref(),
+            Some("duplicate_failed_transfer")
+        );
+        assert_eq!(backend.transfers.lock().unwrap().len(), 1);
 
         // Second failure references the active transfer grabbed by retry 1 so it gets blocklisted
         // instead of blocking retry 2 as "already in queue".
@@ -8883,6 +11076,7 @@ mod tests {
         assert!(!out2.blocklisted_inserted);
         assert!(out2.retry_triggered);
         assert_eq!(out2.retries_in_window, 2);
+        assert_eq!(backend.transfers.lock().unwrap().len(), 2);
 
         // Third failure within 24h is throttled by retry budget
         let out3 = mgr
@@ -8890,10 +11084,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!out3.retry_triggered);
+        assert_eq!(out3.retries_in_window, 2);
         assert_eq!(
             out3.retry_skipped_reason.as_deref(),
             Some("retry_budget_exhausted")
         );
+        assert_eq!(backend.transfers.lock().unwrap().len(), 2);
         // Only bl-1 + hashfail1 in blocklist
         assert_eq!(
             db.list_blocklist_entries(Some("radarr:329865"))
@@ -8902,6 +11098,539 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn movie_transfer_failed_skips_ambiguous_and_mismatched_bindings() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                movie_automation_enabled: true,
+                movie_automation_dry_run: false,
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let now = Utc::now();
+        for (id, title) in [("radarr:101", "Movie A"), ("radarr:102", "Movie B")] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: id.into(),
+                kind: MediaKind::Movie,
+                title: title.into(),
+                year: Some(2020),
+                external_id: None,
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: dir.path().join("movies").join(title),
+                status: "wanted".into(),
+                metadata_json: json!({ "minimum_availability": "released" }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        let shared_hash = "deadbeef00001111222233334444555566667777";
+        for (bid, cid) in [("bind-a", "radarr:101"), ("bind-b", "radarr:102")] {
+            db.upsert_transfer_binding(&TransferBinding {
+                id: bid.into(),
+                info_hash: shared_hash.into(),
+                catalog_item_id: cid.into(),
+                node_ids: Vec::new(),
+                indexer_id: None,
+                release_title: "Shared.Release.2020.1080p.WEB-DL".into(),
+                grab_score: Some(100),
+                grab_cf_score: 0,
+                grab_explanation: json!({}),
+                state: TransferBindingState::Downloading,
+                hnr_protected: false,
+                blocklisted: false,
+                blocklist_reason: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+
+        // Absent catalog_item_id with multiple distinct bound items is ambiguous -> skipped.
+        let ambig = mgr
+            .handle_movie_transfer_failed(&MonarrEvent::TransferFailed {
+                info_hash: shared_hash.into(),
+                catalog_item_id: None,
+                node_ids: Vec::new(),
+                kind: Some(MediaKind::Movie),
+                release_title: "Shared.Release.2020.1080p.WEB-DL".into(),
+                category: Some("movies".into()),
+                verdict: "corrupt".into(),
+                reason: "crc_error".into(),
+                should_blocklist: true,
+                already_blocklisted: false,
+                auto_retry: true,
+                at: now,
+            })
+            .await
+            .unwrap();
+        assert!(!ambig.handled);
+        assert!(!ambig.blocklisted_inserted);
+
+        // Explicit catalog_item_id pointing to a different item than existing bindings -> skipped.
+        db.upsert_catalog_item(&CatalogItem {
+            id: "radarr:103".into(),
+            kind: MediaKind::Movie,
+            title: "Movie C".into(),
+            year: Some(2020),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: dir.path().join("movies/Movie C"),
+            status: "wanted".into(),
+            metadata_json: json!({ "minimum_availability": "released" }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        let mismatch = mgr
+            .handle_movie_transfer_failed(&MonarrEvent::TransferFailed {
+                info_hash: shared_hash.into(),
+                catalog_item_id: Some("radarr:103".into()),
+                node_ids: Vec::new(),
+                kind: Some(MediaKind::Movie),
+                release_title: "Shared.Release.2020.1080p.WEB-DL".into(),
+                category: Some("movies".into()),
+                verdict: "corrupt".into(),
+                reason: "crc_error".into(),
+                should_blocklist: true,
+                already_blocklisted: false,
+                auto_retry: true,
+                at: now,
+            })
+            .await
+            .unwrap();
+        assert!(!mismatch.handled);
+        assert!(!mismatch.blocklisted_inserted);
+
+        // Explicit catalog_item_id matching one of two distinct bound items -> still skipped.
+        let one_of_two = mgr
+            .handle_movie_transfer_failed(&MonarrEvent::TransferFailed {
+                info_hash: shared_hash.into(),
+                catalog_item_id: Some("radarr:101".into()),
+                node_ids: Vec::new(),
+                kind: Some(MediaKind::Movie),
+                release_title: "Shared.Release.2020.1080p.WEB-DL".into(),
+                category: Some("movies".into()),
+                verdict: "corrupt".into(),
+                reason: "crc_error".into(),
+                should_blocklist: true,
+                already_blocklisted: false,
+                auto_retry: true,
+                at: now,
+            })
+            .await
+            .unwrap();
+        assert!(!one_of_two.handled);
+        assert!(!one_of_two.blocklisted_inserted);
+        assert!(!one_of_two.retry_triggered);
+
+        let retained = db
+            .find_transfer_bindings_by_hash(shared_hash)
+            .await
+            .unwrap();
+        assert_eq!(retained.len(), 2);
+        assert!(retained.iter().all(|b| {
+            !b.blocklisted
+                && b.blocklist_reason.is_none()
+                && b.state == TransferBindingState::Downloading
+        }));
+        assert!(db.list_blocklist_entries(None).await.unwrap().is_empty());
+
+        // MutationPolicy lock must fail closed before any blocklist effects.
+        mgr.set_mutation_policy(MutationPolicy {
+            lock_runtime_mutations: true,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: false,
+        });
+        let policy_blocked = mgr
+            .handle_movie_transfer_failed(&MonarrEvent::TransferFailed {
+                info_hash: "uniquehash103".into(),
+                catalog_item_id: Some("radarr:103".into()),
+                node_ids: Vec::new(),
+                kind: Some(MediaKind::Movie),
+                release_title: "Movie.C.2020.1080p.WEB-DL".into(),
+                category: Some("movies".into()),
+                verdict: "corrupt".into(),
+                reason: "crc_error".into(),
+                should_blocklist: true,
+                already_blocklisted: false,
+                auto_retry: true,
+                at: now,
+            })
+            .await;
+        assert!(matches!(policy_blocked, Err(MonarrError::Policy(_))));
+        assert!(db
+            .list_blocklist_entries(Some("radarr:103"))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_movies_command_visits_the_full_wanted_snapshot_across_pages() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let now = Utc::now();
+        for id in 1..=27 {
+            db.upsert_catalog_item(&CatalogItem {
+                id: format!("radarr:{id}"),
+                title: format!("Film {id}"),
+                kind: MediaKind::Movie,
+                year: Some(2020),
+                monitored: id != 27,
+                external_id: None,
+                quality_profile: "default".into(),
+                root_path: dir.path().join(format!("movies/{id}")),
+                status: "wanted".into(),
+                metadata_json: json!({"tmdb_id":id,"minimum_availability":"released",
+                    "digital_release":(now - Duration::days(30)).to_rfc3339()}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        let page = mgr.radarr_compat_wanted_paged(false, 2, 25).await.unwrap();
+        assert_eq!(page["totalRecords"], 26);
+        assert_eq!(page["records"].as_array().unwrap().len(), 1);
+        let result = mgr
+            .arr_compat_command_execute("radarr", json!({"name":"MissingMoviesSearch"}))
+            .await
+            .unwrap();
+        let searches = result["monarrResult"]["results"].as_array().unwrap();
+        assert_eq!(searches.len(), 26);
+        assert!(searches.iter().all(|v| v["grabbed"] == false));
+    }
+
+    #[tokio::test]
+    async fn movie_coverage_preserves_dual_bands_in_both_orders_and_holds_late_downgrades() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        // Each call opens the on-disk SQLite file again so held decisions and
+        // file identities must come from durable rows, not process memory.
+        let reopen = || {
+            let db = Database::open(&path).unwrap();
+            let events = EventBus::default();
+            let mgr = MediaManager::new(
+                MediaConfig {
+                    movie_root: dir.path().join("movies"),
+                    ..Default::default()
+                },
+                ImportMode::Hardlink,
+                db.clone(),
+                StorageEngine::new(db.clone()),
+                IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+                TransferRouter::new(ExternalClientsConfig::default()),
+                events,
+            );
+            (db, mgr)
+        };
+        let identities = |files: &[MediaFileEntry]| {
+            let mut rows: Vec<_> = files
+                .iter()
+                .map(|f| (f.id.clone(), f.path.clone(), f.dev, f.ino, f.size_bytes))
+                .collect();
+            rows.sort();
+            rows
+        };
+        for (name, order) in [("First", [1080, 2160]), ("Second", [2160, 1080])] {
+            let (db, mgr) = reopen();
+            let mut item = mgr
+                .add_item(crate::AddCatalogRequest {
+                    kind: MediaKind::Movie,
+                    title: name.into(),
+                    year: Some(2024),
+                    external_id: None,
+                    quality_profile: Some("uhd-remux".into()),
+                    monitored: true,
+                    root_path: None,
+                })
+                .await
+                .unwrap();
+            item.metadata_json["allow_dual_version"] = json!(true);
+            db.upsert_catalog_item(&item).await.unwrap();
+            let mut seeds = Vec::new();
+            for px in order {
+                let title = format!("{name}.2024.{px}p.WEB-DL");
+                let source = dir.path().join(format!("{title}.mkv"));
+                std::fs::write(&source, px.to_string()).unwrap();
+                let imported = mgr
+                    .import_file_for_item(&item.id, &source, &title, None)
+                    .await
+                    .unwrap();
+                assert!(imported.hardlinked, "{title} must stay linked to its seed");
+                seeds.push((px, source, imported.media_file_id));
+            }
+            let before = identities(&db.list_media_files(Some(item.id.clone())).await.unwrap());
+            assert_eq!(before.len(), 2);
+            drop((db, mgr));
+
+            // The downgrade arrives after a restart and must be held by the
+            // persisted band and identity of the matching active file.
+            let (db, mgr) = reopen();
+            let title = format!("{name}.2024.720p.WEB-DL");
+            let late = dir.path().join(format!("{title}.mkv"));
+            std::fs::write(&late, b"late").unwrap();
+            assert!(
+                matches!(mgr.import_file_for_item(&item.id, &late, &title, None).await,
+                Err(MonarrError::Policy(reason)) if reason.contains("late downgrade"))
+            );
+            assert_eq!(std::fs::read(&late).unwrap(), b"late");
+            assert_eq!(
+                StorageEngine::inspect_file(&late).unwrap().nlink,
+                1,
+                "a held downgrade must not be linked into the library"
+            );
+            drop((db, mgr));
+
+            let (db, _mgr) = reopen();
+            let active = db.list_media_files(Some(item.id.clone())).await.unwrap();
+            assert_eq!(active.len(), 2);
+            assert_ne!(active[0].path, active[1].path);
+            assert_eq!(identities(&active), before, "{name} rows changed");
+            for (px, source, media_file_id) in &seeds {
+                let file = active
+                    .iter()
+                    .find(|f| f.quality_label.contains(&px.to_string()))
+                    .unwrap();
+                assert_eq!(&file.id, media_file_id, "{name} {px}p band moved");
+                assert_eq!(std::fs::read_to_string(&file.path).unwrap(), px.to_string());
+                assert_eq!(
+                    file.score, 0,
+                    "quality rank must not count toward format points"
+                );
+                assert!(db.get_media_file_details(&file.id).await.unwrap().is_some());
+                let disk = StorageEngine::inspect_file(&file.path).unwrap();
+                assert_eq!(
+                    (disk.dev, disk.ino, disk.size_bytes),
+                    (file.dev, file.ino, file.size_bytes),
+                    "{name} {px}p identity must match the stored row"
+                );
+                let seed = StorageEngine::inspect_file(source).unwrap();
+                assert_eq!(
+                    (seed.dev, seed.ino),
+                    (disk.dev, disk.ino),
+                    "{name} {px}p seed link must survive"
+                );
+                assert!(disk.nlink >= 2);
+                assert_eq!(std::fs::read_to_string(source).unwrap(), px.to_string());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn movie_coverage_requires_matching_variant_policy_and_complete_sidecars() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        for case in [
+            "Keep",
+            "Language",
+            "Edition",
+            "MissingPolicy",
+            "Subtitles",
+            "Covered",
+        ] {
+            let mut item = mgr
+                .add_item(crate::AddCatalogRequest {
+                    kind: MediaKind::Movie,
+                    title: case.into(),
+                    year: Some(2024),
+                    external_id: None,
+                    quality_profile: Some("uhd-remux".into()),
+                    monitored: true,
+                    root_path: None,
+                })
+                .await?;
+            if case == "Keep" {
+                item.metadata_json["keep_existing"] = json!(true);
+            }
+            if case == "MissingPolicy" {
+                item.quality_profile = "deleted-preset".into();
+            }
+            db.upsert_catalog_item(&item).await?;
+            let title = format!("{case}.2024.1080p.WEB-DL");
+            let source = dir.path().join(format!("{title}.mkv"));
+            std::fs::write(&source, b"original")?;
+            let old = mgr
+                .import_file_for_item(&item.id, &source, &title, None)
+                .await?;
+            let mut details = db
+                .get_media_file_details(&old.media_file_id)
+                .await?
+                .unwrap();
+            match case {
+                "Language" => details.languages_json = json!([monarr_scoring::Language::French]),
+                "Edition" => details.edition = Some("Extended".to_string()),
+                "Subtitles" => {
+                    std::fs::write(old.dest_path.with_extension("es.srt"), b"original track")?
+                }
+                _ => {}
+            }
+            db.upsert_media_file_details(&details).await?;
+            let title = format!("{case}.2024.2160p.WEB-DL");
+            let incoming = dir.path().join(format!("{title}.mkv"));
+            std::fs::write(&incoming, b"upgrade")?;
+            let new = mgr
+                .import_file_for_item(&item.id, &incoming, &title, None)
+                .await?;
+            let active = db.list_media_files(Some(item.id)).await?;
+            assert!(active.iter().any(|f| f.id == new.media_file_id));
+            assert_eq!(
+                active.iter().any(|f| f.id == old.media_file_id),
+                case != "Covered",
+                "{case}"
+            );
+            assert_eq!(std::fs::read(&old.dest_path)?, b"original");
+            if case == "Subtitles" {
+                assert_eq!(
+                    std::fs::read(old.dest_path.with_extension("es.srt"))?,
+                    b"original track"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn movie_coverage_preserves_old_mapping_on_details_failure() {
+        for mode in [ImportMode::Copy, ImportMode::Move] {
+            manual_details_failure(mode).await;
+        }
+    }
+
+    async fn manual_details_failure(mode: ImportMode) {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                ..Default::default()
+            },
+            mode,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events.clone(),
+        );
+        let item = mgr
+            .add_item(crate::AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Fixture".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: Some("uhd-remux".into()),
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        let source = dir.path().join("Fixture.2024.1080p.WEB-DL.mkv");
+        std::fs::write(&source, b"original").unwrap();
+        let old = mgr
+            .import_file_for_item(&item.id, &source, "Fixture.2024.1080p.WEB-DL", None)
+            .await
+            .unwrap();
+        let mut rx = events.subscribe();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_details BEFORE INSERT ON media_file_details
+             BEGIN SELECT RAISE(ABORT, 'injected details failure'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let upgrade = dir.path().join("Fixture.2024.2160p.WEB-DL.mkv");
+        std::fs::write(&upgrade, b"candidate").unwrap();
+        assert!(matches!(mgr.import_file_for_item(
+            &item.id, &upgrade, "Fixture.2024.2160p.WEB-DL", None
+        ).await, Err(MonarrError::Database(reason)) if reason.contains("injected details failure")));
+        assert_eq!(std::fs::read(&old.dest_path).unwrap(), b"original");
+        assert!(db
+            .list_media_files(Some(item.id.clone()))
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.id == old.media_file_id && f.path == old.dest_path));
+        assert!(db
+            .get_media_file_details(&old.media_file_id)
+            .await
+            .unwrap()
+            .is_some());
+        while let Ok(event) = rx.try_recv() {
+            assert!(!matches!(
+                event,
+                MonarrEvent::FileImported { .. } | MonarrEvent::MediaFileDeleted { .. }
+            ));
+        }
+        assert_eq!(std::fs::read(&upgrade).unwrap(), b"candidate");
+        let staged = db
+            .list_media_files(Some(item.id.clone()))
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| f.id != old.media_file_id)
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_details")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let retried = mgr
+            .import_file_for_item(&item.id, &upgrade, "Fixture.2024.2160p.WEB-DL", None)
+            .await
+            .unwrap();
+        assert_eq!(retried.media_file_id, staged.id);
+        assert_eq!(retried.dest_path, staged.path);
+        assert_eq!(std::fs::read(&retried.dest_path).unwrap(), b"candidate");
+        assert_eq!(std::fs::read(&old.dest_path).unwrap(), b"original");
+        assert_eq!(upgrade.exists(), mode == ImportMode::Copy);
     }
 
     #[tokio::test]
@@ -9000,6 +11729,35 @@ mod tests {
                 .len(),
             1
         );
+
+        // A legacy row has no details or reliable inode. A real second import
+        // must leave that original playable and visible alongside the UHD file.
+        let uhd = dir.path().join("Blade.Runner.2049.2017.2160p.WEB-DL.mkv");
+        tokio::fs::write(&uhd, b"2160p-bytes").await.unwrap();
+        let added = mgr
+            .import_movie_file_canonical(
+                &upg.catalog_item_id,
+                &uhd,
+                "Blade.Runner.2049.2017.2160p.WEB-DL",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let active = db
+            .list_media_files(Some(upg.catalog_item_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active
+            .iter()
+            .any(|f| f.id == "mf-1080" && f.path == existing_file));
+        assert!(active
+            .iter()
+            .any(|f| f.id == added.media_file_id && f.path == added.dest_path));
+        assert_ne!(added.dest_path, existing_file);
+        assert_eq!(std::fs::read(&existing_file).unwrap(), b"1080p-bytes");
+        assert_eq!(std::fs::read(&added.dest_path).unwrap(), b"2160p-bytes");
 
         // Import list honors exclusions and adds non-excluded movies
         db.upsert_import_exclusion(&ImportExclusionRow {
@@ -9184,5 +11942,2935 @@ mod tests {
             matches!(oversized_err, MonarrError::Policy(_)),
             "expected oversized Policy error, got {oversized_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn restricted_catalog_reads_match_absent_and_block_adult_scope() {
+        let dir = tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        let tv_root = dir.path().join("tv");
+        let import_dir = dir.path().join("incoming");
+        let restricted_sub = import_dir.join("xxx");
+        std::fs::create_dir_all(&mv_root).unwrap();
+        std::fs::create_dir_all(&tv_root).unwrap();
+        std::fs::create_dir_all(&restricted_sub).unwrap();
+
+        let pub_file = import_dir.join("Synthetic.Collision.2024.1080p.WEB-DL.mkv");
+        let hidden_file = restricted_sub.join("Synthetic.Collision.2024.1080p.WEB-DL.mkv");
+        std::fs::write(&pub_file, b"public-inert").unwrap();
+        std::fs::write(&hidden_file, b"restricted-inert").unwrap();
+
+        let now = Utc::now();
+        let run_snapshot = |with_hidden: bool| {
+            let hidden_root = dir.path().join("adult/Synthetic Collision (2024)");
+            let mv_root = mv_root.clone();
+            let tv_root = tv_root.clone();
+            let import_dir = import_dir.clone();
+            let restricted_sub = restricted_sub.clone();
+            async move {
+                let db = Database::open_in_memory().unwrap();
+                let events = EventBus::default();
+                let mgr = MediaManager::new(
+                    MediaConfig {
+                        movie_root: mv_root.clone(),
+                        tv_root,
+                        ..Default::default()
+                    },
+                    ImportMode::Copy,
+                    db.clone(),
+                    StorageEngine::new(db.clone()),
+                    IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+                    TransferRouter::new(ExternalClientsConfig::default()),
+                    events,
+                );
+                db.upsert_catalog_item(&CatalogItem {
+                    id: "radarr:7001".into(),
+                    kind: MediaKind::Movie,
+                    title: "Synthetic Collision".into(),
+                    year: Some(2024),
+                    external_id: Some("tmdb:7001".into()),
+                    monitored: true,
+                    quality_profile: "HD-1080p".into(),
+                    root_path: mv_root.join("Synthetic Collision (2024)"),
+                    status: "wanted".into(),
+                    metadata_json: json!({ "tmdb_id": 7001 }),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+
+                let hidden_id = "adult:9001";
+                let hidden_xxx_id = "xxx:9002";
+                let hidden_compat_id = 9001_u64;
+                db.insert_blocklist_entry(&BlocklistEntryRow {
+                    id: "bl-public-1".into(),
+                    catalog_item_id: Some("radarr:7001".into()),
+                    node_ids: Vec::new(),
+                    source_title: "Synthetic.Collision.2024.1080p.WEB-DL".into(),
+                    info_hash: Some("1111222233334444555566667777888899990000".into()),
+                    protocol: "torrent".into(),
+                    indexer: Some("idx".into()),
+                    quality_json: json!({}),
+                    languages_json: json!([]),
+                    message: Some("public".into()),
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+                if with_hidden {
+                    // Seed legacy rows. Public catalog writes intentionally reject these kinds.
+                    db.with_conn(move |conn| {
+                        for (cid, kind) in [(hidden_id, "adult"), (hidden_xxx_id, "xxx")] {
+                            conn.execute(
+                                "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                                 VALUES (?1, ?2, 'Synthetic Collision', 2024, 'tmdb:7001', 1, 'HD-1080p', ?3, 'wanted', ?4, ?5, ?5)",
+                                monarr_db::rusqlite::params![cid, kind, hidden_root.to_string_lossy(), json!({"tmdb_id":7001}).to_string(), now.to_rfc3339()],
+                            ).map_err(|e| MonarrError::Database(e.to_string()))?;
+                        }
+                        Ok(())
+                    }).await.unwrap();
+                    db.get_or_assign_compat_id("radarr", "item", hidden_id, Some(hidden_compat_id))
+                        .await
+                        .unwrap();
+                    for (bl_id, item_id, offset_secs) in
+                        [("bl-adult-1", hidden_id, 1), ("bl-xxx-1", hidden_xxx_id, 2)]
+                    {
+                        db.insert_blocklist_entry(&BlocklistEntryRow {
+                            id: bl_id.into(),
+                            catalog_item_id: Some(item_id.into()),
+                            node_ids: Vec::new(),
+                            source_title: "Synthetic.Collision.2024.XXX.1080p.WEB-DL".into(),
+                            info_hash: Some("abcdef1234567890abcdef1234567890abcdef12".into()),
+                            protocol: "torrent".into(),
+                            indexer: Some("idx".into()),
+                            quality_json: json!({}),
+                            languages_json: json!([]),
+                            message: Some("hidden".into()),
+                            created_at: now + Duration::seconds(offset_secs),
+                        })
+                        .await
+                        .unwrap();
+                    }
+                }
+
+                assert!(matches!(
+                    mgr.arr_compat_root_folders(MediaKind::Adult).await,
+                    Err(MonarrError::Policy(_))
+                ));
+                assert!(matches!(
+                    mgr.arr_compat_quality_profiles(MediaKind::Adult).await,
+                    Err(MonarrError::Policy(_))
+                ));
+                assert!(matches!(
+                    mgr.arr_compat_quality_definitions(MediaKind::Adult).await,
+                    Err(MonarrError::Policy(_))
+                ));
+                assert!(matches!(
+                    mgr.arr_compat_custom_formats(MediaKind::Adult).await,
+                    Err(MonarrError::Policy(_))
+                ));
+                assert!(matches!(
+                    mgr.arr_compat_history_paged(MediaKind::Adult, 1, 20).await,
+                    Err(MonarrError::Policy(_))
+                ));
+                assert!(matches!(
+                    mgr.manual_import_preview(&import_dir, Some(MediaKind::Adult))
+                        .await,
+                    Err(MonarrError::Policy(_))
+                ));
+                assert!(matches!(
+                    mgr.manual_import_preview(&restricted_sub, None).await,
+                    Err(MonarrError::Policy(_))
+                ));
+
+                let list = mgr.radarr_compat_movie_list(None).await.unwrap();
+                let lookup = mgr
+                    .radarr_compat_lookup("Synthetic Collision", None, None)
+                    .await
+                    .unwrap();
+                let blocklist = mgr.radarr_compat_blocklist(1, 20).await.unwrap();
+                assert!(db
+                    .get_blocklist_entry("bl-public-1")
+                    .await
+                    .unwrap()
+                    .is_some());
+                assert!(db
+                    .get_blocklist_entry("bl-adult-1")
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert!(db.get_blocklist_entry("bl-xxx-1").await.unwrap().is_none());
+                assert!(db
+                    .list_blocklist_entries(Some(hidden_id))
+                    .await
+                    .unwrap()
+                    .is_empty());
+                assert!(db
+                    .list_blocklist_entries(Some(hidden_xxx_id))
+                    .await
+                    .unwrap()
+                    .is_empty());
+                assert_eq!(db.list_blocklist_entries(None).await.unwrap().len(), 1);
+
+                let del_hidden_str = mgr
+                    .radarr_compat_blocklist_delete("bl-adult-1")
+                    .await
+                    .unwrap();
+                let del_hidden_num_err = mgr
+                    .radarr_compat_blocklist_delete(
+                        &deterministic_compat_id("bl-xxx-1", 700_000_000).to_string(),
+                    )
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(db.delete_blocklist_entry("bl-adult-1").await.unwrap(), 0);
+                assert_eq!(db.delete_blocklist_entry("bl-xxx-1").await.unwrap(), 0);
+                if with_hidden {
+                    let retained_hidden: i64 = db
+                        .with_conn(|conn| {
+                            conn.query_row(
+                                "SELECT COUNT(*) FROM blocklist_entries WHERE id IN ('bl-adult-1', 'bl-xxx-1')",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        retained_hidden, 2,
+                        "hidden blocklist rows must not be deleted"
+                    );
+                }
+                let del_public = mgr
+                    .radarr_compat_blocklist_delete("bl-public-1")
+                    .await
+                    .unwrap();
+                assert_eq!(del_public["deleted"], 1);
+                let blocklist_after_delete = mgr.radarr_compat_blocklist(1, 20).await.unwrap();
+
+                let preview = mgr.manual_import_preview(&import_dir, None).await.unwrap();
+                let get_hidden_err = mgr
+                    .radarr_compat_movie_get(hidden_compat_id)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                let rename_hidden_err = mgr
+                    .rename_movie_files_with_sidecars(hidden_id, true)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                let refresh_hidden_err = mgr
+                    .refresh_movie_metadata(Some(hidden_id))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+
+                (
+                    list,
+                    lookup,
+                    blocklist,
+                    del_hidden_str,
+                    del_hidden_num_err,
+                    blocklist_after_delete,
+                    preview,
+                    get_hidden_err,
+                    rename_hidden_err,
+                    refresh_hidden_err,
+                )
+            }
+        };
+
+        let absent = run_snapshot(false).await;
+        let present = run_snapshot(true).await;
+
+        assert_eq!(present.0.as_array().unwrap().len(), 1);
+        assert_eq!(
+            present.0, absent.0,
+            "movie list must not leak hidden record"
+        );
+        assert_eq!(present.1.as_array().unwrap().len(), 1);
+        assert_eq!(present.1, absent.1, "lookup must not leak hidden record");
+        assert_eq!(present.2["totalRecords"], 1);
+        assert_eq!(present.2["records"][0]["monarrId"], "bl-public-1");
+        assert_eq!(present.2, absent.2, "blocklist must not leak hidden record");
+        assert_eq!(present.3["deleted"], 0);
+        assert_eq!(
+            present.3, absent.3,
+            "hidden string delete must match absent"
+        );
+        assert_eq!(
+            present.4, absent.4,
+            "hidden numeric delete error must match absent"
+        );
+        assert_eq!(present.5["totalRecords"], 0);
+        assert_eq!(
+            present.5, absent.5,
+            "post-delete blocklist must match absent"
+        );
+        assert_eq!(present.6.as_array().unwrap().len(), 1);
+        assert_eq!(
+            present.6, absent.6,
+            "import preview must skip restricted subdir"
+        );
+        assert_eq!(present.7, absent.7, "compat get error must match absent");
+        assert_eq!(
+            present.8, absent.8,
+            "rename preview error must match absent"
+        );
+        assert_eq!(present.9, absent.9, "refresh error must match absent");
+    }
+
+    #[tokio::test]
+    async fn arr_compat_command_outcome_classification_prevents_false_success_and_preserves_sync_success(
+    ) {
+        // False-success payloads must never classify as completed/successful.
+        let false_success_cases = [
+            (json!({}), "failed", "unsuccessful", "failed"),
+            (
+                json!({"rss_sync":{"errors":1}}),
+                "failed",
+                "unsuccessful",
+                "failed",
+            ),
+            (
+                json!({"rss_sync":{"status":"unconfirmed"}}),
+                "failed",
+                "unsuccessful",
+                "failed",
+            ),
+            (
+                json!({"status":"completed","result":"unknown"}),
+                "failed",
+                "unsuccessful",
+                "failed",
+            ),
+            (
+                json!({"refreshed":[{"status":"completed"},{"status":"in_progress"}]}),
+                "started",
+                "in_progress",
+                "in_progress",
+            ),
+            (json!({ "status": "queued" }), "queued", "queued", "queued"),
+            (json!({ "queued": true }), "queued", "queued", "queued"),
+            (
+                json!({ "status": "in_progress" }),
+                "started",
+                "in_progress",
+                "in_progress",
+            ),
+            (
+                json!({ "status": "inProgress" }),
+                "started",
+                "in_progress",
+                "in_progress",
+            ),
+            (
+                json!({ "status": "started" }),
+                "started",
+                "in_progress",
+                "in_progress",
+            ),
+            (
+                json!({ "inProgress": true }),
+                "started",
+                "in_progress",
+                "in_progress",
+            ),
+            (
+                json!({ "status": "partial" }),
+                "partial",
+                "partial",
+                "partial",
+            ),
+            (json!({ "partial": true }), "partial", "partial", "partial"),
+            (
+                json!({ "status": "completed", "outcome": "partial" }),
+                "partial",
+                "partial",
+                "partial",
+            ),
+            (
+                json!({ "status": "unsupported" }),
+                "failed",
+                "unsuccessful",
+                "unsupported",
+            ),
+            (
+                json!({ "unsupported": true }),
+                "failed",
+                "unsuccessful",
+                "unsupported",
+            ),
+            (
+                json!({ "errors": ["boom"] }),
+                "failed",
+                "unsuccessful",
+                "failed",
+            ),
+            (
+                json!({ "error": "boom" }),
+                "failed",
+                "unsuccessful",
+                "failed",
+            ),
+            (
+                json!({ "execute": { "imported": ["a.mkv"], "failed": ["b.mkv"] } }),
+                "failed",
+                "unsuccessful",
+                "failed",
+            ),
+            (
+                json!({ "status": "unexpected_state" }),
+                "failed",
+                "unsuccessful",
+                "failed",
+            ),
+        ];
+        for (payload, exp_status, exp_result, exp_outcome) in false_success_cases {
+            let (status, result, _, outcome) = classify_arr_command_outcome(&payload);
+            assert_ne!(status, "completed", "payload={payload}");
+            assert_ne!(result, "successful", "payload={payload}");
+            assert_eq!(
+                (status, result, outcome),
+                (exp_status, exp_result, exp_outcome),
+                "payload={payload}"
+            );
+        }
+
+        // Valid synchronous replies preserve completed/successful or preview classification.
+        assert_eq!(
+            classify_arr_command_outcome(&json!({
+                "rss_sync": {
+                    "dry_run": false,
+                    "errors": {},
+                    "skipped": [{ "reason": "not_yet_available" }]
+                }
+            })),
+            ("completed", "successful", "Completed", "executed")
+        );
+        assert_eq!(
+            classify_arr_command_outcome(&json!({
+                "rss_sync": { "dry_run": true, "errors": {} }
+            })),
+            ("preview", "preview", "Preview only", "preview")
+        );
+        assert_eq!(
+            classify_arr_command_outcome(&json!({ "grabbed": false })),
+            ("completed", "successful", "Completed", "executed")
+        );
+        assert_eq!(
+            classify_arr_command_outcome(&json!({
+                "scan": [],
+                "execute": { "imported": [], "failed": [] }
+            })),
+            ("completed", "successful", "Completed", "executed")
+        );
+        assert_eq!(
+            classify_arr_command_outcome(&json!({
+                "refreshed": [{ "id": "radarr:1", "errors": {} }]
+            })),
+            ("completed", "successful", "Completed", "executed")
+        );
+
+        // End-to-end command execution preserves synchronous success/preview and rejects unsupported.
+        let dir = tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        std::fs::create_dir_all(&mv_root).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                // The default RSS configuration previews. This isolated manager
+                // has no indexers and must exercise both execution and preview.
+                movie_automation_enabled: true,
+                movie_automation_dry_run: false,
+                movie_root: mv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let added = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Dune",
+                "year": 2021,
+                "tmdbId": 438631,
+                "rootFolderPath": mv_root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+
+        let sync_ok = mgr
+            .arr_compat_command_execute("radarr", json!({ "name": "RssSync" }))
+            .await
+            .unwrap();
+        assert_eq!(sync_ok["status"], "completed");
+        assert_eq!(sync_ok["result"], "successful");
+        assert_eq!(sync_ok["monarrResult"]["outcome"], "executed");
+
+        let preview_ok = mgr
+            .arr_compat_command_execute("radarr", json!({ "name": "RssSync", "dryRun": true }))
+            .await
+            .unwrap();
+        assert_eq!(preview_ok["status"], "preview");
+        assert_eq!(preview_ok["result"], "preview");
+        assert_eq!(preview_ok["monarrResult"]["outcome"], "preview");
+
+        let search_ok = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "MoviesSearch", "movieId": added["id"] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(search_ok["status"], "completed");
+        assert_eq!(search_ok["result"], "successful");
+        assert_eq!(search_ok["monarrResult"]["outcome"], "executed");
+
+        let err = mgr
+            .arr_compat_command_execute("radarr", json!({ "name": "Backup" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Parse(reason) if reason.starts_with("unsupported")));
+        let list = mgr.arr_compat_commands_list("radarr").await.unwrap();
+        let backup_row = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "Backup")
+            .unwrap();
+        assert_eq!(backup_row["status"], "failed");
+        assert_eq!(backup_row["result"], "unsuccessful");
+        assert_eq!(backup_row["monarrResult"]["outcome"], "unsupported");
+    }
+
+    #[tokio::test]
+    async fn movie_rss_reservation_suppresses_pending_ambiguous_just_accepted_and_preserves_editions_upgrades_and_failed_retry(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let now = Utc::now();
+        let make_rss = |items: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>{items}</channel>
+</rss>"#
+            )
+        };
+        let rss_item = |title: &str, hash: &str| {
+            format!(
+                r#"<item>
+      <title>{title}</title>
+      <guid>{hash}</guid>
+      <pubDate>{}</pubDate>
+      <link>magnet:?xt=urn:btih:{hash}</link>
+      <enclosure url="magnet:?xt=urn:btih:{hash}" length="4500000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="25" />
+      <torznab:attr name="tmdbid" value="329865" />
+    </item>"#,
+                (now - Duration::minutes(10)).to_rfc2822()
+            )
+        };
+
+        let std_2160p = "1111222233334444111122223333444411112222";
+        let dir_cut_1080p = "2222333344445555222233334444555522223333";
+        let pending_hash = "3333444455556666333344445555666633334444";
+        let upgrade_1080p = "4444555566667777444455556666777744445555";
+        let retry_1080p = "5555666677778888555566667777888855556666";
+
+        let feed_state = Arc::new(Mutex::new(make_rss(&rss_item(
+            "Arrival.2016.2160p.UHD.BluRay.REMUX-GRP",
+            std_2160p,
+        ))));
+        let feed_srv = Arc::clone(&feed_state);
+        let app = Router::new().route(
+            "/api",
+            get(move || async move { feed_srv.lock().unwrap().clone() }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/api", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory()?;
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let mut idx_cfg = build_torznab_indexer(url);
+        idx_cfg.ignore_env_proxy = Some(true);
+        let indexers = IndexerHub::from_configs(&[idx_cfg], db.clone(), events.clone())?;
+        let backend = Arc::new(MockMovieBackend {
+            transfers: Mutex::new(Vec::new()),
+            save_root: dir.path().join("Downloads"),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mv_root = dir.path().join("Library/movies");
+        std::fs::create_dir_all(&mv_root)?;
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                movie_automation_enabled: true,
+                movie_automation_dry_run: false,
+                movie_download_category: "movies".into(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let item = CatalogItem {
+            id: "radarr:329865".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            external_id: Some("tt2543164".into()),
+            monitored: true,
+            quality_profile: "uhd-remux".into(),
+            root_path: mv_root.join("Arrival (2016)"),
+            status: "wanted".into(),
+            metadata_json: json!({
+                "tmdb_id": 329865,
+                "imdb_id": "tt2543164",
+                "minimum_availability": "released",
+                "digital_release": (now - Duration::days(30)).to_rfc3339(),
+                "runtime": 116,
+            }),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&item).await?;
+
+        // 1. Ambiguous/pending P02 torrent_attempt (ended_at IS NULL, remote_id IS NULL)
+        // suppresses duplicate standard-edition RSS, IRC, search, and push, even for higher quality.
+        let pending_binding = TransferBinding {
+            id: "job-pending-1".into(),
+            info_hash: pending_hash.into(),
+            catalog_item_id: item.id.clone(),
+            node_ids: Vec::new(),
+            indexer_id: Some("ptp".into()),
+            release_title: "Arrival.2016.1080p.WEB-DL-OLD".into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: json!({}),
+            state: TransferBindingState::Snatched,
+            hnr_protected: false,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let attempt = db
+            .reserve_torrent(
+                TransferBackendKind::Qbittorrent,
+                "mock-qbit-movies",
+                Some("movies".into()),
+                &pending_binding,
+            )
+            .await?;
+
+        let rss_pending = mgr.run_movie_rss_sync_cycle(Some(false)).await?;
+        assert!(rss_pending.grabbed.is_empty(), "{rss_pending:?}");
+        assert!(mgr
+            .handle_irc_announce_movie(
+                "racer:catalog",
+                "ptp",
+                "Arrival.2016.2160p.UHD.BluRay.REMUX-IRC",
+                &format!("magnet:?xt=urn:btih:{std_2160p}"),
+                4_500_000_000,
+                true,
+                now,
+            )
+            .await?
+            .is_none());
+        let search_pending = mgr.radarr_compat_search_movie(&item.id).await?;
+        assert_eq!(search_pending["grabbed"], false);
+        assert_eq!(backend.list_transfers().await?.len(), 0);
+
+        // 2. Other edition is NOT suppressed while standard edition is pending.
+        *feed_state.lock().unwrap() = make_rss(&format!(
+            "{}{}",
+            rss_item("Arrival.2016.2160p.UHD.BluRay.REMUX-GRP", std_2160p),
+            rss_item("Arrival.2016.Directors.Cut.1080p.WEB-DL-GRP", dir_cut_1080p),
+        ));
+        let rss_other_ed = mgr.run_movie_rss_sync_cycle(Some(false)).await?;
+        assert_eq!(rss_other_ed.grabbed.len(), 1, "{rss_other_ed:?}");
+        assert_eq!(rss_other_ed.grabbed[0]["info_hash"], dir_cut_1080p);
+        assert_eq!(backend.list_transfers().await?.len(), 1);
+
+        // Reject the pending attempt and blocklist the Director's Cut binding;
+        // now a just-accepted (snatched) standard binding still suppresses duplicate standard RSS.
+        assert!(db.reject_torrent(&attempt.reference()?).await?);
+        db.mark_transfer_binding_blocklisted(dir_cut_1080p, "cleanup")
+            .await?;
+        let snatched_binding = TransferBinding {
+            id: "job-snatched-1".into(),
+            info_hash: pending_hash.into(),
+            catalog_item_id: item.id.clone(),
+            node_ids: Vec::new(),
+            indexer_id: Some("ptp".into()),
+            release_title: "Arrival.2016.720p.WEB-DL-SNATCHED".into(),
+            grab_score: Some(50),
+            grab_cf_score: 0,
+            grab_explanation: json!({}),
+            state: TransferBindingState::Snatched,
+            hnr_protected: false,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_transfer_binding(&snatched_binding).await?;
+        *feed_state.lock().unwrap() = make_rss(&rss_item(
+            "Arrival.2016.2160p.UHD.BluRay.REMUX-GRP",
+            std_2160p,
+        ));
+        let rss_snatched = mgr.run_movie_rss_sync_cycle(Some(false)).await?;
+        assert!(rss_snatched.grabbed.is_empty(), "{rss_snatched:?}");
+
+        // 3. Once imported (seeding + active 720p file), legitimate 1080p upgrade is NOT suppressed.
+        let mut seeding_binding = snatched_binding.clone();
+        seeding_binding.state = TransferBindingState::Seeding;
+        db.upsert_transfer_binding(&seeding_binding).await?;
+        let dl_720 = dir
+            .path()
+            .join("Downloads/Arrival.2016.720p.WEB-DL-SNATCHED.mkv");
+        std::fs::create_dir_all(dl_720.parent().unwrap())?;
+        std::fs::write(&dl_720, b"720p-payload")?;
+        mgr.import_file_for_item(
+            &item.id,
+            &dl_720,
+            "Arrival.2016.720p.WEB-DL-SNATCHED",
+            Some(pending_hash.into()),
+        )
+        .await?;
+
+        *feed_state.lock().unwrap() = make_rss(&rss_item(
+            "Arrival.2016.1080p.WEB-DL-UPGRADE",
+            upgrade_1080p,
+        ));
+        let rss_upgrade = mgr.run_movie_rss_sync_cycle(Some(false)).await?;
+        assert_eq!(rss_upgrade.grabbed.len(), 1, "{rss_upgrade:?}");
+        assert_eq!(rss_upgrade.grabbed[0]["info_hash"], upgrade_1080p);
+
+        // 4. Bounded failed reacquisition: when the upgrade transfer fails & blocklists,
+        // handle_movie_transfer_failed reacquires the next candidate.
+        *feed_state.lock().unwrap() =
+            make_rss(&rss_item("Arrival.2016.1080p.WEB-DL-RETRY", retry_1080p));
+        let fail_out = mgr
+            .handle_movie_transfer_failed(&MonarrEvent::TransferFailed {
+                info_hash: upgrade_1080p.into(),
+                catalog_item_id: Some(item.id.clone()),
+                node_ids: Vec::new(),
+                kind: Some(MediaKind::Movie),
+                release_title: "Arrival.2016.1080p.WEB-DL-UPGRADE".into(),
+                category: Some("movies".into()),
+                verdict: "corrupt".into(),
+                reason: "crc_error".into(),
+                should_blocklist: true,
+                already_blocklisted: false,
+                auto_retry: true,
+                at: now,
+            })
+            .await?;
+        assert!(fail_out.retry_triggered, "{fail_out:?}");
+        assert_eq!(fail_out.retry_skipped_reason, None);
+        assert_eq!(fail_out.retries_in_window, 1);
+        assert!(backend
+            .list_transfers()
+            .await?
+            .iter()
+            .any(|t| t.info_hash.eq_ignore_ascii_case(retry_1080p)));
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn movie_competing_dispatch_suppresses_duplicate_item_edition_grab() -> Result<()> {
+        let dir = tempdir()?;
+        let now = Utc::now();
+        let rss_hash = "aaaa1111bbbb2222aaaa1111bbbb2222aaaa1111";
+        let irc_hash = "cccc3333dddd4444cccc3333dddd4444cccc3333";
+        let rss_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-RSS</title>
+      <guid>rss-1</guid>
+      <pubDate>{}</pubDate>
+      <link>magnet:?xt=urn:btih:{rss_hash}</link>
+      <enclosure url="magnet:?xt=urn:btih:{rss_hash}" length="4500000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="25" />
+      <torznab:attr name="tmdbid" value="329865" />
+    </item>
+  </channel>
+</rss>"#,
+            (now - Duration::minutes(10)).to_rfc2822()
+        );
+        let url = spawn_movie_torznab(Box::leak(rss_xml.into_boxed_str())).await;
+
+        let db = Database::open_in_memory()?;
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let mut idx_cfg = build_torznab_indexer(url);
+        idx_cfg.ignore_env_proxy = Some(true);
+        let indexers = IndexerHub::from_configs(&[idx_cfg], db.clone(), events.clone())?;
+        let backend = Arc::new(MockMovieBackend {
+            transfers: Mutex::new(Vec::new()),
+            save_root: dir.path().join("Downloads"),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mv_root = dir.path().join("Library/movies");
+        std::fs::create_dir_all(&mv_root)?;
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                movie_automation_enabled: true,
+                movie_automation_dry_run: false,
+                movie_download_category: "movies".into(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "radarr:329865".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            external_id: Some("tt2543164".into()),
+            monitored: true,
+            quality_profile: "hd-1080p".into(),
+            root_path: mv_root.join("Arrival (2016)"),
+            status: "wanted".into(),
+            metadata_json: json!({
+                "tmdb_id": 329865,
+                "imdb_id": "tt2543164",
+                "minimum_availability": "released",
+                "digital_release": (now - Duration::days(30)).to_rfc3339(),
+                "runtime": 116,
+            }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+
+        let irc_magnet = format!("magnet:?xt=urn:btih:{irc_hash}");
+        let (rss_res, irc_res) = tokio::join!(
+            mgr.run_movie_rss_sync_cycle(Some(false)),
+            mgr.handle_irc_announce_movie(
+                "racer:catalog",
+                "ptp",
+                "Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-IRC",
+                &irc_magnet,
+                4_500_000_000,
+                true,
+                now,
+            )
+        );
+        let rss_rep = rss_res?;
+        let irc_grab = irc_res?;
+        let total_grabs = rss_rep.grabbed.len() + usize::from(irc_grab.is_some());
+        assert_eq!(
+            total_grabs, 1,
+            "competing RSS and IRC dispatches must produce exactly one grab: rss={rss_rep:?}, irc={irc_grab:?}"
+        );
+        assert_eq!(backend.list_transfers().await?.len(), 1);
+        assert_eq!(
+            db.list_transfer_bindings_for_item("radarr:329865")
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn movie_competing_release_push_and_irc_suppresses_duplicate_grab() -> Result<()> {
+        let dir = tempdir()?;
+        let now = Utc::now();
+        let push_hash = "dddd1111eeee2222dddd1111eeee2222dddd1111";
+        let irc_hash = "eeee3333ffff4444eeee3333ffff4444eeee3333";
+
+        let db = Database::open_in_memory()?;
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
+        let backend = Arc::new(MockMovieBackend {
+            transfers: Mutex::new(Vec::new()),
+            save_root: dir.path().join("Downloads"),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mv_root = dir.path().join("Library/movies");
+        std::fs::create_dir_all(&mv_root)?;
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                movie_automation_enabled: true,
+                movie_automation_dry_run: false,
+                movie_download_category: "movies".into(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "radarr:329865".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            external_id: Some("tt2543164".into()),
+            monitored: true,
+            quality_profile: "hd-1080p".into(),
+            root_path: mv_root.join("Arrival (2016)"),
+            status: "wanted".into(),
+            metadata_json: json!({
+                "tmdb_id": 329865,
+                "imdb_id": "tt2543164",
+                "minimum_availability": "released",
+                "digital_release": (now - Duration::days(30)).to_rfc3339(),
+                "runtime": 116,
+            }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+
+        let irc_magnet = format!("magnet:?xt=urn:btih:{irc_hash}");
+        let (push_res, irc_res) = tokio::join!(
+            mgr.radarr_compat_release_push(json!({
+                "title": "Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-PUSH",
+                "downloadUrl": format!("magnet:?xt=urn:btih:{push_hash}"),
+                "imdbId": "tt2543164",
+                "tmdbId": 329865,
+                "size": 4_500_000_000_u64,
+                "seeders": 25,
+                "protocol": "torrent"
+            })),
+            mgr.handle_irc_announce_movie(
+                "racer:catalog",
+                "ptp",
+                "Arrival.2016.1080p.WEB-DL.DDP5.1.H.264-IRC",
+                &irc_magnet,
+                4_500_000_000,
+                true,
+                now,
+            )
+        );
+        let push_arr = push_res?;
+        let push_grabbed = push_arr[0]["approved"].as_bool() == Some(true);
+        let irc_grab = irc_res?;
+        let total_grabs = usize::from(push_grabbed) + usize::from(irc_grab.is_some());
+        assert_eq!(
+            total_grabs, 1,
+            "competing release_push and IRC dispatches must produce exactly one grab: push={push_arr:?}, irc={irc_grab:?}"
+        );
+        assert_eq!(backend.list_transfers().await?.len(), 1);
+        assert_eq!(
+            db.list_transfer_bindings_for_item("radarr:329865")
+                .await?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rescan_movie_command_and_video_item_preview_live_hold_and_rejections() {
+        let dir = tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        let tv_root = dir.path().join("tv");
+        std::fs::create_dir_all(&mv_root).unwrap();
+        std::fs::create_dir_all(&tv_root).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                tv_root: tv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+
+        assert_eq!(
+            command_preview(&json!({ "dryRun": true }), "rescanseries").unwrap(),
+            true
+        );
+        assert_eq!(
+            command_preview(&json!({ "preview": true }), "rescanmovie").unwrap(),
+            true
+        );
+        assert_eq!(
+            classify_arr_command_outcome(&json!({
+                "preview": true,
+                "scanned": 1,
+                "added": 1,
+                "unchanged": 0,
+                "held": 0
+            })),
+            ("preview", "preview", "Preview only", "preview")
+        );
+
+        let now = Utc::now();
+        let arrival_dir = mv_root.join("Arrival (2016)");
+        std::fs::create_dir_all(&arrival_dir).unwrap();
+        let arrival_file = arrival_dir.join("Arrival (2016).mkv");
+        std::fs::write(&arrival_file, b"arrival-video-v1").unwrap();
+
+        let arrival = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Arrival",
+                "year": 2016,
+                "tmdbId": 329865,
+                "rootFolderPath": mv_root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        let arrival_id = arrival["id"].as_u64().unwrap();
+
+        let dune_dir = mv_root.join("Dune (2021)");
+        std::fs::create_dir_all(&dune_dir).unwrap();
+        let dune = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Dune",
+                "year": 2021,
+                "tmdbId": 438631,
+                "rootFolderPath": mv_root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        let dune_id = dune["id"].as_u64().unwrap();
+
+        // Broad, absent, or path-bearing RescanMovie requests are unsupported.
+        for body in [
+            json!({ "name": "RescanMovie" }),
+            json!({ "name": "RescanMovie", "dryRun": true }),
+            json!({ "name": "RescanMovie", "movieIds": [arrival_id, dune_id] }),
+            json!({ "name": "RescanMovie", "movieId": arrival_id, "path": arrival_dir.to_string_lossy() }),
+        ] {
+            let err = mgr
+                .arr_compat_command_execute("radarr", body)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Parse(ref msg) if msg.starts_with("unsupported")),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Invalid movieId/movieIds combinations fail validation.
+        for body in [
+            json!({ "name": "RescanMovie", "movieId": 0 }),
+            json!({ "name": "RescanMovie", "movieIds": [] }),
+            json!({ "name": "RescanMovie", "movieId": arrival_id, "movieIds": [arrival_id] }),
+        ] {
+            assert!(matches!(
+                mgr.arr_compat_command_execute("radarr", body).await,
+                Err(MonarrError::Parse(_))
+            ));
+        }
+
+        // Cross-domain Sonarr ID must not resolve in Radarr RescanMovie.
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:9001".into(),
+            kind: MediaKind::Tv,
+            title: "Other Show".into(),
+            year: Some(2022),
+            external_id: Some("tvdb:9001".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: tv_root.join("Other Show"),
+            status: "wanted".into(),
+            metadata_json: json!({ "tvdb_id": 9001 }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.get_or_assign_compat_id("sonarr", "item", "sonarr:9001", Some(9001))
+            .await
+            .unwrap();
+        assert!(matches!(
+            mgr.arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieId": 9001 })
+            )
+            .await,
+            Err(MonarrError::NotFound(_))
+        ));
+
+        // Ambiguous preferred compat IDs must not fall back to an arbitrary first item.
+        for suffix in ["a", "b"] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: format!("custom-dup-{suffix}"),
+                kind: MediaKind::Movie,
+                title: format!("Dup {suffix}"),
+                year: Some(2023),
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: mv_root.join(format!("Dup {suffix} (2023)")),
+                status: "wanted".into(),
+                metadata_json: json!({ "radarr_id": 777777 }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            mgr.arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieId": 777777 })
+            )
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+
+        // Preview never changes library.
+        let preview = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieId": arrival_id, "dryRun": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(preview["result"], "preview");
+        assert_eq!(preview["monarrResult"]["outcome"], "preview");
+        assert_eq!(
+            preview["monarrResult"]["scan"],
+            json!({ "preview": true, "scanned": 1, "added": 1, "unchanged": 0, "held": 0 })
+        );
+        assert!(db
+            .list_media_files(Some("radarr:329865".into()))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Live RescanMovie via movieIds registers the file.
+        let live = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieIds": [arrival_id] }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live["status"], "completed");
+        assert_eq!(live["result"], "successful");
+        assert_eq!(live["monarrResult"]["outcome"], "executed");
+        assert_eq!(
+            live["monarrResult"]["scan"],
+            json!({ "preview": false, "scanned": 1, "added": 1, "unchanged": 0, "held": 0 })
+        );
+        assert_eq!(
+            db.list_media_files(Some("radarr:329865".into()))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Second live RescanMovie reports unchanged.
+        let second = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieId": arrival_id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            second["monarrResult"]["scan"],
+            json!({ "preview": false, "scanned": 1, "added": 0, "unchanged": 1, "held": 0 })
+        );
+
+        // Changed file bytes are reported as held in preview without mutating DB, then held on live scan.
+        std::fs::write(&arrival_file, b"arrival-video-v2-changed-size").unwrap();
+        let held_preview = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieId": arrival_id, "preview": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held_preview["status"], "preview");
+        assert_eq!(
+            held_preview["monarrResult"]["scan"],
+            json!({ "preview": true, "scanned": 1, "added": 0, "unchanged": 0, "held": 1 })
+        );
+        assert_eq!(
+            db.list_media_files(Some("radarr:329865".into()))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let held_live = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieId": arrival_id }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            held_live["monarrResult"]["scan"],
+            json!({ "preview": false, "scanned": 1, "added": 0, "unchanged": 0, "held": 1 })
+        );
+        assert!(db
+            .list_media_files(Some("radarr:329865".into()))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Direct rescan_video_item rejects root-level targets and unavailable storage.
+        let mut bad_root_item = db.get_catalog_item("radarr:329865").await.unwrap().unwrap();
+        bad_root_item.root_path = mv_root.clone();
+        assert!(matches!(
+            mgr.rescan_video_item(&bad_root_item, true).await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        let arrival_item = db.get_catalog_item("radarr:329865").await.unwrap().unwrap();
+        let mut missing_cfg = mgr.media_cfg();
+        missing_cfg.movie_root = dir.path().join("unmounted-movies");
+        mgr.update_media_config(missing_cfg);
+        assert!(matches!(
+            mgr.rescan_video_item(&arrival_item, true).await,
+            Err(MonarrError::Policy(_) | MonarrError::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rescan_command_receipts_scrub_forbidden_paths_and_serialize_safely() {
+        let dir = tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        std::fs::create_dir_all(&mv_root).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+
+        let arrival_dir = mv_root.join("Arrival (2016)");
+        std::fs::create_dir_all(&arrival_dir).unwrap();
+        let arrival = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Arrival",
+                "year": 2016,
+                "tmdbId": 329865,
+                "rootFolderPath": mv_root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        let arrival_id = arrival["id"].as_u64().unwrap();
+
+        // Valid scoped preview persists allowlisted scope and dry-run flag.
+        let preview = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RescanMovie", "movieIds": [arrival_id], "preview": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(
+            preview["body"],
+            json!({ "name": "RescanMovie", "movieIds": [arrival_id], "preview": true })
+        );
+
+        // Malformed dryRun flag is parsed before unsupported path, and neither DB nor GET/list leaks forbidden fields.
+        let malformed_err = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({
+                    "name": "RescanMovie",
+                    "movieId": arrival_id,
+                    "path": "/etc/passwd",
+                    "token": "secret-token",
+                    "nested": { "secret": 1 },
+                    "unknown": "drop-me",
+                    "dryRun": "not-a-bool"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            malformed_err,
+            MonarrError::Parse(ref msg) if msg == "invalid dryRun flag"
+        ));
+
+        // Path-bearing RescanMovie without malformed flags is rejected as unsupported, and neither DB nor GET/list leaks forbidden fields.
+        let path_err = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({
+                    "name": "RescanMovie",
+                    "movieId": arrival_id,
+                    "path": "/etc/passwd",
+                    "token": "secret-token",
+                    "nested": { "secret": 1 },
+                    "unknown": "drop-me"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            path_err,
+            MonarrError::Parse(ref msg) if msg == "unsupported radarr command 'RescanMovie'"
+        ));
+
+        let stored_rows = db.list_arr_commands("radarr", 10).await.unwrap();
+        assert_eq!(stored_rows.len(), 3);
+        let failed_rows: Vec<_> = stored_rows
+            .iter()
+            .filter(|r| r.status == "failed")
+            .collect();
+        assert_eq!(failed_rows.len(), 2);
+        let listed = mgr.arr_compat_commands_list("radarr").await.unwrap();
+        assert_eq!(listed.as_array().map(Vec::len), Some(3));
+        assert!(!listed.to_string().contains("/etc/passwd"));
+        assert!(!listed.to_string().contains("secret-token"));
+        assert!(!listed.to_string().contains("not-a-bool"));
+        assert!(!listed.to_string().contains("drop-me"));
+
+        for rejected_row in failed_rows {
+            assert_eq!(
+                rejected_row.body_json,
+                json!({ "name": "RescanMovie", "movieId": arrival_id })
+            );
+            let fetched = mgr
+                .arr_compat_command_get("radarr", rejected_row.id)
+                .await
+                .unwrap();
+            assert_eq!(fetched["status"], "failed");
+            assert_eq!(fetched["result"], "unsuccessful");
+            assert_eq!(
+                fetched["body"],
+                json!({ "name": "RescanMovie", "movieId": arrival_id })
+            );
+            assert!(!fetched.to_string().contains("/etc/passwd"));
+            assert!(!fetched.to_string().contains("secret-token"));
+            assert!(!fetched.to_string().contains("not-a-bool"));
+            assert!(!fetched.to_string().contains("drop-me"));
+        }
+
+        // Older synthetic RescanSeries/RescanMovie rows are scrubbed at serialization too.
+        let old_sonarr = db
+            .insert_arr_command(
+                "sonarr",
+                "RescanSeries",
+                &json!({
+                    "name": "RescanSeries",
+                    "seriesId": 42,
+                    "seriesIds": [42, 43],
+                    "dryRun": true,
+                    "path": "/etc/shadow",
+                    "token": "old-secret",
+                    "nested": { "k": "v" }
+                }),
+            )
+            .await
+            .unwrap();
+        db.finish_arr_command(
+            old_sonarr.id,
+            "failed",
+            "unsuccessful",
+            Some("unsupported sonarr command 'RescanSeries'"),
+            &json!({ "error": "unsupported", "outcome": "unsupported" }),
+        )
+        .await
+        .unwrap();
+
+        let sonarr_list = mgr.arr_compat_commands_list("sonarr").await.unwrap();
+        let sonarr_get = mgr
+            .arr_compat_command_get("sonarr", old_sonarr.id)
+            .await
+            .unwrap();
+        assert_eq!(sonarr_get["name"], "RescanSeries");
+        assert_eq!(sonarr_get["status"], "failed");
+        assert_eq!(
+            sonarr_get["body"],
+            json!({
+                "name": "RescanSeries",
+                "seriesId": 42,
+                "seriesIds": [42, 43],
+                "dryRun": true
+            })
+        );
+        assert!(!sonarr_list.to_string().contains("/etc/shadow"));
+        assert!(!sonarr_list.to_string().contains("old-secret"));
+
+        // Unrelated commands that legitimately take paths are untouched.
+        let scan_body = json!({ "name": "DownloadedMoviesScan", "path": "/downloads/ok" });
+        assert_eq!(
+            sanitize_arr_command_body("DownloadedMoviesScan", &scan_body),
+            scan_body
+        );
+    }
+
+    #[tokio::test]
+    async fn rename_movie_command_requires_explicit_dry_run_false_and_enforces_guards() {
+        let dir = tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        let dl_root = dir.path().join("downloads");
+        std::fs::create_dir_all(&mv_root).unwrap();
+        std::fs::create_dir_all(&dl_root).unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+
+        let now = Utc::now();
+        let added = mgr
+            .radarr_compat_movie_add(json!({
+                "title": "Arrival",
+                "year": 2016,
+                "tmdbId": 329865,
+                "rootFolderPath": mv_root.to_string_lossy()
+            }))
+            .await
+            .unwrap();
+        let movie_id = added["id"].as_u64().unwrap();
+        let item_id = "radarr:329865";
+
+        let rel_title = "Arrival.2016.1080p.WEB-DL-NTb";
+        let src_mkv = dl_root.join(format!("{rel_title}.mkv"));
+        let src_srt = src_mkv.with_extension("en.srt");
+        std::fs::write(&src_mkv, b"arrival-video-payload").unwrap();
+        std::fs::write(&src_srt, b"arrival-subtitle-payload").unwrap();
+
+        let hnr_hash = "deadbeef00001111222233334444555566667777";
+        let mut hnr_binding = TransferBinding {
+            id: "bind-hnr-1".into(),
+            info_hash: hnr_hash.into(),
+            catalog_item_id: item_id.into(),
+            node_ids: Vec::new(),
+            indexer_id: Some("ptp".into()),
+            release_title: rel_title.into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: json!({}),
+            state: TransferBindingState::Seeding,
+            hnr_protected: true,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_transfer_binding(&hnr_binding).await.unwrap();
+
+        let imported = mgr
+            .import_movie_file_canonical(item_id, &src_mkv, rel_title, Some(hnr_hash.into()), None)
+            .await
+            .unwrap();
+        let orig_video = imported.dest_path.clone();
+        let orig_sidecar = orig_video.with_extension("en.srt");
+        assert!(orig_video.exists());
+        assert!(orig_sidecar.exists());
+        while rx.try_recv().is_ok() {}
+
+        let mut naming = mgr.load_radarr_naming().await;
+        naming.rename_movies = true;
+        naming.standard_movie_format = "{Movie Title} ({Release Year}) - {Release Group}".into();
+        db.upsert_naming_config(MediaKind::Movie, &serde_json::to_value(&naming).unwrap())
+            .await
+            .unwrap();
+
+        // Dry run previews without touching files.
+        let preview = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(preview["result"], "preview");
+        assert_eq!(preview["monarrResult"]["outcome"], "preview");
+        let planned_path = PathBuf::from(
+            preview["monarrResult"]["preview"][0]["items"][0]["proposed_path"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_ne!(planned_path, orig_video);
+        assert!(!planned_path.exists());
+        assert!(orig_video.exists());
+        assert!(orig_sidecar.exists());
+
+        // Missing live confirmation (omitted dryRun, snake_case dry_run:false, or non-bool dryRun)
+        // must remain held with zero writes.
+        for body in [
+            json!({ "name": "RenameMovie", "movieId": movie_id }),
+            json!({ "name": "RenameMovie", "movieId": movie_id, "dry_run": false }),
+        ] {
+            let err = mgr
+                .arr_compat_command_execute("radarr", body)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Parse(ref msg) if msg.starts_with("unsupported")),
+                "unexpected error: {err}"
+            );
+        }
+        assert!(matches!(
+            mgr.arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": "false" }),
+            )
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+
+        // Partial/selected file targets must be rejected even with dryRun:false.
+        for body in [
+            json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false, "files": [1] }),
+            json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false, "fileIds": [1] }),
+        ] {
+            let err = mgr
+                .arr_compat_command_execute("radarr", body)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Parse(ref msg) if msg.starts_with("unsupported")),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Ambiguous compat IDs must fail closed.
+        for suffix in ["a", "b"] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: format!("custom-rename-dup-{suffix}"),
+                kind: MediaKind::Movie,
+                title: format!("Dup {suffix}"),
+                year: Some(2023),
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: mv_root.join(format!("Dup {suffix} (2023)")),
+                status: "wanted".into(),
+                metadata_json: json!({ "radarr_id": 888888 }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            mgr.arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": 888888, "dryRun": false }),
+            )
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+
+        // MutationPolicy lock must block live RenameMovie before any file writes.
+        mgr.set_mutation_policy(MutationPolicy {
+            lock_runtime_mutations: true,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: false,
+        });
+        assert!(matches!(
+            mgr.arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false }),
+            )
+            .await,
+            Err(MonarrError::Policy(_))
+        ));
+        mgr.set_mutation_policy(MutationPolicy::default());
+
+        // Safety verdict: HnR-protected file is held without renaming.
+        let held = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held["status"], "completed");
+        assert_eq!(held["monarrResult"]["results"][0]["renamed"], 0);
+        assert_eq!(
+            held["monarrResult"]["results"][0]["items"][0]["safeToRename"],
+            false
+        );
+        assert_eq!(
+            held["monarrResult"]["results"][0]["items"][0]["blockReason"],
+            "hnr_protected"
+        );
+        assert_eq!(
+            held["monarrResult"]["results"][0]["items"][0]["applied"],
+            false
+        );
+        assert!(orig_video.exists());
+        assert!(orig_sidecar.exists());
+        assert!(!planned_path.exists());
+
+        // Release HnR lock -> conflicting destination video or sidecar fails closed without
+        // clobbering pre-existing files, partially renaming, or leaving a stuck receipt.
+        hnr_binding.hnr_protected = false;
+        db.upsert_transfer_binding(&hnr_binding).await.unwrap();
+
+        let new_sidecar = planned_path.with_extension("en.srt");
+        let rename_receipt_key = format!("publication.rename.v1.{}", imported.media_file_id);
+
+        let foreign_video_bytes = b"unrelated-preexisting-video";
+        std::fs::write(&planned_path, foreign_video_bytes).unwrap();
+        let video_collision = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false }),
+            )
+            .await;
+        assert!(
+            matches!(video_collision, Err(MonarrError::Storage(_))),
+            "expected destination video collision to fail: {video_collision:?}"
+        );
+        assert_eq!(std::fs::read(&planned_path).unwrap(), foreign_video_bytes);
+        assert!(!new_sidecar.exists());
+        assert_eq!(
+            std::fs::read(&orig_video).unwrap(),
+            b"arrival-video-payload"
+        );
+        assert_eq!(
+            std::fs::read(&orig_sidecar).unwrap(),
+            b"arrival-subtitle-payload"
+        );
+        assert_eq!(
+            db.verified_media_file(&imported.media_file_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .path,
+            orig_video
+        );
+        assert!(db.get_kv(&rename_receipt_key).await.unwrap().is_none());
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_file(&planned_path).unwrap();
+
+        let foreign_sidecar_bytes = b"unrelated-preexisting-sidecar";
+        std::fs::write(&new_sidecar, foreign_sidecar_bytes).unwrap();
+        let sidecar_collision = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false }),
+            )
+            .await;
+        assert!(
+            matches!(sidecar_collision, Err(MonarrError::Storage(_))),
+            "expected destination sidecar collision to fail: {sidecar_collision:?}"
+        );
+        assert_eq!(std::fs::read(&new_sidecar).unwrap(), foreign_sidecar_bytes);
+        assert!(!planned_path.exists());
+        assert_eq!(
+            std::fs::read(&orig_video).unwrap(),
+            b"arrival-video-payload"
+        );
+        assert_eq!(
+            std::fs::read(&orig_sidecar).unwrap(),
+            b"arrival-subtitle-payload"
+        );
+        assert_eq!(
+            db.verified_media_file(&imported.media_file_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .path,
+            orig_video
+        );
+        assert!(db.get_kv(&rename_receipt_key).await.unwrap().is_none());
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_file(&new_sidecar).unwrap();
+
+        // After resolving conflicts -> explicit dryRun:false executes guarded rename + sidecar recovery.
+        let live = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live["status"], "completed");
+        assert_eq!(live["result"], "successful");
+        assert_eq!(live["monarrResult"]["outcome"], "executed");
+        assert_eq!(live["monarrResult"]["results"][0]["renamed"], 1);
+        assert_eq!(live["monarrResult"]["results"][0]["sidecarsRenamed"], 1);
+        assert_eq!(
+            live["monarrResult"]["results"][0]["items"][0]["applied"],
+            true
+        );
+
+        assert!(!orig_video.exists());
+        assert!(!orig_sidecar.exists());
+        assert_eq!(
+            std::fs::read(&planned_path).unwrap(),
+            b"arrival-video-payload"
+        );
+        assert_eq!(
+            std::fs::read(&new_sidecar).unwrap(),
+            b"arrival-subtitle-payload"
+        );
+        assert_eq!(
+            db.verified_media_file(&imported.media_file_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .path,
+            planned_path
+        );
+        assert!(db.get_kv(&rename_receipt_key).await.unwrap().is_none());
+        assert!(matches!(rx.try_recv(), Ok(MonarrEvent::FileRenamed { .. })));
+
+        // Repeat explicit RenameMovie avoids duplicate rename or duplicate event.
+        let repeat = mgr
+            .arr_compat_command_execute(
+                "radarr",
+                json!({ "name": "RenameMovie", "movieId": movie_id, "dryRun": false }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repeat["status"], "completed");
+        assert_eq!(repeat["monarrResult"]["results"][0]["renamed"], 0);
+        assert_eq!(repeat["monarrResult"]["results"][0]["sidecarsRenamed"], 0);
+        assert_eq!(
+            repeat["monarrResult"]["results"][0]["items"][0]["applied"],
+            false
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(planned_path.exists());
+        assert!(new_sidecar.exists());
+    }
+
+    #[cfg(feature = "tv")]
+    #[tokio::test]
+    async fn video_history_classifies_outcomes_filters_dates_and_projects_items() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let tv_root = dir.path().join("tv");
+        let movie_root = dir.path().join("movies");
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                movie_root: movie_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        let now = Utc::now();
+        let t0 = now - Duration::hours(4);
+        let t1 = now - Duration::hours(3);
+        let t2 = now - Duration::hours(2);
+        let t3 = now - Duration::hours(1);
+
+        // Seed two TV series and one Movie.
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:371980".into(),
+            kind: MediaKind::Tv,
+            title: "Severance".into(),
+            year: Some(2022),
+            external_id: Some("tvdb:371980".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: tv_root.join("Severance"),
+            status: "wanted".into(),
+            metadata_json: json!({
+                "sonarr_id": 15,
+                "tvdb_id": 371980,
+                "root_folder_path": tv_root.to_string_lossy().to_string(),
+            }),
+            created_at: t0,
+            updated_at: t0,
+        })
+        .await
+        .unwrap();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:999999".into(),
+            kind: MediaKind::Tv,
+            title: "Other Show".into(),
+            year: Some(2023),
+            external_id: Some("tvdb:999999".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: tv_root.join("Other Show"),
+            status: "wanted".into(),
+            metadata_json: json!({
+                "sonarr_id": 99,
+                "tvdb_id": 999999,
+                "root_folder_path": tv_root.to_string_lossy().to_string(),
+            }),
+            created_at: t0,
+            updated_at: t0,
+        })
+        .await
+        .unwrap();
+        db.upsert_catalog_nodes_batch(&[
+            monarr_core::CatalogNode {
+                id: "sonarr:371980:s01e01".into(),
+                catalog_item_id: "sonarr:371980".into(),
+                parent_node_id: Some("sonarr:371980:s01".into()),
+                node_kind: monarr_core::CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(1),
+                title: "Good News About Hell".into(),
+                monitored: true,
+                air_or_release_at: Some(t0),
+                status: monarr_core::NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({ "sonarr_episode_id": 101 }),
+                created_at: t0,
+                updated_at: t0,
+            },
+            monarr_core::CatalogNode {
+                id: "sonarr:371980:s02e01".into(),
+                catalog_item_id: "sonarr:371980".into(),
+                parent_node_id: Some("sonarr:371980:s02".into()),
+                node_kind: monarr_core::CatalogNodeKind::Episode,
+                index_number: Some(2),
+                secondary_index: Some(1),
+                title: "Hello Ms Cobel".into(),
+                monitored: true,
+                air_or_release_at: Some(t1),
+                status: monarr_core::NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({ "sonarr_episode_id": 201 }),
+                created_at: t0,
+                updated_at: t0,
+            },
+            monarr_core::CatalogNode {
+                id: "sonarr:999999:s01e01".into(),
+                catalog_item_id: "sonarr:999999".into(),
+                parent_node_id: Some("sonarr:999999:s01".into()),
+                node_kind: monarr_core::CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(1),
+                title: "Foreign Pilot".into(),
+                monitored: true,
+                air_or_release_at: Some(t0),
+                status: monarr_core::NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({ "sonarr_episode_id": 901 }),
+                created_at: t0,
+                updated_at: t0,
+            },
+        ])
+        .await
+        .unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "radarr:329865".into(),
+            kind: MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            external_id: Some("tmdb:329865".into()),
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: movie_root.join("Arrival (2016)"),
+            status: "wanted".into(),
+            metadata_json: json!({
+                "radarr_id": 42,
+                "tmdb_id": 329865,
+                "root_folder_path": movie_root.to_string_lossy().to_string(),
+            }),
+            created_at: t0,
+            updated_at: t0,
+        })
+        .await
+        .unwrap();
+
+        // Insert TV history records covering snatched, imported, failed, blocklisted, and foreign node_id.
+        for rec in [
+            monarr_core::GrabHistoryRecord {
+                id: "gh-tv-1".into(),
+                indexer_id: "btn".into(),
+                catalog_item_id: "sonarr:371980".into(),
+                node_id: Some("sonarr:371980:s01e01".into()),
+                info_hash: Some("aa11".into()),
+                release_title: "Severance.S01E01.1080p.WEB-DL-GRP".into(),
+                score: 100,
+                outcome: "snatched".into(),
+                reason: Some("internal-secret-reason".into()),
+                created_at: t0,
+            },
+            monarr_core::GrabHistoryRecord {
+                id: "gh-tv-2".into(),
+                indexer_id: "btn".into(),
+                catalog_item_id: "sonarr:371980".into(),
+                node_id: Some("sonarr:371980:s02e01".into()),
+                info_hash: Some("bb22".into()),
+                release_title: "Severance.S02E01.1080p.WEB-DL-GRP".into(),
+                score: 120,
+                outcome: "failed".into(),
+                reason: Some("bad-crc".into()),
+                created_at: t1,
+            },
+            monarr_core::GrabHistoryRecord {
+                id: "gh-tv-3".into(),
+                indexer_id: "btn".into(),
+                catalog_item_id: "sonarr:371980".into(),
+                node_id: Some("sonarr:999999:s01e01".into()),
+                info_hash: Some("cc33".into()),
+                release_title: "Severance.S02E01.720p.WEB-DL-GRP".into(),
+                score: 90,
+                outcome: "blocklisted".into(),
+                reason: Some("blocklisted-hash".into()),
+                created_at: t2,
+            },
+            monarr_core::GrabHistoryRecord {
+                id: "gh-tv-4".into(),
+                indexer_id: "btn".into(),
+                catalog_item_id: "sonarr:371980".into(),
+                node_id: Some("sonarr:371980:s02e01".into()),
+                info_hash: Some("dd44".into()),
+                release_title: "Severance.S02E01.2160p.WEB-DL-GRP".into(),
+                score: 200,
+                outcome: "imported".into(),
+                reason: None,
+                created_at: t3,
+            },
+            monarr_core::GrabHistoryRecord {
+                id: "gh-mv-1".into(),
+                indexer_id: "ptp".into(),
+                catalog_item_id: "radarr:329865".into(),
+                node_id: None,
+                info_hash: Some("ee55".into()),
+                release_title: "Arrival.2016.1080p.BluRay-GRP".into(),
+                score: 150,
+                outcome: "failed".into(),
+                reason: Some("private-reason".into()),
+                created_at: t1,
+            },
+            monarr_core::GrabHistoryRecord {
+                id: "gh-mv-2".into(),
+                indexer_id: "ptp".into(),
+                catalog_item_id: "radarr:329865".into(),
+                node_id: None,
+                info_hash: Some("ff66".into()),
+                release_title: "Arrival.2016.2160p.UHD.BluRay-GRP".into(),
+                score: 250,
+                outcome: "imported".into(),
+                reason: None,
+                created_at: t3,
+            },
+        ] {
+            db.insert_grab_history(&rec).await.unwrap();
+        }
+
+        // Shared arr_compat_history_paged must classify failed/blocklisted accurately and align episodeId.
+        let paged_tv = mgr
+            .arr_compat_history_paged(MediaKind::Tv, 1, 20)
+            .await
+            .unwrap();
+        let paged_records = paged_tv["records"].as_array().unwrap();
+        assert_eq!(paged_records.len(), 4);
+        assert_eq!(paged_records[0]["eventType"], "downloadFolderImported");
+        assert_eq!(paged_records[0]["episodeId"], 201);
+        assert_eq!(paged_records[1]["eventType"], "downloadIgnored");
+        assert_eq!(paged_records[2]["eventType"], "downloadFailed");
+        assert_eq!(paged_records[3]["eventType"], "grabbed");
+        assert_eq!(paged_records[3]["episodeId"], 101);
+        assert!(paged_records[2].get("reason").is_none());
+
+        // Native video_history for TV item with ascending=true, include_item=true, include_episode=true.
+        let tv_hist = mgr
+            .video_history(
+                MediaKind::Tv,
+                monarr_core::VideoHistoryQuery {
+                    item_id: Some(15),
+                    include_item: true,
+                    include_episode: true,
+                    ascending: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let tv_rows = tv_hist.as_array().unwrap();
+        assert_eq!(tv_rows.len(), 4);
+        assert_eq!(tv_rows[0]["eventType"], "grabbed");
+        assert_eq!(tv_rows[0]["series"]["id"], 15);
+        assert_eq!(tv_rows[0]["episode"]["id"], 101);
+        assert_eq!(tv_rows[1]["eventType"], "downloadFailed");
+        assert_eq!(tv_rows[2]["eventType"], "downloadIgnored");
+        // Foreign node_id must never attach a foreign item's episode node.
+        assert!(tv_rows[2].get("episode").is_none());
+        assert_eq!(tv_rows[3]["eventType"], "downloadFolderImported");
+        assert_eq!(tv_rows[3]["episode"]["id"], 201);
+
+        // Season filter on TV item.
+        let season1 = mgr
+            .video_history(
+                MediaKind::Tv,
+                monarr_core::VideoHistoryQuery {
+                    item_id: Some(15),
+                    season: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(season1.as_array().unwrap().len(), 1);
+        assert_eq!(season1[0]["episodeId"], 101);
+
+        // Since + event_type filter on Movie with include_item=true.
+        let mv_hist = mgr
+            .video_history(
+                MediaKind::Movie,
+                monarr_core::VideoHistoryQuery {
+                    since: Some(t2),
+                    event_type: Some("downloadFolderImported".into()),
+                    include_item: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mv_rows = mv_hist.as_array().unwrap();
+        assert_eq!(mv_rows.len(), 1);
+        assert_eq!(mv_rows[0]["movieId"], 42);
+        assert_eq!(mv_rows[0]["movie"]["id"], 42);
+        assert_eq!(mv_rows[0]["eventType"], "downloadFolderImported");
+
+        // Safety rejections.
+        assert!(mgr
+            .video_history(
+                MediaKind::Music,
+                monarr_core::VideoHistoryQuery {
+                    since: Some(t0),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .video_history(
+                MediaKind::Music,
+                monarr_core::VideoHistoryQuery {
+                    item_id: Some(1),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .video_history(MediaKind::Tv, monarr_core::VideoHistoryQuery::default())
+            .await
+            .is_err());
+        assert!(mgr
+            .video_history(
+                MediaKind::Tv,
+                monarr_core::VideoHistoryQuery {
+                    item_id: Some(15),
+                    since: Some(t0),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .video_history(
+                MediaKind::Movie,
+                monarr_core::VideoHistoryQuery {
+                    item_id: Some(42),
+                    season: Some(1),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .video_history(
+                MediaKind::Movie,
+                monarr_core::VideoHistoryQuery {
+                    item_id: Some(42),
+                    include_episode: true,
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+        assert!(mgr
+            .video_history(
+                MediaKind::Movie,
+                monarr_core::VideoHistoryQuery {
+                    item_id: Some(42),
+                    event_type: Some("episodeFileDeleted".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn dual_version_movie_rss_sync_grabs_hd_when_uhd_on_disk_and_rejects_downgrade(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let now = Utc::now();
+        let pub_date = (now - Duration::hours(2)).to_rfc2822();
+        let rss_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Fixture.2024.1080p.WEB-DL.DDP5.1.H.264-NTb</title>
+      <guid>rss-dual-1080</guid>
+      <pubDate>{pub_date}</pubDate>
+      <link>magnet:?xt=urn:btih:aaaa2222bbbb3333cccc4444dddd5555eeee6666</link>
+      <enclosure url="magnet:?xt=urn:btih:aaaa2222bbbb3333cccc4444dddd5555eeee6666" length="4000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="25" />
+      <torznab:attr name="tmdbid" value="9902025" />
+    </item>
+  </channel>
+</rss>"#
+        );
+        let url_hd = spawn_movie_torznab(Box::leak(rss_xml.into_boxed_str())).await;
+
+        let db = Database::open_in_memory()?;
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let mut idx_cfg = build_torznab_indexer(url_hd);
+        idx_cfg.ignore_env_proxy = Some(true);
+        let indexers = IndexerHub::from_configs(&[idx_cfg], db.clone(), events.clone())?;
+        let backend = Arc::new(MockMovieBackend {
+            transfers: Mutex::new(Vec::new()),
+            save_root: dir.path().join("Downloads"),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend).await;
+
+        let mv_root = dir.path().join("Library/movies");
+        let item_dir = mv_root.join("Fixture (2024)");
+        std::fs::create_dir_all(&item_dir)?;
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root,
+                movie_automation_enabled: true,
+                movie_automation_dry_run: true,
+                movie_download_category: "movies".into(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            storage,
+            indexers,
+            router,
+            events,
+        );
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "radarr:9902025".into(),
+            kind: MediaKind::Movie,
+            title: "Fixture".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: item_dir.clone(),
+            status: "available".into(),
+            metadata_json: json!({
+                "tmdb_id": 9902025,
+                "allow_dual_version": true,
+                "minimum_availability": "released",
+                "digital_release": (now - Duration::days(30)).to_rfc3339(),
+                "runtime": 115
+            }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+
+        let uhd_path = item_dir.join("Fixture.2024.Bluray-2160p.mkv");
+        std::fs::write(&uhd_path, b"uhd-bytes")?;
+        let uhd_id = db
+            .insert_media_file(&MediaFileEntry {
+                id: "mf-rss-uhd".into(),
+                catalog_item_id: "radarr:9902025".into(),
+                path: uhd_path,
+                size_bytes: 20_000_000_000,
+                dev: 1,
+                ino: 201,
+                quality_label: "Bluray-2160p".into(),
+                score: 0,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await?;
+        db.upsert_media_file_details(&MediaFileDetailsRow {
+            media_file_id: uhd_id,
+            node_ids: Vec::new(),
+            quality_json: serde_json::to_value(QualityModel {
+                quality: ArrQuality::Bluray2160p,
+                ..Default::default()
+            })
+            .unwrap(),
+            custom_formats_json: json!([]),
+            release_group: Some("NTb".into()),
+            scene_name: None,
+            edition: None,
+            languages_json: json!(["English"]),
+            original_file_path: None,
+            updated_at: now,
+        })
+        .await?;
+
+        // RSS sync approves 1080p HD candidate despite 2160p already existing on disk.
+        let rep = mgr.run_movie_rss_sync_cycle(Some(true)).await?;
+        assert_eq!(rep.would_grab.len(), 1);
+        assert_eq!(
+            rep.would_grab[0]["release_title"],
+            "Fixture.2024.1080p.WEB-DL.DDP5.1.H.264-NTb"
+        );
+
+        // Once 1080p HD exists on disk, a 720p RSS candidate is rejected as a downgrade.
+        let hd_path = item_dir.join("Fixture.2024.WEBDL-1080p.mkv");
+        std::fs::write(&hd_path, b"hd-bytes")?;
+        let hd_id = db
+            .insert_media_file(&MediaFileEntry {
+                id: "mf-rss-hd".into(),
+                catalog_item_id: "radarr:9902025".into(),
+                path: hd_path,
+                size_bytes: 4_000_000_000,
+                dev: 1,
+                ino: 202,
+                quality_label: "WEBDL-1080p".into(),
+                score: 0,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await?;
+        db.upsert_media_file_details(&MediaFileDetailsRow {
+            media_file_id: hd_id,
+            node_ids: Vec::new(),
+            quality_json: serde_json::to_value(QualityModel {
+                quality: ArrQuality::Webdl1080p,
+                ..Default::default()
+            })
+            .unwrap(),
+            custom_formats_json: json!([]),
+            release_group: Some("NTb".into()),
+            scene_name: None,
+            edition: None,
+            languages_json: json!(["English"]),
+            original_file_path: None,
+            updated_at: now,
+        })
+        .await?;
+
+        let rss_720 = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+  <channel>
+    <item>
+      <title>Fixture.2024.720p.WEB-DL.DDP5.1.H.264-NTb</title>
+      <guid>rss-dual-720</guid>
+      <pubDate>{pub_date}</pubDate>
+      <link>magnet:?xt=urn:btih:ffff2222bbbb3333cccc4444dddd5555eeee6666</link>
+      <enclosure url="magnet:?xt=urn:btih:ffff2222bbbb3333cccc4444dddd5555eeee6666" length="2000000000" type="application/x-bittorrent" />
+      <torznab:attr name="seeders" value="25" />
+      <torznab:attr name="tmdbid" value="9902025" />
+    </item>
+  </channel>
+</rss>"#
+        );
+        let url_720 = spawn_movie_torznab(Box::leak(rss_720.into_boxed_str())).await;
+        let mut idx_720 = build_torznab_indexer(url_720);
+        idx_720.ignore_env_proxy = Some(true);
+        let events2 = EventBus::default();
+        let mgr_720 = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("Library/movies"),
+                movie_automation_enabled: true,
+                movie_automation_dry_run: true,
+                movie_download_category: "movies".into(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[idx_720], db.clone(), events2.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events2,
+        );
+        let rep_720 = mgr_720.run_movie_rss_sync_cycle(Some(true)).await?;
+        assert!(
+            rep_720.would_grab.is_empty(),
+            "720p downgrade must be rejected once 1080p exists: {:?}",
+            rep_720.would_grab
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn radarr_compat_calendar_filtered_respects_unmonitored() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let events = EventBus::default();
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+        let now = Utc::now();
+        for (id, title, monitored, tmdb) in [
+            ("radarr:101", "Monitored Movie", true, 101u64),
+            ("radarr:102", "Unmonitored Movie", false, 102u64),
+        ] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: id.into(),
+                kind: MediaKind::Movie,
+                title: title.into(),
+                year: Some(2026),
+                external_id: None,
+                monitored,
+                quality_profile: "HD-1080p".into(),
+                root_path: dir.path().join(format!("movies/{title}")),
+                status: "wanted".into(),
+                metadata_json: json!({
+                    "tmdb_id": tmdb,
+                    "minimum_availability": "released",
+                    "digital_release": now.to_rfc3339(),
+                }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+        }
+        let start = Some(now - Duration::days(1));
+        let end = Some(now + Duration::days(1));
+        let monitored_only = mgr
+            .radarr_compat_calendar_filtered(start, end, false)
+            .await?;
+        assert_eq!(monitored_only.as_array().unwrap().len(), 1);
+        assert_eq!(monitored_only[0]["title"], "Monitored Movie");
+
+        let with_unmonitored = mgr
+            .radarr_compat_calendar_filtered(start, end, true)
+            .await?;
+        assert_eq!(with_unmonitored.as_array().unwrap().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn radarr_compat_movie_file_update_batch_persists_across_reopen_enforces_atomicity_and_rejects_unsafe_mutations(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("radarr_mf_update.db");
+        let movie_root = dir.path().join("movies");
+        let m1_dir = movie_root.join("Alpha (2024)");
+        let m2_dir = movie_root.join("Beta (2025)");
+        std::fs::create_dir_all(&m1_dir)?;
+        std::fs::create_dir_all(&m2_dir)?;
+        let f1_path = m1_dir.join("Alpha.2024.720p.WEB-DL-OLD.mkv");
+        let f2_path = m2_dir.join("Beta.2025.720p.WEB-DL-OLD.mkv");
+        let b1 = b"alpha-movie-payload-bytes";
+        let b2 = b"beta-movie-payload-bytes-extra";
+        std::fs::write(&f1_path, b1)?;
+        std::fs::write(&f2_path, b2)?;
+        let id1 = StorageEngine::inspect_file(&f1_path)?;
+        let id2 = StorageEngine::inspect_file(&f2_path)?;
+
+        let build_mgr = |db: Database| -> Result<MediaManager> {
+            let events = EventBus::default();
+            Ok(MediaManager::new(
+                MediaConfig {
+                    movie_root: movie_root.clone(),
+                    ..Default::default()
+                },
+                ImportMode::Copy,
+                db.clone(),
+                StorageEngine::new(db.clone()),
+                IndexerHub::from_configs(&[], db, events.clone())?,
+                TransferRouter::new(ExternalClientsConfig::default()),
+                events,
+            ))
+        };
+
+        let db = Database::open(&db_path)?;
+        let mgr = build_mgr(db.clone())?;
+        let now = Utc::now();
+
+        for (cid, title, year, root_p, mf_id, path, disk, tmdb) in [
+            (
+                "radarr:801",
+                "Alpha",
+                2024,
+                &m1_dir,
+                "radarr:mf:8010",
+                &f1_path,
+                &id1,
+                801u64,
+            ),
+            (
+                "radarr:802",
+                "Beta",
+                2025,
+                &m2_dir,
+                "radarr:mf:8020",
+                &f2_path,
+                &id2,
+                802u64,
+            ),
+        ] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: cid.into(),
+                kind: MediaKind::Movie,
+                title: title.into(),
+                year: Some(year),
+                external_id: Some(format!("tmdb:{tmdb}")),
+                monitored: true,
+                quality_profile: "HD-1080p".into(),
+                root_path: root_p.clone(),
+                status: "available".into(),
+                metadata_json: json!({ "tmdb_id": tmdb }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+            db.insert_media_file(&MediaFileEntry {
+                id: mf_id.into(),
+                catalog_item_id: cid.into(),
+                path: path.clone(),
+                size_bytes: disk.size_bytes,
+                dev: disk.dev,
+                ino: disk.ino,
+                quality_label: "WEBDL-720p".into(),
+                score: 0,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await?;
+            db.upsert_media_file_details(&MediaFileDetailsRow {
+                media_file_id: mf_id.into(),
+                node_ids: vec![],
+                quality_json: serde_json::to_value(QualityModel {
+                    quality: ArrQuality::Webdl720p,
+                    ..Default::default()
+                })
+                .unwrap(),
+                custom_formats_json: json!([]),
+                release_group: Some("OLD".into()),
+                scene_name: Some(format!("{title}.{year}.720p.WEB-DL-OLD")),
+                edition: None,
+                languages_json: json!([{ "id": 1, "name": "English" }]),
+                original_file_path: None,
+                updated_at: now,
+            })
+            .await?;
+        }
+
+        let listed = mgr.radarr_compat_movie_files(None, None).await?;
+        let listed = listed.as_array().unwrap();
+        assert_eq!(listed.len(), 2);
+        #[cfg(unix)]
+        assert!(listed.iter().all(|file| file["monarrVerified"] == true));
+        // Reject empty, duplicate, path/size/movieId tampering, and invalid quality/languages BEFORE any write.
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![]).await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![
+                (8010, json!({ "releaseGroup": "GRP1" })),
+                (8010, json!({ "releaseGroup": "GRP2" })),
+            ])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![(
+                8010,
+                json!({ "path": "/tmp/evil.mkv", "releaseGroup": "NEWGRP" })
+            )])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![(
+                8010,
+                json!({ "size": 999999u64, "releaseGroup": "NEWGRP" })
+            )])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![(
+                8010,
+                json!({ "releaseGroup": "../bad/group" })
+            )])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![(
+                8010,
+                json!({ "quality": { "quality": { "id": 3, "name": "WEBDL-1080p" }, "revision": { "version": -1 } } })
+            )])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![(8010, json!({ "languages": [] }))])
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+
+        // Atomic batch failure: item 1 is valid, item 2 is missing -> item 1 MUST remain unchanged.
+        assert!(matches!(
+            mgr.radarr_compat_movie_file_update_batch(vec![
+                (8010, json!({ "releaseGroup": "SHOULD_ROLLBACK" })),
+                (999999, json!({ "releaseGroup": "MISSING" })),
+            ])
+            .await,
+            Err(MonarrError::NotFound(_))
+        ));
+        let before_check = mgr
+            .radarr_compat_movie_files(None, Some(vec![8010]))
+            .await?;
+        assert_eq!(before_check[0]["releaseGroup"], "OLD");
+
+        // Single update (including full readback fields unchanged) succeeds.
+        let single_out = mgr
+            .radarr_compat_movie_file_update_batch(vec![(
+                8010,
+                json!({
+                    "id": 8010,
+                    "path": f1_path.to_string_lossy(),
+                    "size": id1.size_bytes,
+                    "quality": {
+                        "quality": { "id": 7, "name": "Bluray-1080p" },
+                        "revision": { "version": 2, "real": 0, "isRepack": true }
+                    },
+                    "languages": [{ "id": 2, "name": "French" }],
+                    "releaseGroup": "DON",
+                    "sceneName": "Alpha.2024.1080p.BluRay-DON",
+                    "edition": "Director's Cut"
+                }),
+            )])
+            .await?;
+        assert_eq!(single_out.len(), 1);
+        assert_eq!(single_out[0]["quality"]["quality"]["id"], 7);
+        assert_eq!(single_out[0]["quality"]["revision"]["version"], 2);
+        assert_eq!(single_out[0]["releaseGroup"], "DON");
+        assert_eq!(single_out[0]["edition"], "Director's Cut");
+        assert_eq!(single_out[0]["languages"][0]["name"], "French");
+
+        // Bulk update across both files commits atomically.
+        let bulk_out = mgr
+            .radarr_compat_movie_file_update_batch(vec![
+                (8010, json!({ "releaseGroup": "SPARKS" })),
+                (
+                    8020,
+                    json!({
+                        "quality": { "quality": { "id": 3, "name": "WEBDL-1080p" } },
+                        "releaseGroup": "NTb",
+                        "edition": "Extended"
+                    }),
+                ),
+            ])
+            .await?;
+        assert_eq!(bulk_out.len(), 2);
+
+        // Zero physical file moves or content changes.
+        assert_eq!(std::fs::read(&f1_path)?, b1.as_slice());
+        assert_eq!(std::fs::read(&f2_path)?, b2.as_slice());
+
+        // Close and reopen SQLite Database -> updated metadata persists and reads back cleanly.
+        drop(mgr);
+        drop(db);
+        let db2 = Database::open(&db_path)?;
+        let mgr2 = build_mgr(db2)?;
+        let readback = mgr2
+            .radarr_compat_movie_files(None, Some(vec![8010, 8020]))
+            .await?;
+        let arr = readback.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        let r1 = arr.iter().find(|v| v["id"] == 8010).unwrap();
+        let r2 = arr.iter().find(|v| v["id"] == 8020).unwrap();
+        assert_eq!(r1["releaseGroup"], "SPARKS");
+        assert_eq!(r1["quality"]["quality"]["id"], 7);
+        assert_eq!(r1["edition"], "Director's Cut");
+        assert_eq!(r1["languages"][0]["name"], "French");
+        assert_eq!(r2["releaseGroup"], "NTb");
+        assert_eq!(r2["quality"]["quality"]["id"], 3);
+        assert_eq!(r2["edition"], "Extended");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lidarr_compat_track_file_update_batch_persists_across_reopen_enforces_atomicity_and_rejects_unsafe_mutations(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let db_path = dir.path().join("lidarr_tf_update.db");
+        let music_root = dir.path().join("music");
+        let artist_dir = music_root.join("Signal Band");
+        std::fs::create_dir_all(&artist_dir)?;
+        let t1_path = artist_dir.join("01 - Track One.flac");
+        let t2_path = artist_dir.join("02 - Track Two.flac");
+        std::fs::write(&t1_path, b"flac-track-one-bytes")?;
+        std::fs::write(&t2_path, b"flac-track-two-bytes-longer")?;
+        let id1 = StorageEngine::inspect_file(&t1_path)?;
+        let id2 = StorageEngine::inspect_file(&t2_path)?;
+
+        let build_mgr = |db: Database| -> Result<MediaManager> {
+            let events = EventBus::default();
+            Ok(MediaManager::new(
+                MediaConfig {
+                    music_root: music_root.clone(),
+                    ..Default::default()
+                },
+                ImportMode::Copy,
+                db.clone(),
+                StorageEngine::new(db.clone()),
+                IndexerHub::from_configs(&[], db, events.clone())?,
+                TransferRouter::new(ExternalClientsConfig::default()),
+                events,
+            ))
+        };
+
+        let db = Database::open(&db_path)?;
+        let mgr = build_mgr(db.clone())?;
+        let now = Utc::now();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "music:artist-1".into(),
+            kind: MediaKind::Music,
+            title: "Signal Band".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "Lossless".into(),
+            root_path: artist_dir.clone(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await?;
+
+        for (mf_id, path, disk) in [
+            ("music:tf:1", &t1_path, &id1),
+            ("music:tf:2", &t2_path, &id2),
+        ] {
+            db.insert_media_file(&MediaFileEntry {
+                id: mf_id.into(),
+                catalog_item_id: "music:artist-1".into(),
+                path: path.clone(),
+                size_bytes: disk.size_bytes,
+                dev: disk.dev,
+                ino: disk.ino,
+                quality_label: "FLAC".into(),
+                score: 0,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await?;
+            db.upsert_media_file_details(&MediaFileDetailsRow {
+                media_file_id: mf_id.into(),
+                node_ids: vec![],
+                quality_json: json!({
+                    "quality": { "id": 6, "name": "FLAC" },
+                    "revision": { "version": 1, "real": 0, "isRepack": false }
+                }),
+                custom_formats_json: json!([]),
+                release_group: Some("ORIG".into()),
+                scene_name: None,
+                edition: None,
+                languages_json: json!([]),
+                original_file_path: None,
+                updated_at: now,
+            })
+            .await?;
+        }
+        let cid1 = db
+            .get_or_assign_compat_id("lidarr", "track_file", "music:tf:1", Some(101))
+            .await?;
+        let cid2 = db
+            .get_or_assign_compat_id("lidarr", "track_file", "music:tf:2", Some(102))
+            .await?;
+
+        // Reject path/size/audioTags tampering fail-closed.
+        assert!(matches!(
+            mgr.lidarr_compat_track_file_update_batch(vec![(
+                cid1,
+                json!({ "path": "/tmp/other.flac" })
+            )])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            mgr.lidarr_compat_track_file_update_batch(vec![(
+                cid1,
+                json!({ "audioTags": { "title": "Tampered" } })
+            )])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+
+        // Atomic failure: valid cid1 + invalid cid2 leaves cid1 unchanged.
+        assert!(matches!(
+            mgr.lidarr_compat_track_file_update_batch(vec![
+                (cid1, json!({ "releaseGroup": "SHOULD_NOT_SAVE" })),
+                (cid2, json!({ "size": 12345u64 })),
+            ])
+            .await,
+            Err(MonarrError::Parse(_))
+        ));
+        let det1_before = db
+            .get_media_file_details("music:tf:1")
+            .await?
+            .expect("det1 exists");
+        assert_eq!(det1_before.release_group.as_deref(), Some("ORIG"));
+
+        // Valid atomic batch update.
+        let updated = mgr
+            .lidarr_compat_track_file_update_batch(vec![
+                (
+                    cid1,
+                    json!({
+                        "quality": {
+                            "quality": { "id": 20, "name": "FLAC 24bit" },
+                            "revision": { "version": 2, "real": 0, "isRepack": false }
+                        },
+                        "releaseGroup": "VINYL",
+                        "sceneName": "Signal.Band-Album-24BIT-FLAC-VINYL"
+                    }),
+                ),
+                (
+                    cid2,
+                    json!({
+                        "quality": { "quality": { "id": 20, "name": "FLAC 24bit" } },
+                        "releaseGroup": "VINYL"
+                    }),
+                ),
+            ])
+            .await?;
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0]["quality"]["quality"]["id"], 20);
+        assert_eq!(updated[0]["releaseGroup"], "VINYL");
+        assert!(t1_path.exists() && t2_path.exists());
+
+        // Reopen SQLite Database and confirm durability.
+        drop(mgr);
+        drop(db);
+        let db2 = Database::open(&db_path)?;
+        let det1 = db2
+            .get_media_file_details("music:tf:1")
+            .await?
+            .expect("det1 persisted");
+        let det2 = db2
+            .get_media_file_details("music:tf:2")
+            .await?
+            .expect("det2 persisted");
+        assert_eq!(det1.release_group.as_deref(), Some("VINYL"));
+        assert_eq!(det1.quality_json["quality"]["id"], 20);
+        assert_eq!(
+            det1.scene_name.as_deref(),
+            Some("Signal.Band-Album-24BIT-FLAC-VINYL")
+        );
+        assert_eq!(det2.release_group.as_deref(), Some("VINYL"));
+        assert_eq!(det2.quality_json["quality"]["id"], 20);
+        Ok(())
+    }
+
+    #[cfg(feature = "movies")]
+    #[tokio::test]
+    async fn w07_exit_movie_import_list_uses_backlog_intent_and_persists_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let idx_hits = Arc::new(AtomicUsize::new(0));
+        let hits_r = Arc::clone(&idx_hits);
+        let app = Router::new().route(
+            "/api",
+            get(move || {
+                hits_r.fetch_add(1, Ordering::SeqCst);
+                async { r#"<rss version="2.0"><channel></channel></rss>"# }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let mv_root = dir.path().join("movies");
+        tokio::fs::create_dir_all(&mv_root).await.unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let idx_cfg = IndexerConfig {
+            id: "w07-mv-idx".into(),
+            name: "W07 Movie".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/api"),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            priority: 1,
+            categories: vec![2000],
+            max_queries_per_hour: Some(3),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+            ..Default::default()
+        };
+        let indexers = IndexerHub::from_configs(&[idx_cfg], db.clone(), events.clone()).unwrap();
+        // Warm 1 slot so only interactive_reserve=2 remains.
+        let _ = indexers
+            .search_with_intent(
+                &SearchQuery {
+                    text: Some("warmup".into()),
+                    kind: Some(MediaKind::Movie),
+                    categories: vec![2000],
+                    ..Default::default()
+                },
+                IndexerSearchIntent::RssSync,
+            )
+            .await;
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(indexers.remaining_hourly_quota("w07-mv-idx").await, Some(2));
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: mv_root.clone(),
+                movie_automation_enabled: true,
+                movie_automation_dry_run: false,
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            indexers.clone(),
+            TransferRouter::new(ExternalClientsConfig::default()),
+            events,
+        );
+
+        mgr.radarr_compat_import_list_upsert(
+            &json!({
+                "name": "W07 Inline Search List",
+                "implementation": "TMDbListImport",
+                "enabled": true,
+                "enableAuto": true,
+                "searchOnAdd": true,
+                "qualityProfile": "HD-1080p",
+                "rootFolderPath": mv_root.to_string_lossy(),
+                "config": {
+                    "items": [
+                        { "tmdbId": 777001, "title": "Reserve Protected Movie", "year": 2020 }
+                    ]
+                }
+            }),
+            Some(1),
+        )
+        .await
+        .unwrap();
+
+        // Provision + searchOnAdd uses BacklogHunt -> yields cleanly before hitting indexers!
+        let sync1 = mgr.sync_movie_import_lists(None).await.unwrap();
+        assert_eq!(sync1["runs"][0]["added"], 1);
+        assert_eq!(idx_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(indexers.remaining_hourly_quota("w07-mv-idx").await, Some(2));
+
+        // Broken URL list persists backoff on automatic sweep while manual single-list still executes.
+        let bad_up = mgr
+            .radarr_compat_import_list_upsert(
+                &json!({
+                    "name": "Bad Remote List",
+                    "implementation": "CustomListImport",
+                    "enabled": true,
+                    "enableAuto": false,
+                    "searchOnAdd": false,
+                    "qualityProfile": "HD-1080p",
+                    "rootFolderPath": mv_root.to_string_lossy(),
+                    "config": { "url": "http://127.0.0.1:9/bad.json" }
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        let bad_id = bad_up["id"].as_i64().unwrap().to_string();
+        let _sync_bad = mgr.sync_movie_import_lists(None).await.unwrap();
+        let sync_backoff = mgr.sync_movie_import_lists(None).await.unwrap();
+        let runs_arr = sync_backoff["runs"].as_array().unwrap();
+        let skipped_bad = runs_arr
+            .iter()
+            .find(|r| r["name"] == "Bad Remote List")
+            .expect("bad list run present");
+        assert_eq!(skipped_bad["skippedBackoff"], true);
+
+        let manual = mgr.sync_movie_import_lists(Some(&bad_id)).await.unwrap();
+        assert_ne!(manual["runs"][0]["skippedBackoff"], true);
     }
 }

@@ -1,0 +1,581 @@
+{
+  "as_of": "2026-12-12",
+  "scope": "Static audit with no installation overlay. Fixture links describe sources and include refusal cases. Historical tests use independent builds.",
+  "inventory": {
+    "api": 1015,
+    "baseline_path_candidates": 196,
+    "candidate": {
+      "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+      "declared_features": {
+        "arr-ecosystem": [
+          "arr-ecosystem",
+          "collections",
+          "integrity",
+          "live-tv",
+          "media-feeds",
+          "notifications",
+          "policy-sync",
+          "requests",
+          "retention",
+          "transcode"
+        ],
+        "default": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "default",
+          "full",
+          "guardian",
+          "horizon",
+          "indexers",
+          "integrity",
+          "live-tv",
+          "maker",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "mediaserver",
+          "notifications",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "transcode",
+          "usenet",
+          "web"
+        ],
+        "nas-mediacenter": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "guardian",
+          "horizon",
+          "indexers",
+          "live-tv",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "nas-mediacenter",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "web"
+        ],
+        "web": [
+          "web"
+        ]
+      },
+      "dirty": true,
+      "lock_sha256": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+      "rustc": [
+        "rustc 1.88.0 (6b00bc388 2025-06-23)",
+        "binary: rustc",
+        "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+        "commit-date: 2025-06-23",
+        "host: aarch64-apple-darwin",
+        "release: 1.88.0",
+        "LLVM version: 20.1.5"
+      ],
+      "source_sha256": "09d63c5a90425220e55f360fbca3b65d75e9dbacb5fcdce0a6cfac1e18ca6182"
+    },
+    "case_sensitive": 207,
+    "discovered": 25,
+    "path_candidates": 207,
+    "routers": {
+      "Lidarr": {
+        "case_sensitive": 0,
+        "operations": 226
+      },
+      "Prowlarr": {
+        "case_sensitive": 37,
+        "operations": 118
+      },
+      "Radarr": {
+        "case_sensitive": 72,
+        "operations": 228
+      },
+      "Seerr": {
+        "case_sensitive": 17,
+        "operations": 217
+      },
+      "Sonarr": {
+        "case_sensitive": 81,
+        "operations": 226
+      }
+    },
+    "unmatched": 808,
+    "workflows": 95,
+    "workflows_with_tests": 49
+  },
+  "specification_review": {
+    "Sonarr": {
+      "pinned_source": "https://raw.githubusercontent.com/Sonarr/Sonarr/5c6c271fdabaf3f6dda17511672f1f2ad7596ec5/src/Sonarr.Api.V3/openapi.json",
+      "verified_sha256": "261777767acd7e3031767f769fe22d22af679a89741b2d4aeefa604dfca895d4",
+      "operations": 241,
+      "matrix_by_method": {
+        "GET": {
+          "in_matrix": 114,
+          "matching_template": 43
+        },
+        "POST": {
+          "in_matrix": 45,
+          "matching_template": 13
+        },
+        "PUT": {
+          "in_matrix": 36,
+          "matching_template": 10
+        },
+        "DELETE": {
+          "in_matrix": 31,
+          "matching_template": 15
+        }
+      },
+      "outside_versioned_matrix": [
+        "GET /",
+        "GET /api",
+        "GET /content/{path}",
+        "GET /feed/v3/calendar/sonarr.ics",
+        "GET /loggedout",
+        "GET /login",
+        "GET /login/sso",
+        "GET /logout",
+        "GET /ping",
+        "GET /{path}",
+        "HEAD /ping",
+        "POST /login",
+        "POST /logout/backchannel",
+        "POST /reset-password",
+        "POST /reset-password/request"
+      ]
+    },
+    "Radarr": {
+      "pinned_source": "https://raw.githubusercontent.com/Radarr/Radarr/090704dae8a5b90bda6409ec1c0357a5f048e9aa/src/Radarr.Api.V3/openapi.json",
+      "verified_sha256": "7ca88794b1080e71ca0891b9ce109a2c829a699cc9596fa987493a473dd58196",
+      "operations": 240,
+      "matrix_by_method": {
+        "GET": {
+          "in_matrix": 117,
+          "matching_template": 41
+        },
+        "POST": {
+          "in_matrix": 45,
+          "matching_template": 11
+        },
+        "PUT": {
+          "in_matrix": 36,
+          "matching_template": 8
+        },
+        "DELETE": {
+          "in_matrix": 30,
+          "matching_template": 12
+        }
+      },
+      "outside_versioned_matrix": [
+        "GET /",
+        "GET /api",
+        "GET /content/{path}",
+        "GET /feed/v3/calendar/radarr.ics",
+        "GET /loggedout",
+        "GET /login",
+        "GET /login/sso",
+        "GET /logout",
+        "GET /ping",
+        "GET /{path}",
+        "HEAD /ping",
+        "POST /login"
+      ]
+    },
+    "Prowlarr": {
+      "pinned_source": "https://raw.githubusercontent.com/Prowlarr/Prowlarr/5d73e40df1cb94bb92837ecc222bd66d640060e0/src/Prowlarr.Api.V1/openapi.json",
+      "verified_sha256": "efe3dfb9a928658d8a1f2f307a965fb1275bad2853012a2f9bdc2404215d0fbb",
+      "operations": 129,
+      "matrix_by_method": {
+        "GET": {
+          "in_matrix": 60,
+          "matching_template": 19
+        },
+        "POST": {
+          "in_matrix": 30,
+          "matching_template": 8
+        },
+        "PUT": {
+          "in_matrix": 15,
+          "matching_template": 5
+        },
+        "DELETE": {
+          "in_matrix": 13,
+          "matching_template": 5
+        }
+      },
+      "outside_versioned_matrix": [
+        "GET /",
+        "GET /api",
+        "GET /content/{path}",
+        "GET /login",
+        "GET /logout",
+        "GET /ping",
+        "GET /{id}/api",
+        "GET /{id}/download",
+        "GET /{path}",
+        "HEAD /ping",
+        "POST /login"
+      ]
+    },
+    "Seerr": {
+      "pinned_source": "https://raw.githubusercontent.com/seerr-team/seerr/a60e1da63d94d28c417141ce49eeb25faaaf4b5a/seerr-api.yml",
+      "verified_sha256": "12a8cbd41d83be4a08a5d1c2fcc320899750daf6698d6aa4762e20e8c8d49b8f",
+      "operations": 217,
+      "matrix_by_method": {
+        "GET": {
+          "in_matrix": 114,
+          "matching_template": 16
+        },
+        "POST": {
+          "in_matrix": 75,
+          "matching_template": 1
+        },
+        "PUT": {
+          "in_matrix": 11,
+          "matching_template": 0
+        },
+        "DELETE": {
+          "in_matrix": 17,
+          "matching_template": 0
+        }
+      },
+      "outside_versioned_matrix": []
+    },
+    "Lidarr": {
+      "pinned_source": "https://raw.githubusercontent.com/Lidarr/Lidarr/3331d8a80ddecc714e25d430763122e999583b82/src/Lidarr.Api.V1/openapi.json",
+      "verified_sha256": "4ae9e79e9662898ed4704ce80f091161587a9f0d664f9e518b11a038616e491f",
+      "operations": 236,
+      "matrix_by_method": {
+        "GET": {
+          "in_matrix": 114,
+          "matching_template": 0
+        },
+        "POST": {
+          "in_matrix": 45,
+          "matching_template": 0
+        },
+        "PUT": {
+          "in_matrix": 36,
+          "matching_template": 0
+        },
+        "DELETE": {
+          "in_matrix": 31,
+          "matching_template": 0
+        }
+      },
+      "outside_versioned_matrix": [
+        "GET /",
+        "GET /api",
+        "GET /content/{path}",
+        "GET /feed/v1/calendar/lidarr.ics",
+        "GET /login",
+        "GET /logout",
+        "GET /ping",
+        "GET /{path}",
+        "HEAD /ping",
+        "POST /login"
+      ]
+    }
+  },
+  "inspection_diff": {
+    "previous_inputs": "p01-06-inspection-inputs.sha256",
+    "total_inputs": 92,
+    "changed_input_sha256": {
+      "bin/monarr/src/runtime/tests.rs": "aa569b03a8c5e069bb39de0ef05454c69e5f4cd534bcd75cacf075ea00480659",
+      "bin/monarr/src/transition.rs": "a4c7b9fc5dde5e348fea897126d2b9354abee1db8563cf40f1329785d946de94",
+      "crates/monarr-clients/src/lib.rs": "daf0193b7dde898063d29f73f46bdb8ab831665fc550fc69fc39f6e10320e21a",
+      "crates/monarr-clients/src/transmission_tests.rs": "1f51d0cacfa07179cd62c17ceba8a6b5ad8e5dc749444cad3f2b5816c356dff8",
+      "crates/monarr-clients/src/usenet_queue/files.rs": "ba670abd09479ee68fabca00761eedfbfdfc8492316aae5740568df95aa72eb5",
+      "crates/monarr-clients/src/usenet_queue/tests.rs": "9d68a4aab2affbfb49cf47c5d0647677b64bd9cbfe0288709b8ae58400910293",
+      "crates/monarr-indexers/src/app_sync.rs": "646d946c429a2818e0852787fcae9d5b3f6e86bbaae30f05e7c90b7e6f0e36ac",
+      "crates/monarr-indexers/src/lib.rs": "bbf25c7adc837ae132ef5397460178f6f7cca69fb7f2c88c491d034ca948e7bc",
+      "crates/monarr-indexers/src/torznab.rs": "3fa612cbd1fc0e6bf61a0f2345b1479c238fe31294356dbbd79ec1f3222955d7",
+      "crates/monarr-usenet/src/nntp.rs": "6ad10ca55576a137f3a1e001a6f01dbfce546a0c68aefa00890b4df8555482d2",
+      "crates/monarr-usenet/src/provider_tests.rs": "c9a0ae90312833bddcfb1b14b0ddb5bbea3d75bfb44d22cc624ef7676c17453f"
+    },
+    "affected_links_by_workflow": {
+      "configarr.policy": 1,
+      "decluttarr.duplicates": 1,
+      "jackett.search": 3,
+      "nzbget.native": 1,
+      "nzbget.transfer": 7,
+      "nzbhydra2.group": 1,
+      "prowlarr.config": 3,
+      "prowlarr.sync": 1,
+      "qbittorrent.transfer": 7,
+      "sabnzbd.native": 14,
+      "sabnzbd.transfer": 7,
+      "transition.apply": 2,
+      "transmission.transfer": 5,
+      "usenet.recovery": 6
+    }
+  },
+  "workflow_review": {
+    "01": {
+      "workflows": 1,
+      "linked": 1,
+      "links": 13,
+      "no_fixture_link": []
+    },
+    "02": {
+      "workflows": 2,
+      "linked": 2,
+      "links": 31,
+      "no_fixture_link": []
+    },
+    "03": {
+      "workflows": 8,
+      "linked": 8,
+      "links": 44,
+      "no_fixture_link": []
+    },
+    "04": {
+      "workflows": 14,
+      "linked": 11,
+      "links": 49,
+      "no_fixture_link": [
+        "aria2.transfer",
+        "deluge.transfer",
+        "rtorrent.transfer"
+      ]
+    },
+    "05": {
+      "workflows": 2,
+      "linked": 2,
+      "links": 59,
+      "no_fixture_link": []
+    },
+    "06": {
+      "workflows": 2,
+      "linked": 2,
+      "links": 34,
+      "no_fixture_link": []
+    },
+    "07": {
+      "workflows": 8,
+      "linked": 4,
+      "links": 12,
+      "no_fixture_link": [
+        "huntarr.backlog",
+        "radarr.v3.command.renamemovie",
+        "sonarr.v3.command.renameseries",
+        "sonarr.v3.command.rescanseries"
+      ]
+    },
+    "08": {
+      "workflows": 7,
+      "linked": 2,
+      "links": 4,
+      "no_fixture_link": [
+        "bots.actions",
+        "jellyseerr.migrate",
+        "mobile.compatibility",
+        "ombi.request",
+        "overseerr.migrate"
+      ]
+    },
+    "09": {
+      "workflows": 6,
+      "linked": 2,
+      "links": 2,
+      "no_fixture_link": [
+        "checkrr.inspect",
+        "fileflows.recipe",
+        "unmanic.convert",
+        "unpackerr.extract"
+      ]
+    },
+    "10": {
+      "workflows": 4,
+      "linked": 1,
+      "links": 2,
+      "no_fixture_link": [
+        "lidarr.album",
+        "slskd.transfer",
+        "soularr.match"
+      ]
+    },
+    "11": {
+      "workflows": 7,
+      "linked": 1,
+      "links": 2,
+      "no_fixture_link": [
+        "audiobookshelf.playback",
+        "calibre.handoff",
+        "chaptarr.acquire",
+        "listenarr.narration",
+        "readarr.migrate",
+        "shelfmark.search"
+      ]
+    },
+    "12": {
+      "workflows": 7,
+      "linked": 2,
+      "links": 2,
+      "no_fixture_link": [
+        "kaizoku.chapter",
+        "kapowarr.coverage",
+        "komga.refresh",
+        "mylar3.issue",
+        "suwayomi.archive"
+      ]
+    },
+    "13": {
+      "workflows": 2,
+      "linked": 1,
+      "links": 1,
+      "no_fixture_link": [
+        "sportarr.calendar"
+      ]
+    },
+    "14": {
+      "workflows": 3,
+      "linked": 2,
+      "links": 2,
+      "no_fixture_link": [
+        "ytdl_sub.archive"
+      ]
+    },
+    "15": {
+      "workflows": 5,
+      "linked": 3,
+      "links": 4,
+      "no_fixture_link": [
+        "emby.playback",
+        "tunarr.playout"
+      ]
+    },
+    "16": {
+      "workflows": 10,
+      "linked": 2,
+      "links": 7,
+      "no_fixture_link": [
+        "exportarr.metrics",
+        "homarr.dashboard",
+        "janitorr.retention",
+        "pulsarr.watchlist",
+        "suggestarr.recommend",
+        "tautulli.history",
+        "tracearr.history",
+        "wizarr.invitation"
+      ]
+    },
+    "17": {
+      "workflows": 6,
+      "linked": 2,
+      "links": 7,
+      "no_fixture_link": [
+        "runtime.credentials",
+        "runtime.helpers",
+        "runtime.ingress",
+        "runtime.schedules"
+      ]
+    },
+    "18": {
+      "workflows": 1,
+      "linked": 1,
+      "links": 3,
+      "no_fixture_link": []
+    }
+  },
+  "other_audit_inputs_sha256": {
+    "docs/arr-rebuild/evidence/specs.json": "798a2e446c877c4fc7891c13cd7742efb7d5ab42caba421859a913e7d9634f58",
+    "docs/arr-rebuild/evidence/fixtures.csv": "4b6c54d8fa73622ce5cf4c9f3dc427b2baef304070564e1403e3b592028956cd",
+    "docs/arr-rebuild/evidence/API-matrix.csv": "dde8d9cdc05e8d3b9128a60014401c72d905cbdcedbbf59339240a54c1c31d8c",
+    "docs/arr-rebuild/evidence/workflows.csv": "d9ef392107906d06ce92cca2d11275766f8b65a4aa7f19dffe99e4297e70f0d5",
+    "docs/arr-rebuild/evidence/p01-06-inspection-inputs.sha256": "190e776ad31d3143990d5fd87a2e9fdfc0718fb5096375cbbd55e0e0b706525c",
+    "bin/xtask/src/coverage.rs": "d860e06c1bcca3f2b204b6528b9369810039194bde7d18f0efcf67db367ac0c3",
+    "scripts/arr_coverage.py": "73de08d469bb8f215f9affff99351ca0ce2a38c41d804647de8f14024ad4757d",
+    "scripts/verify_torrent_handoff.py": "2a82561473285bcb4765b591a95579fde7632c05044874e050b4128c862d699f",
+    "scripts/verify_prowlarr_delivery.py": "b949627dd21e4b31efd07b8f393d7f7d8c68ef4a0e4ad12cba88b473f60a757d",
+    "scripts/verify_sab_paused.py": "21f1c49a5405dfd9dc6d63f6979846d542913cacd5ce845610e3f7f1607b8ac3",
+    "scripts/verify_nzbget_retry.py": "e3017785ab5f13144059281749d876fb359d6ca49de624873686d824fc91e184",
+    "scripts/queue_mcp.py": "74a731646c093bbbec1ce5f347eb5b208c30924770bd4b964383f4ea92026908",
+    "scripts/retry_browser.cjs": "5b111865dbf56f4b0ea7792d42146ae8f2765d983af35c486dea22d84aaf3238"
+  },
+  "checks": {
+    "prior_client_core": {
+      "scope": "Earlier local 37 client and 2 core tests before runtime integration. Exact candidate was not captured.",
+      "results": {
+        "config::transmission::tests::transmission_instances_reject_ambiguous_or_invalid_routes_atomically": "ok",
+        "config::transmission::tests::transmission_instances_reorder_and_replace_without_moving_credentials": "ok",
+        "submission::tests::bound_submission_transmission_lost_reply_is_unknown_and_never_resent": "ok",
+        "submission::tests::bound_submission_transmission_refuses_duplicate_and_roundtrips_exact_labels": "ok",
+        "tests::lossless_migration_qbit_to_transmission_and_rollback": "ok",
+        "tests::qbit_and_transmission_refuse_redirects_and_validate_ssrf_urls": "ok",
+        "tests::transmission_adapter_handles_409_session_handshake": "ok",
+        "transmission_tests::transmission_both_protocols_verify_slots_labels_and_session_rotation": "ok",
+        "transmission_tests::transmission_json_rpc_submission_confirms_only_one_correlated_result": "ok",
+        "transmission_tests::transmission_named_instances_isolate_hash_sessions_and_writes": "ok",
+        "transmission_tests::transmission_session_metadata_promotes_without_a_csrf_challenge": "ok",
+        "usenet_queue::tests::both_queues_require_verified_history_and_stable_mapped_output": "ok",
+        "usenet_queue::tests::edits_test::queue_edit_inspection_and_owned_file_pause_require_readback": "ok",
+        "usenet_queue::tests::edits_test::queue_edit_paused_sab_never_sends_an_implicit_resume": "ok",
+        "usenet_queue::tests::edits_test::queue_edit_rejects_foreign_members_and_unverified_changes": "ok",
+        "usenet_queue::tests::edits_test::queue_edit_retry_processing_refuses_redownload_ambiguity_and_unsafe_targets": "ok",
+        "usenet_queue::tests::edits_test::queue_edit_retry_processing_requires_readback_and_never_replays_after_restart": "ok",
+        "usenet_queue::tests::edits_test::queue_edit_sab_failed_history_requires_fresh_owner_and_never_retries": "ok",
+        "usenet_queue::tests::edits_test::queue_edit_scopes_order_priority_files_and_category_across_lost_replies": "ok",
+        "usenet_queue::tests::edits_test::queue_mount_replacement_holds_before_confirmation_and_offline_replay": "ok",
+        "usenet_queue::tests::explicit_rejection_allows_retry_but_contradictory_replies_hold": "ok",
+        "usenet_queue::tests::external_usenet_replay_requires_the_accepted_receipt_and_exact_catalog_owner": "ok",
+        "usenet_queue::tests::incomplete_and_failed_history_cannot_publish_output": "ok",
+        "usenet_queue::tests::lost_reply_never_resubmits_and_recovers_by_marker": "ok",
+        "usenet_queue::tests::nzbget_large_progress_warning_and_hidden_duplicate_are_distinct": "ok",
+        "usenet_queue::tests::ordinary_inventory_refuses_borrowed_links_and_restarts_after_same_stamp_rewrite": "ok",
+        "usenet_queue::tests::ordinary_queue_batches_final_history_and_holds_only_changed_owners": "ok",
+        "usenet_queue::tests::public_version_cannot_authorize_sends_and_control_requires_exact_readback": "ok",
+        "usenet_queue::tests::refusals_prevent_credentials_or_unscoped_mutations": "ok",
+        "usenet_queue::tests::sab_contradictory_auth_error_does_not_reissue_the_submission": "ok",
+        "usenet_queue::tests::sab_propagation_delay_keeps_ownership_and_does_not_fail_the_job": "ok",
+        "usenet_queue::tests::sab_storage_requires_stable_scope_live_history_and_the_original_mount": "ok",
+        "usenet_queue::tests::shared_mount_archive_only_and_symlinks_are_not_outputs": "ok",
+        "usenet_queue::tests::two_queues_same_remote_id_route_independently_without_bt": "ok",
+        "usenet_queue::tests::usenet_inventory_rechecks_late_episode_without_widening_single_file_scope": "ok",
+        "usenet_queue::tests::usenet_queue_throttling_survives_reopen_without_reserving_or_blocking_siblings": "ok",
+        "usenet_queue::tests::verified_handoff_never_falls_back_to_a_directory_on_mode_change": "ok",
+        "usenet_queue::tests::verified_handoff_only_reads_declared_media_and_rechecks_content": "ok",
+        "usenet_queue::tests::verified_handoff_rechecks_authority_after_hash_before_offline_receipt": "ok"
+      }
+    },
+    "prior_provider": {
+      "scope": "Rust handoff. Local tests added after the cited Linux binary.",
+      "results": {
+        "nntp::tests::tls_client_config_initializes_with_webpki_roots": "ok",
+        "tests::provider_tests::provider_tls_refuses_a_cleartext_endpoint_without_downgrade": "ok",
+        "tests::provider_tests::provider_tls_rejects_expired_and_wrong_identity_before_article": "ok",
+        "tests::provider_tests::provider_tls_rejects_untrusted_certificate_and_uses_healthy_peer": "ok"
+      }
+    },
+    "planning_review": {
+      "scope": "Current macOS ARM64 checkout with default features. Local loopback and temp databases only.",
+      "results": {
+        "proxy_tests::prowlarr_proxy_authenticated_routes_and_revocation": "ok",
+        "proxy_tests::tunnels::prowlarr_proxy_https_connect_and_socks_tunnels": "ok",
+        "proxy_tests::tunnels::prowlarr_proxy_https_ipv6_literals_keep_authority_and_ip_san": "ok",
+        "proxy_tests::tunnels::prowlarr_proxy_https_ipv6_refuses_wrong_san_and_unsupported_routes": "ok",
+        "proxy_tests::tunnels::prowlarr_proxy_socks5_remote_dns_and_ipv6": "ok",
+        "proxy_tests::tunnels::prowlarr_proxy_unsupported_auth_never_goes_direct": "ok",
+        "runtime::tests::torznab_jackett_filters_empty_selector_is_not_all": "ok",
+        "runtime::tests::transmission_instances::transmission_instances_survive_reload_and_project_only_writable_routes": "FAILED",
+        "torznab::tests::torznab_jackett_filters_combine_language_last_test_and_recent_status": "ok",
+        "torznab::tests::torznab_jackett_filters_keep_provider_and_download_scope": "ok",
+        "torznab::tests::torznab_jackett_filters_resolve_cardigann_privacy_before_routing": "ok"
+      },
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr -p monarr-indexers --lib --bin monarr -- --test-threads=2 transmission_instances torznab_jackett_filters_ prowlarr_proxy_",
+      "exit_code": 101,
+      "failure": "bin/monarr/src/runtime/tests/transmission_instances.rs:69 rejects the substring private in the whole configuration. Ordinary field names contain it. The remaining removal and restart assertions were not reached."
+    }
+  }
+}

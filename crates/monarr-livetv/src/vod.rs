@@ -1,20 +1,23 @@
 //! IPTV VOD & Series explorer, lazy Xtream episode lookup, and sequential background download queue.
 
 use crate::dvr::{
-    allowed_livetv_media_roots, move_file_into_place, remove_contained_file,
+    move_file_into_place, register_livetv_output, remove_registered_output,
     sanitize_media_component,
 };
 use crate::ingest::load_source_secret;
-use crate::ingest::xtream::fetch_xc_series_info_json;
+use crate::ingest::xtream::{fetch_xc_series_info_json, parse_json_i64, parse_json_string_id};
 use crate::proxy::web_player::resolve_vod_media;
 use crate::proxy::ClientConnectMeta;
 use crate::{opt_nonempty_str, LiveTvEngine};
 use chrono::Utc;
-use monarr_core::{MonarrError, MonarrEvent, Result};
+use monarr_core::{MediaKind, MonarrError, MonarrEvent, Result};
 use monarr_db::livetv::LiveTvVodDownloadRow;
+use monarr_db::MediaFileEntry;
 use monarr_kernel::{send_with_ssrf_redirects_with_policy, IpScopePolicy, MAX_SSRF_REDIRECT_HOPS};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -47,6 +50,102 @@ fn unique_dest_file(dir: &Path, stem: &str, ext: &str, dl_id: &str) -> PathBuf {
     }
     let short_id = &dl_id[..dl_id.len().min(6)];
     dir.join(format!("{stem} [{short_id}].{ext}"))
+}
+
+fn matches_vod_file_identity(meta: &std::fs::Metadata, file: &MediaFileEntry) -> bool {
+    if !meta.is_file() || meta.len() == 0 || meta.len() != file.size_bytes {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        meta.dev() == file.dev && meta.ino() == file.ino
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+async fn verify_vod_registration_intact(
+    engine: &LiveTvEngine,
+    dl: &LiveTvVodDownloadRow,
+) -> Result<bool> {
+    if dl.status != "completed" {
+        return Ok(false);
+    }
+    let Some(ref out_str) = dl.output_path else {
+        return Ok(false);
+    };
+    let final_path = Path::new(out_str);
+    let owner = format!("livetv:{}", dl.id);
+    let Some(item) = engine.db().get_catalog_item(&owner).await? else {
+        return Ok(false);
+    };
+    if item.metadata_json["source_app"] != "livetv"
+        || item.metadata_json["job_id"] != dl.id
+        || item.root_path != final_path
+        || engine.db().catalog_item_has_identity_hold(&owner).await?
+    {
+        return Ok(false);
+    }
+    let files = engine.db().list_media_files(Some(owner)).await?;
+    let [file] = files.as_slice() else {
+        return Ok(false);
+    };
+    if file.path != final_path {
+        return Ok(false);
+    }
+    let Ok(meta) = tokio::fs::symlink_metadata(final_path).await else {
+        return Ok(false);
+    };
+    Ok(matches_vod_file_identity(&meta, file))
+}
+
+/// The dashboard expects season keys, string IDs and numeric episode numbers.
+/// Xtream providers also return flat lists and arrays indexed by season.
+fn normalize_episodes(raw: Option<&Value>) -> BTreeMap<i64, Vec<Value>> {
+    let mut seasons = BTreeMap::<i64, Vec<Value>>::new();
+    let mut add = |ep: &Value, fallback: i64| {
+        let Some(id) = parse_json_string_id(ep.get("id")) else {
+            return;
+        };
+        let season = parse_json_i64(ep.get("season"))
+            .or_else(|| parse_json_i64(ep.get("season_number")))
+            .unwrap_or(fallback);
+        let mut row = ep.clone();
+        row["id"] = Value::String(id);
+        row["season"] = Value::from(season);
+        if let Some(num) = parse_json_i64(ep.get("episode_num"))
+            .or_else(|| parse_json_i64(ep.get("episode_number")))
+        {
+            row["episode_num"] = Value::from(num);
+        }
+        seasons.entry(season).or_default().push(row);
+    };
+    match raw {
+        Some(Value::Object(map)) => {
+            for (key, rows) in map {
+                if let Some(rows) = rows.as_array() {
+                    for row in rows {
+                        add(row, key.parse().unwrap_or(1));
+                    }
+                }
+            }
+        }
+        Some(Value::Array(rows)) => {
+            for (index, row) in rows.iter().enumerate() {
+                if let Some(nested) = row.as_array() {
+                    for ep in nested {
+                        add(ep, index as i64);
+                    }
+                } else {
+                    add(row, 1);
+                }
+            }
+        }
+        _ => {}
+    }
+    seasons
 }
 
 impl LiveTvEngine {
@@ -95,7 +194,7 @@ impl LiveTvEngine {
             fetch_xc_series_info_json(&self.http, &source, &creds, &mapping.external_id).await?;
         let info = raw.get("info").cloned().unwrap_or_else(|| json!({}));
         let seasons = raw.get("seasons").cloned().unwrap_or_else(|| json!([]));
-        let episodes = raw.get("episodes").cloned().unwrap_or_else(|| json!({}));
+        let episodes = normalize_episodes(raw.get("episodes"));
 
         Ok(json!({
             "vod": mapping,
@@ -109,7 +208,7 @@ impl LiveTvEngine {
         let vod_id = opt_nonempty_str(req.get("vod_id"))
             .or_else(|| opt_nonempty_str(req.get("mapping_id")))
             .ok_or_else(|| MonarrError::Parse("missing vod_id".into()))?;
-        let episode_id = opt_nonempty_str(req.get("episode_id"));
+        let episode_id = parse_json_string_id(req.get("episode_id"));
         let resolved = resolve_vod_media(self, &vod_id, episode_id.as_deref()).await?;
 
         let external_id = episode_id
@@ -120,17 +219,51 @@ impl LiveTvEngine {
         let episode_num = req.get("episode_num").and_then(Value::as_i64);
 
         let existing = self.db.list_livetv_vod_downloads(None).await?;
-        if let Some(dup) = existing.into_iter().find(|d| {
-            d.mapping_id == resolved.mapping.id
-                && d.external_id == external_id
-                && matches!(d.status.as_str(), "queued" | "downloading")
-        }) {
-            return serde_json::to_value(dup).map_err(|e| MonarrError::Internal(e.to_string()));
+        let mut retry_failed_row: Option<LiveTvVodDownloadRow> = None;
+        for dup in existing {
+            if dup.mapping_id != resolved.mapping.id || dup.external_id != external_id {
+                continue;
+            }
+            if matches!(dup.status.as_str(), "queued" | "downloading") {
+                return serde_json::to_value(dup).map_err(|e| MonarrError::Internal(e.to_string()));
+            }
+            if dup.status == "completed"
+                && verify_vod_registration_intact(self, &dup)
+                    .await
+                    .unwrap_or(false)
+            {
+                return serde_json::to_value(dup).map_err(|e| MonarrError::Internal(e.to_string()));
+            }
+            if dup.status == "failed" && retry_failed_row.is_none() {
+                retry_failed_row = Some(dup);
+            }
         }
+
+        let job_id = if let Some(failed) = retry_failed_row {
+            if failed.output_path.is_some() {
+                if let Ok(recovered) = self.livetv_vod_recover_download(&failed.id).await {
+                    return Ok(recovered);
+                }
+            }
+            let active = ACTIVE_VOD_DOWNLOADS
+                .lock()
+                .ok()
+                .is_some_and(|g| g.contains_key(&failed.id));
+            if active {
+                return serde_json::to_value(failed)
+                    .map_err(|e| MonarrError::Internal(e.to_string()));
+            }
+            let stale_part = staging_vod_dir(self).join(format!("{}.part", failed.id));
+            let _ = tokio::fs::remove_file(&stale_part).await;
+            let _ = self.db.delete_livetv_vod_download(&failed.id).await?;
+            failed.id
+        } else {
+            format!("vdl-{}", &Uuid::new_v4().simple().to_string()[..12])
+        };
 
         let now = Utc::now().to_rfc3339();
         let row = LiveTvVodDownloadRow {
-            id: format!("vdl-{}", &Uuid::new_v4().simple().to_string()[..12]),
+            id: job_id,
             mapping_id: resolved.mapping.id.clone(),
             source_id: resolved.source_id.clone(),
             vod_kind: resolved.mapping.vod_kind.clone(),
@@ -204,27 +337,202 @@ impl LiveTvEngine {
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("VOD download '{id}' not found")))?;
 
-        if let Some((_, tok)) = ACTIVE_VOD_DOWNLOADS
+        if ACTIVE_VOD_DOWNLOADS
             .lock()
-            .ok()
-            .and_then(|g| g.get(id).cloned())
+            .is_ok_and(|g| g.contains_key(id))
         {
-            tok.cancel();
+            return Err(MonarrError::Policy(
+                "cancel the download and wait for it to stop before deleting it".into(),
+            ));
         }
 
-        let allowed = allowed_livetv_media_roots(self);
-        let mut deleted_file = false;
-        if delete_file {
-            if let Some(ref p) = dl.output_path {
-                deleted_file = remove_contained_file(p, &allowed).await?;
-            }
-        }
-        let part_path = staging_vod_dir(self).join(format!("{}.part", dl.id));
-        if let Some(p_str) = part_path.to_str() {
-            let _ = remove_contained_file(p_str, &allowed).await;
-        }
+        // Never unlink a .part derived from an ID. Its ownership may have
+        // changed since the attempt, or it may be the only completed copy.
+        let deleted_file = if delete_file && (dl.output_path.is_some() || dl.status == "completed")
+        {
+            remove_registered_output(self, id, &dl.status, dl.output_path.as_deref()).await?
+        } else if delete_file
+            && tokio::fs::try_exists(staging_vod_dir(self).join(format!("{id}.part"))).await?
+        {
+            return Err(MonarrError::Policy(
+                "VOD staging retained for recovery".into(),
+            ));
+        } else {
+            false
+        };
         let deleted = self.db.delete_livetv_vod_download(id).await?;
         Ok(json!({ "deleted": deleted, "deleted_file": deleted_file }))
+    }
+
+    /// Reconcile and publish a failed VOD download only when its provider identity and bytes are verified.
+    pub async fn livetv_vod_recover_download(&self, id: &str) -> Result<Value> {
+        let dl = self
+            .db
+            .get_livetv_vod_download(id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound(format!("VOD download '{id}' not found")))?;
+
+        if dl.status == "completed" {
+            if verify_vod_registration_intact(self, &dl).await? {
+                return serde_json::to_value(&dl).map_err(|e| MonarrError::Internal(e.to_string()));
+            }
+            return Err(MonarrError::Storage(
+                "completed VOD output is missing or mismatched".into(),
+            ));
+        }
+        if dl.status != "failed" {
+            return Err(MonarrError::Policy(format!(
+                "VOD download '{id}' in status '{}' cannot be recovered",
+                dl.status
+            )));
+        }
+
+        {
+            let mut g = ACTIVE_VOD_DOWNLOADS
+                .lock()
+                .map_err(|_| MonarrError::Internal("active VOD lock poisoned".into()))?;
+            if g.contains_key(id) || g.values().any(|(sid, _)| sid == &dl.source_id) {
+                return Err(MonarrError::Policy(
+                    "VOD download is already active for this source".into(),
+                ));
+            }
+            g.insert(
+                id.to_string(),
+                (dl.source_id.clone(), CancellationToken::new()),
+            );
+        }
+        let _guard = ActiveVodDownloadGuard(id.to_string());
+
+        let ep_opt = if dl.vod_kind.eq_ignore_ascii_case("series") {
+            Some(dl.external_id.as_str())
+        } else {
+            None
+        };
+        let resolved = resolve_vod_media(self, &dl.mapping_id, ep_opt).await?;
+        if resolved.source_id != dl.source_id || resolved.mapping.id != dl.mapping_id {
+            return Err(MonarrError::Policy(
+                "VOD provider identity mismatch during recovery".into(),
+            ));
+        }
+
+        let kind = if dl.vod_kind.eq_ignore_ascii_case("series") {
+            MediaKind::Tv
+        } else {
+            MediaKind::Movie
+        };
+
+        let (final_path, bytes) = if let Some(ref out_str) = dl.output_path {
+            let existing_path = PathBuf::from(out_str);
+            let meta = tokio::fs::symlink_metadata(&existing_path)
+                .await
+                .map_err(|e| MonarrError::Storage(format!("VOD output unavailable: {e}")))?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(MonarrError::Storage(
+                    "VOD output is missing or empty".into(),
+                ));
+            }
+            let len = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            if dl.total_bytes.is_some_and(|expected| expected != len)
+                || (dl.bytes_downloaded > 0 && len != dl.bytes_downloaded)
+            {
+                return Err(MonarrError::Storage(
+                    "VOD output byte count mismatch".into(),
+                ));
+            }
+            if let Err(e) =
+                register_livetv_output(self, &dl.id, &dl.title, kind, &existing_path).await
+            {
+                let _ = self
+                    .db
+                    .update_livetv_vod_download_progress(
+                        &dl.id,
+                        "failed",
+                        len,
+                        dl.total_bytes.or(Some(len)),
+                        Some(out_str.clone()),
+                        Some(e.to_string()),
+                    )
+                    .await;
+                return Err(e);
+            }
+            (existing_path, len)
+        } else {
+            let part_path = staging_vod_dir(self).join(format!("{}.part", dl.id));
+            let meta = tokio::fs::symlink_metadata(&part_path)
+                .await
+                .map_err(|e| MonarrError::Storage(format!("staged VOD part unavailable: {e}")))?;
+            if !meta.is_file() || meta.len() == 0 {
+                return Err(MonarrError::Storage(
+                    "staged VOD part file is missing or empty".into(),
+                ));
+            }
+            let len = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            if let Some(expected) = dl.total_bytes {
+                if len != expected {
+                    return Err(MonarrError::Storage(
+                        "staged VOD part file is incomplete or mismatched".into(),
+                    ));
+                }
+            } else if dl.bytes_downloaded <= 0
+                || len != dl.bytes_downloaded
+                || dl.error_msg.as_deref().is_some_and(|m| {
+                    m.contains("interrupted")
+                        || m.contains("stream read error")
+                        || m.contains("incomplete")
+                        || m.contains("preempted")
+                })
+            {
+                return Err(MonarrError::Storage(
+                    "cannot verify completeness of interrupted VOD download".into(),
+                ));
+            }
+
+            let dest = resolve_vod_destination_path(
+                self,
+                &dl,
+                &resolved.mapping.title,
+                resolved.mapping.year,
+                &resolved.container_ext,
+            );
+            move_file_into_place(&part_path, &dest).await?;
+            let dest_str = dest.to_string_lossy().into_owned();
+            if let Err(e) = register_livetv_output(self, &dl.id, &dl.title, kind, &dest).await {
+                let _ = self
+                    .db
+                    .update_livetv_vod_download_progress(
+                        &dl.id,
+                        "failed",
+                        len,
+                        dl.total_bytes.or(Some(len)),
+                        Some(dest_str),
+                        Some(e.to_string()),
+                    )
+                    .await;
+                return Err(e);
+            }
+            (dest, len)
+        };
+
+        let final_str = final_path.to_string_lossy().into_owned();
+        self.db
+            .update_livetv_vod_download_progress(
+                &dl.id,
+                "completed",
+                bytes,
+                dl.total_bytes.or(Some(bytes)),
+                Some(final_str.clone()),
+                None,
+            )
+            .await?;
+        self.events.publish(MonarrEvent::LiveTvVodDownloaded {
+            download_id: dl.id.clone(),
+            title: dl.title.clone(),
+            vod_kind: dl.vod_kind.clone(),
+            output_path: final_str,
+            at: Utc::now(),
+        });
+        let updated = self.db.get_livetv_vod_download(&dl.id).await?.unwrap_or(dl);
+        serde_json::to_value(&updated).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     /// Periodic 5-second worker: runs at most 1 active VOD download per `source_id`.
@@ -289,17 +597,36 @@ async fn execute_vod_download(
     match res {
         Ok((final_path, bytes, total_bytes)) => {
             let final_str = final_path.to_string_lossy().into_owned();
-            let _ = engine
+            let kind = if row.vod_kind.eq_ignore_ascii_case("series") {
+                MediaKind::Tv
+            } else {
+                MediaKind::Movie
+            };
+            let registered =
+                register_livetv_output(&engine, &row.id, &row.title, kind, &final_path).await;
+            if let Err(e) = engine
                 .db()
                 .update_livetv_vod_download_progress(
                     &row.id,
-                    "completed",
+                    if registered.is_ok() {
+                        "completed"
+                    } else {
+                        "failed"
+                    },
                     bytes,
                     total_bytes.or(Some(bytes)),
                     Some(final_str.clone()),
-                    None,
+                    registered.as_ref().err().map(ToString::to_string),
                 )
-                .await;
+                .await
+            {
+                warn!(download_id = %row.id, error = %e, "could not save VOD result");
+                return;
+            }
+            if let Err(e) = registered {
+                warn!(download_id = %row.id, error = %e, "VOD saved but library registration failed");
+                return;
+            }
             engine.events().publish(MonarrEvent::LiveTvVodDownloaded {
                 download_id: row.id.clone(),
                 title: row.title.clone(),
@@ -328,8 +655,12 @@ async fn execute_vod_download(
                 )
                 .await;
         }
-        Err(VodDownloadOutcome::Failed(msg, bytes)) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
+        Err(VodDownloadOutcome::Failed(msg, bytes, total_bytes)) => {
+            if bytes == 0 {
+                let _ = tokio::fs::remove_file(&part_path).await;
+            }
+            // This might be a completed download whose publication failed,
+            // or a pre-existing file that prevented exclusive creation.
             warn!(download_id = %row.id, title = %row.title, error = %msg, "IPTV VOD download failed");
             let _ = engine
                 .db()
@@ -337,7 +668,7 @@ async fn execute_vod_download(
                     &row.id,
                     "failed",
                     bytes,
-                    row.total_bytes,
+                    total_bytes.or(row.total_bytes),
                     None,
                     Some(msg),
                 )
@@ -348,7 +679,7 @@ async fn execute_vod_download(
 
 enum VodDownloadOutcome {
     Cancelled(i64),
-    Failed(String, i64),
+    Failed(String, i64, Option<i64>),
 }
 
 async fn run_vod_download_transfer(
@@ -366,7 +697,7 @@ async fn run_vod_download_transfer(
 
     let resolved = resolve_vod_media(engine, &row.mapping_id, ep_opt)
         .await
-        .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0))?;
+        .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0, None))?;
 
     let guard = engine
         .hub()
@@ -388,7 +719,7 @@ async fn run_vod_download_transfer(
             },
         )
         .await
-        .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0))?;
+        .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0, None))?;
 
     let policy = if resolved.allow_private_ip {
         IpScopePolicy::AllowPrivateButBlockMetadata
@@ -411,12 +742,13 @@ async fn run_vod_download_transfer(
         },
     )
     .await
-    .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0))?;
+    .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), 0, None))?;
 
     if !resp.status().is_success() {
         return Err(VodDownloadOutcome::Failed(
             format!("upstream returned HTTP {}", resp.status().as_u16()),
             0,
+            None,
         ));
     }
 
@@ -428,13 +760,13 @@ async fn run_vod_download_transfer(
         .filter(|n| *n > 0);
 
     if let Some(parent) = part_path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| VodDownloadOutcome::Failed(format!("create staging vod dir: {e}"), 0))?;
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            VodDownloadOutcome::Failed(format!("create staging vod dir: {e}"), 0, total_bytes)
+        })?;
     }
-    let mut file = tokio::fs::File::create(part_path)
-        .await
-        .map_err(|e| VodDownloadOutcome::Failed(format!("create staging part file: {e}"), 0))?;
+    let mut file = tokio::fs::File::create_new(part_path).await.map_err(|e| {
+        VodDownloadOutcome::Failed(format!("create staging part file: {e}"), 0, total_bytes)
+    })?;
 
     let kick = guard.kick_token();
     let mut bytes_downloaded: i64 = 0;
@@ -444,19 +776,19 @@ async fn run_vod_download_transfer(
         tokio::select! {
             biased;
             _ = app_cancel.cancelled() => {
-                return Err(VodDownloadOutcome::Failed("interrupted by shutdown".into(), bytes_downloaded));
+                return Err(VodDownloadOutcome::Failed("interrupted by shutdown".into(), bytes_downloaded, total_bytes));
             }
             _ = user_cancel.cancelled() => {
                 return Err(VodDownloadOutcome::Cancelled(bytes_downloaded));
             }
             _ = kick.cancelled() => {
-                return Err(VodDownloadOutcome::Failed("preempted or kicked by StreamHub".into(), bytes_downloaded));
+                return Err(VodDownloadOutcome::Failed("preempted or kicked by StreamHub".into(), bytes_downloaded, total_bytes));
             }
             chunk = resp.chunk() => {
                 match chunk {
                     Ok(Some(bytes)) => {
                         file.write_all(&bytes).await.map_err(|e| {
-                            VodDownloadOutcome::Failed(format!("write part file: {e}"), bytes_downloaded)
+                            VodDownloadOutcome::Failed(format!("write part file: {e}"), bytes_downloaded, total_bytes)
                         })?;
                         let len = bytes.len() as u64;
                         guard.record_bytes(len);
@@ -478,7 +810,7 @@ async fn run_vod_download_transfer(
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        return Err(VodDownloadOutcome::Failed(format!("stream read error: {e}"), bytes_downloaded));
+                        return Err(VodDownloadOutcome::Failed(format!("stream read error: {e}"), bytes_downloaded, total_bytes));
                     }
                 }
             }
@@ -486,11 +818,22 @@ async fn run_vod_download_transfer(
     }
 
     file.flush().await.map_err(|e| {
-        VodDownloadOutcome::Failed(format!("flush part file: {e}"), bytes_downloaded)
+        VodDownloadOutcome::Failed(
+            format!("flush part file: {e}"),
+            bytes_downloaded,
+            total_bytes,
+        )
     })?;
     drop(file);
     drop(guard);
 
+    if bytes_downloaded == 0 || total_bytes.is_some_and(|expected| expected != bytes_downloaded) {
+        return Err(VodDownloadOutcome::Failed(
+            "empty or incomplete VOD download".into(),
+            bytes_downloaded,
+            total_bytes,
+        ));
+    }
     let final_path = resolve_vod_destination_path(
         engine,
         row,
@@ -500,7 +843,16 @@ async fn run_vod_download_transfer(
     );
     move_file_into_place(part_path, &final_path)
         .await
-        .map_err(|e| VodDownloadOutcome::Failed(e.to_string(), bytes_downloaded))?;
+        .map_err(|e| {
+            VodDownloadOutcome::Failed(
+                format!(
+                    "VOD publication failed, check staged output '{}': {e}",
+                    part_path.display()
+                ),
+                bytes_downloaded,
+                total_bytes,
+            )
+        })?;
 
     Ok((final_path, bytes_downloaded, total_bytes))
 }
@@ -567,5 +919,384 @@ fn build_vod_stem(row: &LiveTvVodDownloadRow, mapping_title: &str, year: Option<
     match year {
         Some(y) if (1900..=2100).contains(&y) => format!("{safe} ({y})"),
         _ => safe,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::store_source_secret;
+    use axum::http::header;
+    use monarr_core::{EventBus, LiveTvModuleConfig, SecretVault};
+    use monarr_db::livetv::{LiveTvSourceRow, LiveTvVodMappingRow};
+    use monarr_db::Database;
+    use monarr_kernel::{
+        ContainerMemoryBudget, HttpClientPool, MemoryPressureMonitor, SharedAdmissionController,
+        MIB,
+    };
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+
+    fn test_engine(dir: &Path) -> LiveTvEngine {
+        let db = Database::open(&dir.join("monarr.db")).unwrap();
+        let vault = SecretVault::from_raw_key([0x42; 32]);
+        let http = HttpClientPool::new().unwrap();
+        let budget = ContainerMemoryBudget::from_cgroup_limit(Some(256 * MIB));
+        let admission = SharedAdmissionController::new(&budget);
+        let memory = Arc::new(MemoryPressureMonitor::new(budget));
+        let events = EventBus::default();
+        LiveTvEngine::new(
+            LiveTvModuleConfig::default(),
+            dir.to_path_buf(),
+            db,
+            vault,
+            http,
+            admission,
+            memory,
+            events,
+        )
+    }
+
+    #[tokio::test]
+    async fn vod_repeated_import_keeps_single_registration_and_recovery_rejects_partial_part() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/movie/u1/p1/888.mp4",
+                axum::routing::get(|| async {
+                    (
+                        [
+                            (header::CONTENT_TYPE, "video/mp4"),
+                            (header::CONTENT_LENGTH, "11"),
+                        ],
+                        b"VODBYTES123".as_slice(),
+                    )
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let movie_root = dir.path().join("movies");
+        let tv_root = dir.path().join("tv");
+        let staging = dir.path().join("staging");
+        let engine = test_engine(dir.path()).with_media_roots(movie_root, tv_root, staging.clone());
+        let mut ev_rx = engine.events().subscribe();
+
+        let now = Utc::now().to_rfc3339();
+        engine
+            .db()
+            .upsert_livetv_source(&LiveTvSourceRow {
+                id: "xc-rep".into(),
+                name: "XC Repeat".into(),
+                kind: "xtream".into(),
+                enabled: true,
+                priority: 1,
+                host_hint: Some("127.0.0.1".into()),
+                vault_secret_key: Some("livetv.source.xc-rep".into()),
+                user_agent: None,
+                max_connections: 1,
+                allow_private_ip: true,
+                refresh_interval_secs: 3600,
+                filter_groups_json: "[]".into(),
+                max_streams_cap: 100,
+                account_status: None,
+                account_expires_at: None,
+                upstream_max_conns: None,
+                last_sync_at: None,
+                last_sync_streams: 0,
+                last_error: None,
+                sync_vod: true,
+                sync_series: true,
+                filter_vod_categories_json: "[]".into(),
+                filter_series_categories_json: "[]".into(),
+                dvr_preempt_live: true,
+                default_stream_format: "ts".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .unwrap();
+        store_source_secret(
+            engine.db(),
+            engine.vault(),
+            "xc-rep",
+            "XC Repeat",
+            &crate::ingest::SourceSecretPayload {
+                url: None,
+                file_path: None,
+                server_url: Some(format!("http://{addr}")),
+                username: Some("u1".into()),
+                password: Some("p1".into()),
+                headers: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        engine
+            .db()
+            .upsert_livetv_vod_mappings_batch(&[LiveTvVodMappingRow {
+                id: "vod-rep-1".into(),
+                source_id: "xc-rep".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "888".into(),
+                title: "Repeat Film".into(),
+                year: Some(2024),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: None,
+                container_ext: Some("mp4".into()),
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            }])
+            .await
+            .unwrap();
+
+        let first = engine
+            .livetv_vod_queue_download(json!({ "vod_id": "vod-rep-1" }))
+            .await
+            .unwrap();
+        let first_id = first["id"].as_str().unwrap().to_string();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    ev_rx.recv().await,
+                    Ok(MonarrEvent::LiveTvVodDownloaded { ref download_id, .. }) if download_id == &first_id
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("first VOD download timed out");
+
+        // Repeat import must reuse the intact completed registration instead of creating a duplicate.
+        let second = engine
+            .livetv_vod_queue_download(json!({ "vod_id": "vod-rep-1" }))
+            .await
+            .unwrap();
+        assert_eq!(second["id"], first_id);
+        assert_eq!(second["status"], "completed");
+        assert_eq!(engine.db().list_media_files(None).await.unwrap().len(), 1);
+        assert_eq!(
+            engine
+                .db()
+                .list_livetv_vod_downloads(None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Partial .part file must be rejected on recovery and retained on disk.
+        let vod_staging = staging.join("vod");
+        std::fs::create_dir_all(&vod_staging).unwrap();
+        let partial_id = "vdl-partial1";
+        let partial_path = vod_staging.join(format!("{partial_id}.part"));
+        std::fs::write(&partial_path, b"PART").unwrap();
+        engine
+            .db()
+            .insert_livetv_vod_download(&LiveTvVodDownloadRow {
+                id: partial_id.into(),
+                mapping_id: "vod-rep-1".into(),
+                source_id: "xc-rep".into(),
+                vod_kind: "movie".into(),
+                external_id: "888".into(),
+                title: "Repeat Film".into(),
+                season_num: None,
+                episode_num: None,
+                container_ext: Some("mp4".into()),
+                status: "failed".into(),
+                bytes_downloaded: 4,
+                total_bytes: Some(11),
+                output_path: None,
+                error_msg: Some("interrupted by shutdown".into()),
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        assert!(engine
+            .livetv_vod_recover_download(partial_id)
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&partial_path).unwrap(), b"PART");
+        assert_eq!(engine.db().list_media_files(None).await.unwrap().len(), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn p15d_vod_failed_transfer_retries_with_idempotent_registration() {
+        use reqwest::StatusCode;
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/movie/u1/p1/999.mp4",
+                axum::routing::get(move || {
+                    let n = attempts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                [(header::CONTENT_TYPE, "text/plain")],
+                                b"".as_slice(),
+                            )
+                        } else {
+                            (
+                                StatusCode::OK,
+                                [(header::CONTENT_TYPE, "video/mp4")],
+                                b"RETRY_OK_VOD".as_slice(),
+                            )
+                        }
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let movie_root = dir.path().join("movies");
+        let tv_root = dir.path().join("tv");
+        let staging = dir.path().join("staging");
+        let engine = test_engine(dir.path()).with_media_roots(movie_root, tv_root, staging.clone());
+        let mut ev_rx = engine.events().subscribe();
+
+        let now = Utc::now().to_rfc3339();
+        engine
+            .db()
+            .upsert_livetv_source(&LiveTvSourceRow {
+                id: "xc-retry".into(),
+                name: "XC Retry".into(),
+                kind: "xtream".into(),
+                enabled: true,
+                priority: 1,
+                host_hint: Some("127.0.0.1".into()),
+                vault_secret_key: Some("livetv.source.xc-retry".into()),
+                user_agent: None,
+                max_connections: 1,
+                allow_private_ip: true,
+                refresh_interval_secs: 3600,
+                filter_groups_json: "[]".into(),
+                max_streams_cap: 100,
+                account_status: None,
+                account_expires_at: None,
+                upstream_max_conns: None,
+                last_sync_at: None,
+                last_sync_streams: 0,
+                last_error: None,
+                sync_vod: true,
+                sync_series: true,
+                filter_vod_categories_json: "[]".into(),
+                filter_series_categories_json: "[]".into(),
+                dvr_preempt_live: true,
+                default_stream_format: "ts".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .await
+            .unwrap();
+        store_source_secret(
+            engine.db(),
+            engine.vault(),
+            "xc-retry",
+            "XC Retry",
+            &crate::ingest::SourceSecretPayload {
+                url: None,
+                file_path: None,
+                server_url: Some(format!("http://{addr}")),
+                username: Some("u1".into()),
+                password: Some("p1".into()),
+                headers: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+        engine
+            .db()
+            .upsert_livetv_vod_mappings_batch(&[LiveTvVodMappingRow {
+                id: "vod-retry-1".into(),
+                source_id: "xc-retry".into(),
+                stream_id: None,
+                vod_kind: "movie".into(),
+                external_id: "999".into(),
+                title: "Retry Movie".into(),
+                year: Some(2026),
+                tmdb_id: None,
+                catalog_item_id: None,
+                category_name: None,
+                container_ext: Some("mp4".into()),
+                metadata_json: "{}".into(),
+                enabled: true,
+                created_at: now.clone(),
+                updated_at: now,
+            }])
+            .await
+            .unwrap();
+
+        let first = engine
+            .livetv_vod_queue_download(json!({ "vod_id": "vod-retry-1" }))
+            .await
+            .unwrap();
+        let job_id = first["id"].as_str().unwrap().to_string();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(row) = engine.db().get_livetv_vod_download(&job_id).await.unwrap() {
+                    if row.status == "failed" {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("expected failed first VOD download");
+        assert!(engine.db().list_media_files(None).await.unwrap().is_empty());
+
+        // Retrying the failed download reuses the same download ID and completes once cleanly.
+        let retried = engine
+            .livetv_vod_queue_download(json!({ "vod_id": "vod-retry-1" }))
+            .await
+            .unwrap();
+        assert_eq!(retried["id"], job_id);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    ev_rx.recv().await,
+                    Ok(MonarrEvent::LiveTvVodDownloaded { ref download_id, .. }) if download_id == &job_id
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("retried VOD download timed out");
+
+        let repeated = engine
+            .livetv_vod_queue_download(json!({ "vod_id": "vod-retry-1" }))
+            .await
+            .unwrap();
+        assert_eq!(repeated["id"], job_id);
+        assert_eq!(repeated["status"], "completed");
+        assert_eq!(engine.db().list_media_files(None).await.unwrap().len(), 1);
+        assert_eq!(
+            engine
+                .db()
+                .list_livetv_vod_downloads(None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        srv.abort();
     }
 }

@@ -608,11 +608,11 @@ pub fn all_presets() -> Vec<IndexerPresetSpec> {
             default_rpm: 20,
             default_burst: 5,
             default_max_qph: Some(300),
-            description: "Any Torznab-compatible tracker or Jackett/Prowlarr endpoint.",
+            description: "Any direct Torznab-compatible tracker endpoint.",
             setup_hint: "Enter the Torznab API endpoint URL and API key.",
             verifies_live: true,
             fields: vec![
-                field_url("https://prowlarr.local/1/api"),
+                field_url("https://tracker.example/api"),
                 field_api_key("API Key", "Torznab API key", Some("torznab_api_key")),
             ],
         },

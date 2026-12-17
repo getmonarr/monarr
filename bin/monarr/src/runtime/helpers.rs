@@ -522,11 +522,46 @@ pub(super) fn apply_detail_artwork(detail: &mut Value, meta_field: &str, entry: 
     }
 }
 
-pub(super) fn read_linux_rss_mib() -> Option<f64> {
-    let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = raw.split_whitespace().nth(1)?.parse().ok()?;
-    let bytes = pages.saturating_mul(4096);
-    Some((bytes as f64) / (1024.0 * 1024.0))
+fn memory_kib(raw: &str, field: &str) -> Option<u64> {
+    raw.lines().find_map(|line| {
+        let mut words = line.strip_prefix(field)?.split_whitespace();
+        let kib = words.next()?.parse::<u64>().ok()?;
+        (words.next()? == "kB").then(|| kib.checked_mul(1024)).flatten()
+    })
+}
+
+pub(super) fn readiness_memory() -> Value {
+    let process = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let host = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let total = memory_kib(&host, "MemTotal:");
+    let available = memory_kib(&host, "MemAvailable:");
+    json!({
+        "rss_bytes": memory_kib(&process, "VmRSS:"),
+        "peak_rss_bytes": memory_kib(&process, "VmHWM:"),
+        "host_total_bytes": total, "host_available_bytes": available,
+        "host_used_bytes": total.zip(available).and_then(|(t,a)| t.checked_sub(a)),
+        "cgroup": monarr_kernel::memory::cgroup_diagnostics()
+    })
+}
+
+pub(super) fn rss_check(rss_mib: Option<f64>) -> (&'static str, String) {
+    let Some(v) = rss_mib.filter(|v| v.is_finite() && *v > 0.0) else {
+        return ("warn", "Process RSS unavailable. Check Linux /proc/self/status before handoff.".into());
+    };
+    let level = if v >= 180.0 { "block" } else if v >= 140.0 { "warn" } else { "ok" };
+    // Round down to avoid displaying the next threshold while the result is still below it.
+    (level, format!("{:.1} MiB resident. Warning at 140 MiB, handoff blocked at 180 MiB. These are process targets, not container limits.", (v * 10.0).floor() / 10.0))
+}
+
+#[test]
+fn readiness_memory_boundaries_and_missing_readings() {
+    assert_eq!(memory_kib("VmRSS:  121 kB", "VmRSS:"), Some(121 * 1024));
+    assert_eq!(memory_kib("VmRSS: 121 pages", "VmRSS:"), None);
+    assert_eq!(rss_check(None).0, "warn");
+    for (v, level) in [(139.999,"ok"),(140.0,"warn"),(140.01,"warn"),(179.999,"warn"),(180.0,"block"),(180.01,"block")] {
+        assert_eq!(rss_check(Some(v)).0, level);
+    }
+    assert!(rss_check(Some(179.999)).1.starts_with("179.9"));
 }
 
 pub(super) async fn open_vault_secret_helper(
@@ -840,6 +875,7 @@ pub(super) fn is_secret_config_key(key: &str) -> bool {
             | "invite_command"
             | "sonarr_compat_api_key"
             | "radarr_compat_api_key"
+            | "lidarr_compat_api_key"
             | "seerr_compat_api_key"
             | "tmdb_api_key"
             | "tvdb_api_key"
@@ -853,6 +889,28 @@ pub(crate) fn validate_config_patch_policy(
     candidate: &MonarrConfig,
     _patch: &Value,
 ) -> Result<()> {
+    crate::email::validate_mail_overlay(current, candidate)?;
+    // Both Plex endpoints can fall back to an existing vault credential. A
+    // runtime URL change cannot carry that credential to another server.
+    if (current.plex.url != candidate.plex.url
+        || current.media.plex_refresh_url != candidate.media.plex_refresh_url)
+        && [
+            current.plex.token.as_ref(),
+            current.media.plex_token.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|token| !token.is_empty())
+    {
+        return Err(MonarrError::Policy(
+            "Plex server changes with a saved token require offline credential rebinding".into(),
+        ));
+    }
+    if current.usenet != candidate.usenet {
+        return Err(MonarrError::Policy(
+            "Usenet providers, queue mappings and processing changes require editing monarr.toml and restarting the daemon".into(),
+        ));
+    }
     if current.mcp.read_only && !candidate.mcp.read_only {
         return Err(MonarrError::Policy(
             "cannot weaken mcp.read_only from true to false via runtime config patch; edit monarr.toml directly and restart"
@@ -875,6 +933,7 @@ pub(crate) fn validate_config_patch_policy(
     feature = "usenet",
     feature = "crossseed",
     feature = "guardian",
+    feature = "media-library",
     test
 ))]
 pub(super) fn configured_download_roots_for_config(cfg: &MonarrConfig) -> Vec<std::path::PathBuf> {
@@ -1061,9 +1120,88 @@ pub(crate) fn validate_and_resolve_transfer_location(
     }
 }
 
+/// Vault slot holding the sealed primary Transmission password.
+pub(crate) const PRIMARY_TRANSMISSION_PASSWORD_SLOT: &str = "clients.transmission.password";
+
+/// Overlay entry naming the endpoint the primary password slot was last
+/// sealed or cleared for. Only the runtime writes it, in the same SQLite
+/// transaction as the slot, and user patches can never supply it.
+pub(crate) const PRIMARY_TRANSMISSION_BINDING_KEY: &str = "transmission_password_binding";
+
 pub(crate) fn sanitize_config_patch_for_overlay(val: &Value) -> Value {
     let normalized = monarr_core::normalize_config_patch_module_aliases(val);
-    sanitize_config_patch_for_overlay_inner(&normalized)
+    let mut sanitized = sanitize_config_patch_for_overlay_inner(&normalized);
+    if let Some(root) = sanitized.as_object_mut() {
+        root.remove(PRIMARY_TRANSMISSION_BINDING_KEY);
+    }
+    sanitized
+}
+
+/// Binding written next to a sealed or cleared primary password slot.
+pub(crate) fn primary_transmission_binding(
+    state: &str,
+    tr: &monarr_core::config::TransmissionConfig,
+) -> Value {
+    json!({"state": state, "url": tr.url, "username": tr.username})
+}
+
+// Reloading applies the overlay over the file config and then refills an
+// empty primary password from the vault slot. A sealed or cleared binding for
+// the resulting endpoint removes the file password, so the rotated slot or the
+// explicit clear wins even on the same endpoint. Without a matching binding an
+// overlay endpoint that differs from the file keeps the file endpoint, so
+// neither the file password nor a legacy slot reaches another client.
+fn bind_primary_transmission_overlay(
+    root: &mut serde_json::Map<String, Value>,
+    binding: Option<Value>,
+    base: &MonarrConfig,
+) {
+    let base_tr = base.clients.transmission.as_ref();
+    let overlay_tr = root
+        .get("clients")
+        .and_then(|c| c.get("transmission"))
+        .cloned();
+    let fields = match &overlay_tr {
+        Some(Value::Object(map)) => map.clone(),
+        None => serde_json::Map::new(),
+        Some(_) => return,
+    };
+    let Some(url) = fields
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| base_tr.map(|t| t.url.clone()))
+    else {
+        return;
+    };
+    let username = match fields.get("username") {
+        Some(v) => v.as_str().map(str::to_owned),
+        None => base_tr.and_then(|t| t.username.clone()),
+    };
+    let trusted = binding.as_ref().is_some_and(|b| {
+        matches!(b["state"].as_str(), Some("sealed" | "cleared"))
+            && b["url"].as_str() == Some(url.as_str())
+            && b["username"].as_str() == username.as_deref()
+    });
+    let moved = base_tr.is_some_and(|t| t.url != url || t.username != username);
+    if !trusted && !moved {
+        return;
+    }
+    let clients = root.entry("clients").or_insert_with(|| json!({}));
+    let Some(clients) = clients.as_object_mut() else {
+        return;
+    };
+    let tr = clients.entry("transmission").or_insert_with(|| json!({}));
+    let Some(tr) = tr.as_object_mut() else {
+        return;
+    };
+    if trusted {
+        tr.insert("password".into(), Value::Null);
+    } else {
+        tr.remove("url");
+        tr.remove("username");
+        tr.remove("password");
+    }
 }
 
 pub(super) fn sanitize_config_patch_for_overlay_inner(val: &Value) -> Value {
@@ -1091,11 +1229,55 @@ pub(super) fn sanitize_config_patch_for_overlay_inner(val: &Value) -> Value {
     }
 }
 
+fn qb_overlay_rebinds_endpoint(
+    qb: &serde_json::Map<String, Value>,
+    base_qb: Option<&monarr_core::config::QbittorrentConfig>,
+) -> bool {
+    let Some(base) = base_qb else {
+        return true;
+    };
+    let url_changed = qb
+        .get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.trim() != base.url.trim());
+    let user_changed = qb
+        .get("username")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u != base.username);
+    url_changed || user_changed
+}
+
+fn prepare_qbit_overlay_entry(
+    qb: &mut serde_json::Map<String, Value>,
+    base_qb: Option<&monarr_core::config::QbittorrentConfig>,
+) {
+    let pw_missing_or_redacted = !qb.contains_key("password")
+        || qb.get("password") == Some(&Value::Null)
+        || qb.get("password").and_then(Value::as_str) == Some("[REDACTED]");
+    let api_key_missing_or_redacted = !qb.contains_key("api_key")
+        || qb.get("api_key").and_then(Value::as_str) == Some("[REDACTED]");
+
+    if qb_overlay_rebinds_endpoint(qb, base_qb) {
+        // Never preserve a base plaintext password or API key onto a changed
+        // qBittorrent endpoint or username; clear both so only an explicit
+        // vault secret can hydrate the rebound instance.
+        if pw_missing_or_redacted {
+            qb.insert("password".into(), json!(""));
+        }
+        if api_key_missing_or_redacted {
+            qb.insert("api_key".into(), Value::Null);
+        }
+    } else if qb.contains_key("url") && pw_missing_or_redacted {
+        qb.insert("password".into(), json!("[REDACTED]"));
+    }
+}
+
 pub(crate) fn prepare_overlay_for_apply(overlay: &Value, base: &MonarrConfig) -> Value {
     let mut prepared = overlay.clone();
     let Some(root) = prepared.as_object_mut() else {
         return prepared;
     };
+    let binding = root.remove(PRIMARY_TRANSMISSION_BINDING_KEY);
     if let Some(arr_sync) = root.get_mut("arr_sync").and_then(Value::as_array_mut) {
         for item in arr_sync {
             if let Some(obj) = item.as_object_mut() {
@@ -1110,13 +1292,11 @@ pub(crate) fn prepare_overlay_for_apply(overlay: &Value, base: &MonarrConfig) ->
     if let Some(clients) = root.get_mut("clients").and_then(Value::as_object_mut) {
         let drop_qb = match clients.get_mut("qbittorrent") {
             Some(Value::Object(qb)) => {
-                if qb.contains_key("url") {
-                    if !qb.contains_key("password") || qb.get("password") == Some(&Value::Null) {
-                        qb.insert("password".into(), json!("[REDACTED]"));
-                    }
-                    false
+                if !qb.contains_key("url") && base.clients.qbittorrent.is_none() {
+                    true
                 } else {
-                    base.clients.qbittorrent.is_none()
+                    prepare_qbit_overlay_entry(qb, base.clients.qbittorrent.as_ref());
+                    false
                 }
             }
             _ => false,
@@ -1130,12 +1310,29 @@ pub(crate) fn prepare_overlay_for_apply(overlay: &Value, base: &MonarrConfig) ->
         {
             for item in instances {
                 if let Some(qb) = item.as_object_mut() {
-                    if qb.contains_key("url")
-                        && (!qb.contains_key("password")
-                            || qb.get("password") == Some(&Value::Null))
-                    {
-                        qb.insert("password".into(), json!("[REDACTED]"));
-                    }
+                    let base_match = qb
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|id| {
+                            base.clients
+                                .qbittorrent_instances
+                                .iter()
+                                .find(|b| b.effective_instance_id().eq_ignore_ascii_case(id))
+                        })
+                        .or_else(|| {
+                            qb.get("url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .and_then(|u| {
+                                    base.clients
+                                        .qbittorrent_instances
+                                        .iter()
+                                        .find(|b| b.url.trim() == u)
+                                })
+                        });
+                    prepare_qbit_overlay_entry(qb, base_match);
                 }
             }
         }
@@ -1149,6 +1346,7 @@ pub(crate) fn prepare_overlay_for_apply(overlay: &Value, base: &MonarrConfig) ->
             clients.remove("transmission");
         }
     }
+    bind_primary_transmission_overlay(root, binding, base);
     prepared
 }
 
@@ -1357,7 +1555,37 @@ pub(super) fn parse_exclusion_tmdb_id(external_id: &str) -> Value {
 pub(super) fn non_template_secret(secret: Option<&SecretString>) -> Option<String> {
     secret
         .map(|s| s.expose_secret().trim().to_string())
-        .filter(|s| !s.is_empty() && !s.starts_with("${secret:"))
+        .filter(|s| !s.is_empty() && s != "[REDACTED]" && !s.starts_with("${secret:"))
+}
+
+// A named credential must never be sent to another instance when its target is missing.
+pub(super) fn qbit_vault_target(
+    cfg: &MonarrConfig,
+    key: &str,
+) -> Option<monarr_core::config::QbittorrentConfig> {
+    let (prefix, field) = key.rsplit_once('.')?;
+    if !matches!(field, "api_key" | "password") {
+        return None;
+    }
+    if matches!(prefix, "qbit" | "clients.qbittorrent") {
+        return cfg.clients.qbittorrent.clone();
+    }
+    let id = prefix.strip_prefix("clients.qbittorrent.")?;
+    cfg.clients
+        .all_qbittorrent_configs()
+        .into_iter()
+        .find(|q| q.effective_instance_id().eq_ignore_ascii_case(id))
+}
+
+pub(super) fn prowlarr_vault_target(
+    cfg: &MonarrConfig,
+) -> Option<&monarr_core::config::ArrSourceConfig> {
+    let mut sources = cfg
+        .arr_sync
+        .iter()
+        .filter(|src| src.enabled && src.kind == ArrAppKind::Prowlarr);
+    let src = sources.next()?;
+    sources.next().is_none().then_some(src)
 }
 
 pub(super) fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<String> {
@@ -1365,25 +1593,16 @@ pub(super) fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<S
         "plex.token" => non_template_secret(cfg.effective_plex_config().token.as_ref()),
         "media.tmdb_api_key" => non_template_secret(cfg.media.tmdb_api_key.as_ref()),
         "media.tvdb_api_key" => non_template_secret(cfg.media.tvdb_api_key.as_ref()),
-        k if k == "qbit.password"
-            || k == "clients.qbittorrent.password"
-            || (k.starts_with("clients.qbittorrent.") && k.ends_with(".password")) =>
-        {
-            let all = cfg.clients.all_qbittorrent_configs();
-            if let Some(inst_id) = k
-                .strip_prefix("clients.qbittorrent.")
-                .and_then(|s| s.strip_suffix(".password"))
-            {
-                all.iter()
-                    .find(|q| q.effective_instance_id().eq_ignore_ascii_case(inst_id))
-                    .and_then(|q| non_template_secret(Some(&q.password)))
-                    .or_else(|| {
-                        all.iter()
-                            .find_map(|q| non_template_secret(Some(&q.password)))
-                    })
+        "media.opensubtitles_api_key" => {
+            non_template_secret(cfg.media.opensubtitles_api_key.as_ref())
+        }
+        "prowlarr.api_key" => non_template_secret(Some(&prowlarr_vault_target(cfg)?.api_key)),
+        k if k.starts_with("clients.qbittorrent.") || k.starts_with("qbit.") => {
+            let target = qbit_vault_target(cfg, k)?;
+            if k.ends_with(".api_key") {
+                non_template_secret(target.api_key.as_ref())
             } else {
-                all.iter()
-                    .find_map(|q| non_template_secret(Some(&q.password)))
+                non_template_secret(Some(&target.password))
             }
         }
         "irc.nickserv_password" => cfg
@@ -1391,7 +1610,15 @@ pub(super) fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<S
             .irc_networks
             .iter()
             .find_map(|n| non_template_secret(n.nickserv_password.as_ref())),
+        "email.password" => non_template_secret(cfg.email.password.as_ref()),
+        "email.muddlemail_provision_token" => non_template_secret(cfg.email.muddlemail_provision_token.as_ref()),
+        "racer.irc_bridge.password" => non_template_secret(cfg.racer.irc_bridge.password.as_ref()),
         "web.auth_token" => non_template_secret(cfg.web.auth_token.as_ref()),
+        "web.usenet_compat.api_key" => non_template_secret(cfg.web.usenet_compat.api_key.as_ref()),
+        "web.sonarr_compat_api_key" => non_template_secret(cfg.web.sonarr_compat_api_key.as_ref()),
+        "web.radarr_compat_api_key" => non_template_secret(cfg.web.radarr_compat_api_key.as_ref()),
+        "web.lidarr_compat_api_key" => non_template_secret(cfg.web.lidarr_compat_api_key.as_ref()),
+        "web.seerr_compat_api_key" => non_template_secret(cfg.web.seerr_compat_api_key.as_ref()),
         "mcp.auth_token" => non_template_secret(cfg.mcp.auth_token.as_ref()),
         _ => None,
     }
@@ -1414,7 +1641,8 @@ pub(super) fn wanted_source_priority(catalog_item_id: &str) -> u8 {
     }
 }
 
-#[cfg(any(feature = "media-tv", feature = "media-movies"))]
+#[cfg(feature = "media-library")]
+#[allow(dead_code)]
 pub(super) fn is_youtube_catalog_item(item: &CatalogItem) -> bool {
     if item.kind == MediaKind::ChannelFeed {
         return true;
@@ -1675,22 +1903,6 @@ pub(super) fn deduplicate_wanted_payload(val: &mut Value) {
     }
 }
 
-#[cfg(feature = "indexers")]
-pub(super) fn format_verify_ok(default_msg: &str, details: Value) -> Value {
-    let msg = details
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| default_msg.to_string());
-    json!({
-        "ok": true,
-        "message": msg,
-        "details": details,
-    })
-}
-
 #[cfg(any(
     feature = "bt-external",
     feature = "usenet",
@@ -1863,4 +2075,161 @@ pub(super) fn classify_torrent_stall(info: &TransferInfo, detail: Option<&Value>
             "upload_limit_bps": ul_limit,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lidarr_compat_api_key_is_classified_as_secret_and_stripped_from_overlay() {
+        assert!(is_secret_config_key("lidarr_compat_api_key"));
+        let sanitized = sanitize_config_patch_for_overlay(&json!({
+            "web": {
+                "enable_lidarr_compat": true,
+                "lidarr_compat_api_key": "lidarr-secret-value"
+            }
+        }));
+        assert_eq!(sanitized["web"]["enable_lidarr_compat"], true);
+        assert!(sanitized["web"].get("lidarr_compat_api_key").is_none());
+        assert!(!sanitized.to_string().contains("lidarr-secret-value"));
+    }
+
+    #[test]
+    fn mail_binding_guard_applies_to_generic_config_patches() {
+        let mut before = MonarrConfig::default();
+        before.racer.irc_bridge.password = Some(monarr_core::SecretString::new("fixture"));
+        for patch in [
+            json!({"email":{"smtp_host":"changed.example"}}),
+            json!({"racer":{"irc_bridge":{"imap_tls":false,"password":null}}}),
+            json!({"racer":{"irc_bridge":{"allowed_reply_senders":["a@example.com"]}}}),
+            json!({"racer":{"irc_bridge":{"require_dkim_or_spf_pass":false}}}),
+        ] {
+            let mut after = before.clone();
+            after.apply_json_patch(&patch).unwrap();
+            assert!(validate_config_patch_policy(&before, &after, &patch).is_err());
+        }
+        let mut after = before.clone();
+        after.racer.irc_bridge.poll_interval_secs = 90;
+        assert!(validate_config_patch_policy(&before, &after, &json!({})).is_ok());
+    }
+
+    #[test]
+    fn plex_endpoint_changes_cannot_reuse_a_configured_token() {
+        let mut before = MonarrConfig::default();
+        before.media.plex_token = Some(monarr_core::SecretString::new("disposable"));
+        for patch in [
+            json!({"plex":{"url":"http://127.0.0.1:12345"}}),
+            json!({"media":{"plex_refresh_url":"http://127.0.0.1:12345"}}),
+        ] {
+            let mut after = before.clone();
+            after.apply_json_patch(&patch).unwrap();
+            assert!(validate_config_patch_policy(&before, &after, &patch).is_err());
+        }
+        let mut after = before.clone();
+        after.plex.enabled = !before.plex.enabled;
+        assert!(validate_config_patch_policy(&before, &after, &json!({})).is_ok());
+    }
+
+    #[test]
+    fn qbit_overlay_rebind_clears_base_plaintext_credentials_fail_closed() {
+        let mut base = MonarrConfig::default();
+        base.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+            id: Some("qb-alpha".into()),
+            url: "http://127.0.0.1:8081".into(),
+            username: "alpha-u".into(),
+            password: monarr_core::SecretString::new("alpha-plaintext-secret"),
+            api_key: Some(monarr_core::SecretString::new(
+                "qbt_1234567890123456789012345678",
+            )),
+            ..Default::default()
+        });
+        base.clients
+            .qbittorrent_instances
+            .push(monarr_core::config::QbittorrentConfig {
+                id: Some("qb-beta".into()),
+                url: "http://127.0.0.1:8082".into(),
+                username: "beta-u".into(),
+                password: monarr_core::SecretString::new("beta-plaintext-secret"),
+                api_key: Some(monarr_core::SecretString::new(
+                    "qbt_abcdefghijklmnopqrstuvwxyz12",
+                )),
+                ..Default::default()
+            });
+
+        // 1. Unchanged URL and username preserves base password via [REDACTED].
+        let same_overlay = json!({
+            "clients": {
+                "qbittorrent": {
+                    "id": "qb-alpha",
+                    "url": "http://127.0.0.1:8081",
+                    "read_only": true
+                },
+                "qbittorrent_instances": [{
+                    "id": "qb-beta",
+                    "url": "http://127.0.0.1:8082",
+                    "read_only": true
+                }]
+            }
+        });
+        let prepared_same = prepare_overlay_for_apply(&same_overlay, &base);
+        let mut same_cfg = base.clone();
+        same_cfg.apply_json_patch(&prepared_same).unwrap();
+        assert_eq!(
+            same_cfg
+                .clients
+                .qbittorrent
+                .as_ref()
+                .unwrap()
+                .password
+                .expose_secret(),
+            "alpha-plaintext-secret"
+        );
+        assert_eq!(
+            same_cfg.clients.qbittorrent_instances[0]
+                .password
+                .expose_secret(),
+            "beta-plaintext-secret"
+        );
+
+        // 2. Changed URL or username clears base plaintext password and api_key fail-closed.
+        let rebound_overlay = json!({
+            "clients": {
+                "qbittorrent": {
+                    "id": "qb-alpha",
+                    "url": "http://127.0.0.1:8083",
+                    "username": "gamma-u"
+                },
+                "qbittorrent_instances": [{
+                    "id": "qb-beta",
+                    "url": "http://127.0.0.1:8082",
+                    "username": "beta-other"
+                }]
+            }
+        });
+        let prepared_rebound = prepare_overlay_for_apply(&rebound_overlay, &base);
+        let mut rebound_cfg = base.clone();
+        rebound_cfg.apply_json_patch(&prepared_rebound).unwrap();
+        let primary = rebound_cfg.clients.qbittorrent.as_ref().unwrap();
+        assert_eq!(primary.url, "http://127.0.0.1:8083");
+        assert_eq!(primary.username, "gamma-u");
+        assert!(
+            primary.password.expose_secret().is_empty(),
+            "rebound primary qBit must never inherit base plaintext password"
+        );
+        assert!(
+            primary.api_key.is_none(),
+            "rebound primary qBit must never inherit base plaintext api_key"
+        );
+        let named = &rebound_cfg.clients.qbittorrent_instances[0];
+        assert_eq!(named.username, "beta-other");
+        assert!(
+            named.password.expose_secret().is_empty(),
+            "rebound named qBit must never inherit base plaintext password"
+        );
+        assert!(
+            named.api_key.is_none(),
+            "rebound named qBit must never inherit base plaintext api_key"
+        );
+    }
 }

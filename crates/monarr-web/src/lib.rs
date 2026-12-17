@@ -3,23 +3,28 @@ mod assets;
 mod assistant_proxy;
 pub mod auth;
 mod cache;
+mod dashboard;
 pub mod globe;
 mod handlers_core;
 mod handlers_ecosystem;
 mod handlers_media;
 mod handlers_transfers;
+pub mod lidarr_compat;
 pub mod livetv_routes;
 mod mcp_http;
 mod middleware;
 pub mod parity_routes;
+mod plex_history;
 pub mod prowlarr_routes;
 pub mod radarr_compat;
 pub mod seerr_compat;
 pub mod sonarr_compat;
 mod telemetry;
 pub mod transfer_ops;
+mod usenet_compat;
 mod ws;
 
+pub use assistant_proxy::diagnostics::{local_assessment, scrub as scrub_diagnostic};
 pub use auth::internal_session_auth_header;
 pub use middleware::{
     internal_lan_bypass_header, validate_web_bind_security, INTERNAL_AUTH_FAILED_HEADER,
@@ -30,10 +35,10 @@ pub(crate) use handlers_media::{
     apply_plex_enrichment_to_value, enrich_library_item_value, sanitize_unsigned_artwork_urls,
 };
 pub(crate) use middleware::{
-    bytes_json_response, check_auth, check_ws_query_token, err_status, has_proxy_forwarding_header,
-    json_control_result, json_err, monarr_err_response, parse_optional_json_body,
-    torznab_xml_unavailable_response, validate_torznab_api_key, EffectiveWebConfig,
-    TorznabGateVerified, INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
+    bytes_json_response, check_auth, check_ws_query_token, err_status, json_control_result,
+    json_err, monarr_err_response, parse_optional_json_body, torznab_xml_unavailable_response,
+    validate_torznab_api_key, EffectiveWebConfig, TorznabGateVerified, INTERNAL_LAN_BYPASS_HEADER,
+    LAN_BYPASS_NONCE,
 };
 pub(crate) use telemetry::WebTelemetryState;
 pub(crate) use ws::{
@@ -70,21 +75,22 @@ use crate::handlers_ecosystem::{
     api_transition_artifacts, api_transition_cutover, api_transition_discover,
     api_transition_parity, api_transition_rollback, api_transition_secrets, api_transition_shadow,
     api_transition_status, api_youtube_channel_add, api_youtube_channel_delete,
-    api_youtube_channel_poll_one, api_youtube_channel_update, api_youtube_channels_bulk_select,
-    api_youtube_channels_list, api_youtube_grab, api_youtube_grab_wanted, api_youtube_oauth_config,
-    api_youtube_oauth_device_poll, api_youtube_oauth_device_start, api_youtube_oauth_disconnect,
-    api_youtube_oauth_web_callback, api_youtube_oauth_web_start, api_youtube_poll_all,
-    api_youtube_queue_run, api_youtube_search_wanted, api_youtube_status,
-    api_youtube_sync_subscriptions, api_youtube_video_action, api_youtube_videos_list,
+    api_youtube_channel_grab_all, api_youtube_channel_poll_one, api_youtube_channel_update,
+    api_youtube_channels_bulk_select, api_youtube_channels_list, api_youtube_grab,
+    api_youtube_grab_wanted, api_youtube_oauth_config, api_youtube_oauth_device_poll,
+    api_youtube_oauth_device_start, api_youtube_oauth_disconnect, api_youtube_oauth_web_callback,
+    api_youtube_oauth_web_start, api_youtube_poll_all, api_youtube_queue_run,
+    api_youtube_search_wanted, api_youtube_status, api_youtube_sync_subscriptions,
+    api_youtube_video_action, api_youtube_video_channel, api_youtube_videos_list,
     asset_oauth_callback_js,
 };
 use crate::handlers_media::{
     api_activity_blocklist, api_activity_blocklist_delete, api_activity_history,
     api_activity_queue, api_artwork_candidates, api_artwork_pin, api_buckets_create,
-    api_buckets_delete, api_buckets_list, api_buckets_update, api_calendar, api_collections,
-    api_collections_sync_plex, api_hunt_run, api_hygiene_evaluate, api_integrity_scan,
-    api_library_add, api_library_discover, api_library_external_id_add, api_library_grab,
-    api_library_interactive_search, api_library_list, api_library_node_add,
+    api_buckets_delete, api_buckets_list, api_buckets_update, api_calendar, api_calendar_ics,
+    api_collections, api_collections_sync_plex, api_hunt_run, api_hygiene_evaluate,
+    api_integrity_scan, api_library_add, api_library_discover, api_library_external_id_add,
+    api_library_grab, api_library_interactive_search, api_library_list, api_library_node_add,
     api_library_node_monitor, api_library_nodes, api_library_provenance, api_library_rename_apply,
     api_library_rename_preview, api_library_search, api_manual_import_execute,
     api_manual_import_preview, api_metadata_lookup, api_metadata_refresh, api_metadata_status,
@@ -99,11 +105,12 @@ use crate::handlers_media::{
     api_profiles_quality_upsert, api_profiles_release_list, api_request_approve,
     api_request_decline, api_request_delete, api_requests_list, api_requests_submit,
     api_retention_evaluate, api_retention_queue_execute, api_retention_queue_list,
-    api_retention_rule_delete, api_retention_rule_upsert, api_retention_rules_list,
-    api_scoring_explain, api_subtitles_scan, api_transcode_execute, api_transcode_plan,
-    api_tv_detail, api_tv_monitor, api_tv_refresh_metadata, api_tv_release_metrics,
-    api_tv_rss_sync, api_unified_search, api_unified_search_add, api_wanted_cutoff,
-    api_wanted_missing, api_wanted_unreleased,
+    api_retention_queue_restore, api_retention_rule_delete, api_retention_rule_upsert,
+    api_retention_rules_list, api_scoring_explain, api_subtitles_scan, api_transcode_execute,
+    api_transcode_plan, api_tv_detail, api_tv_monitor, api_tv_refresh_metadata,
+    api_tv_release_metrics, api_tv_rss_sync, api_unified_search, api_unified_search_add,
+    api_wanted_cutoff, api_wanted_cutoff_search, api_wanted_missing, api_wanted_missing_search,
+    api_wanted_unreleased,
 };
 use crate::handlers_transfers::{
     api_crossseed_btn_hashes, api_guardian_audit, api_guardian_btn_account, api_guardian_btn_intel,
@@ -114,14 +121,15 @@ use crate::handlers_transfers::{
     api_transfer_add, api_transfer_ban_peers, api_transfer_bindings, api_transfer_blocklist,
     api_transfer_control, api_transfer_diagnose, api_transfer_file_priority, api_transfer_inspect,
     api_transfer_limits_get, api_transfer_limits_set, api_transfer_location, api_transfer_migrate,
-    api_transfer_routing_get, api_transfer_routing_set, api_transfer_trackers, api_transfer_tune,
+    api_transfer_routing_get, api_transfer_routing_set, api_transfer_staging_receipt_restore,
+    api_transfer_staging_receipts_list, api_transfer_trackers, api_transfer_tune,
     api_transfers_list,
 };
 use crate::mcp_http::{api_events_recent, api_mcp_audit_list, mcp_http_handler};
 use crate::middleware::{
-    arr_compat_gate_middleware, local_lan_auth_middleware, prowlarr_gate_middleware,
-    require_module_middleware, security_headers_middleware, seerr_compat_gate_middleware,
-    torznab_gate_middleware, AuthRateLimiter, CompatRouterGateState,
+    arr_compat_gate_middleware, lidarr_compat_gate_middleware, local_lan_auth_middleware,
+    prowlarr_gate_middleware, require_module_middleware, security_headers_middleware,
+    seerr_compat_gate_middleware, torznab_gate_middleware, AuthRateLimiter, CompatRouterGateState,
 };
 use crate::telemetry::{
     api_web_errors_config, api_web_errors_dismiss, api_web_errors_list, api_web_errors_remediate,
@@ -220,6 +228,52 @@ pub(crate) fn build_router_with_telemetry(
     )
 }
 
+/// Only literal paths outside existing namespaces can bypass session auth for MCP.
+pub fn validate_mcp_path(path: &str) -> Result<()> {
+    let invalid =
+        || monarr_core::MonarrError::Config(format!("invalid or reserved mcp.http_path: {path}"));
+    let segments = path.strip_prefix('/').ok_or_else(invalid)?;
+    if segments.split('/').any(|s| {
+        s.is_empty()
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) || matches!(
+        segments.split('/').next(),
+        Some(
+            "api"
+                | "assets"
+                | "media"
+                | "hdhr"
+                | "xc"
+                | "livetv"
+                | "torznab"
+                | "sabnzbd"
+                | "nzbget"
+                | "prowlarr"
+                | "radarr"
+                | "sonarr"
+                | "lidarr"
+                | "seerr"
+                | "ws"
+                | "healthz"
+                | "livez"
+                | "readyz"
+                | "library"
+                | "requests"
+                | "overview"
+                | "ops"
+                | "settings"
+                | "globe"
+                | "schedule"
+                | "pipeline"
+        )
+    ) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn build_router_with_telemetry_live_config_and_livetv(
     state: WebAppState,
     extra_media_router: Option<Router>,
@@ -228,11 +282,17 @@ fn build_router_with_telemetry_live_config_and_livetv(
     live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
     reaper_cancel: Option<CancellationToken>,
 ) -> Router {
+    if state.cfg.assistant_native_incidents {
+        let _ = web_tel.native_incidents.set(Arc::downgrade(&state.control));
+    }
     let mut app = Router::new()
+        .route("/livez", get(|| async { "ok" }))
+        .route("/readyz", get(healthz))
         .route("/healthz", get(healthz))
         .route("/favicon.ico", get(favicon_svg))
         .route("/manifest.webmanifest", get(manifest_webmanifest))
         .route("/api/v1/health", get(healthz))
+        .route("/api/v1/dashboard/health", get(dashboard::health))
         .route("/", get(index_html))
         .route("/overview", get(index_html))
         .route("/library", get(index_html))
@@ -251,7 +311,12 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/assets/monarr-ui.css", get(asset_monarr_ui_css))
         .route("/assets/monarr-ui.js", get(asset_monarr_ui_js))
         .route("/assets/monarr-ui.wasm", get(asset_monarr_ui_wasm))
+        .route("/assets/monarr-admin.wasm", get(handlers_core::asset_monarr_admin_wasm))
         .route("/assets/monarr-boot.js", get(asset_monarr_boot_js))
+        .route("/assets/monarr-player.js", get(assets::player_js))
+        .route("/assets/monarr-reader.js", get(assets::reader_js))
+        .route("/assets/monarr-backlog.js", get(assets::backlog_js))
+        .route("/assets/monarr-workflows.js", get(assets::workflows_js))
         .route("/assets/oauth-callback.js", get(asset_oauth_callback_js))
         .route("/api/v1/status", get(api_status))
         .route(
@@ -285,7 +350,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
             patch(api_buckets_update).delete(api_buckets_delete),
         )
         .route("/api/v1/transfers", get(api_transfers_list))
-        .route("/api/v1/transfers", post(api_transfer_add))
+        .route(
+            "/api/v1/transfers",
+            post(api_transfer_add).layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
         .route(
             "/api/v1/transfers/limits",
             get(api_transfer_limits_get)
@@ -296,7 +364,19 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/transfers/routing", post(api_transfer_routing_set))
         .route("/api/v1/transfers/migrate", post(api_transfer_migrate))
         .route("/api/v1/transfers/ban-peers", post(api_transfer_ban_peers))
+        .route(
+            "/api/v1/transfers/staging-receipts",
+            get(api_transfer_staging_receipts_list),
+        )
+        .route(
+            "/api/v1/transfers/staging-receipts/{receipt_id}/restore",
+            post(api_transfer_staging_receipt_restore),
+        )
         .route("/api/v1/transfers/{hash}", get(api_transfer_inspect))
+        .route(
+            "/api/v1/transfers/{hash}/usenet/{instance}",
+            get(handlers_transfers::api_usenet_job).post(handlers_transfers::api_usenet_edit),
+        )
         .route(
             "/api/v1/transfers/{hash}/diagnose",
             get(api_transfer_diagnose),
@@ -364,7 +444,13 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/policy/sync", post(api_policy_sync))
         .route("/api/v1/requests", get(api_requests_list))
         .route("/api/v1/requests", post(api_requests_submit))
-        .route("/api/v1/requests/{id}", delete(api_request_delete))
+        .route(
+            "/api/v1/requests/{id}",
+            get(auth::api_seerr_request_get)
+                .patch(auth::api_seerr_request_edit)
+                .put(auth::api_seerr_request_edit)
+                .delete(api_request_delete),
+        )
         .route("/api/v1/requests/{id}/approve", post(api_request_approve))
         .route("/api/v1/requests/{id}/decline", post(api_request_decline))
         .route("/api/v1/retention/evaluate", post(api_retention_evaluate))
@@ -380,6 +466,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route(
             "/api/v1/retention/queue/execute",
             post(api_retention_queue_execute),
+        )
+        .route(
+            "/api/v1/retention/queue/{operation}/restore",
+            post(api_retention_queue_restore),
         )
         .route(
             "/api/v1/retention/execute",
@@ -414,6 +504,11 @@ fn build_router_with_telemetry_live_config_and_livetv(
             get(api_transition_artifacts),
         )
         .route("/api/v1/calendar", get(api_calendar))
+        .route("/api/v1/calendar.ics", get(api_calendar_ics))
+        .route(
+            "/api/v1/feeds/rss/prune",
+            post(parity_routes::api_rss_feeds_prune),
+        )
         .route("/api/v1/scoring/explain", get(api_scoring_explain))
         .route(
             "/api/v1/tv/{id}",
@@ -461,8 +556,16 @@ fn build_router_with_telemetry_live_config_and_livetv(
             get(api_manual_import_preview).post(api_manual_import_execute),
         )
         .route("/api/v1/wanted/missing", get(api_wanted_missing))
+        .route(
+            "/api/v1/wanted/missing/search",
+            post(api_wanted_missing_search),
+        )
         .route("/api/v1/wanted/unreleased", get(api_wanted_unreleased))
         .route("/api/v1/wanted/cutoff", get(api_wanted_cutoff))
+        .route(
+            "/api/v1/wanted/cutoff/search",
+            post(api_wanted_cutoff_search),
+        )
         .route("/api/v1/activity/queue", get(api_activity_queue))
         .route("/api/v1/activity/history", get(api_activity_history))
         .route("/api/v1/activity/blocklist", get(api_activity_blocklist))
@@ -541,6 +644,22 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/api/v1/plex/test", post(api_plex_test))
         .route("/api/v1/plex/auth/pin", post(api_plex_auth_pin_create))
         .route("/api/v1/plex/auth/pin/{id}", get(api_plex_auth_pin_check))
+        .route(
+            "/api/v1/plex/history/aggregate",
+            get(plex_history::api_plex_history_aggregate),
+        )
+        .route(
+            "/api/v1/plex/history/combined",
+            get(plex_history::api_plex_history_combined),
+        )
+        .route(
+            "/api/v1/plex/history/combined/export",
+            get(plex_history::api_plex_history_combined_export),
+        )
+        .route(
+            "/api/v1/plex/history/export",
+            get(plex_history::api_plex_history_export),
+        )
         .route("/api/v1/artwork/{item_id}", get(api_plex_artwork_signed))
         .route("/api/v1/metadata/status", get(api_metadata_status))
         .route("/api/v1/metadata/lookup", get(api_metadata_lookup))
@@ -701,8 +820,16 @@ fn build_router_with_telemetry_live_config_and_livetv(
             "/api/v1/youtube/channels/{id}/poll",
             post(api_youtube_channel_poll_one),
         )
+        .route(
+            "/api/v1/youtube/channels/{id}/grab-all",
+            post(api_youtube_channel_grab_all),
+        )
         .route("/api/v1/youtube/poll", post(api_youtube_poll_all))
         .route("/api/v1/youtube/videos", get(api_youtube_videos_list))
+        .route(
+            "/api/v1/youtube/videos/{id}/channel",
+            get(api_youtube_video_channel),
+        )
         .route("/api/v1/youtube/grab", post(api_youtube_grab))
         .route(
             "/api/v1/youtube/search-wanted",
@@ -718,6 +845,8 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/assets/world-borders.bin", get(globe::asset_world_borders))
         .route("/assets/world-fiber.bin", get(globe::asset_world_fiber))
         .route("/assets/globe.js", get(globe::asset_globe_js))
+        .route("/assets/monarr-globe.js", get(globe::asset_geometry_js))
+        .route("/assets/monarr-globe.wasm", get(globe::asset_geometry_wasm))
         .route("/api/v1/globe/status", get(globe::api_globe_status))
         .route("/api/v1/globe/snapshot", get(globe::api_globe_snapshot))
         .route("/api/v1/globe/history", get(globe::api_globe_history))
@@ -747,7 +876,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
         )
         .route("/api/v1/mcp/audit", get(api_mcp_audit_list))
         .route(
-            "/mcp",
+            state.mcp.as_ref().map_or("/mcp", |m| m.http_path()),
             post(mcp_http_handler).layer(axum::extract::DefaultBodyLimit::max(
                 state
                     .mcp
@@ -766,6 +895,9 @@ fn build_router_with_telemetry_live_config_and_livetv(
     app = app
         .merge(auth::router().with_state(state.clone()))
         .merge(transfer_ops::router().with_state(state.clone()))
+        .merge(radarr_compat::native_transfer_path_mappings_router().with_state(state.clone()))
+        .merge(seerr_compat::native_requests_extensions_router().with_state(state.clone()))
+        .merge(usenet_compat::router().with_state(state.clone()))
         .merge(prowlarr_routes::indexer_parity_router().with_state(state.clone()))
         .merge(
             prowlarr_routes::prowlarr_router()
@@ -812,6 +944,19 @@ fn build_router_with_telemetry_live_config_and_livetv(
                 )),
         )
         .nest(
+            "/lidarr",
+            lidarr_compat::router()
+                .with_state(state.clone())
+                .layer(axum::middleware::from_fn_with_state(
+                    (Arc::clone(&state.control), ModuleId::MediaMusic),
+                    require_module_middleware,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    compat_gate.clone(),
+                    lidarr_compat_gate_middleware,
+                )),
+        )
+        .nest(
             "/seerr",
             seerr_compat::router()
                 .with_state(state.clone())
@@ -855,34 +1000,20 @@ fn build_router_with_telemetry_live_config_and_livetv(
         app = app.nest("/media", uncompiled_media);
     }
     if let Some(livetv_router) = extra_livetv_router {
-        app = app.merge(livetv_router.layer(axum::middleware::from_fn_with_state(
-            (Arc::clone(&layer_state.control), ModuleId::LiveTv),
-            require_module_middleware,
-        )));
+        let livetv_router = if livetv_router.has_routes() {
+            livetv_router.route_layer(axum::middleware::from_fn_with_state(
+                (Arc::clone(&layer_state.control), ModuleId::LiveTv),
+                require_module_middleware,
+            ))
+        } else {
+            livetv_router
+        };
+        app = app.merge(livetv_router);
     }
 
     let read_cache = Arc::new(WebReadCache::new());
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let reaper_cache = Arc::clone(&read_cache);
-        handle.spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(5));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            if let Some(tok) = reaper_cancel {
-                loop {
-                    tokio::select! {
-                        _ = tok.cancelled() => break,
-                        _ = interval.tick() => {
-                            reaper_cache.prune_expired().await;
-                        }
-                    }
-                }
-            } else {
-                loop {
-                    interval.tick().await;
-                    reaper_cache.prune_expired().await;
-                }
-            }
-        });
+        spawn_read_cache_lifecycle_task(&handle, &read_cache, &layer_state.events, reaper_cancel);
     }
     let auth_limiter = Arc::new(AuthRateLimiter::new(
         layer_state.cfg.auth_max_failures,
@@ -902,6 +1033,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
             auth::session_rbac_middleware,
         ))
         .layer(Extension(ws_tickets))
+        .layer(Extension(Arc::new(auth::PlaybackTickets::default())))
         .layer(axum::middleware::from_fn_with_state(
             (layer_state, live_web_cfg),
             local_lan_auth_middleware,
@@ -915,7 +1047,81 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .layer(axum::middleware::from_fn(security_headers_middleware))
 }
 
+fn should_invalidate_read_cache_on_event(event: &MonarrEvent) -> bool {
+    matches!(
+        event,
+        MonarrEvent::TransferBound { .. }
+            | MonarrEvent::FileImported { .. }
+            | MonarrEvent::MediaFileDeleted { .. }
+            | MonarrEvent::FileRenamed { .. }
+            | MonarrEvent::CatalogItemAdded { .. }
+            | MonarrEvent::CatalogItemDeleted { .. }
+            | MonarrEvent::PlexLibrarySynced { .. }
+            | MonarrEvent::TransferAdded { .. }
+            | MonarrEvent::TransferCompleted { .. }
+            | MonarrEvent::TransferFailed { .. }
+            | MonarrEvent::ReleaseBlocklisted { .. }
+            | MonarrEvent::GuardianAutomationCompleted { .. }
+    )
+}
+
+fn spawn_read_cache_lifecycle_task(
+    handle: &tokio::runtime::Handle,
+    read_cache: &Arc<WebReadCache>,
+    events: &EventBus,
+    reaper_cancel: Option<CancellationToken>,
+) {
+    let cache_weak = Arc::downgrade(read_cache);
+    let mut events_rx = events.subscribe();
+    handle.spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let cancel_fut = async {
+            if let Some(tok) = reaper_cancel.as_ref() {
+                tok.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(cancel_fut);
+        let mut events_open = true;
+        loop {
+            tokio::select! {
+                _ = &mut cancel_fut => break,
+                _ = interval.tick() => {
+                    let Some(cache) = cache_weak.upgrade() else {
+                        break;
+                    };
+                    cache.prune_expired().await;
+                }
+                res = events_rx.recv(), if events_open => {
+                    match res {
+                        Ok(ev) => {
+                            if should_invalidate_read_cache_on_event(&ev) {
+                                let Some(cache) = cache_weak.upgrade() else {
+                                    break;
+                                };
+                                cache.invalidate_library_and_wanted().await;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let Some(cache) = cache_weak.upgrade() else {
+                                break;
+                            };
+                            cache.invalidate_library_and_wanted().await;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            events_open = false;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub struct WebServerModule {
+    listener: tokio::sync::Mutex<Option<tokio::net::TcpListener>>,
     state: WebAppState,
     media_router: Option<Router>,
     live_web_cfg: Option<Arc<tokio::sync::RwLock<WebConfig>>>,
@@ -929,6 +1135,7 @@ impl WebServerModule {
             media_router,
             live_web_cfg: None,
             livetv_router: None,
+            listener: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -942,7 +1149,13 @@ impl WebServerModule {
             media_router,
             live_web_cfg: Some(live_web_cfg),
             livetv_router: None,
+            listener: tokio::sync::Mutex::new(None),
         }
+    }
+
+    pub fn with_listener(mut self, listener: Option<tokio::net::TcpListener>) -> Self {
+        self.listener = tokio::sync::Mutex::new(listener);
+        self
     }
 
     pub fn with_livetv_router(mut self, router: Option<Router>) -> Self {
@@ -967,7 +1180,14 @@ impl Module for WebServerModule {
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         validate_web_bind_security(&self.state.cfg)?;
-        let addr = self.state.cfg.bind_addr.clone();
+        if let Some(mcp) = &self.state.mcp {
+            validate_mcp_path(mcp.http_path())?;
+        }
+        let listener = match self.listener.lock().await.take() {
+            Some(listener) => listener,
+            None => tokio::net::TcpListener::bind(&self.state.cfg.bind_addr).await?,
+        };
+        let addr = listener.local_addr()?;
         let web_tel = Arc::new(WebTelemetryState::with_runtime(
             self.state.events.clone(),
             resolved_assistant_url(&self.state.cfg),
@@ -1031,7 +1251,6 @@ impl Module for WebServerModule {
             self.live_web_cfg.clone(),
             Some(cancel.child_token()),
         );
-        let listener = tokio::net::TcpListener::bind(&addr).await?;
         info!(bind = %addr, "monarr web server listening");
         if let Err(e) = axum::serve(
             listener,
@@ -1053,3 +1272,144 @@ mod tests;
 
 #[cfg(test)]
 mod parity_tests;
+
+#[cfg(test)]
+mod read_cache_listener_tests {
+    use super::*;
+    use chrono::Utc;
+    use monarr_core::MediaKind;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    async fn seed_wanted_slot(slot: &SingleFlightCache<serde_json::Value>) {
+        let val = slot
+            .get_or_fetch(|| async { Ok(json!({ "v": 1 })) })
+            .await
+            .unwrap();
+        assert_eq!(val["v"], 1);
+    }
+
+    async fn wait_until_invalidated(slot: &SingleFlightCache<serde_json::Value>) {
+        for _ in 0..50 {
+            let probe = slot
+                .get_or_fetch(|| async { Ok(json!({ "v": 2 })) })
+                .await
+                .unwrap();
+            if probe["v"] == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("expected cache slot to be invalidated");
+    }
+
+    #[tokio::test]
+    async fn p13a_read_cache_listener_invalidates_on_visibility_events_and_lag_without_packet_churn(
+    ) {
+        let events = EventBus::new(64);
+        let cache = Arc::new(WebReadCache::new());
+        let cancel = CancellationToken::new();
+        let handle = tokio::runtime::Handle::current();
+
+        spawn_read_cache_lifecycle_task(&handle, &cache, &events, Some(cancel.clone()));
+
+        let slot =
+            WebReadCache::slot_for_key(&cache.wanted_missing, "all", Duration::from_secs(60));
+        seed_wanted_slot(&slot).await;
+
+        // High-frequency packet/delta events must not churn the cache.
+        events.publish(MonarrEvent::TransferDelta {
+            instance_id: "qbit-1".to_string(),
+            updated: Vec::new(),
+            removed: Vec::new(),
+            server_state: None,
+            at: Utc::now(),
+        });
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        let still_cached = slot
+            .get_or_fetch(|| async { panic!("TransferDelta should not invalidate cache") })
+            .await
+            .unwrap();
+        assert_eq!(still_cached["v"], 1);
+
+        let visibility_events = vec![
+            MonarrEvent::TransferBound {
+                info_hash: "abc".to_string(),
+                catalog_item_id: "item-1".to_string(),
+                indexer_id: None,
+                state: "bound".to_string(),
+                at: Utc::now(),
+            },
+            MonarrEvent::FileImported {
+                catalog_item_id: "item-1".to_string(),
+                kind: MediaKind::Movie,
+                source_path: PathBuf::from("/src/a.mkv"),
+                dest_path: PathBuf::from("/dst/a.mkv"),
+                hardlinked: true,
+                media_file_id: None,
+                is_upgrade: false,
+                quality_label: None,
+                release_group: None,
+                custom_format_score: None,
+                season: None,
+                episode: None,
+                at: Utc::now(),
+            },
+            MonarrEvent::MediaFileDeleted {
+                catalog_item_id: "item-1".to_string(),
+                media_file_id: "mf-1".to_string(),
+                old_path: "/dst/a.mkv".to_string(),
+                replaced_by_upgrade: false,
+                at: Utc::now(),
+            },
+            MonarrEvent::CatalogItemAdded {
+                catalog_item_id: "item-2".to_string(),
+                kind: MediaKind::Movie,
+                title: "Example".to_string(),
+                external_id: None,
+                at: Utc::now(),
+            },
+            MonarrEvent::CatalogItemDeleted {
+                catalog_item_id: "item-2".to_string(),
+                kind: MediaKind::Movie,
+                title: "Example".to_string(),
+                deleted_files: 0,
+                added_exclusion: false,
+                at: Utc::now(),
+            },
+        ];
+
+        for ev in visibility_events {
+            cache.invalidate_library_and_wanted().await;
+            seed_wanted_slot(&slot).await;
+            events.publish(ev);
+            wait_until_invalidated(&slot).await;
+        }
+
+        // Broadcast lag must also trigger dependent invalidation.
+        cache.invalidate_library_and_wanted().await;
+        seed_wanted_slot(&slot).await;
+        for idx in 0..80 {
+            events.publish(MonarrEvent::NotificationDispatched {
+                channel: "test".to_string(),
+                event_kind: format!("ev-{idx}"),
+                dry_run: true,
+                at: Utc::now(),
+            });
+        }
+        wait_until_invalidated(&slot).await;
+
+        // Dropping the EventBus (channel closed) must not busy-loop or hold a strong cache ref.
+        drop(events);
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        let weak = Arc::downgrade(&cache);
+        drop(slot);
+        drop(cache);
+        assert_eq!(weak.strong_count(), 0);
+        cancel.cancel();
+    }
+}

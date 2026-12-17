@@ -43,13 +43,14 @@ pub(crate) fn sanitize_path_segment(name: &str) -> String {
         .to_string()
 }
 
-/// Canonical registry describing all 23 modular `*arr` capabilities across all 6 archetypes,
+/// Canonical registry describing all 26 modular `*arr` capabilities across all 6 archetypes,
 /// documenting each module's shared foundation and dissimilar engineering axes.
 pub struct ArrEcosystemRegistry;
 
 impl ArrEcosystemRegistry {
     pub fn all_metadata() -> Vec<ArrModuleMeta> {
-        vec![
+        #[allow(unused_mut)]
+        let mut out = vec![
             // ---- Archetype A: Catalog Acquisition ----
             ArrModuleMeta {
                 id: ModuleId::MediaTv,
@@ -508,7 +509,7 @@ impl ArrEcosystemRegistry {
             },
             ArrModuleMeta {
                 id: ModuleId::Horizon,
-                archetype: ArrArchetype::RequestsAndOps,
+                archetype: ArrArchetype::DiscoveryAndSignal,
                 upstream_projects: vec![
                     "PoGDesign",
                     "TVMaze",
@@ -532,25 +533,440 @@ impl ArrEcosystemRegistry {
                     safety_badges: vec!["polite_http", "bounded_llm"],
                 },
             },
-        ]
+            ArrModuleMeta {
+                id: ModuleId::MediaMusic,
+                archetype: ArrArchetype::CatalogAcquisition,
+                upstream_projects: vec!["Lidarr"],
+                display_name: "Music & Album Manager (Lidarr)",
+                shared_foundation:
+                    "Shared CatalogItem + CatalogNode + CatalogOccurrence + ExternalIdRef",
+                dissimilar_axes: vec![
+                    "Artist -> Album -> Edition -> Medium/Track occurrence mapping",
+                    "Shadow coverage scan through existing module lifecycle (no mutations or grabs)",
+                ],
+                supported_kinds: vec![MediaKind::Music],
+                default_categories: vec![3000, 3010, 3020, 3040],
+                ui_surface: UiSurfaceSpec {
+                    primary_tab: "library",
+                    supports_provenance: true,
+                    supports_dry_run: true,
+                    safety_badges: vec!["shadow_scan", "read_only"],
+                },
+            },
+            ArrModuleMeta {
+                id: ModuleId::MediaBooks,
+                archetype: ArrArchetype::CatalogAcquisition,
+                upstream_projects: vec!["Chaptarr", "Readarr"],
+                display_name: "Books & Audiobooks",
+                shared_foundation:
+                    "Shared CatalogItem + CatalogNode + CatalogOccurrence + ExternalIdRef",
+                dissimilar_axes: vec![
+                    "Book & Audiobook edition, part, and chapter occurrence mapping",
+                    "Native catalog indexing & validation with automatic acquisition disabled",
+                ],
+                supported_kinds: vec![MediaKind::Book, MediaKind::Audiobook],
+                default_categories: vec![],
+                ui_surface: UiSurfaceSpec {
+                    primary_tab: "library",
+                    supports_provenance: true,
+                    supports_dry_run: true,
+                    safety_badges: vec!["read_only"],
+                },
+            },
+            ArrModuleMeta {
+                id: ModuleId::MediaIllustrated,
+                archetype: ArrArchetype::CatalogAcquisition,
+                upstream_projects: vec!["Kapowarr", "Mylar3", "Suwayomi"],
+                display_name: "Comics & Manga",
+                shared_foundation:
+                    "Shared CatalogItem + CatalogNode + CatalogOccurrence + ExternalIdRef",
+                dissimilar_axes: vec![
+                    "Comic & Manga series, volume, and chapter/page occurrence mapping",
+                    "Native catalog indexing & archive validation with automatic acquisition disabled",
+                ],
+                supported_kinds: vec![MediaKind::Comic, MediaKind::Manga],
+                default_categories: vec![],
+                ui_surface: UiSurfaceSpec {
+                    primary_tab: "library",
+                    supports_provenance: true,
+                    supports_dry_run: true,
+                    safety_badges: vec!["read_only"],
+                },
+            },
+        ];
+        out
+    }
+
+    /// Canonical aliases accepted by `ModuleId::parse` for search and compatibility round-trips.
+    pub fn aliases_for(id: ModuleId) -> &'static [&'static str] {
+        match id {
+            ModuleId::Indexers => &["indexers", "prowlarr"],
+            ModuleId::BtExternal => &[
+                "bt-external",
+                "bt_external",
+                "clients",
+                "qbittorrent",
+                "qbit",
+            ],
+            ModuleId::Usenet => &["usenet", "nzb"],
+            ModuleId::MediaTv => &["media-tv", "media_tv", "tv", "sonarr"],
+            ModuleId::MediaMovies => &["media-movies", "media_movies", "movies", "radarr"],
+            ModuleId::MediaSubtitles => {
+                &["media-subtitles", "media_subtitles", "subtitles", "bazarr"]
+            }
+            ModuleId::MediaFeeds => &[
+                "media-feeds",
+                "media_feeds",
+                "feeds",
+                "pinchflat",
+                "podgrab",
+            ],
+            ModuleId::MediaMusic => &[
+                "media-music",
+                "media_music",
+                "music_catalog",
+                "music-catalog",
+                "music",
+                "lidarr",
+            ],
+            ModuleId::MediaBooks => &["media-books", "media_books", "book_catalog", "book-catalog"],
+            ModuleId::MediaIllustrated => &[
+                "media-illustrated",
+                "media_illustrated",
+                "illustrated_catalog",
+                "illustrated-catalog",
+            ],
+            ModuleId::CrossSeed => &["cross-seed", "crossseed", "cross_seed"],
+            ModuleId::Guardian => &[
+                "guardian",
+                "hnr",
+                "qbit_manage",
+                "cleanuperr",
+                "decluttarr",
+                "swaparr",
+            ],
+            ModuleId::Racer => &["racer", "autobrr"],
+            ModuleId::Transcode => &["transcode", "tdarr", "unmanic", "fileflows"],
+            ModuleId::Integrity => &["integrity", "checkrr"],
+            ModuleId::Collections => &["collections", "kometa", "pmm"],
+            ModuleId::PolicySync => &[
+                "policy-sync",
+                "policy_sync",
+                "recyclarr",
+                "profilarr",
+                "configarr",
+            ],
+            ModuleId::Requests => &["requests", "seerr", "overseerr", "jellyseerr"],
+            ModuleId::Retention => &["retention", "maintainerr", "janitorr"],
+            ModuleId::Notifications => &["notifications", "notifiarr"],
+            ModuleId::LiveTv => &["live-tv", "live_tv", "dispatcharr", "tunarr"],
+            ModuleId::Horizon => &["horizon"],
+            ModuleId::MediaServer => &["media-server", "mediaserver", "media_server", "stream"],
+            ModuleId::Plex => &["plex", "pms"],
+            ModuleId::Web => &["web", "ui"],
+            ModuleId::Mcp => &["mcp"],
+        }
+    }
+
+    /// Required runtime module dependencies whose absence/disablement blocks the module's workflow.
+    pub fn dependencies_for(id: ModuleId) -> &'static [ModuleId] {
+        match id {
+            ModuleId::CrossSeed | ModuleId::Guardian => &[ModuleId::BtExternal],
+            _ => &[],
+        }
+    }
+
+    /// Workflow-scoped cross-module dependencies surfaced in capability responses.
+    pub fn workflow_dependencies_for(
+        id: ModuleId,
+    ) -> &'static [(&'static str, &'static [ModuleId])] {
+        match id {
+            ModuleId::MediaTv | ModuleId::MediaMovies => &[
+                ("release_search", &[ModuleId::Indexers]),
+                ("transfer_dispatch", &[ModuleId::BtExternal]),
+            ],
+            ModuleId::CrossSeed => &[("torrent_client", &[ModuleId::BtExternal])],
+            ModuleId::Guardian => &[("torrent_client", &[ModuleId::BtExternal])],
+            ModuleId::Racer => &[("transfer_dispatch", &[ModuleId::BtExternal])],
+            ModuleId::Horizon => &[("backlog_hunt", &[ModuleId::Indexers])],
+            ModuleId::Requests => &[(
+                "catalog_provision",
+                &[ModuleId::MediaTv, ModuleId::MediaMovies],
+            )],
+            ModuleId::Collections => &[("plex_sync", &[ModuleId::Plex])],
+            _ => &[],
+        }
+    }
+
+    /// Returns `(qualification_status, operationally_qualified, qualification_note)`.
+    pub fn operational_qualification(id: ModuleId) -> (&'static str, bool, &'static str) {
+        match id {
+            ModuleId::Usenet => (
+                "experimental",
+                false,
+                "Experimental NNTP/yEnc engine (disabled by default; native archive/PAR2 qualification remains partial)",
+            ),
+            ModuleId::MediaMusic => (
+                "shadow_preview",
+                false,
+                "Catalog indexing and read-only shadow coverage only; automated acquisition disabled",
+            ),
+            ModuleId::MediaBooks => (
+                "preview_only",
+                false,
+                "Native book/audiobook catalog indexing and validation only; automated acquisition disabled",
+            ),
+            ModuleId::MediaIllustrated => (
+                "preview_only",
+                false,
+                "Native comic/manga catalog indexing and validation only; automated acquisition disabled",
+            ),
+            ModuleId::Retention => (
+                "guarded_preview",
+                false,
+                "Dry-run and reversible staging only; irreversible permanent purge remains disabled",
+            ),
+            ModuleId::MediaFeeds => (
+                "preview_timers",
+                false,
+                "Feed import active; scheduled prune timers remain preview-only",
+            ),
+            _ => (
+                "qualified",
+                true,
+                "Runtime module lifecycle and guarded actions qualified for configured scope",
+            ),
+        }
+    }
+
+    /// Returns `(runtime_toggleable, stop_requires_daemon_shutdown, restart_triggers, lifecycle_note)`.
+    pub fn lifecycle_policy(id: ModuleId) -> (bool, bool, &'static [&'static str], &'static str) {
+        match id {
+            ModuleId::Web => (
+                false,
+                true,
+                &["modules.web", "web.bind", "web.tls", "web.enable_ui"],
+                "Core HTTP/UI listener cannot be disabled at runtime; stop the daemon or set [modules] web = false before boot.",
+            ),
+            ModuleId::Mcp => (
+                true,
+                false,
+                &[
+                    "mcp.http_path",
+                    "mcp.auth_token",
+                    "mcp.read_only (weakening)",
+                    "mcp.require_explicit_confirm_for_destructive (weakening)",
+                    "web.assistant_backend",
+                ],
+                "Runtime enable/disable applies dynamically; changing mcp.http_path, static mcp.auth_token, assistant backend, or weakening MCP security requires daemon restart.",
+            ),
+            ModuleId::Usenet => (
+                true,
+                false,
+                &["usenet.servers", "usenet.nzbget", "usenet.sabnzbd"],
+                "Runtime toggle attaches/detaches the Usenet backend; altering NNTP or legacy client configuration requires editing monarr.toml and restarting.",
+            ),
+            ModuleId::BtExternal => (
+                true,
+                false,
+                &["clients.qbittorrent", "clients.transmission"],
+                "Runtime toggle reconciles external BitTorrent clients and blocks new dispatch while preserving catalog ownership.",
+            ),
+            _ => (
+                true,
+                false,
+                &["modules.<id> (boot fallback)"],
+                "Supports runtime toggle and config patch rollback via ModuleRegistry.",
+            ),
+        }
+    }
+
+    /// Computes uniform lifecycle, dependency, and qualification fields from live descriptors.
+    pub fn module_lifecycle_fields(
+        id: ModuleId,
+        live: Option<&ModuleDescriptor>,
+        all_live: &[ModuleDescriptor],
+        pending_restart: bool,
+    ) -> Value {
+        let by_id: BTreeMap<ModuleId, &ModuleDescriptor> =
+            all_live.iter().map(|m| (m.id, m)).collect();
+        Self::module_lifecycle_fields_with_map(id, live, &by_id, pending_restart)
+    }
+
+    fn module_lifecycle_fields_with_map(
+        id: ModuleId,
+        live: Option<&ModuleDescriptor>,
+        by_id: &BTreeMap<ModuleId, &ModuleDescriptor>,
+        pending_restart: bool,
+    ) -> Value {
+        let compiled = live.map(|l| l.compiled).unwrap_or(false);
+        let enabled = live.map(|l| l.enabled).unwrap_or(false);
+        let state = live.map(|l| l.state).unwrap_or(ModuleState::NotCompiled);
+        let healthy = compiled && enabled && state == ModuleState::Running;
+        let (qual_status, operationally_qualified, qual_note) = Self::operational_qualification(id);
+        let (runtime_toggleable, stop_requires_shutdown, restart_triggers, lifecycle_note) =
+            Self::lifecycle_policy(id);
+        let deps = Self::dependencies_for(id);
+        let blocked_deps: Vec<&'static str> = deps
+            .iter()
+            .filter(|dep| {
+                !by_id.get(dep).is_some_and(|d| {
+                    d.compiled
+                        && d.enabled
+                        && matches!(
+                            d.state,
+                            ModuleState::Running | ModuleState::Degraded | ModuleState::Starting
+                        )
+                })
+            })
+            .map(|dep| dep.as_str())
+            .collect();
+        let dependency_satisfied = deps.is_empty() || blocked_deps.is_empty();
+        let workflow_deps: Vec<Value> = Self::workflow_dependencies_for(id)
+            .iter()
+            .map(|(workflow, reqs)| {
+                let any_ready = reqs.iter().any(|dep| {
+                    by_id.get(dep).is_some_and(|d| {
+                        d.compiled
+                            && d.enabled
+                            && matches!(
+                                d.state,
+                                ModuleState::Running
+                                    | ModuleState::Degraded
+                                    | ModuleState::Starting
+                            )
+                    })
+                });
+                json!({
+                    "workflow": workflow,
+                    "requires": reqs.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
+                    "available": any_ready,
+                })
+            })
+            .collect();
+        let available_actions = compiled && enabled && dependency_satisfied;
+        let restart_required = pending_restart || (id == ModuleId::Web && compiled && !enabled);
+
+        json!({
+            "archetype": id.archetype().as_str(),
+            "archetype_display_name": id.archetype().display_name(),
+            "aliases": Self::aliases_for(id),
+            "dependencies": deps.iter().map(|d| d.as_str()).collect::<Vec<_>>(),
+            "blocked_dependencies": blocked_deps,
+            "dependency_satisfied": dependency_satisfied,
+            "workflow_dependencies": workflow_deps,
+            "compiled": compiled,
+            "enabled": enabled,
+            "healthy": healthy,
+            "operationally_qualified": operationally_qualified,
+            "qualification_status": qual_status,
+            "qualification_note": qual_note,
+            "restart_required": restart_required,
+            "runtime_toggleable": runtime_toggleable,
+            "stop_requires_daemon_shutdown": stop_requires_shutdown,
+            "restart_triggers": restart_triggers,
+            "lifecycle_note": lifecycle_note,
+            "available_actions": available_actions,
+            "state": state,
+            "last_error": live.and_then(|l| l.last_error.clone()),
+        })
+    }
+
+    /// Enriches a runtime `ModuleDescriptor` consistently for REST (`/api/v1/modules`) and MCP.
+    pub fn describe_module_descriptor(
+        desc: &ModuleDescriptor,
+        all_live: &[ModuleDescriptor],
+        pending_restart: bool,
+    ) -> Value {
+        let mut obj = json!({
+            "id": desc.id,
+            "display_name": desc.display_name,
+            "description": desc.description,
+        });
+        let lifecycle =
+            Self::module_lifecycle_fields(desc.id, Some(desc), all_live, pending_restart);
+        if let (Some(dst), Some(src)) = (obj.as_object_mut(), lifecycle.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        obj
+    }
+
+    fn matches_query(meta: &ArrModuleMeta, query: &str) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        let arch_str = meta.archetype.as_str().to_ascii_lowercase();
+        let arch_name = meta.archetype.display_name().to_ascii_lowercase();
+        meta.id.as_str().to_ascii_lowercase().contains(&q)
+            || meta.display_name.to_ascii_lowercase().contains(&q)
+            || meta.shared_foundation.to_ascii_lowercase().contains(&q)
+            || arch_str.contains(&q)
+            || arch_name.contains(&q)
+            || Self::aliases_for(meta.id)
+                .iter()
+                .any(|a| a.to_ascii_lowercase().contains(&q))
+            || meta
+                .upstream_projects
+                .iter()
+                .any(|u| u.to_ascii_lowercase().contains(&q))
+            || meta
+                .supported_kinds
+                .iter()
+                .any(|k| k.as_str().to_ascii_lowercase().contains(&q))
     }
 
     pub fn ecosystem_json(live_modules: &[ModuleDescriptor]) -> Value {
+        Self::build_ecosystem_json(live_modules, None)
+    }
+
+    pub fn search_ecosystem(live_modules: &[ModuleDescriptor], query: &str) -> Value {
+        Self::build_ecosystem_json(live_modules, Some(query))
+    }
+
+    fn build_ecosystem_json(live_modules: &[ModuleDescriptor], query: Option<&str>) -> Value {
         let by_id: BTreeMap<ModuleId, &ModuleDescriptor> =
             live_modules.iter().map(|m| (m.id, m)).collect();
         let all_meta = Self::all_metadata();
+        let q = query.map(str::trim).unwrap_or("");
+        let mut matched_total = 0usize;
+        let mut compiled_total = 0usize;
+        let mut enabled_total = 0usize;
+        let mut healthy_total = 0usize;
+        let mut qualified_total = 0usize;
 
         let archetypes: Vec<Value> = ArrArchetype::ALL
             .iter()
             .map(|arch| {
+                let mut arch_compiled = 0usize;
+                let mut arch_enabled = 0usize;
                 let mods: Vec<Value> = all_meta
                     .iter()
-                    .filter(|m| m.archetype == *arch)
+                    .filter(|m| m.archetype == *arch && Self::matches_query(m, q))
                     .map(|m| {
-                        let live = by_id.get(&m.id);
-                        json!({
+                        let live = by_id.get(&m.id).copied();
+                        let lc = Self::module_lifecycle_fields_with_map(m.id, live, &by_id, false);
+                        if lc["compiled"].as_bool() == Some(true) {
+                            arch_compiled += 1;
+                            compiled_total += 1;
+                        }
+                        if lc["enabled"].as_bool() == Some(true) {
+                            arch_enabled += 1;
+                            enabled_total += 1;
+                        }
+                        if lc["healthy"].as_bool() == Some(true) {
+                            healthy_total += 1;
+                        }
+                        if lc["operationally_qualified"].as_bool() == Some(true) {
+                            qualified_total += 1;
+                        }
+                        matched_total += 1;
+                        let mut entry = json!({
                             "id": m.id.as_str(),
                             "archetype": m.archetype.as_str(),
+                            "archetype_display_name": m.archetype.display_name(),
                             "upstream_projects": m.upstream_projects,
                             "display_name": m.display_name,
                             "shared_foundation": m.shared_foundation,
@@ -558,11 +974,13 @@ impl ArrEcosystemRegistry {
                             "supported_kinds": m.supported_kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
                             "default_categories": m.default_categories,
                             "ui_surface": m.ui_surface,
-                            "compiled": live.map(|l| l.compiled).unwrap_or(false),
-                            "enabled": live.map(|l| l.enabled).unwrap_or(false),
-                            "state": live.map(|l| l.state).unwrap_or(ModuleState::NotCompiled),
-                            "last_error": live.and_then(|l| l.last_error.clone()),
-                        })
+                        });
+                        if let (Some(dst), Some(src)) = (entry.as_object_mut(), lc.as_object()) {
+                            for (k, v) in src {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                        entry
                     })
                     .collect();
                 json!({
@@ -570,13 +988,21 @@ impl ArrEcosystemRegistry {
                     "display_name": arch.display_name(),
                     "description": arch.description(),
                     "module_count": mods.len(),
+                    "compiled_count": arch_compiled,
+                    "enabled_count": arch_enabled,
                     "modules": mods,
                 })
             })
             .collect();
 
         json!({
-            "total_modules": all_meta.len(),
+            "total_modules": matched_total,
+            "registry_total": all_meta.len(),
+            "compiled_modules": compiled_total,
+            "enabled_modules": enabled_total,
+            "healthy_modules": healthy_total,
+            "qualified_modules": qualified_total,
+            "query": q,
             "archetypes": archetypes,
         })
     }
@@ -590,14 +1016,162 @@ mod tests {
     #[test]
     fn registry_covers_every_module_id_across_all_six_archetypes() {
         let meta = ArrEcosystemRegistry::all_metadata();
-        assert_eq!(meta.len(), 23);
-        assert_eq!(meta.len(), ModuleId::ALL.len());
         let ids: HashSet<ModuleId> = meta.iter().map(|m| m.id).collect();
-        for &id in ModuleId::ALL {
-            assert!(ids.contains(&id), "missing metadata for {id}");
+        assert_eq!(ids.len(), meta.len());
+        assert_eq!(meta.len(), ModuleId::ALL.len());
+        assert_eq!(meta.len(), 26);
+
+        let expected: HashSet<ModuleId> = ModuleId::ALL.iter().copied().collect();
+        assert_eq!(
+            ids, expected,
+            "ArrEcosystemRegistry must exactly equal ModuleId::ALL"
+        );
+
+        for m in &meta {
+            assert_eq!(
+                m.archetype,
+                m.id.archetype(),
+                "archetype mismatch between ArrEcosystemRegistry and ModuleId::archetype for {}",
+                m.id
+            );
         }
+
         let archetypes: HashSet<ArrArchetype> = meta.iter().map(|m| m.archetype).collect();
         assert_eq!(archetypes.len(), 6);
+    }
+
+    #[test]
+    fn media_music_books_illustrated_descriptors_and_aliases_round_trip() {
+        let meta = ArrEcosystemRegistry::all_metadata();
+        let music = meta
+            .iter()
+            .find(|m| m.id == ModuleId::MediaMusic)
+            .expect("MediaMusic descriptor expected");
+        assert_eq!(music.archetype, ArrArchetype::CatalogAcquisition);
+        assert_eq!(music.supported_kinds, vec![MediaKind::Music]);
+
+        let books = meta
+            .iter()
+            .find(|m| m.id == ModuleId::MediaBooks)
+            .expect("MediaBooks descriptor expected");
+        assert_eq!(books.archetype, ArrArchetype::CatalogAcquisition);
+        assert_eq!(
+            books.supported_kinds,
+            vec![MediaKind::Book, MediaKind::Audiobook]
+        );
+        assert_eq!(books.ui_surface.primary_tab, "library");
+
+        let illustrated = meta
+            .iter()
+            .find(|m| m.id == ModuleId::MediaIllustrated)
+            .expect("MediaIllustrated descriptor expected");
+        assert_eq!(illustrated.archetype, ArrArchetype::CatalogAcquisition);
+        assert_eq!(
+            illustrated.supported_kinds,
+            vec![MediaKind::Comic, MediaKind::Manga]
+        );
+        assert_eq!(illustrated.ui_surface.primary_tab, "library");
+
+        for &id in ModuleId::ALL {
+            let aliases = ArrEcosystemRegistry::aliases_for(id);
+            assert!(!aliases.is_empty(), "aliases missing for {id}");
+            assert_eq!(aliases[0], id.as_str());
+            for alias in aliases {
+                assert_eq!(
+                    ModuleId::parse(alias),
+                    Some(id),
+                    "alias '{alias}' must round-trip to {id}"
+                );
+            }
+        }
+        assert_eq!(ModuleId::parse("missing-entry"), None);
+    }
+
+    #[test]
+    fn ecosystem_json_search_dependencies_and_lifecycle_flags_are_truthful() {
+        let live: Vec<ModuleDescriptor> = ModuleId::ALL
+            .iter()
+            .map(|&id| {
+                let compiled = !matches!(id, ModuleId::Usenet);
+                let enabled = compiled && !matches!(id, ModuleId::BtExternal);
+                let state = if !compiled {
+                    ModuleState::NotCompiled
+                } else if !enabled {
+                    ModuleState::Disabled
+                } else {
+                    ModuleState::Running
+                };
+                ModuleDescriptor {
+                    id,
+                    display_name: id.as_str().to_string(),
+                    description: String::new(),
+                    compiled,
+                    enabled,
+                    state,
+                    last_error: None,
+                }
+            })
+            .collect();
+
+        let eco = ArrEcosystemRegistry::ecosystem_json(&live);
+        assert_eq!(eco["total_modules"], 26);
+        assert_eq!(eco["registry_total"], 26);
+        assert_eq!(eco["archetypes"].as_array().map(Vec::len), Some(6));
+        let group_sum: usize = eco["archetypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["module_count"].as_u64().unwrap() as usize)
+            .sum();
+        assert_eq!(group_sum, 26);
+
+        let all_entries: Vec<&Value> = eco["archetypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["modules"].as_array().unwrap().iter())
+            .collect();
+        let find_entry = |id: &str| {
+            all_entries
+                .iter()
+                .copied()
+                .find(|m| m["id"].as_str() == Some(id))
+                .unwrap_or_else(|| panic!("missing module entry {id}"))
+        };
+
+        let usenet = find_entry("usenet");
+        assert_eq!(usenet["compiled"], false);
+        assert_eq!(usenet["healthy"], false);
+        assert_eq!(usenet["operationally_qualified"], false);
+
+        let music = find_entry("media-music");
+        assert_eq!(music["compiled"], true);
+        assert_eq!(music["enabled"], true);
+        assert_eq!(music["healthy"], true);
+        assert_eq!(music["operationally_qualified"], false);
+        assert_eq!(music["qualification_status"], "shadow_preview");
+        assert_eq!(music["dependency_satisfied"], true);
+
+        let crossseed = find_entry("cross-seed");
+        assert_eq!(crossseed["dependency_satisfied"], false);
+        assert_eq!(
+            crossseed["blocked_dependencies"],
+            serde_json::json!(["bt-external"])
+        );
+        assert_eq!(crossseed["available_actions"], false);
+
+        let web = find_entry("web");
+        assert_eq!(web["runtime_toggleable"], false);
+        assert_eq!(web["stop_requires_daemon_shutdown"], true);
+
+        let lidarr_search = ArrEcosystemRegistry::search_ecosystem(&live, "lidarr");
+        assert_eq!(lidarr_search["total_modules"], 1);
+        let missing_search = ArrEcosystemRegistry::search_ecosystem(&live, "nonexistent-module");
+        assert_eq!(missing_search["total_modules"], 0);
+        assert_eq!(
+            missing_search["archetypes"].as_array().map(Vec::len),
+            Some(6)
+        );
     }
 
     #[test]

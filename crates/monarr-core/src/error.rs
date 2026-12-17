@@ -66,6 +66,9 @@ pub enum MonarrError {
     #[error("rate limited: retry after {retry_after_ms}ms")]
     RateLimited { retry_after_ms: u64 },
 
+    #[error("insufficient independent PAR2 recovery blocks")]
+    InsufficientPar2Recovery,
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

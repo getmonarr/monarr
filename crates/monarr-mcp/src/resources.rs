@@ -178,7 +178,7 @@ pub async fn read_resource_with_policy(
     let control = &server.control;
     let mut content = match uri {
         "monarr://status" => control.status_json().await?,
-        "monarr://config" => control.get_redacted_config().await?,
+        "monarr://config" => crate::settings::redact_config(control.get_redacted_config().await?)?,
         "monarr://qbit/instances" => control.qbit_instances_list().await?,
         "monarr://qbit/health" => {
             let list = control.qbit_instances_list().await?;

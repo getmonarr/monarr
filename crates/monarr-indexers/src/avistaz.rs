@@ -113,15 +113,22 @@ impl AvistazAdapter {
     ) -> Result<String> {
         let auth_url = format!("{}/api/v1/jackett/auth", base_url.trim_end_matches('/'));
         let secrets = [username, password, pid];
-        let resp = http
-            .post(&auth_url)
-            .form(&[("username", username), ("password", password), ("pid", pid)])
-            .send()
-            .await
-            .map_err(|e| MonarrError::Indexer {
+        let resp = crate::gate::send_req_gated(
+            http.post(&auth_url).form(&[
+                ("username", username),
+                ("password", password),
+                ("pid", pid),
+            ]),
+            None,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(indexer_id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                 indexer: indexer_id.to_string(),
-                message: scrub_secrets(&format!("AvistaZ auth request failed: {e}"), &secrets),
-            })?;
+                message: scrub_secrets(&format!("AvistaZ auth request failed: {msg}"), &secrets),
+            },
+        })?;
 
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
@@ -385,35 +392,39 @@ impl IndexerClient for AvistazAdapter {
         let secrets = [username, password, pid];
 
         let mut token = self.get_bearer_token(false).await?;
-        let mut resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Indexer {
+        let mut resp = crate::gate::send_req_gated(
+            self.http.get(&url).bearer_auth(&token),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: scrub_secrets(
-                    &format!("AvistaZ search request failed: {e}"),
+                    &format!("AvistaZ search request failed: {msg}"),
                     &[&token, username, password, pid],
                 ),
-            })?;
+            },
+        })?;
 
         if resp.status() == StatusCode::UNAUTHORIZED {
             token = self.get_bearer_token(true).await?;
-            resp = self
-                .http
-                .get(&url)
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(|e| MonarrError::Indexer {
+            resp = crate::gate::send_req_gated(
+                self.http.get(&url).bearer_auth(&token),
+                self.cfg.proxy_url.as_deref(),
+            )
+            .await
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                     indexer: self.cfg.id.clone(),
                     message: scrub_secrets(
-                        &format!("AvistaZ retry request failed: {e}"),
+                        &format!("AvistaZ retry request failed: {msg}"),
                         &[&token, username, password, pid],
                     ),
-                })?;
+                },
+            })?;
         }
 
         if !resp.status().is_success() {

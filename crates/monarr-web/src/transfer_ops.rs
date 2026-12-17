@@ -292,7 +292,15 @@ async fn api_transfers_batch(
     }
     let instance_id =
         clean_opt_str(obj.get("instance_id").and_then(Value::as_str)).map(ToOwned::to_owned);
-    let dry_run = obj.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let explicit_dry_run = match obj.get("dry_run") {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                return json_err(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
+            }
+        },
+    };
 
     let action_val = match obj.get("action") {
         Some(v) if v.is_object() => v.clone(),
@@ -313,6 +321,10 @@ async fn api_transfers_batch(
             );
         }
     };
+    let dry_run = explicit_dry_run.unwrap_or(matches!(
+        parsed_action,
+        QbitBatchTransferAction::Remove { .. }
+    ));
     match parsed_action {
         QbitBatchTransferAction::SetLocation { ref location } => {
             if let Err(resp) = validate_safe_rel_or_abs_path(location, "location") {
@@ -357,11 +369,38 @@ async fn api_transfers_batch(
         _ => {}
     }
 
+    let review_digest = match obj.get("review_digest") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return json_err(StatusCode::BAD_REQUEST, "'review_digest' must be a string");
+        }
+    };
+    let policy_digest = match obj.get("policy_digest") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        Some(_) => {
+            return json_err(StatusCode::BAD_REQUEST, "'policy_digest' must be a string");
+        }
+    };
+    let attempt = obj.get("attempt").cloned().filter(|v| !v.is_null());
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+
     let normalized = json!({
         "hashes": hashes,
         "instance_id": instance_id,
         "action": parsed_action,
         "dry_run": dry_run,
+        "principal": principal,
+        "review_digest": review_digest,
+        "policy_digest": policy_digest,
+        "attempt": attempt,
     });
     match st.control.transfer_batch_control(normalized).await {
         Ok(v) => {
@@ -370,7 +409,7 @@ async fn api_transfers_batch(
             }
             Json(v).into_response()
         }
-        Err(e) => monarr_err_response(&e),
+        Err(ref e) => crate::handlers_transfers::review_conflict_or_err(e),
     }
 }
 
@@ -1005,12 +1044,21 @@ async fn api_qbit_preferences_patch(
             "preferences patch payload must be a JSON object",
         );
     };
-    let dry_run = obj.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let dry_run = match obj.get("dry_run") {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return json_err(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
+            }
+        },
+    };
     let raw_patch = if let Some(inner) = obj.get("patch") {
         inner.clone()
     } else {
         let mut cloned = obj.clone();
         cloned.remove("dry_run");
+        cloned.remove("expected_current");
         Value::Object(cloned)
     };
     let validated = match validate_safe_qbit_preferences_json(&raw_patch) {
@@ -1021,10 +1069,16 @@ async fn api_qbit_preferences_patch(
         Ok(v) => v,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let payload = json!({
+    let mut payload = json!({
         "patch": validated_json,
         "dry_run": dry_run,
     });
+    if let Some(expected) = obj.get("expected_current") {
+        if !expected.is_object() {
+            return json_err(StatusCode::BAD_REQUEST, "expected_current must be an object");
+        }
+        payload["expected_current"] = expected.clone();
+    }
     match st
         .control
         .qbit_instance_preferences_patch(&id, payload)
@@ -1555,7 +1609,15 @@ async fn api_qbit_managed_action(
             }
         }
     }
-    let dry_run = obj.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+    let dry_run = match obj.get("dry_run") {
+        None => false,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => {
+                return json_err(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
+            }
+        },
+    };
     match st.control.qbit_managed_action(&id, body).await {
         Ok(mut v) => {
             if !dry_run && action != "check_upgrade" {
@@ -1678,11 +1740,11 @@ async fn api_qbit_tuner_control(
         .unwrap_or_default();
     if !matches!(
         action.as_str(),
-        "enable" | "disable" | "set_dry_run" | "step" | "apply" | "rollback"
+        "enable" | "disable" | "set_dry_run" | "step" | "apply" | "rollback" | "abandon"
     ) {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "invalid or missing 'action'; expected enable, disable, set_dry_run, step, apply, or rollback",
+            "invalid or missing 'action'; expected enable, disable, set_dry_run, step, apply, rollback or abandon",
         );
     }
     if let Some(dr) = obj.get("dry_run") {
@@ -1690,11 +1752,11 @@ async fn api_qbit_tuner_control(
             return json_err(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean");
         }
     }
-    let is_dry_apply =
-        action == "apply" && obj.get("dry_run").and_then(Value::as_bool) == Some(true);
+    let preview_only = matches!(action.as_str(), "apply" | "step" | "rollback" | "abandon")
+        && obj.get("dry_run").and_then(Value::as_bool) == Some(true);
     match st.control.qbit_tuner_control(&id, body).await {
         Ok(mut v) => {
-            if !is_dry_apply {
+            if !preview_only {
                 cache.invalidate_transfers().await;
                 cache.invalidate_status().await;
             }
@@ -2082,7 +2144,7 @@ mod tests {
                 Ok(json!({
                     "valid": true,
                     "user": {
-                        "id": 7,
+                        "id": "7",
                         "username": "viewer",
                         "role": "requester",
                         "is_admin": false
@@ -2651,6 +2713,7 @@ mod tests {
                     .body(Body::from(
                         json!({
                             "patch": { "dht": false, "max_active_downloads": 5 },
+                            "expected_current": { "dht": true, "max_active_downloads": 4 },
                             "dry_run": false
                         })
                         .to_string(),
@@ -2660,6 +2723,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(live.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(
+            &axum::body::to_bytes(live.into_body(), 1024 * 1024).await.unwrap()
+        ).unwrap();
+        assert_eq!(result["payload"]["expected_current"], json!({"dht":true,"max_active_downloads":4}));
         assert_eq!(ctrl.pref_patch_calls.load(Ordering::SeqCst), 2);
 
         let r1 = app
@@ -2679,6 +2746,43 @@ mod tests {
             2,
             "preferences write must invalidate WebReadCache"
         );
+    }
+
+    #[tokio::test]
+    async fn transfer_nzb_json_limit_and_single_source() {
+        let (app, ctrl) = make_app();
+        let post = |payload: Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers")
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+        };
+        let mixed = post(json!({"magnet":"magnet:?xt=...","nzb_base64":"YWJj"}))
+            .await
+            .unwrap();
+        assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
+        let encode = |len| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, vec![1u8; len])
+        };
+        let huge = post(json!({"nzb_base64":encode(monarr_core::JSON_NZB_LIMIT+1)}))
+            .await
+            .unwrap();
+        assert_eq!(huge.status(), StatusCode::BAD_REQUEST);
+        assert!(ctrl.last_add.lock().await.is_none());
+        let ok = post(json!({"nzb_base64":encode(monarr_core::JSON_NZB_LIMIT),"instance_id":"queue-a","paused":true,"category":"tv"})).await.unwrap();
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        let req = ctrl.last_add.lock().await.take().unwrap();
+        assert!(
+            matches!(req.source, monarr_core::TransferSource::NzbBytes(bytes) if bytes.len()==monarr_core::JSON_NZB_LIMIT)
+        );
+        assert!(req.paused);
+        assert_eq!(req.category.as_deref(), Some("tv"));
+        assert_eq!(req.instance_id.as_deref(), Some("queue-a"));
     }
 
     #[tokio::test]
@@ -2831,6 +2935,168 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_batch.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(ctrl.batch_calls.load(Ordering::SeqCst), 2);
+
+        for bad_dry_run in [json!(null), json!(1), json!("true"), json!("false")] {
+            let malformed_dry = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/transfers/batch")
+                        .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "hashes": ["h1"],
+                                "action": "pause",
+                                "dry_run": bad_dry_run
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                malformed_dry.status(),
+                StatusCode::BAD_REQUEST,
+                "malformed dry_run={bad_dry_run} must return 400"
+            );
+        }
+        assert_eq!(ctrl.batch_calls.load(Ordering::SeqCst), 2);
+
+        let batch_dry_true = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/batch")
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "hashes": ["h1"],
+                            "action": "pause",
+                            "dry_run": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_dry_true.status(), StatusCode::OK);
+        assert_eq!(ctrl.batch_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            ctrl.last_batch.lock().await.as_ref().unwrap()["dry_run"],
+            json!(true)
+        );
+
+        let remove_omitted_flat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/batch")
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "hashes": ["h1"],
+                            "action": "remove"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remove_omitted_flat.status(), StatusCode::OK);
+        assert_eq!(ctrl.batch_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            ctrl.last_batch.lock().await.as_ref().unwrap()["dry_run"],
+            json!(true)
+        );
+
+        let remove_omitted_nested = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/batch")
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "hashes": ["h1"],
+                            "action": { "action": "remove", "delete_policy": "safe_hardlink" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remove_omitted_nested.status(), StatusCode::OK);
+        assert_eq!(ctrl.batch_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            ctrl.last_batch.lock().await.as_ref().unwrap()["dry_run"],
+            json!(true)
+        );
+
+        let remove_explicit_false = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/batch")
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "hashes": ["h1"],
+                            "action": { "action": "remove", "delete_policy": "torrent_only" },
+                            "dry_run": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remove_explicit_false.status(), StatusCode::OK);
+        assert_eq!(ctrl.batch_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            ctrl.last_batch.lock().await.as_ref().unwrap()["dry_run"],
+            json!(false)
+        );
+
+        let pause_omitted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/transfers/batch")
+                    .header(header::AUTHORIZATION, "Bearer qbit-admin-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "hashes": ["h1"],
+                            "action": "pause"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pause_omitted.status(), StatusCode::OK);
+        assert_eq!(ctrl.batch_calls.load(Ordering::SeqCst), 7);
+        assert_eq!(
+            ctrl.last_batch.lock().await.as_ref().unwrap()["dry_run"],
+            json!(false)
+        );
 
         // 3. Pieces normalizes {"states": [...]}, export returns application/x-bittorrent,
         //    webseeds & logs redact passkeys, test rejects file:// URLs with 400

@@ -79,6 +79,69 @@ pub fn build_torrent_bytes_from_raw_info(
     torrent_bytes
 }
 
+/// Rewrite top-level `.torrent` fields (such as `announce`, `announce-list`, `comment`,
+/// `created by`, `url-list`) while splicing the **exact verbatim raw bencoded `info` dictionary
+/// bytes** from `raw_torrent` into the output in strict BEP-3 key order.
+///
+/// Preserves untouched top-level keys (including BEP-52 `piece layers`) and fails closed if
+/// `top_level_updates` attempts to touch `info` or if post-encode verification detects any byte
+/// difference in `raw_info`.
+pub fn rewrite_torrent_preserving_raw_info(
+    raw_torrent: &[u8],
+    top_level_updates: &BTreeMap<Vec<u8>, Option<BencodeValue>>,
+) -> Result<Vec<u8>> {
+    if raw_torrent.len() > MAX_TORRENT_BYTES {
+        return Err(MonarrError::Parse(format!(
+            "torrent metainfo exceeds maximum size of {MAX_TORRENT_BYTES} bytes (got {})",
+            raw_torrent.len()
+        )));
+    }
+    if top_level_updates.contains_key(b"info".as_slice()) {
+        return Err(MonarrError::Policy(
+            "raw-info-preserving rewrite forbids modifying 'info' dictionary".into(),
+        ));
+    }
+    let (root, raw_info_opt) = decode_with_raw_info(raw_torrent)?;
+    let raw_info = raw_info_opt
+        .ok_or_else(|| MonarrError::Parse("torrent missing 'info' dictionary".into()))?;
+    let BencodeValue::Dict(mut root_map) = root else {
+        return Err(MonarrError::Parse(
+            "torrent root must be a bencode dictionary".into(),
+        ));
+    };
+
+    for (key, update) in top_level_updates {
+        match update {
+            Some(val) => {
+                root_map.insert(key.clone(), val.clone());
+            }
+            None => {
+                root_map.remove(key);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw_torrent.len() + 256);
+    out.push(b'd');
+    for (k, v) in &root_map {
+        append_bencode_bytes(&mut out, k);
+        if k.as_slice() == b"info" {
+            out.extend_from_slice(raw_info);
+        } else {
+            out.extend_from_slice(&v.encode());
+        }
+    }
+    out.push(b'e');
+
+    let (_, verified_raw_info) = decode_with_raw_info(&out)?;
+    if verified_raw_info != Some(raw_info) {
+        return Err(MonarrError::Internal(
+            "raw-info byte preservation invariant violated after rewrite".into(),
+        ));
+    }
+    Ok(out)
+}
+
 fn has_windows_drive_prefix(seg: &str) -> bool {
     let bytes = seg.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -806,57 +869,7 @@ impl TorrentMetainfo {
         };
 
         if self.pieces_v1.is_empty() && self.protocol_version == TorrentVersion::V2 {
-            let piece_len = self.piece_length as usize;
-            let mut verified = 0usize;
-            let mut total = 0usize;
-            let mut content_cursor = 0usize;
-            for (idx, f) in self.files.iter().enumerate() {
-                let path_opt = next_path(idx, &mut content_cursor);
-                if f.is_padding || f.length == 0 {
-                    continue;
-                }
-                let path = path_opt.ok_or_else(|| {
-                    MonarrError::Storage(format!("missing path entry for file index {idx}"))
-                })?;
-                let meta = std::fs::metadata(path).map_err(|e| {
-                    MonarrError::Storage(format!("missing file '{}': {e}", path.display()))
-                })?;
-                if meta.len() != f.length {
-                    return Err(MonarrError::Storage(format!(
-                        "size mismatch on '{}': expected {}, got {}",
-                        path.display(),
-                        f.length,
-                        meta.len()
-                    )));
-                }
-                let layer = f.pieces_root.and_then(|r| self.piece_layers.get(&r));
-                let file_pieces = f.length.div_ceil(self.piece_length) as usize;
-                total += file_pieces;
-                let mut file = File::open(path)?;
-                let buf_len = usize::try_from(f.length)
-                    .unwrap_or(piece_len)
-                    .min(piece_len);
-                let mut buf = vec![0u8; buf_len];
-                let is_single_piece_file = f.length <= self.piece_length;
-                for p_i in 0..file_pieces {
-                    let expected_read =
-                        ((f.length - (p_i as u64 * self.piece_length)) as usize).min(piece_len);
-                    file.read_exact(&mut buf[..expected_read])?;
-                    let got_root = if is_single_piece_file {
-                        compute_single_piece_file_merkle_root(&buf[..expected_read])
-                    } else {
-                        compute_piece_merkle_root(&buf[..expected_read], piece_len)
-                    };
-                    if let Some(hashes) = layer {
-                        if hashes.get(p_i) == Some(&got_root) {
-                            verified += 1;
-                        }
-                    } else if file_pieces == 1 && f.pieces_root == Some(got_root) {
-                        verified += 1;
-                    }
-                }
-            }
-            return Ok((verified, total));
+            return self.verify_v2_merkle_against_paths(physical_paths);
         }
         let total = self.pieces_v1.len();
         if total == 0 {
@@ -935,6 +948,111 @@ impl TorrentMetainfo {
             let digest = hasher.finalize();
             if digest.as_slice() == self.pieces_v1[piece_idx] {
                 verified += 1;
+            }
+        }
+        Ok((verified, total))
+    }
+
+    /// Verify all BEP-52 v2 SHA-256 Merkle piece hashes and file `pieces root`s against physical
+    /// content files on disk (supports both pure `V2` and `Hybrid` torrents).
+    /// Returns `(verified_pieces, total_v2_pieces)`.
+    pub fn verify_v2_merkle_against_paths(
+        &self,
+        physical_paths: &[PathBuf],
+    ) -> Result<(usize, usize)> {
+        if self.protocol_version == TorrentVersion::V1 {
+            return Err(MonarrError::Policy(
+                "cannot run BEP-52 v2 Merkle verification on a v1-only torrent".into(),
+            ));
+        }
+        let content_count = self.files.iter().filter(|f| !f.is_padding).count();
+        let content_only = if physical_paths.len() == self.files.len() {
+            false
+        } else if physical_paths.len() == content_count {
+            true
+        } else {
+            return Err(MonarrError::Storage(format!(
+                "file count mismatch: expected {} (or {} content files), got {}",
+                self.files.len(),
+                content_count,
+                physical_paths.len()
+            )));
+        };
+
+        let next_path = |file_idx: usize, content_cursor: &mut usize| -> Option<&PathBuf> {
+            if self.files[file_idx].is_padding {
+                None
+            } else if content_only {
+                let p = physical_paths.get(*content_cursor);
+                *content_cursor += 1;
+                p
+            } else {
+                physical_paths.get(file_idx)
+            }
+        };
+
+        let piece_len = self.piece_length as usize;
+        let mut verified = 0usize;
+        let mut total = 0usize;
+        let mut content_cursor = 0usize;
+        for (idx, f) in self.files.iter().enumerate() {
+            let path_opt = next_path(idx, &mut content_cursor);
+            if f.is_padding || f.length == 0 {
+                continue;
+            }
+            let path = path_opt.ok_or_else(|| {
+                MonarrError::Storage(format!("missing path entry for file index {idx}"))
+            })?;
+            let meta = std::fs::metadata(path).map_err(|e| {
+                MonarrError::Storage(format!("missing file '{}': {e}", path.display()))
+            })?;
+            if meta.len() != f.length {
+                return Err(MonarrError::Storage(format!(
+                    "size mismatch on '{}': expected {}, got {}",
+                    path.display(),
+                    f.length,
+                    meta.len()
+                )));
+            }
+            let file_pieces = f.length.div_ceil(self.piece_length) as usize;
+            total += file_pieces;
+            let is_single_piece_file = f.length <= self.piece_length;
+            let layer = f.pieces_root.and_then(|r| self.piece_layers.get(&r));
+            let layer_valid = match (is_single_piece_file, f.pieces_root, layer) {
+                (true, Some(_), _) => true,
+                (false, Some(root), Some(hashes)) => {
+                    hashes.len() == file_pieces
+                        && compute_file_merkle_root(hashes, piece_len) == root
+                }
+                _ => false,
+            };
+
+            let mut file = File::open(path)?;
+            let buf_len = usize::try_from(f.length)
+                .unwrap_or(piece_len)
+                .min(piece_len);
+            let mut buf = vec![0u8; buf_len];
+            for p_i in 0..file_pieces {
+                let expected_read =
+                    ((f.length - (p_i as u64 * self.piece_length)) as usize).min(piece_len);
+                file.read_exact(&mut buf[..expected_read])?;
+                let got_root = if is_single_piece_file {
+                    compute_single_piece_file_merkle_root(&buf[..expected_read])
+                } else {
+                    compute_piece_merkle_root(&buf[..expected_read], piece_len)
+                };
+                if !layer_valid {
+                    continue;
+                }
+                if is_single_piece_file {
+                    if f.pieces_root == Some(got_root) {
+                        verified += 1;
+                    }
+                } else if let Some(hashes) = layer {
+                    if hashes.get(p_i) == Some(&got_root) {
+                        verified += 1;
+                    }
+                }
             }
         }
         Ok((verified, total))
@@ -1642,5 +1760,84 @@ mod tests {
         let all = meta.all_announce_urls();
         assert_eq!(all[0], "https://primary.example/announce");
         assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn rewrite_torrent_preserving_raw_info_keeps_exact_info_bytes_and_piece_layers() {
+        let data = vec![0x77u8; 32 * 1024];
+        let p0 = compute_piece_merkle_root(&data[..16384], 16384);
+        let p1 = compute_piece_merkle_root(&data[16384..], 16384);
+        let root_hash = compute_file_merkle_root(&[p0, p1], 16384);
+
+        let mut leaf_meta = BTreeMap::new();
+        leaf_meta.insert(b"length".to_vec(), BencodeValue::Int(data.len() as i64));
+        leaf_meta.insert(
+            b"pieces root".to_vec(),
+            BencodeValue::Bytes(root_hash.to_vec()),
+        );
+        let mut file_node = BTreeMap::new();
+        file_node.insert(b"".to_vec(), BencodeValue::Dict(leaf_meta));
+        let mut tree = BTreeMap::new();
+        tree.insert(b"clip.mkv".to_vec(), BencodeValue::Dict(file_node));
+
+        let mut info = BTreeMap::new();
+        info.insert(b"file tree".to_vec(), BencodeValue::Dict(tree));
+        info.insert(b"meta version".to_vec(), BencodeValue::Int(2));
+        info.insert(b"name".to_vec(), BencodeValue::Bytes(b"clip.mkv".to_vec()));
+        info.insert(b"piece length".to_vec(), BencodeValue::Int(16384));
+        // Custom opaque info key that must be preserved byte-for-byte.
+        info.insert(
+            b"x_custom_raw".to_vec(),
+            BencodeValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+        );
+
+        let mut layers = BTreeMap::new();
+        let mut cat = Vec::with_capacity(64);
+        cat.extend_from_slice(&p0);
+        cat.extend_from_slice(&p1);
+        layers.insert(root_hash.to_vec(), BencodeValue::Bytes(cat));
+
+        let mut root = BTreeMap::new();
+        root.insert(
+            b"announce".to_vec(),
+            BencodeValue::Bytes(b"https://old.tracker/announce".to_vec()),
+        );
+        root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+        root.insert(b"piece layers".to_vec(), BencodeValue::Dict(layers));
+        let original = BencodeValue::Dict(root).encode();
+
+        let (_, orig_raw_info) = decode_with_raw_info(&original).unwrap();
+        let orig_meta = TorrentMetainfo::from_bytes(&original).unwrap();
+
+        let mut updates = BTreeMap::new();
+        updates.insert(
+            b"announce".to_vec(),
+            Some(BencodeValue::Bytes(
+                b"https://new.tracker/announce".to_vec(),
+            )),
+        );
+        updates.insert(
+            b"comment".to_vec(),
+            Some(BencodeValue::Bytes(b"updated tracker only".to_vec())),
+        );
+        let rewritten = rewrite_torrent_preserving_raw_info(&original, &updates).unwrap();
+
+        let (_, new_raw_info) = decode_with_raw_info(&rewritten).unwrap();
+        assert_eq!(new_raw_info, orig_raw_info);
+        let new_meta = TorrentMetainfo::from_bytes(&rewritten).unwrap();
+        assert_eq!(new_meta.info_hash_v1, orig_meta.info_hash_v1);
+        assert_eq!(new_meta.info_hash_v2, orig_meta.info_hash_v2);
+        assert_eq!(
+            new_meta.announce.as_deref(),
+            Some("https://new.tracker/announce")
+        );
+        assert_eq!(new_meta.comment.as_deref(), Some("updated tracker only"));
+        assert_eq!(new_meta.piece_layers, orig_meta.piece_layers);
+
+        // Attempting to touch `info` through raw-info-preserving rewrite fails closed.
+        let mut forbidden = BTreeMap::new();
+        forbidden.insert(b"info".to_vec(), None);
+        let err = rewrite_torrent_preserving_raw_info(&original, &forbidden).unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
     }
 }

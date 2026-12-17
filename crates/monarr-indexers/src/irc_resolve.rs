@@ -4,16 +4,21 @@ use crate::btn_rpc::BtnSearchFilter;
 use crate::download::{
     managed_requires_no_proxy, TorrentDownloadRequest, DEFAULT_MAX_TORRENT_BYTES,
 };
-use crate::{IndexerHub, ManagedIndexer};
+use crate::gate::{ActiveSendGate, ProviderGateCore, ACTIVE_SEND_GATE};
+use crate::{telemetry, IndexerHub, ManagedIndexer};
 use async_trait::async_trait;
+use chrono::Utc;
 use monarr_core::config::IndexerKind;
 use monarr_core::irc_locator::{
     AnnounceDownloadResolver, IrcAnnounceLocator, ResolvedDownloadSpec, ResolvedTorrentBytes,
 };
 use monarr_core::{
-    IndexerClient, IndexerSearchIntent, MonarrError, Result, SearchQuery, SecretString,
+    redact_embedded_urls, IndexerClient, IndexerSearchIntent, MonarrError, Result, SearchQuery,
+    SecretString,
 };
 use std::sync::Arc;
+use std::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 fn matches_tracker_key(m: &ManagedIndexer, tracker: &str) -> bool {
     let key = tracker.trim().to_ascii_lowercase();
@@ -71,7 +76,7 @@ impl AnnounceDownloadResolver for IndexerHub {
         &self,
         announce_url: &str,
     ) -> Result<ResolvedDownloadSpec> {
-        self.hydrate_btn_budget_from_db_if_needed().await;
+        self.hydrate_provider_quotas_if_needed().await;
         let locator = IrcAnnounceLocator::parse(announce_url).ok_or_else(|| {
             MonarrError::Policy(format!(
                 "invalid or secret-bearing irc:// announce locator: '{}'",
@@ -85,7 +90,14 @@ impl AnnounceDownloadResolver for IndexerHub {
                 torrent_id,
                 slug: _,
             } => {
-                let (indexer_id, client, no_proxy): (String, Arc<dyn IndexerClient>, bool) = {
+                let (indexer_id, client, no_proxy, gate, revision): (
+                    String,
+                    Arc<dyn IndexerClient>,
+                    bool,
+                    ProviderGateCore,
+                    u64,
+                ) = {
+                    let revision = self.routing_revision();
                     let guard = self.indexers.read().await;
                     let m = guard
                         .iter()
@@ -95,14 +107,31 @@ impl AnnounceDownloadResolver for IndexerHub {
                                 "no enabled indexer registered for IRC tracker '{tracker}'"
                             ))
                         })?;
+                    let core = m.gate_core(Arc::clone(&self.clock));
                     (
                         m.cfg.id.clone(),
                         Arc::clone(&m.client),
                         managed_requires_no_proxy(m),
+                        core,
+                        revision,
                     )
                 };
+                self.db.ensure_indexer_revision(revision).await?;
+                if let Err(until) = gate.breaker.check_ready() {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id,
+                        message: format!("circuit open until {}", until.format("%H:%M:%S UTC")),
+                    });
+                }
 
-                let spec = client.resolve_torrent_download(&torrent_id).await?;
+                let active_gate = ActiveSendGate::new(
+                    gate.clone(),
+                    IndexerSearchIntent::RacerAnnounce,
+                    CancellationToken::new(),
+                );
+                let spec = ACTIVE_SEND_GATE
+                    .scope(active_gate, client.resolve_torrent_download(&torrent_id))
+                    .await?;
                 Ok(ResolvedDownloadSpec {
                     indexer_id: Some(indexer_id),
                     tracker_key: tracker,
@@ -136,7 +165,12 @@ impl AnnounceDownloadResolver for IndexerHub {
                     }
                 }
 
-                let (indexer_id, client, no_proxy): (String, Arc<dyn IndexerClient>, bool) = {
+                let (indexer_id, client, no_proxy, gate): (
+                    String,
+                    Arc<dyn IndexerClient>,
+                    bool,
+                    ProviderGateCore,
+                ) = {
                     let guard = self.indexers.read().await;
                     let m = guard
                         .iter()
@@ -146,20 +180,111 @@ impl AnnounceDownloadResolver for IndexerHub {
                                 "no enabled indexer registered for IRC tracker '{tracker}'"
                             ))
                         })?;
+                    let core = m.gate_core(Arc::clone(&self.clock));
                     (
                         m.cfg.id.clone(),
                         Arc::clone(&m.client),
                         managed_requires_no_proxy(m),
+                        core,
                     )
                 };
-
-                let items = client
-                    .search(&SearchQuery {
-                        text: Some(info_hash.clone()),
-                        limit: Some(5),
-                        ..Default::default()
-                    })
+                self.db
+                    .ensure_indexer_revision(self.routing_revision())
                     .await?;
+                if let Err(until) = gate.breaker.check_ready() {
+                    return Err(MonarrError::Indexer {
+                        indexer: indexer_id,
+                        message: format!("circuit open until {}", until.format("%H:%M:%S UTC")),
+                    });
+                }
+
+                let active_gate = ActiveSendGate::new(
+                    gate.clone(),
+                    IndexerSearchIntent::RacerAnnounce,
+                    CancellationToken::new(),
+                );
+                let started = Instant::now();
+                let res = ACTIVE_SEND_GATE
+                    .scope(
+                        active_gate.clone(),
+                        client.search(&SearchQuery {
+                            text: Some(info_hash.clone()),
+                            limit: Some(5),
+                            ..Default::default()
+                        }),
+                    )
+                    .await;
+                let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+
+                let items = match res {
+                    Ok(items) => {
+                        let recovered = gate.breaker.record_success_changed();
+                        let _ = telemetry::record_activity(
+                            &self.db,
+                            &indexer_id,
+                            true,
+                            Some(elapsed_ms),
+                            None,
+                            None,
+                            telemetry::Activity::Search {
+                                intent: IndexerSearchIntent::RacerAnnounce,
+                                results: Some(items.len()),
+                            },
+                        )
+                        .await;
+                        if recovered {
+                            self.events
+                                .publish(monarr_core::MonarrEvent::IndexerHealthChanged {
+                                    indexer_id: indexer_id.clone(),
+                                    healthy: true,
+                                    reason: None,
+                                    at: Utc::now(),
+                                });
+                        }
+                        items
+                    }
+                    Err(e) => {
+                        if let Some(rej) = active_gate.take_rejection() {
+                            return Err(MonarrError::Indexer {
+                                indexer: indexer_id,
+                                message: rej.message(),
+                            });
+                        }
+                        let msg = redact_embedded_urls(&e.to_string());
+                        let (backoff, became_unhealthy) = if crate::is_permanent_auth_error(&msg) {
+                            let (until, tr) = gate.breaker.record_permanent_failure_transition(
+                                msg.clone(),
+                                crate::PERMANENT_AUTH_BACKOFF_SECS,
+                            );
+                            (Some(until), tr)
+                        } else {
+                            gate.breaker.record_failure_transition(msg.clone())
+                        };
+                        let _ = telemetry::record_activity(
+                            &self.db,
+                            &indexer_id,
+                            false,
+                            Some(elapsed_ms),
+                            Some(msg.clone()),
+                            backoff,
+                            telemetry::Activity::Search {
+                                intent: IndexerSearchIntent::RacerAnnounce,
+                                results: None,
+                            },
+                        )
+                        .await;
+                        if became_unhealthy {
+                            self.events
+                                .publish(monarr_core::MonarrEvent::IndexerHealthChanged {
+                                    indexer_id: indexer_id.clone(),
+                                    healthy: false,
+                                    reason: Some(msg),
+                                    at: Utc::now(),
+                                });
+                        }
+                        return Err(e);
+                    }
+                };
                 let matched = items
                     .into_iter()
                     .find(|c| {

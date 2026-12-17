@@ -1,4 +1,5 @@
 pub mod btn_taxonomy;
+mod catalog;
 pub mod custom_formats;
 pub mod decision;
 pub mod organizer;
@@ -24,8 +25,8 @@ pub use custom_formats::{
 pub use decision::{
     compare_decisions_descending, evaluate_download_decision, score_explanation_from_decision,
     score_explanation_from_decision_with_profile, ComparableDecision, DecisionEvaluationInput,
-    DomainDecisionContext, DownloadDecision, DownloadRejection, DownloadRejectionReason,
-    ExistingMediaSnapshot, RejectionType, UpgradableSpecification,
+    DecisionRules, DomainDecisionContext, DownloadDecision, DownloadRejection,
+    DownloadRejectionReason, ExistingMediaSnapshot, RejectionType, UpgradableSpecification,
 };
 pub use organizer::{
     build_radarr_movie_path, build_radarr_movie_path_with_mediainfo, build_sonarr_episode_path,
@@ -48,19 +49,22 @@ pub use quality::{
     QualityModifier, QualitySource, Revision,
 };
 pub use trash_sync::{
-    apply_policy_sync_tx, builtin_trash_custom_formats, builtin_trash_naming_json,
-    builtin_trash_quality_definitions, check_quality_profile_in_use, compat_quality_profile_id,
-    delete_custom_format_tx, delete_policy_sync_config, delete_quality_profile_tx,
-    evaluate_candidate_canonical, find_custom_format_by_trash_id, find_quality_profile_by_trash_id,
-    get_canonical_policy_sync_state, get_policy_sync_config, list_canonical_custom_formats,
+    apply_policy_sync_tx, apply_profile_bundle_extended, builtin_trash_custom_formats,
+    builtin_trash_naming_json, builtin_trash_quality_definitions, check_quality_profile_in_use,
+    compat_quality_profile_id, delete_custom_format_tx, delete_policy_sync_config,
+    delete_quality_profile_tx, evaluate_candidate_canonical, evaluate_catalog_candidate,
+    evaluate_catalog_candidate_with_invocation, find_custom_format_by_trash_id,
+    find_quality_profile_by_trash_id, get_canonical_policy_sync_state, get_policy_sync_config,
+    is_hex64, kind_policy_revision_snapshot, list_canonical_custom_formats,
     list_canonical_policy_sync_states, list_canonical_quality_profiles, list_policy_sync_configs,
-    parse_trash_quality_sizes_json, repair_canonical_scoring_rows,
-    resolve_quality_profile_identifier, upsert_canonical_custom_format,
+    load_item_tags_conn, next_policy_review_id, parse_trash_quality_sizes_json,
+    policy_revision_for_kind, repair_canonical_scoring_rows, resolve_quality_profile_identifier,
+    rollback_policy_revision, table_exists, upsert_canonical_custom_format,
     upsert_canonical_policy_sync_state, upsert_canonical_quality_profile,
-    upsert_policy_sync_config, CanonicalCustomFormatRow, CanonicalPolicySyncStateRow,
-    CanonicalQualityProfileRow, CustomFormatDeleteResult, PolicySyncApplyBatch,
-    PolicySyncApplyStats, PolicySyncConfigRow, QualityProfileDeleteResult, QualityProfileUsage,
-    ScoringRepairReport,
+    upsert_policy_sync_config, BundleExtendedApply, CanonicalCustomFormatRow,
+    CanonicalPolicySnapshot, CanonicalPolicySyncStateRow, CanonicalQualityProfileRow,
+    CustomFormatDeleteResult, PolicySyncApplyBatch, PolicySyncApplyStats, PolicySyncConfigRow,
+    QualityProfileDeleteResult, QualityProfileUsage, ScoringRepairReport, UnrepresentableField,
 };
 
 use regex::Regex;
@@ -334,6 +338,28 @@ impl QualityProfile {
                         name: "AZW3/MOBI".into(),
                         pattern: r"(?i)\b(azw3|mobi)\b".into(),
                         score: 250,
+                        required: false,
+                        banned: false,
+                    },
+                ],
+            },
+            "audiobook-mp3" => Self {
+                name: "audiobook-mp3".into(),
+                min_score: 100,
+                cutoff_score: 700,
+                allowed_resolutions: vec![Resolution::Unknown],
+                custom_formats: vec![
+                    CustomFormatRule {
+                        name: "MP3".into(),
+                        pattern: r"(?i)\bmp3\b".into(),
+                        score: 500,
+                        required: false,
+                        banned: false,
+                    },
+                    CustomFormatRule {
+                        name: "Unabridged".into(),
+                        pattern: r"(?i)\bunabridged\b".into(),
+                        score: 200,
                         required: false,
                         banned: false,
                     },
@@ -635,6 +661,9 @@ pub struct CustomFormatHit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoreExplanation {
+    /// SHA-256 of the scoring rules supplied to the canonical evaluator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<String>,
     pub parsed: ParsedRelease,
     pub profile: String,
     pub accepted: bool,
@@ -982,6 +1011,7 @@ pub fn evaluate_release(raw_title: &str, profile: &QualityProfile) -> ScoreExpla
     let meets_cutoff = accepted && total_score >= profile.cutoff_score;
 
     ScoreExplanation {
+        policy_revision: None,
         parsed,
         profile: profile.name.clone(),
         accepted,
@@ -1178,5 +1208,29 @@ mod tests {
         ));
         assert!(is_btn_disallowed_format("Show.S01E01.1080p.BRRip.x264-GRP").is_some());
         assert!(is_btn_disallowed_format("Show.S01.BD5.x264-GRP").is_some());
+    }
+
+    #[test]
+    fn audiobook_presets_score_mp3_and_m4b() {
+        let mp3_profile = QualityProfile::preset("audiobook-mp3");
+        assert_eq!(mp3_profile.name, "audiobook-mp3");
+        let mp3_hit = evaluate_release(
+            "Brandon.Sanderson.Mistborn.Unabridged.MP3-GRP",
+            &mp3_profile,
+        );
+        assert!(mp3_hit.accepted);
+        assert!(mp3_hit.meets_cutoff);
+
+        let m4b_under_mp3 = evaluate_release("Brandon.Sanderson.Mistborn.M4B-GRP", &mp3_profile);
+        assert!(!m4b_under_mp3.accepted);
+
+        let m4b_profile = QualityProfile::preset("audiobook-m4b");
+        assert_eq!(m4b_profile.name, "audiobook-m4b");
+        let m4b_hit = evaluate_release(
+            "Brandon.Sanderson.Mistborn.Unabridged.M4B-GRP",
+            &m4b_profile,
+        );
+        assert!(m4b_hit.accepted);
+        assert!(m4b_hit.meets_cutoff);
     }
 }

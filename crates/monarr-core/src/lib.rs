@@ -1,14 +1,18 @@
 pub mod arr;
 pub mod config;
+pub mod edition;
 pub mod error;
 pub mod events;
 pub mod geoip;
 pub mod irc_locator;
 pub mod mediainfo;
+pub mod movie_owner;
 pub mod net;
 pub mod passkey;
 pub mod policy;
 pub mod qbit;
+pub mod queue_control;
+pub mod reader_proof;
 pub mod secret;
 pub mod traits;
 pub mod types;
@@ -23,6 +27,7 @@ pub use config::{
     PolicySyncModuleConfig, PostProcessWorkerConfig, QbittorrentMode, RequestsModuleConfig,
     RetentionModuleConfig, SubtitleProviderConfig, SubtitlesModuleConfig,
 };
+pub use edition::{movie_release_edition, normalize_movie_edition, parse_movie_edition};
 pub use error::{ModuleUnavailableReason, MonarrError, Result};
 pub use events::{EventBus, MonarrEvent};
 pub use geoip::{
@@ -52,10 +57,13 @@ pub use policy::{
     IMMUTABLE_BTN_TRACKER_DOMAINS, IMMUTABLE_PTP_TRACKER_DOMAINS, STRICT_WHITELIST_TRACKER_DOMAINS,
 };
 pub use qbit::*;
+pub use queue_control::*;
+pub use reader_proof::{ReaderValidationProof, VerifiedReaderPage};
 pub use secret::{redact_audit_detail, redact_embedded_urls, redact_url_secrets, SecretString};
 pub use traits::{
-    ArrCatalogDomain, IndexerClient, LifecycleCoordinator, Module, PolicySyncProvider,
-    PostImportProcessor, ResolvedDownloadSpec, TransferBackend,
+    ArrCatalogDomain, ByteVerificationAdmission, ByteVerifyPermit, IndexerClient,
+    LifecycleCoordinator, Module, PolicySyncProvider, PostImportProcessor, ResolvedDownloadSpec,
+    TransferBackend,
 };
 pub use types::*;
 pub use vault::{

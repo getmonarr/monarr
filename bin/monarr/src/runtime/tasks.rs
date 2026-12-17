@@ -5,12 +5,26 @@ impl MonarrRuntime {
     pub(super) fn spawn_core_background_tasks(
         self: &Arc<Self>,
         cfg: &MonarrConfig,
+        #[allow(unused_variables)] serving: bool,
+        local_secrets: bool,
         triage_events: EventBus,
         email_events: EventBus,
         #[allow(unused_variables)] defer_events: EventBus,
         #[allow(unused_variables)] stream_defer_flag: Arc<std::sync::atomic::AtomicBool>,
         core_tasks: &mut Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     ) {
+        if local_secrets {
+            return;
+        }
+        #[cfg(any(
+            feature = "plex",
+            all(feature = "bt-external", feature = "media-library")
+        ))]
+        if serving {
+            if let Some(handle) = self.start_verified_labels(&triage_events) {
+                core_tasks.push(("verified_labels", handle));
+            }
+        }
         let runtime = Arc::clone(self);
         let heartbeat_events = triage_events.clone();
         let heartbeat_data_dir = cfg.general.data_dir.clone();
@@ -21,6 +35,13 @@ impl MonarrRuntime {
             runtime.core_cancel.child_token(),
         );
         core_tasks.push(("auto_triage", triage_handle));
+        #[cfg(feature = "web")]
+        if cfg.web.assistant_native_incidents {
+            core_tasks.push((
+                "local_incidents",
+                tokio::spawn(Arc::clone(self).incident_worker()),
+            ));
+        }
         let heartbeat_handle = crate::auto_triage::spawn_burnin_telemetry_heartbeat(
             heartbeat_data_dir,
             heartbeat_events,
@@ -141,11 +162,62 @@ impl MonarrRuntime {
         let email_handle = tokio::spawn(async move {
             let mut rx = email_events.subscribe();
             let mut alert_gate = EmailAlertGate::load_from_db(&email_db).await;
+            let import_wake = tokio::sync::Notify::new();
+            let fallback_imports = async {
+                let mut poll = tokio::time::interval(std::time::Duration::from_secs(5));
+                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    #[cfg(feature = "notifications")]
+                    if email_registry.is_enabled_sync(ModuleId::Notifications) {
+                        tokio::select! {
+                            _ = import_wake.notified() => {},
+                            _ = poll.tick() => {},
+                        }
+                        continue;
+                    }
+                    let Ok(ids) = email_db.due_import_effects().await else {
+                        warn!("could not load pending import emails");
+                        tokio::select! {
+                            _ = import_wake.notified() => {},
+                            _ = poll.tick() => {},
+                        }
+                        continue;
+                    };
+                    if ids.len() == 16 {
+                        import_wake.notify_one();
+                    }
+                    for id in &ids {
+                        #[cfg(feature = "notifications")]
+                        if email_registry.is_enabled_sync(ModuleId::Notifications) {
+                            break;
+                        }
+                        let email = email_cfg_handle.read().await.email.clone();
+                        if send_import_email(&email_db, id, &email).await.is_err() {
+                            warn!("import email deferred or awaiting confirmation");
+                            if email_db.defer_import_effect(id).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = email_db.reconcilable_import_effects().await;
+                    if ids.is_empty() {
+                        tokio::select! {
+                            _ = import_wake.notified() => {},
+                            _ = poll.tick() => {},
+                        }
+                    }
+                }
+            };
+            tokio::pin!(fallback_imports);
             loop {
                 tokio::select! {
                     _ = email_cancel.cancelled() => break,
+                    _ = &mut fallback_imports => break,
                     recv = rx.recv() => {
                         match recv {
+                            Ok(monarr_core::MonarrEvent::FileImported { media_file_id: Some(_), .. }) => {
+                                import_wake.notify_one();
+                            }
                             Ok(monarr_core::MonarrEvent::IrcMentioned {
                                 network,
                                 channel,
@@ -386,6 +458,7 @@ impl MonarrRuntime {
                                 });
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                                import_wake.notify_one();
                                 warn!(skipped, "email notification event subscriber lagged");
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -402,7 +475,7 @@ impl MonarrRuntime {
         {
             let poll_cfg = Arc::clone(&runtime.config);
             let poll_db = runtime.db.clone();
-            let poll_racer = runtime.racer.clone();
+            let poll_racer = runtime.racer.callback_handle();
             let poll_tel = Arc::clone(&runtime.irc_bridge_telemetry);
             runtime
                 .racer
@@ -412,14 +485,16 @@ impl MonarrRuntime {
                     let poll_racer = poll_racer.clone();
                     let poll_tel = Arc::clone(&poll_tel);
                     Box::pin(async move {
+                        let mut failures = 0_u32;
                         loop {
                             if bridge_cancel.is_cancelled() {
                                 break;
                             }
                             let bcfg = poll_cfg.read().await.racer.irc_bridge.clone();
-                            let sleep_secs = if bcfg.enabled {
+                            let mut sleep_secs = if bcfg.enabled {
                                 bcfg.poll_interval_secs.max(10)
                             } else {
+                                failures = 0;
                                 30
                             };
 
@@ -427,6 +502,7 @@ impl MonarrRuntime {
                                 let poll_ts = chrono::Utc::now().to_rfc3339();
                                 match crate::email::fetch_unseen_imap_messages(&bcfg).await {
                                     Ok(messages) => {
+                                        failures = 0;
                                         {
                                             let mut guard =
                                                 poll_tel.lock().unwrap_or_else(|e| e.into_inner());
@@ -581,11 +657,17 @@ impl MonarrRuntime {
                                         }
                                     }
                                     Err(err) => {
+                                        // Avoid hammering an unavailable or locked mailbox.
+                                        // Respect slower configured intervals and retain every failure.
+                                        failures = (failures + 1).min(5);
+                                        sleep_secs = sleep_secs
+                                            .saturating_mul(1 << failures)
+                                            .min(sleep_secs.max(300));
                                         let mut guard =
                                             poll_tel.lock().unwrap_or_else(|e| e.into_inner());
                                         guard.last_poll_at = Some(poll_ts);
                                         guard.last_error = Some(err.to_string());
-                                        warn!(error = %err, "IRC email bridge IMAP poll failed");
+                                        warn!(error = %err, retry_secs = sleep_secs, "IRC email bridge IMAP poll failed");
                                     }
                                 }
                             }
@@ -599,7 +681,7 @@ impl MonarrRuntime {
                 }));
         }
 
-        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+        #[cfg(feature = "media-library")]
         runtime
             .media
             .set_stream_deferral_flag(Arc::clone(&stream_defer_flag));
@@ -611,8 +693,7 @@ impl MonarrRuntime {
                 feature = "media-subtitles",
                 feature = "media-feeds",
                 feature = "collections",
-                feature = "media-tv",
-                feature = "media-movies",
+                feature = "media-library",
                 feature = "retention"
             )
         ))]
@@ -643,15 +724,47 @@ impl MonarrRuntime {
             });
             core_tasks.push(("stream_deferral", defer_handle));
         }
+
+        #[cfg(all(unix, feature = "archive", feature = "media-library"))]
+        if serving && cfg.media.archive_watch_dir.is_some() {
+            let watch_runtime = Arc::clone(self);
+            let watch_cancel = runtime.core_cancel.child_token();
+            let watch_handle = tokio::spawn(async move {
+                if let Err(err) = watch_runtime
+                    .enforce_production_writer_fence("archive_watch_inbox", None)
+                    .await
+                {
+                    warn!(error = %err, "archive_watch_inbox blocked by production writer fence");
+                    return;
+                }
+                tokio::select! {
+                    biased;
+                    _ = watch_cancel.cancelled() => {}
+                    _ = crate::runtime::bootstrap::torrent_archive::watch::run(watch_runtime) => {}
+                }
+            });
+            core_tasks.push(("archive_watch_inbox", watch_handle));
+        }
+        #[cfg(all(not(all(unix, feature = "archive")), feature = "media-library"))]
+        if serving && cfg.media.archive_watch_dir.is_some() {
+            warn!(
+                reason = crate::runtime::missing_archive_capability_reason(),
+                "media.archive_watch_dir is configured, but archive_watch_inbox cannot start without native monarr-archive capability"
+            );
+        }
     }
 
     pub(super) fn spawn_globe_collector_task(
         self: &Arc<Self>,
+        local_secrets: bool,
         #[allow(unused_variables)] core_tasks: &mut Vec<(
             &'static str,
             tokio::task::JoinHandle<()>,
         )>,
     ) {
+        if local_secrets {
+            return;
+        }
         #[allow(unused_variables)]
         let runtime = self;
         #[cfg(any(
@@ -732,6 +845,133 @@ impl MonarrRuntime {
             core_tasks.push(("globe_collector", globe_handle));
         }
     }
+}
+
+fn smtp_recipient_key(addr: &str) -> String {
+    let normalized = addr.trim().to_ascii_lowercase();
+    let digest = ring::digest::digest(&ring::digest::SHA256, normalized.as_bytes());
+    format!("smtp:{}", hex::encode(digest.as_ref()))
+}
+
+fn smtp_policy_digest(email: &monarr_core::config::EmailConfig, recipients: &[String]) -> [u8; 32] {
+    let mut sorted: Vec<String> = recipients
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(b"monarr:smtp:import:v1:");
+    for part in [
+        email.smtp_host.as_deref().unwrap_or(""),
+        email.address.as_deref().unwrap_or(""),
+    ] {
+        ctx.update(&(part.len() as u64).to_be_bytes());
+        ctx.update(part.as_bytes());
+    }
+    ctx.update(&email.smtp_port.to_be_bytes());
+    for r in sorted {
+        ctx.update(&(r.len() as u64).to_be_bytes());
+        ctx.update(r.as_bytes());
+    }
+    let out = ctx.finish();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(out.as_ref());
+    arr
+}
+
+async fn send_import_email(
+    db: &Database,
+    id: &str,
+    email: &monarr_core::config::EmailConfig,
+) -> Result<()> {
+    if !email.enabled || !email.notify_on_events || email.notify_to.is_empty() {
+        db.finish_import_effect(id, "suppressed", Some("email_disabled"))
+            .await?;
+        return Ok(());
+    }
+    let Some(event) = db.load_import_event(id).await? else {
+        db.finish_import_effect(id, "held", Some("owner_changed"))
+            .await?;
+        return Ok(());
+    };
+    let ctx = load_email_event_context(db, &event).await;
+    let Some(rendered) = crate::email_template::render_event_notification(&event, ctx.as_ref())
+    else {
+        db.finish_import_effect(id, "held", Some("unsupported"))
+            .await?;
+        return Ok(());
+    };
+    let mut recipients: Vec<(String, String)> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+    for raw in &email.notify_to {
+        let addr = raw.trim().to_string();
+        if addr.is_empty() {
+            continue;
+        }
+        let rkey = smtp_recipient_key(&addr);
+        if seen_keys.insert(rkey.clone()) {
+            recipients.push((rkey, addr));
+        }
+    }
+    if recipients.is_empty() {
+        db.finish_import_effect(id, "suppressed", Some("email_disabled"))
+            .await?;
+        return Ok(());
+    }
+    let rkeys: Vec<String> = recipients.iter().map(|(k, _)| k.clone()).collect();
+    let addrs: Vec<String> = recipients.iter().map(|(_, a)| a.clone()).collect();
+    let policy_digest = smtp_policy_digest(email, &addrs);
+    let Some(due_keys) = db
+        .claim_import_email_with_recipients(id, policy_digest, &rkeys)
+        .await?
+    else {
+        db.finish_import_effect(id, "held", Some("policy_changed"))
+            .await?;
+        return Ok(());
+    };
+    if due_keys.is_empty() {
+        return Ok(());
+    }
+    let due_set: std::collections::HashSet<String> = due_keys.into_iter().collect();
+    let mut first_err: Option<MonarrError> = None;
+    for (rkey, addr) in recipients {
+        if !due_set.contains(&rkey) {
+            continue;
+        }
+        let delivery_id = format!("smtp:{id}:{rkey}");
+        match crate::email::send_smtp_email_html(
+            email,
+            Some(vec![addr]),
+            &rendered.subject,
+            &rendered.text,
+            Some(&rendered.html),
+        )
+        .await
+        {
+            Ok(_) => {
+                db.record_import_recipient_outcome(id, &rkey, "sent", Some(&delivery_id), None)
+                    .await?;
+            }
+            Err(err) => {
+                db.record_import_recipient_outcome(
+                    id,
+                    &rkey,
+                    "uncertain",
+                    Some(&delivery_id),
+                    Some("smtp_unconfirmed"),
+                )
+                .await?;
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub(super) const EMAIL_ALERT_COOLDOWNS_KV_KEY: &str = "email_alert_cooldowns";
@@ -951,5 +1191,228 @@ pub(super) fn trigger_wan_home_if_needed(
         tokio::spawn(async move {
             let _ = globe_wan.detect_wan_home(true, false).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::sync::Mutex as AsyncMutex;
+
+    async fn spawn_local_smtp_sink(
+        drop_lost_ack: Arc<AtomicBool>,
+    ) -> (
+        u16,
+        Arc<AsyncMutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let delivered = Arc::new(AsyncMutex::new(Vec::new()));
+        let delivered_clone = Arc::clone(&delivered);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let drop_flag = Arc::clone(&drop_lost_ack);
+                let out = Arc::clone(&delivered_clone);
+                tokio::spawn(async move {
+                    let (rd, mut wr) = tokio::io::split(stream);
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"220 127.0.0.1 MockSMTP\r\n").await;
+                    let mut rcpt = String::new();
+                    let mut in_data = false;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if in_data {
+                            if line.trim_end_matches(['\r', '\n']) == "." {
+                                in_data = false;
+                                if rcpt == "lost@example.test" && drop_flag.load(Ordering::SeqCst) {
+                                    // Lose acknowledgment after DATA body completes.
+                                    break;
+                                }
+                                out.lock().await.push(rcpt.clone());
+                                let _ = wr.write_all(b"250 Queued\r\n").await;
+                            }
+                            continue;
+                        }
+                        let upper = line.to_ascii_uppercase();
+                        if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                            let _ = wr.write_all(b"250-127.0.0.1\r\n250 AUTH PLAIN\r\n").await;
+                        } else if upper.starts_with("AUTH PLAIN") {
+                            let _ = wr.write_all(b"235 Auth OK\r\n").await;
+                        } else if upper.starts_with("MAIL FROM:") {
+                            let _ = wr.write_all(b"250 OK\r\n").await;
+                        } else if upper.starts_with("RCPT TO:") {
+                            rcpt = line[8..]
+                                .trim()
+                                .trim_matches(['<', '>', '\r', '\n'])
+                                .to_string();
+                            let _ = wr.write_all(b"250 OK\r\n").await;
+                        } else if upper.starts_with("DATA") {
+                            in_data = true;
+                            let _ = wr.write_all(b"354 End data with .\r\n").await;
+                        } else if upper.starts_with("QUIT") {
+                            let _ = wr.write_all(b"221 Bye\r\n").await;
+                            break;
+                        } else {
+                            let _ = wr.write_all(b"250 OK\r\n").await;
+                        }
+                    }
+                });
+            }
+        });
+        (port, delivered, handle)
+    }
+
+    #[tokio::test]
+    async fn w09_smtp_fallback_per_recipient_held_and_zero_repeat_delivery_on_reopen() {
+        let drop_lost_ack = Arc::new(AtomicBool::new(true));
+        let (smtp_port, delivered, smtp_task) =
+            spawn_local_smtp_sink(Arc::clone(&drop_lost_ack)).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("w09-smtp-fallback.db");
+        let media_path = dir.path().join("Podcast - Ep 1.mp3");
+        std::fs::write(&media_path, b"w09-smtp-media-payload").unwrap();
+
+        let email_cfg = monarr_core::config::EmailConfig {
+            enabled: true,
+            mode: "smtp".into(),
+            address: Some("sender@example.test".into()),
+            notify_to: vec!["ok@example.test".into(), "lost@example.test".into()],
+            notify_on_events: true,
+            smtp_host: Some("127.0.0.1".into()),
+            smtp_port,
+            smtp_tls: false,
+            username: Some("sender@example.test".into()),
+            password: Some(monarr_core::SecretString::from("test-pass")),
+            ..Default::default()
+        };
+
+        let mf_id = "mf-w09-smtp-1";
+        {
+            let db1 = Database::open(&db_path).unwrap();
+            let now = chrono::Utc::now();
+            db1.upsert_catalog_item(&monarr_core::CatalogItem {
+                id: "cat-smtp-1".into(),
+                kind: monarr_core::MediaKind::ChannelFeed,
+                title: "W09 Cast".into(),
+                year: None,
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: dir.path().to_path_buf(),
+                status: "available".into(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt as _;
+                let meta = std::fs::metadata(&media_path).unwrap();
+                (meta.dev(), meta.ino())
+            };
+            #[cfg(not(unix))]
+            let (dev, ino) = (0, 0);
+            db1.insert_media_file(&monarr_db::MediaFileEntry {
+                id: mf_id.into(),
+                catalog_item_id: "cat-smtp-1".into(),
+                path: media_path.clone(),
+                size_bytes: 22,
+                dev,
+                ino,
+                quality_label: "rss".into(),
+                score: 100,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+            db1.record_import_event(&monarr_core::MonarrEvent::FileImported {
+                catalog_item_id: "cat-smtp-1".into(),
+                kind: monarr_core::MediaKind::ChannelFeed,
+                source_path: dir.path().join(".staging/ep1.part"),
+                dest_path: media_path.clone(),
+                hardlinked: false,
+                media_file_id: Some(mf_id.into()),
+                is_upgrade: false,
+                quality_label: Some("rss".into()),
+                release_group: None,
+                custom_format_score: None,
+                season: None,
+                episode: None,
+                at: now,
+            })
+            .await
+            .unwrap();
+
+            assert!(send_import_email(&db1, mf_id, &email_cfg).await.is_err());
+
+            // Recipient 1 confirmed sent; recipient 2 lost ack -> visible `held` (`smtp_unconfirmed`).
+            assert_eq!(delivered.lock().await.as_slice(), &["ok@example.test"]);
+            let held = db1.reconcilable_import_effects().await.unwrap();
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].0, mf_id);
+            assert_eq!(held[0].1, "smtp_unconfirmed");
+            let states = db1.import_recipient_states(mf_id).await.unwrap();
+            assert_eq!(states.iter().filter(|(_, s)| s == "sent").count(), 1);
+            assert_eq!(states.iter().filter(|(_, s)| s == "uncertain").count(), 1);
+        }
+
+        // Reopen: held stays out of naive due queue (`due_import_effects` empty),
+        // then explicit retry reconciliation sends ONLY to uncertain recipient (`0` repeats to `ok@example.test`).
+        let db2 = Database::open(&db_path).unwrap();
+        assert!(db2.due_import_effects().await.unwrap().is_empty());
+        drop_lost_ack.store(false, Ordering::SeqCst);
+        assert!(db2.reconcile_smtp_held_effect(mf_id, false).await.unwrap());
+        send_import_email(&db2, mf_id, &email_cfg).await.unwrap();
+
+        let sent_addrs = delivered.lock().await;
+        assert_eq!(
+            sent_addrs
+                .iter()
+                .filter(|a| a.as_str() == "ok@example.test")
+                .count(),
+            1,
+            "confirmed SMTP recipient must receive 0 repeat deliveries across reopen"
+        );
+        assert_eq!(
+            sent_addrs
+                .iter()
+                .filter(|a| a.as_str() == "lost@example.test")
+                .count(),
+            1
+        );
+        assert!(db2.reconcilable_import_effects().await.unwrap().is_empty());
+        let final_state: String = db2
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT state FROM import_effects WHERE media_file_id = ?1",
+                    [mf_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(final_state, "done");
+
+        smtp_task.abort();
     }
 }

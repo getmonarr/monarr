@@ -1004,6 +1004,13 @@ impl ControlPlane for TestControl {
     async fn youtube_video_grab(&self, req: Value) -> Result<Value> {
         Ok(json!({ "queued": true, "req": req }))
     }
+    async fn youtube_channel_grab_all(&self, channel_id: &str, req: Value) -> Result<Value> {
+        Ok(json!({ "channel_id": channel_id, "queued": 231, "bucket_id": req["bucket_id"] }))
+    }
+    async fn youtube_video_channel(&self, video_id: &str) -> Result<Value> {
+        assert_eq!(video_id, "Ho8329UT1PU");
+        Ok(json!({ "channel_id": "UC1234567890123456789012", "title": "Selected channel" }))
+    }
     async fn youtube_oauth_web_callback(&self, code: &str, state: &str) -> Result<Value> {
         if state == "valid-state" && code == "auth-code" {
             Ok(json!({ "status": "connected", "account": { "account_label": "Demo Account" } }))
@@ -1042,6 +1049,78 @@ impl ControlPlane for TestControl {
             "catalog_item_id": req.get("catalog_item_id").and_then(Value::as_str).unwrap_or(""),
             "video_url": req.get("video_url").and_then(Value::as_str).unwrap_or(""),
         }))
+    }
+}
+
+#[tokio::test]
+async fn configured_mcp_route_and_transport_gates() {
+    for path in [
+        "",
+        "/",
+        "/api/v1/status",
+        "/media/x",
+        "/:path",
+        "/x/../y",
+        "/foo/{*tail}",
+        "//mcp",
+    ] {
+        assert!(crate::validate_mcp_path(path).is_err(), "{path}");
+    }
+    let path = "/custom/mcp";
+    crate::validate_mcp_path(path).unwrap();
+    for (web, http, expected) in [
+        (true, true, StatusCode::OK),
+        (false, true, StatusCode::NOT_FOUND),
+        (true, false, StatusCode::NOT_FOUND),
+    ] {
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("web-token"));
+        cfg.web.enable_mcp_http = web;
+        cfg.mcp.auth_token = Some(SecretString::new("mcp-only"));
+        cfg.mcp.enable_http = http;
+        cfg.mcp.enable_stdio = false;
+        cfg.mcp.http_path = path.into();
+        let control: Arc<dyn ControlPlane> = Arc::new(TestControl::with_cfg(cfg.clone()));
+        let mcp = McpServer::with_config(control.clone(), cfg.mcp);
+        assert!(mcp
+            .serve_stdio_streams(tokio::io::empty(), tokio::io::sink())
+            .await
+            .is_err());
+        let app = build_router(
+            WebAppState {
+                cfg: cfg.web,
+                control,
+                mcp: Some(Arc::new(mcp)),
+                events: EventBus::default(),
+            },
+            None,
+        );
+        let post = |uri, token: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#,
+                ))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(post(path, "mcp-only")).await.unwrap();
+        assert_eq!(response.status(), expected);
+        assert!(!app
+            .clone()
+            .oneshot(post(path, "web-token"))
+            .await
+            .unwrap()
+            .status()
+            .is_success());
+        assert!(!app
+            .oneshot(post("/mcp", "mcp-only"))
+            .await
+            .unwrap()
+            .status()
+            .is_success());
     }
 }
 
@@ -1629,7 +1708,9 @@ async fn policy_error_maps_to_403_forbidden() {
                 .method("POST")
                 .uri("/api/v1/guardian/prune")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(r#"{"dry_run":false}"#))
+                .body(Body::from(
+                    r#"{"dry_run":false,"review_digest":"rev-1","policy_digest":"pol-1"}"#,
+                ))
                 .unwrap(),
         )
         .await
@@ -1925,6 +2006,70 @@ fn make_catalog_item(
 }
 
 #[tokio::test]
+async fn dashboard_summaries_count_visible_matches_before_paging_without_sending_rows() {
+    let tc = TestControl::with_cfg(MonarrConfig::default());
+    *tc.library.write().await = vec![
+        make_catalog_item("1", "movie", "One", 2024, None, "/one"),
+        make_catalog_item("2", "tv", "Two", 2025, None, "/two"),
+        make_catalog_item("3", "music", "Three", 2026, None, "/three"),
+        make_catalog_item("4", "adult", "Hidden", 2024, None, "/hidden"),
+    ];
+    let mut seed = make_transfer("1", "One", None, &[], "seeding", None);
+    seed.upload_rate_bps = 71;
+    let mut busy = make_transfer("2", "Two", None, &[], "downloading", None);
+    busy.download_rate_bps = 100;
+    busy.upload_rate_bps = 29;
+    *tc.transfers.write().await = vec![
+        seed,
+        busy,
+        make_transfer("3", "Three", None, &[], "downloading", None),
+        make_transfer("4", "Four", None, &[], "paused", None),
+    ];
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::new(tc),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+    for (uri, expected) in [
+        (
+            "/api/v1/library?summary=true",
+            json!({"total": 3, "tv": 1, "movies": 1}),
+        ),
+        (
+            "/api/v1/library?summary=true&q=two",
+            json!({"total": 1, "tv": 1, "movies": 0}),
+        ),
+        (
+            "/api/v1/transfers?summary=true",
+            json!({"total": 4, "active": 3, "download_rate_bps": 100, "upload_rate_bps": 100}),
+        ),
+        (
+            "/api/v1/transfers?summary=true&state=downloading&limit=1",
+            json!({"total": 2, "active": 2, "download_rate_bps": 100, "upload_rate_bps": 29}),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let bytes = axum::body::to_bytes(response.into_body(), 256)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            expected,
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn arr_discover_port_indexers_sync_and_library_endpoints_work_with_auth() {
     let tc = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
     *tc.library.write().await = vec![
@@ -1978,6 +2123,8 @@ async fn arr_discover_port_indexers_sync_and_library_endpoints_work_with_auth() 
     // Unauthenticated calls return 401.
     for (method, uri) in [
         ("GET", "/api/v1/arr/discover"),
+        ("GET", "/api/v1/library?summary=true"),
+        ("GET", "/api/v1/transfers?summary=true"),
         ("POST", "/api/v1/arr/port"),
         ("POST", "/api/v1/indexers/sync"),
         ("POST", "/api/v1/library/discover"),
@@ -2251,7 +2398,7 @@ async fn ecosystem_provenance_and_ops_endpoints_enforce_auth_and_respond() {
             Ok(json!({}))
         }
         async fn ecosystem_overview(&self) -> Result<Value> {
-            Ok(json!({ "total_modules": 24, "archetypes": [] }))
+            Ok(json!({ "total_modules": 26, "archetypes": [] }))
         }
         async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
             Ok(
@@ -2530,6 +2677,8 @@ async fn sonarr_radarr_fidelity_endpoints_and_ui_smoke() {
             Ok(json!([{ "id": "col-1", "title": "Dune Collection", "tmdb_id": 726871 }]))
         }
         async fn interactive_search(&self, item_id: &str, req: Value) -> Result<Value> {
+            assert_ne!(item_id, "never-search");
+            assert_ne!(item_id, "__explain__");
             Ok(
                 json!({ "item": { "id": item_id }, "req": req, "results": [], "total_results": 0, "approved_count": 0 }),
             )
@@ -2801,6 +2950,19 @@ async fn sonarr_radarr_fidelity_endpoints_and_ui_smoke() {
     .unwrap();
     assert!(exp_v["sonarr_parse"].is_object());
     assert!(exp_v["radarr_parse"].is_object());
+
+    assert_eq!(exp_v["simulation"]["kind"], "tv");
+    for (query, code) in [
+        ("title=Example.2024.720p&kind=movie&item_id=never-search", StatusCode::OK),
+        ("title=Example.S02E01&profile=unknown-profile", StatusCode::BAD_REQUEST),
+        ("title=%20", StatusCode::BAD_REQUEST),
+    ] {
+        let res = app.clone().oneshot(Request::builder()
+            .uri(format!("/api/v1/scoring/explain?{query}"))
+            .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.status(), code);
+    }
 
     // All new GET routes return 200 OK.
     for uri in [
@@ -3488,15 +3650,18 @@ fn wasm_ui_bundle_and_csp_invariants_hold() {
     let total_gz = assets::MONARR_UI_WASM_GZ.len()
         + assets::MONARR_UI_JS_GZ.len()
         + assets::MONARR_UI_CSS_GZ.len()
-        + assets::MONARR_BOOT_JS_GZ.len()
-        + assets::GLOBE_JS_GZ.len();
+        + assets::MONARR_BOOT_JS_GZ.len();
     assert!(
         total_gz <= 1_048_576,
         "combined gzipped WASM UI bundle ({total_gz} B) exceeds 1 MiB limit"
     );
 
-    assert!(CONTENT_SECURITY_POLICY_VALUE.contains("'wasm-unsafe-eval'"));
+    assert!(CONTENT_SECURITY_POLICY_VALUE.contains("default-src 'self'"));
+    assert!(CONTENT_SECURITY_POLICY_VALUE.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(CONTENT_SECURITY_POLICY_VALUE.contains("media-src 'self' blob:"));
+    assert!(CONTENT_SECURITY_POLICY_VALUE.contains("connect-src 'self'"));
     assert!(CONTENT_SECURITY_POLICY_VALUE.contains("manifest-src 'self'"));
+    assert!(CONTENT_SECURITY_POLICY_VALUE.contains("object-src 'none'"));
     assert!(!CONTENT_SECURITY_POLICY_VALUE.contains("script-src 'self' 'unsafe-inline'"));
 
     let mut html = String::new();
@@ -3507,7 +3672,9 @@ fn wasm_ui_bundle_and_csp_invariants_hold() {
     assert!(html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" />"#));
     assert!(html.contains("/assets/monarr-ui.css?v="));
     assert!(html.contains("/assets/monarr-boot.js?v="));
-    assert!(html.contains("/assets/globe.js?v="));
+    assert!(html.contains(r#"data-globe-src="/assets/globe.js?v="#));
+    assert!(!html.contains(r#" src="/assets/globe.js"#));
+    assert!(!html.contains(r#" href="/assets/globe.js"#));
     assert!(!html.contains("__CSS_V__"));
     assert!(!html.contains("__BOOT_V__"));
     assert!(!html.contains("__GLOBE_V__"));
@@ -3576,6 +3743,7 @@ async fn wasm_spa_routes_and_assets_serve_with_gzip_etag_and_csp() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         assert!(csp.contains("'wasm-unsafe-eval'"), "route={route}");
+        assert!(csp.contains("media-src 'self' blob:"), "route={route}");
         assert!(
             !csp.contains("script-src 'self' 'unsafe-inline'"),
             "route={route}"
@@ -4168,6 +4336,54 @@ async fn youtube_endpoints_enforce_auth_and_handle_bulk_select_grab_and_oauth_ca
         .unwrap();
     assert_eq!(grab_resp.status(), StatusCode::CREATED);
 
+    let owner_url = "/api/v1/youtube/videos/Ho8329UT1PU/channel";
+    let unauth = app
+        .clone()
+        .oneshot(Request::get(owner_url).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let owner = app
+        .clone()
+        .oneshot(
+            Request::get(owner_url)
+                .header(header::AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(owner.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(owner.into_body(), 65536)
+        .await
+        .unwrap();
+    let owner: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(owner["channel_id"], "UC1234567890123456789012");
+
+    let channel_grab = || {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/youtube/channels/UC1234567890123456789012/grab-all")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"bucket_id":"kids"}"#))
+            .unwrap()
+    };
+    let unauth = app.clone().oneshot(channel_grab()).await.unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let mut request = channel_grab();
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let batch: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(batch["channel_id"], "UC1234567890123456789012");
+    assert_eq!(batch["bucket_id"], "kids");
+    assert_eq!(batch["queued"], 231);
+
     // Wanted YouTube search & grab enforce auth and forward payloads.
     let unauth_search_wanted = app
         .clone()
@@ -4414,16 +4630,18 @@ async fn wave2_web_security_enforces_mcp_token_csrf_media_auth_bind_and_search_r
         .unwrap();
     assert_eq!(csrf_bad.status(), StatusCode::FORBIDDEN);
 
-    // Non-loopback /media/* without auth is rejected (401); with Bearer token is allowed.
-    let mut media_unauth_req = Request::builder()
-        .uri("/media/test.mkv")
-        .body(Body::empty())
-        .unwrap();
-    media_unauth_req
-        .extensions_mut()
-        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 5555))));
-    let media_unauth = app.clone().oneshot(media_unauth_req).await.unwrap();
-    assert_eq!(media_unauth.status(), StatusCode::UNAUTHORIZED);
+    // With LAN bypass off, the media gateway also requires a grant on loopback.
+    for peer in [[203, 0, 113, 42], [127, 0, 0, 1]] {
+        let mut media_unauth_req = Request::builder()
+            .uri("/media/test.mkv")
+            .body(Body::empty())
+            .unwrap();
+        media_unauth_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((peer, 5555))));
+        let media_unauth = app.clone().oneshot(media_unauth_req).await.unwrap();
+        assert_eq!(media_unauth.status(), StatusCode::UNAUTHORIZED);
+    }
 
     let mut media_auth_req = Request::builder()
         .uri("/media/test.mkv")
@@ -4902,6 +5120,11 @@ async fn active_error_stack_captures_publishes_live_event_toggles_and_dismisses(
     let state = WebAppState {
         cfg: WebConfig {
             auth_token: Some(SecretString::new("err-secret")),
+            assistant_native_incidents: true,
+            assistant_ollama: Some(monarr_core::config::LocalDiagnostics {
+                address: "127.0.0.1:11434".parse().unwrap(),
+                model: "fixture".into(),
+            }),
             ..Default::default()
         },
         control,
@@ -4966,8 +5189,9 @@ async fn active_error_stack_captures_publishes_live_event_toggles_and_dismisses(
         MonarrEvent::SiteErrorCaptured {
             ref fingerprint,
             ref route_or_tab,
+            ref source,
             ..
-        } if fingerprint == &fp && route_or_tab == "rules"
+        } if fingerprint == &fp && route_or_tab == "rules" && source == "monarr-web"
     ));
 
     let list_resp = app
@@ -4991,6 +5215,8 @@ async fn active_error_stack_captures_publishes_live_event_toggles_and_dismisses(
     assert_eq!(list_json["active_count"], 1);
     assert_eq!(list_json["auto_remediate_enabled"], false);
     assert_eq!(list_json["items"][0]["fingerprint"], fp);
+    assert_eq!(list_json["items"][0]["source"], "app.js");
+    assert_eq!(list_json["items"][0]["remediation_stage"], "captured");
 
     // Dismiss removes it from active_count
     let dismiss_resp = app
@@ -5028,6 +5254,20 @@ async fn assistant_incidents_and_auto_remediate_enforce_auth() {
         },
         None,
     );
+
+    let diagnosis = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assistant/diagnose")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(diagnosis.status(), StatusCode::UNAUTHORIZED);
 
     let r_inc = app
         .clone()
@@ -5341,7 +5581,15 @@ async fn web_read_cache_library_enrichment_matches_and_wanted_full_skips_dom_cac
             Ok(json!({}))
         }
         async fn list_library(&self, _kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
-            Ok(vec![self.item.clone()])
+            Ok(vec![
+                self.item.clone(),
+                CatalogItem {
+                    id: "hidden".into(),
+                    kind: MediaKind::Adult,
+                    title: "Restricted fixture".into(),
+                    ..self.item.clone()
+                },
+            ])
         }
         async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
             Ok(json!({ "count": 1, "items": [{ "id": "m1", "title": "Sample" }] }))
@@ -5373,6 +5621,8 @@ async fn web_read_cache_library_enrichment_matches_and_wanted_full_skips_dom_cac
     let full_lib_bytes = cache.get_library_full_json(&st).await.unwrap();
     let parsed_lib: Value = serde_json::from_slice(&full_lib_bytes).unwrap();
     assert_eq!(parsed_lib["total"], 1);
+    assert_eq!(cache.get_library_all(&st).await.unwrap().len(), 1);
+    assert!(!parsed_lib.to_string().contains("Restricted fixture"));
     assert_eq!(
         parsed_lib["items"][0],
         enrich_library_item_value(&item, now)
@@ -7073,16 +7323,21 @@ async fn f012_ws_cswsh_origin_and_media_missing_peer_ip_hardening() {
         .unwrap();
     assert_eq!(media_no_peer.status(), StatusCode::UNAUTHORIZED);
 
-    // /media/* with verified LAN ConnectInfo and auth_bypass_local_lan=true succeeds.
-    let mut media_lan = Request::builder()
-        .uri("/media/test.mkv")
-        .body(Body::empty())
-        .unwrap();
-    media_lan
-        .extensions_mut()
-        .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 25], 12345))));
-    let media_lan_resp = app.oneshot(media_lan).await.unwrap();
-    assert_eq!(media_lan_resp.status(), StatusCode::OK);
+    // Trust the direct peer only when LAN bypass is explicitly enabled.
+    for (peer, forwarded, expected) in [
+        ([192, 168, 1, 25], false, StatusCode::OK),
+        ([127, 0, 0, 1], false, StatusCode::OK),
+        ([127, 0, 0, 1], true, StatusCode::UNAUTHORIZED),
+    ] {
+        let mut request = Request::builder().uri("/media/test.mkv");
+        if forwarded {
+            request = request.header("x-forwarded-for", "203.0.113.42");
+        }
+        let mut req = request.body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((peer, 12345))));
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
+    }
 }
 
 #[tokio::test]
@@ -8517,17 +8772,33 @@ async fn guardian_prune_selected_and_history_endpoints_forward_hashes_and_limit(
         async fn patch_config(&self, _patch: Value) -> Result<Value> {
             Ok(json!({}))
         }
-        async fn guardian_prune_selected(
+        async fn guardian_prune_selected_reviewed(
             &self,
             dry_run: Option<bool>,
             policy: Option<DeletePolicy>,
             info_hashes: Option<Vec<String>>,
+            principal: &str,
+            review_digest: Option<&str>,
+            policy_digest: Option<&str>,
         ) -> Result<Value> {
+            let eff_dry = dry_run.unwrap_or(true);
+            let expected_principal = monarr_core::principal_from_secret("bearer", "g-tok");
+            if !eff_dry
+                && (principal != expected_principal
+                    || review_digest != Some("g-rev-1")
+                    || policy_digest != Some("g-pol-1"))
+            {
+                return Err(MonarrError::Policy(
+                    "guardian review_digest mismatch or wrong principal".into(),
+                ));
+            }
             Ok(json!({
-                "dry_run": dry_run.unwrap_or(true),
+                "dry_run": eff_dry,
                 "policy_used": policy.unwrap_or(DeletePolicy::SafeHardlink),
                 "pruned": info_hashes.unwrap_or_default(),
                 "items": [],
+                "review_digest": "g-rev-1",
+                "policy_digest": "g-pol-1",
             }))
         }
         async fn guardian_history(&self, limit: usize) -> Result<Value> {
@@ -8561,6 +8832,31 @@ async fn guardian_prune_selected_and_history_endpoints_forward_hashes_and_limit(
         None,
     );
 
+    let preview_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/guardian/prune")
+                .header(header::AUTHORIZATION, "Bearer g-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"dry_run":true,"delete_policy":"torrent_only","info_hashes":["abc123"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preview_resp.status(), StatusCode::OK);
+    let preview_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(preview_resp.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rd = preview_body["review_digest"].as_str().unwrap();
+    let pd = preview_body["policy_digest"].as_str().unwrap();
+
     let prune_resp = app
         .clone()
         .oneshot(
@@ -8570,7 +8866,14 @@ async fn guardian_prune_selected_and_history_endpoints_forward_hashes_and_limit(
                 .header(header::AUTHORIZATION, "Bearer g-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"dry_run":false,"delete_policy":"torrent_only","info_hashes":["abc123"]}"#,
+                    json!({
+                        "dry_run": false,
+                        "delete_policy": "torrent_only",
+                        "info_hashes": ["abc123"],
+                        "review_digest": rd,
+                        "policy_digest": pd,
+                    })
+                    .to_string(),
                 ))
                 .unwrap(),
         )
@@ -8615,7 +8918,7 @@ fn prune_body_deserializes_canonical_legacy_aliases_and_additive_fields() {
     )
     .unwrap();
     assert_eq!(canonical.dry_run, Some(false));
-    assert_eq!(canonical.delete_policy.as_deref(), Some("torrent_only"));
+    assert_eq!(canonical.delete_policy, Some(DeletePolicy::TorrentOnly));
     assert_eq!(
         canonical.info_hashes,
         Some(vec!["h1".to_string(), "h2".to_string()])
@@ -8625,7 +8928,7 @@ fn prune_body_deserializes_canonical_legacy_aliases_and_additive_fields() {
         serde_json::from_str(r#"{"dry_run":false,"policy":"torrent_only","hashes":["legacy1"]}"#)
             .unwrap();
     assert_eq!(aliased.dry_run, Some(false));
-    assert_eq!(aliased.delete_policy.as_deref(), Some("torrent_only"));
+    assert_eq!(aliased.delete_policy, Some(DeletePolicy::TorrentOnly));
     assert_eq!(aliased.info_hashes, Some(vec!["legacy1".to_string()]));
 
     let empty_sel: PruneBody =
@@ -8653,16 +8956,32 @@ async fn guardian_prune_accepts_legacy_aliases_and_rejects_empty_selection() {
         async fn patch_config(&self, _patch: Value) -> Result<Value> {
             Ok(json!({}))
         }
-        async fn guardian_prune_selected(
+        async fn guardian_prune_selected_reviewed(
             &self,
             dry_run: Option<bool>,
             policy: Option<DeletePolicy>,
             info_hashes: Option<Vec<String>>,
+            principal: &str,
+            review_digest: Option<&str>,
+            policy_digest: Option<&str>,
         ) -> Result<Value> {
+            let eff_dry = dry_run.unwrap_or(true);
+            let expected_principal = monarr_core::principal_from_secret("bearer", "g-tok");
+            if !eff_dry
+                && (principal != expected_principal
+                    || review_digest != Some("alias-rev-1")
+                    || policy_digest != Some("alias-pol-1"))
+            {
+                return Err(MonarrError::Policy(
+                    "guardian review_digest mismatch or wrong principal".into(),
+                ));
+            }
             Ok(json!({
-                "dry_run": dry_run.unwrap_or(true),
+                "dry_run": eff_dry,
                 "policy_used": policy.unwrap_or(DeletePolicy::SafeHardlink),
                 "pruned": info_hashes,
+                "review_digest": "alias-rev-1",
+                "policy_digest": "alias-pol-1",
             }))
         }
     }
@@ -8680,7 +8999,29 @@ async fn guardian_prune_accepts_legacy_aliases_and_rejects_empty_selection() {
         None,
     );
 
-    // Legacy aliases `hashes` + `policy` are accepted additively.
+    // Legacy aliases `hashes` + `policy` are accepted additively (2-phase preview -> apply).
+    let alias_prev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/guardian/prune")
+                .header(header::AUTHORIZATION, "Bearer g-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"dry_run":true,"policy":"torrent_only","hashes":["legacy1"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias_prev.status(), StatusCode::OK);
+    let alias_prev_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(alias_prev.into_body(), 16384)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
     let alias_resp = app
         .clone()
         .oneshot(
@@ -8690,7 +9031,14 @@ async fn guardian_prune_accepts_legacy_aliases_and_rejects_empty_selection() {
                 .header(header::AUTHORIZATION, "Bearer g-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"dry_run":false,"policy":"torrent_only","hashes":["legacy1"]}"#,
+                    json!({
+                        "dry_run": false,
+                        "policy": "torrent_only",
+                        "hashes": ["legacy1"],
+                        "review_digest": alias_prev_body["review_digest"],
+                        "policy_digest": alias_prev_body["policy_digest"],
+                    })
+                    .to_string(),
                 ))
                 .unwrap(),
         )
@@ -8733,7 +9081,7 @@ async fn guardian_prune_accepts_legacy_aliases_and_rejects_empty_selection() {
         );
     }
 
-    // Omitted `info_hashes` remains valid for full live prune.
+    // Omitted `info_hashes` remains valid for full live prune (2-phase preview -> apply).
     let all_resp = app
         .oneshot(
             Request::builder()
@@ -8742,7 +9090,13 @@ async fn guardian_prune_accepts_legacy_aliases_and_rejects_empty_selection() {
                 .header(header::AUTHORIZATION, "Bearer g-tok")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
-                    r#"{"dry_run":false,"delete_policy":"torrent_only"}"#,
+                    json!({
+                        "dry_run": false,
+                        "delete_policy": "torrent_only",
+                        "review_digest": alias_prev_body["review_digest"],
+                        "policy_digest": alias_prev_body["policy_digest"],
+                    })
+                    .to_string(),
                 ))
                 .unwrap(),
         )
@@ -8892,7 +9246,9 @@ async fn api_transfer_bindings_and_node_priority_enforce_auth_and_validate_input
 #[tokio::test]
 async fn f072_arr_v3_discovery_pagination_grab_and_episode_monitor() {
     struct ArrDiscoveryControl {
+        duplicate: AtomicBool,
         locked: AtomicBool,
+        backup_fail: AtomicBool,
         naming_tv: tokio::sync::RwLock<Value>,
         resumed: tokio::sync::RwLock<Vec<String>>,
         ep_updates: tokio::sync::RwLock<Vec<u64>>,
@@ -8966,6 +9322,12 @@ async fn f072_arr_v3_discovery_pagination_grab_and_episode_monitor() {
             Ok(req)
         }
         async fn sonarr_compat_queue(&self) -> Result<Value> {
+            if self.duplicate.load(Ordering::SeqCst) {
+                return Ok(json!({"records":[
+                    {"id":10,"downloadId":"HASH10"},
+                    {"id":10,"downloadId":"SIBLING"}
+                ]}));
+            }
             Ok(json!({
                 "page": 1,
                 "pageSize": 20,
@@ -9025,10 +9387,26 @@ async fn f072_arr_v3_discovery_pagination_grab_and_episode_monitor() {
             self.ep_updates.write().await.push(id);
             Ok(json!({ "id": id, "monitored": body["monitored"] }))
         }
+        async fn arr_compat_backups_list(&self, domain: &str) -> Result<Value> {
+            if self.backup_fail.load(Ordering::SeqCst) {
+                return Err(MonarrError::Database("backups unavailable".into()));
+            }
+            match domain {
+                "sonarr" => Ok(json!([
+                    { "id": 1, "name": "sonarr_backup_2026_12_12.zip", "type": "manual", "size": 1024 }
+                ])),
+                "radarr" => Ok(json!([
+                    { "id": 2, "name": "radarr_backup_2026_12_12.zip", "type": "scheduled", "size": 2048 }
+                ])),
+                other => Err(MonarrError::NotFound(format!("unknown domain {other}"))),
+            }
+        }
     }
 
     let ctrl = Arc::new(ArrDiscoveryControl {
+        duplicate: AtomicBool::new(false),
         locked: AtomicBool::new(false),
+        backup_fail: AtomicBool::new(false),
         naming_tv: tokio::sync::RwLock::new(
             serde_json::to_value(monarr_scoring::SonarrNamingConfig::default()).unwrap(),
         ),
@@ -9084,7 +9462,6 @@ async fn f072_arr_v3_discovery_pagination_grab_and_episode_monitor() {
         "/sonarr/api/v3/config/mediamanagement",
         "/sonarr/api/v3/downloadclient",
         "/sonarr/api/v3/notification",
-        "/sonarr/api/v3/system/backup",
         "/sonarr/api/v3/queue/details",
         "/radarr/api/v3/config/naming",
         "/radarr/api/v3/downloadclient",
@@ -9182,6 +9559,93 @@ async fn f072_arr_v3_discovery_pagination_grab_and_episode_monitor() {
     assert!(!notif_txt.contains("secret_tok"));
     assert!(!notif_txt.contains("wh-secret"));
 
+    // Exercise the unauthenticated backup client separately from the discovery
+    // client. Failed authorizations are rate limited per source address.
+    let peer: std::net::SocketAddr = "192.0.2.7:42000".parse().unwrap();
+    for (uri, wrong_key) in [
+        ("/sonarr/api/v3/system/backup", "rk"),
+        ("/radarr/api/v3/system/backup", "sk"),
+    ] {
+        for key in [None, Some(wrong_key)] {
+            let mut req = Request::builder()
+                .uri(uri)
+                .extension(axum::extract::ConnectInfo(peer));
+            if let Some(key) = key {
+                req = req.header("X-Api-Key", key);
+            }
+            let r = app
+                .clone()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    for (uri, key, exp_id, exp_name, exp_type) in [
+        (
+            "/sonarr/api/v3/system/backup",
+            "sk",
+            1,
+            "sonarr_backup_2026_12_12.zip",
+            "manual",
+        ),
+        (
+            "/radarr/api/v3/system/backup",
+            "rk",
+            2,
+            "radarr_backup_2026_12_12.zip",
+            "scheduled",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("X-Api-Key", key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        let arr: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(arr.as_array().unwrap().len(), 1, "{uri}");
+        assert_eq!(arr[0]["id"], exp_id, "{uri}");
+        assert_eq!(arr[0]["name"], exp_name, "{uri}");
+        assert_eq!(arr[0]["type"], exp_type, "{uri}");
+    }
+
+    ctrl.backup_fail.store(true, Ordering::SeqCst);
+    for (uri, key) in [
+        ("/sonarr/api/v3/system/backup", "sk"),
+        ("/radarr/api/v3/system/backup", "rk"),
+    ] {
+        let err_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header("X-Api-Key", key)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            err_resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{uri}"
+        );
+    }
+    ctrl.backup_fail.store(false, Ordering::SeqCst);
+
     // /queue/details filtering + bad CSV -> 400
     let qd_ok = app
         .clone()
@@ -9258,6 +9722,22 @@ async fn f072_arr_v3_discovery_pagination_grab_and_episode_monitor() {
     }
 
     // POST /queue/grab/{id}
+    ctrl.duplicate.store(true, Ordering::SeqCst);
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/sonarr/api/v3/queue/grab/10")
+                .header("X-Api-Key", "sk")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert!(ctrl.resumed.read().await.is_empty());
+    ctrl.duplicate.store(false, Ordering::SeqCst);
     let grab_ok = app
         .clone()
         .oneshot(
@@ -9858,7 +10338,56 @@ async fn precompressed_assets_and_security_headers_work() {
     let body = axum::body::to_bytes(plain_resp.into_body(), 2 * 1024 * 1024)
         .await
         .unwrap();
-    assert_eq!(body.as_ref(), globe::UI_GLOBE_JS.as_bytes());
+    let expected = globe::UI_GLOBE_JS
+        .replace("__GLOBE_JS_V__", assets::GEOMETRY_JS_ETAG.trim_matches('"'))
+        .replace(
+            "__GLOBE_WASM_V__",
+            assets::GEOMETRY_WASM_ETAG.trim_matches('"'),
+        );
+    assert_eq!(body.as_ref(), expected.as_bytes());
+    for (path, mime, etag, bytes) in [
+        (
+            "/assets/monarr-globe.js",
+            "application/javascript; charset=utf-8",
+            assets::GEOMETRY_JS_ETAG,
+            assets::GEOMETRY_JS_GZ,
+        ),
+        (
+            "/assets/monarr-globe.wasm",
+            "application/wasm",
+            assets::GEOMETRY_WASM_ETAG,
+            assets::GEOMETRY_WASM_GZ,
+        ),
+    ] {
+        let url = format!("{path}?v={}", etag.trim_matches('"'));
+        assert!(expected.contains(&url));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&url)
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], mime);
+        assert_eq!(resp.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(resp.headers()[header::ETAG], etag);
+        assert_eq!(
+            resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            axum::body::to_bytes(resp.into_body(), 65536)
+                .await
+                .unwrap()
+                .as_ref(),
+            bytes
+        );
+    }
 }
 
 #[tokio::test]
@@ -9907,8 +10436,10 @@ async fn cached_transfers_shares_single_fetch_across_json_and_typed() {
         events: EventBus::default(),
     };
     let cache = WebReadCache::new();
-    let raw = cache.get_transfers_full_json(&st).await.unwrap();
     let typed = cache.get_transfers(&st).await.unwrap();
+    let raw = cache.get_transfers_full_json(&st).await.unwrap();
+    let again = cache.get_transfers_full_json(&st).await.unwrap();
+    assert!(Arc::ptr_eq(&raw, &again));
     assert_eq!(typed.len(), 0);
     assert!(raw.starts_with(b"{"));
     assert_eq!(
@@ -9920,6 +10451,11 @@ async fn cached_transfers_shares_single_fetch_across_json_and_typed() {
 
 #[tokio::test]
 async fn monarr_err_response_emits_typed_headers_and_json_contract() {
+    let limited = monarr_err_response(&MonarrError::RateLimited {
+        retry_after_ms: 1001,
+    });
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()[header::RETRY_AFTER], "2");
     use axum::body::to_bytes;
 
     let disabled_resp = monarr_err_response(&MonarrError::ModuleDisabled(ModuleId::Horizon));
@@ -13711,7 +14247,9 @@ async fn w2b_portal_assets_manager_rbac_and_shared_request_pii_redaction() {
                 ]
             }))
         }
-        async fn approve_request(&self, id: &str) -> Result<Value> {
+        async fn seerr_approve_request_rich(&self, id: &str, opts: Value) -> Result<Value> {
+            assert_eq!(opts["moderator_user_id"], "u-mgr");
+            assert_eq!(opts["approved_by"], "u-mgr");
             Ok(json!({ "id": id, "status": "approved" }))
         }
         async fn decline_request(&self, id: &str) -> Result<Value> {
@@ -14411,6 +14949,14 @@ async fn w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer() {
                     "valid": true,
                     "user": { "id": "u-adm", "username": "admin", "role": "admin" }
                 })),
+                "adm-cookie-2" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-adm-2", "username": "admin", "role": "admin" }
+                })),
+                "adm-bad-id" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "../bad", "username": "admin", "role": "admin" }
+                })),
                 "req-cookie" => Ok(json!({
                     "valid": true,
                     "user": { "id": "u-req", "username": "guest", "role": "requester" }
@@ -14505,9 +15051,29 @@ async fn w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer() {
             let trusted =
                 headers.get(sess_hdr_name).and_then(|v| v.to_str().ok()) == Some(sess_hdr_nonce);
             if trusted {
-                StatusCode::OK
+                let uid = headers
+                    .get("x-monarr-user")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (StatusCode::OK, uid).into_response()
             } else {
-                StatusCode::FORBIDDEN
+                StatusCode::FORBIDDEN.into_response()
+            }
+        }),
+    );
+    let media_router = media_router.route(
+        "/Videos/{file}/{*resource}",
+        get(move |headers: HeaderMap| async move {
+            if headers.get(sess_hdr_name).and_then(|v| v.to_str().ok()) == Some(sess_hdr_nonce) {
+                let uid = headers
+                    .get("x-monarr-user")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                (StatusCode::OK, uid).into_response()
+            } else {
+                StatusCode::FORBIDDEN.into_response()
             }
         }),
     );
@@ -14555,10 +15121,115 @@ async fn w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer() {
     media_adm
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6000))));
+    let media_adm_resp = app.clone().oneshot(media_adm).await.unwrap();
+    assert_eq!(media_adm_resp.status(), StatusCode::OK);
+    let media_adm_uid = axum::body::to_bytes(media_adm_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(media_adm_uid.as_ref(), b"u-adm");
+
+    // Second admin session with identical username ("admin") but different ID binds to its own user_id.
+    let mut media_adm2 = Request::builder()
+        .uri("/media/test.mkv")
+        .header(header::COOKIE, "monarr_session=adm-cookie-2")
+        .body(Body::empty())
+        .unwrap();
+    media_adm2
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6002))));
+    let media_adm2_resp = app.clone().oneshot(media_adm2).await.unwrap();
+    assert_eq!(media_adm2_resp.status(), StatusCode::OK);
+    let media_adm2_uid = axum::body::to_bytes(media_adm2_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(media_adm2_uid.as_ref(), b"u-adm-2");
+
+    // Attempted user-id override via any alias header is rejected fail-closed.
+    for (hdr_name, hdr_val) in [
+        ("x-monarr-user", "u-adm"),
+        ("x-user-id", "u-adm"),
+        ("x-emby-user-id", "u-adm"),
+        (
+            "x-emby-authorization",
+            "MediaBrowser Client=\"Test\", UserId=\"u-adm\"",
+        ),
+    ] {
+        let mut override_req = Request::builder()
+            .uri("/media/test.mkv")
+            .header(header::COOKIE, "monarr_session=adm-cookie-2")
+            .header(hdr_name, hdr_val)
+            .body(Body::empty())
+            .unwrap();
+        override_req
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6003))));
+        assert_eq!(
+            app.clone().oneshot(override_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "override via {hdr_name}"
+        );
+    }
+
+    // Multiple user headers on /media fail closed.
+    let mut multi_hdr_req = Request::builder()
+        .uri("/media/test.mkv")
+        .header(header::COOKIE, "monarr_session=adm-cookie-2")
+        .header("x-monarr-user", "u-adm-2")
+        .header("x-monarr-user", "u-adm-2")
+        .body(Body::empty())
+        .unwrap();
+    multi_hdr_req
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6004))));
     assert_eq!(
-        app.clone().oneshot(media_adm).await.unwrap().status(),
+        app.clone().oneshot(multi_hdr_req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // Invalid session user_id fails closed on /media while non-/media routes remain unaffected.
+    let mut bad_id_media = Request::builder()
+        .uri("/media/test.mkv")
+        .header(header::COOKIE, "monarr_session=adm-bad-id")
+        .body(Body::empty())
+        .unwrap();
+    bad_id_media
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6005))));
+    assert_eq!(
+        app.clone().oneshot(bad_id_media).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad_id_api = Request::builder()
+        .uri("/api/v1/status")
+        .header(header::COOKIE, "monarr_session=adm-bad-id")
+        .body(Body::empty())
+        .unwrap();
+    bad_id_api
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 42], 6006))));
+    assert_eq!(
+        app.clone().oneshot(bad_id_api).await.unwrap().status(),
         StatusCode::OK
     );
+
+    // Direct service token client preserves explicit profile header behavior on /media.
+    let svc_prof_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/media/test.mkv")
+                .header(header::AUTHORIZATION, "Bearer old-tok")
+                .header("x-monarr-user", "custom-prof")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svc_prof_resp.status(), StatusCode::OK);
+    let svc_prof_uid = axum::body::to_bytes(svc_prof_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(svc_prof_uid.as_ref(), b"custom-prof");
 
     // Non-admin monarr_session cookie is rejected on /media/test.mkv with 403.
     let mut media_req = Request::builder()
@@ -14574,11 +15245,134 @@ async fn w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer() {
         StatusCode::FORBIDDEN
     );
 
+    // A bearer-only dashboard may grant its native media element reads of one file.
+    let info = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/media/Videos/sonarr:ef:42/media-info")
+                .header(header::AUTHORIZATION, "Bearer old-tok")
+                .header("x-monarr-playback", "1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    let set_cookie = info
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    assert!(set_cookie.contains("Path=/media/Videos/sonarr:ef:42/"));
+    assert!(!set_cookie.contains("old-tok"));
+    let cookie = set_cookie.split(';').next().unwrap();
+    let media_request = |method: &str, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::COOKIE, cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    for (method, path, status) in [
+        ("GET", "/media/Videos/sonarr:ef:42/stream", StatusCode::OK),
+        ("HEAD", "/media/Videos/sonarr:ef:42/stream", StatusCode::OK),
+        (
+            "GET",
+            "/media/Videos/sonarr:ef:42/subtitles/0",
+            StatusCode::OK,
+        ),
+        (
+            "GET",
+            "/media/Videos/sonarr:ef:42/hls/seg_001.ts",
+            StatusCode::OK,
+        ),
+        (
+            "GET",
+            "/media/Videos/sonarr:ef:43/stream",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "GET",
+            "/media/Videos/sonarr:ef:42/media-info",
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "POST",
+            "/media/Videos/sonarr:ef:42/hls/start",
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("GET", "/media/test.mkv", StatusCode::UNAUTHORIZED),
+        ("GET", "/api/v1/status", StatusCode::UNAUTHORIZED),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(media_request(method, path))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{method} {path}");
+    }
+
+    // File-ticket-only monarr_play cookie cannot assert a different user than default.
+    for (hdr_name, hdr_val) in [
+        ("x-monarr-user", "u-adm"),
+        ("x-user-id", "u-adm"),
+        ("x-emby-user-id", "u-adm"),
+        ("x-emby-authorization", "MediaBrowser UserId=\"u-adm\""),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/media/Videos/sonarr:ef:42/stream")
+                    .header(header::COOKIE, cookie)
+                    .header(hdr_name, hdr_val)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "file-ticket-only conflict via {hdr_name}"
+        );
+    }
+    let ticket_default_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/media/Videos/sonarr:ef:42/stream")
+                .header(header::COOKIE, cookie)
+                .header("x-monarr-user", "default")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ticket_default_resp.status(), StatusCode::OK);
+    let ticket_default_uid = axum::body::to_bytes(ticket_default_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    assert_eq!(ticket_default_uid.as_ref(), b"");
+
     // Rotating auth_token in live_web_cfg rejects old-tok and accepts new-tok immediately.
     {
         let mut w = live_cfg.write().await;
         w.auth_token = Some(SecretString::new("new-tok"));
     }
+    let revoked = app
+        .clone()
+        .oneshot(media_request("GET", "/media/Videos/sonarr:ef:42/stream"))
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
     let old_resp = app
         .clone()
         .oneshot(
@@ -14768,6 +15562,7 @@ async fn w2b_healthz_probes_control_plane_and_ws_idle_ping_reaps() {
                         permit,
                         Duration::from_millis(25),
                         Duration::from_millis(80),
+                        None,
                     )
                 })
             }
@@ -14946,4 +15741,2188 @@ async fn w2b_transfer_limits_get_returns_unsupported_200_only_when_no_limits_bac
         .await
         .unwrap();
     assert_eq!(r3.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn p13a_public_library_cached_metadata_artwork_and_auth_invalidation_isolate_restricted_records(
+) {
+    const PUBLIC_ARTWORK_BYTES: &[u8] = b"SYNTHETIC_PUBLIC_ARTWORK_BYTES_V1";
+    const RESTRICTED_ARTWORK_BYTES: &[u8] = b"SYNTHETIC_RESTRICTED_ARTWORK_BYTES_V1";
+    const SHARED_TITLE: &str = "Shared Fixture Title";
+    const PUBLIC_ID: &str = "pub-movie-1";
+    const HIDDEN_ID: &str = "hidden-restricted-1";
+    const ABSENT_ID: &str = "absent-item-1";
+    const PUBLIC_FILE_ID: &str = "file-pub-1";
+    const HIDDEN_FILE_ID: &str = "file-hidden-1";
+    const ABSENT_FILE_ID: &str = "file-absent-1";
+
+    struct RestrictedIsolationControl {
+        include_restricted: AtomicBool,
+        operator_session_demoted: AtomicBool,
+        operator_session_revoked: AtomicBool,
+        list_library_calls: AtomicU64,
+        mutation_attempts: AtomicU64,
+        writer_calls: AtomicU64,
+    }
+
+    impl RestrictedIsolationControl {
+        fn synthetic_item(id: &str, kind: MediaKind, external_id: &str, path: &str) -> CatalogItem {
+            let now = chrono::Utc::now();
+            CatalogItem {
+                id: id.to_string(),
+                kind,
+                title: SHARED_TITLE.to_string(),
+                year: Some(2024),
+                external_id: Some(external_id.to_string()),
+                monitored: true,
+                quality_profile: "default".to_string(),
+                root_path: std::path::PathBuf::from(path),
+                status: "available".to_string(),
+                metadata_json: json!({
+                    "release_date": "2024-06-01",
+                    "poster_url": format!("/api/v1/artwork/{id}?exp=9999999999&sig={id}-sig"),
+                }),
+                created_at: now,
+                updated_at: now,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for RestrictedIsolationControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "instance_name": "monarr-p13a", "db_journal_mode": "wal" }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: if enabled {
+                    ModuleState::Running
+                } else {
+                    ModuleState::Disabled
+                },
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn seerr_auth_check(&self) -> Result<Value> {
+            Ok(json!({ "users_total": 2, "setup_required": false }))
+        }
+        async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+            match token {
+                "ordinary-sess" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-ordinary", "username": "ordinary", "role": "requester" }
+                })),
+                "operator-sess" => {
+                    if self.operator_session_revoked.load(Ordering::SeqCst) {
+                        return Ok(json!({ "valid": false }));
+                    }
+                    let role = if self.operator_session_demoted.load(Ordering::SeqCst) {
+                        "requester"
+                    } else {
+                        "admin"
+                    };
+                    Ok(json!({
+                        "valid": true,
+                        "user": { "id": "u-operator", "username": "operator", "role": role }
+                    }))
+                }
+                _ => Ok(json!({ "valid": false })),
+            }
+        }
+        async fn list_library(&self, kind: Option<MediaKind>) -> Result<Vec<CatalogItem>> {
+            self.list_library_calls.fetch_add(1, Ordering::SeqCst);
+            let mut items = Vec::new();
+            if kind.is_none_or(|k| k == MediaKind::Movie) {
+                items.push(Self::synthetic_item(
+                    PUBLIC_ID,
+                    MediaKind::Movie,
+                    "tmdb:1001",
+                    "/synthetic/public/shared-fixture-title",
+                ));
+            }
+            if self.include_restricted.load(Ordering::SeqCst)
+                && kind.is_none_or(|k| k == MediaKind::Adult)
+            {
+                items.push(Self::synthetic_item(
+                    HIDDEN_ID,
+                    MediaKind::Adult,
+                    "restricted:9001",
+                    "/synthetic/restricted/shared-fixture-title",
+                ));
+            }
+            Ok(items)
+        }
+        async fn library_artwork_enrichment(&self) -> Result<Value> {
+            let mut items = serde_json::Map::new();
+            items.insert(
+                PUBLIC_ID.to_string(),
+                json!({
+                    "matched": true,
+                    "poster_source": "synthetic-public",
+                    "signed_poster_url": "/api/v1/artwork/pub-movie-1?exp=9999999999&sig=pub-sig",
+                }),
+            );
+            if self.include_restricted.load(Ordering::SeqCst) {
+                items.insert(
+                    HIDDEN_ID.to_string(),
+                    json!({
+                        "matched": true,
+                        "poster_source": "synthetic-restricted",
+                        "signed_poster_url": "/api/v1/artwork/hidden-restricted-1?exp=9999999999&sig=hidden-sig",
+                    }),
+                );
+            }
+            Ok(json!({ "artwork_mode": "prefer_plex", "items": items }))
+        }
+        async fn metadata_lookup(
+            &self,
+            kind: &str,
+            query: &str,
+            _year: Option<i32>,
+        ) -> Result<Value> {
+            if MediaKind::parse(kind).is_some_and(MediaKind::is_restricted) {
+                return Err(MonarrError::Policy("catalog scope unavailable".into()));
+            }
+            let results = vec![json!({
+                "id": PUBLIC_ID,
+                "kind": "movie",
+                "title": SHARED_TITLE,
+                "query": query,
+            })];
+            Ok(json!({ "total": results.len(), "results": results }))
+        }
+        async fn movie_detail(&self, item_id: &str) -> Result<Value> {
+            if item_id == PUBLIC_ID {
+                Ok(json!({ "id": PUBLIC_ID, "kind": "movie", "title": SHARED_TITLE }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn tv_series_detail(&self, _item_id: &str) -> Result<Value> {
+            Err(MonarrError::Policy("catalog scope unavailable".into()))
+        }
+        async fn artwork_candidates(&self, item_id: &str, _kind: &str) -> Result<Value> {
+            if item_id == PUBLIC_ID {
+                Ok(json!({
+                    "item_id": PUBLIC_ID,
+                    "candidates": [{
+                        "source": "synthetic-public",
+                        "url": "/api/v1/artwork/pub-movie-1?exp=9999999999&sig=pub-sig",
+                    }],
+                }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn artwork_signed(
+            &self,
+            item_id: &str,
+            _kind: &str,
+            _season: i32,
+            _source: Option<&str>,
+            exp: i64,
+            sig: &str,
+        ) -> Result<(Vec<u8>, String)> {
+            if item_id == PUBLIC_ID && (sig == "pub-sig" || (exp == 0 && sig.is_empty())) {
+                Ok((
+                    PUBLIC_ARTWORK_BYTES.to_vec(),
+                    "application/octet-stream".to_string(),
+                ))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
+            if item_id == PUBLIC_ID {
+                Ok(json!({
+                    "item": { "id": PUBLIC_ID, "title": SHARED_TITLE },
+                    "overall_safety": { "safe_to_delete_file": false },
+                }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn probe_media_file(&self, item_id: &str, file_id: &str) -> Result<Value> {
+            if item_id == PUBLIC_ID && file_id == PUBLIC_FILE_ID {
+                Ok(json!({ "ok": true, "item_id": PUBLIC_ID, "file_id": PUBLIC_FILE_ID }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn delete_media_file(
+            &self,
+            item_id: &str,
+            file_id: &str,
+            _opts: Value,
+        ) -> Result<Value> {
+            self.mutation_attempts.fetch_add(1, Ordering::SeqCst);
+            if item_id == PUBLIC_ID && file_id == PUBLIC_FILE_ID {
+                self.writer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "deleted": true, "item_id": PUBLIC_ID, "file_id": PUBLIC_FILE_ID }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn library_item_nodes(&self, item_id: &str) -> Result<Value> {
+            if item_id == PUBLIC_ID {
+                Ok(json!({
+                    "item_id": PUBLIC_ID,
+                    "nodes": [{ "id": "node-1", "title": SHARED_TITLE, "monitored": true }],
+                }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn interactive_search(&self, item_id: &str, _req: Value) -> Result<Value> {
+            if item_id == PUBLIC_ID {
+                Ok(json!({
+                    "item_id": PUBLIC_ID,
+                    "results": [{ "title": SHARED_TITLE, "indexer": "synthetic" }],
+                }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn rename_preview(&self, item_id: &str) -> Result<Value> {
+            if item_id == PUBLIC_ID {
+                Ok(json!({
+                    "item_id": PUBLIC_ID,
+                    "changes": [{
+                        "existing_path": "/synthetic/public/shared.mkv",
+                        "new_path": "/synthetic/public/Shared Fixture Title (2024).mkv",
+                    }],
+                }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn artwork_pin(&self, item_id: &str, _req: Value) -> Result<Value> {
+            self.mutation_attempts.fetch_add(1, Ordering::SeqCst);
+            if item_id == PUBLIC_ID {
+                self.writer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": true, "item_id": PUBLIC_ID, "pinned": true }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn update_library_item(&self, item_id: &str, _req: Value) -> Result<Value> {
+            self.mutation_attempts.fetch_add(1, Ordering::SeqCst);
+            if item_id == PUBLIC_ID {
+                self.writer_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "id": PUBLIC_ID, "title": SHARED_TITLE, "monitored": false }))
+            } else {
+                Err(MonarrError::Policy("catalog scope unavailable".into()))
+            }
+        }
+        async fn wanted_missing(&self, _kind: Option<MediaKind>) -> Result<Value> {
+            let mut items = vec![json!({
+                "id": PUBLIC_ID,
+                "kind": "movie",
+                "title": SHARED_TITLE,
+            })];
+            if self.include_restricted.load(Ordering::SeqCst) {
+                items.push(json!({
+                    "id": HIDDEN_ID,
+                    "kind": "adult",
+                    "title": SHARED_TITLE,
+                }));
+            }
+            Ok(json!({ "total": items.len(), "count": items.len(), "items": items }))
+        }
+        async fn calendar_events(
+            &self,
+            _start: Option<&str>,
+            _end: Option<&str>,
+            _include_unmonitored: bool,
+            _horizon_overlay: Option<&str>,
+        ) -> Result<Value> {
+            let mut items = vec![json!({
+                "id": PUBLIC_ID,
+                "kind": "movie",
+                "title": SHARED_TITLE,
+                "release_date": "2024-06-01",
+            })];
+            if self.include_restricted.load(Ordering::SeqCst) {
+                items.push(json!({
+                    "id": HIDDEN_ID,
+                    "kind": "adult",
+                    "title": SHARED_TITLE,
+                    "release_date": "2024-06-01",
+                }));
+            }
+            Ok(json!({ "count": items.len(), "items": items }))
+        }
+        async fn sonarr_compat_series_list(&self, _tvdb_id: Option<u64>) -> Result<Value> {
+            let mut items = vec![json!({ "id": 1, "kind": "tv", "title": SHARED_TITLE })];
+            if self.include_restricted.load(Ordering::SeqCst) {
+                items.push(json!({ "id": 2, "kind": "adult", "title": SHARED_TITLE }));
+            }
+            Ok(Value::Array(items))
+        }
+        async fn radarr_compat_movie_list(&self, _tmdb_id: Option<u64>) -> Result<Value> {
+            let mut items = vec![json!({ "id": 1, "kind": "movie", "title": SHARED_TITLE })];
+            if self.include_restricted.load(Ordering::SeqCst) {
+                items.push(json!({ "id": 2, "kind": "adult", "title": SHARED_TITLE }));
+            }
+            Ok(Value::Array(items))
+        }
+    }
+
+    let ctrl = Arc::new(RestrictedIsolationControl {
+        include_restricted: AtomicBool::new(false),
+        operator_session_demoted: AtomicBool::new(false),
+        operator_session_revoked: AtomicBool::new(false),
+        list_library_calls: AtomicU64::new(0),
+        mutation_attempts: AtomicU64::new(0),
+        writer_calls: AtomicU64::new(0),
+    });
+    let boot_cfg = WebConfig {
+        auth_token: Some(SecretString::new("op-token-1")),
+        auth_max_failures: 100,
+        ..Default::default()
+    };
+    let live_cfg = Arc::new(RwLock::new(boot_cfg.clone()));
+    let state = WebAppState {
+        cfg: boot_cfg,
+        control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let app = build_router_with_live_config(state.clone(), None, Arc::clone(&live_cfg));
+
+    #[derive(Clone, Copy)]
+    enum Caller<'a> {
+        Anonymous,
+        Ordinary,
+        OperatorBearer(&'a str),
+        OperatorSession,
+    }
+
+    let send = |caller: Caller<'_>, method: &str, uri: &str, body: Option<&str>| {
+        let mut builder = Request::builder().method(method).uri(uri);
+        match caller {
+            Caller::Anonymous => {}
+            Caller::Ordinary => {
+                builder = builder.header(header::COOKIE, "monarr_session=ordinary-sess");
+            }
+            Caller::OperatorBearer(tok) => {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            Caller::OperatorSession => {
+                builder = builder.header(header::COOKIE, "monarr_session=operator-sess");
+            }
+        }
+        if body.is_some() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let req = builder
+            .body(Body::from(body.unwrap_or("").to_string()))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+
+    let assert_no_restricted_disclosure = |bytes: &[u8], ctx: &str| {
+        assert!(
+            !bytes
+                .windows(RESTRICTED_ARTWORK_BYTES.len())
+                .any(|w| w == RESTRICTED_ARTWORK_BYTES),
+            "restricted artwork bytes leaked in {ctx}"
+        );
+        let text = String::from_utf8_lossy(bytes);
+        for forbidden in [
+            HIDDEN_ID,
+            HIDDEN_FILE_ID,
+            "restricted:9001",
+            "synthetic-restricted",
+            "hidden-sig",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "restricted marker '{forbidden}' disclosed in {ctx}: {text}"
+            );
+        }
+    };
+
+    // Compare anonymous, ordinary, and operator outcomes without and with restricted same-name records.
+    for with_restricted in [false, true] {
+        ctrl.include_restricted
+            .store(with_restricted, Ordering::SeqCst);
+        if with_restricted {
+            // Trigger in-process cache invalidation through module toggle route.
+            let inv = send(
+                Caller::OperatorBearer("op-token-1"),
+                "POST",
+                "/api/v1/modules/media-movies/toggle",
+                Some(r#"{"enabled":true}"#),
+            )
+            .await
+            .unwrap();
+            assert_eq!(inv.status(), StatusCode::OK);
+        }
+
+        let calls_before = ctrl.list_library_calls.load(Ordering::SeqCst);
+
+        // 1. Public library outcomes & counts.
+        assert_eq!(
+            send(Caller::Anonymous, "GET", "/api/v1/library", None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(Caller::Ordinary, "GET", "/api/v1/library", None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let op_lib_1 = send(
+            Caller::OperatorBearer("op-token-1"),
+            "GET",
+            "/api/v1/library",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(op_lib_1.status(), StatusCode::OK);
+        let lib_bytes = axum::body::to_bytes(op_lib_1.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let lib_str = String::from_utf8_lossy(&lib_bytes);
+        assert!(!lib_str.contains(HIDDEN_ID));
+        assert!(!lib_str.contains("restricted:9001"));
+        assert!(!lib_str.contains("synthetic-restricted"));
+        let lib_json: Value = serde_json::from_slice(&lib_bytes).unwrap();
+        assert_eq!(lib_json["total"], 1);
+        assert_eq!(lib_json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(lib_json["items"][0]["id"], PUBLIC_ID);
+        assert_eq!(lib_json["items"][0]["title"], SHARED_TITLE);
+        assert_eq!(
+            ctrl.list_library_calls.load(Ordering::SeqCst),
+            calls_before + 1
+        );
+
+        // 2. Cached metadata outcomes (second library call hits WebReadCache; filtered search & lookup).
+        let op_lib_cached = send(Caller::OperatorSession, "GET", "/api/v1/library", None)
+            .await
+            .unwrap();
+        assert_eq!(op_lib_cached.status(), StatusCode::OK);
+        let cached_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(op_lib_cached.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cached_json["total"], 1);
+        assert_eq!(cached_json["items"][0]["id"], PUBLIC_ID);
+        assert_eq!(
+            cached_json["items"][0]["metadata_json"]["poster_url"],
+            "/api/v1/artwork/pub-movie-1?exp=9999999999&sig=pub-sig"
+        );
+        assert_eq!(
+            ctrl.list_library_calls.load(Ordering::SeqCst),
+            calls_before + 1,
+            "second library read should be served from WebReadCache"
+        );
+
+        assert_eq!(
+            send(
+                Caller::Anonymous,
+                "GET",
+                "/api/v1/metadata/lookup?kind=movie&q=Shared%20Fixture%20Title",
+                None
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(
+                Caller::Ordinary,
+                "GET",
+                "/api/v1/metadata/lookup?kind=movie&q=Shared%20Fixture%20Title",
+                None
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let op_lookup = send(
+            Caller::OperatorBearer("op-token-1"),
+            "GET",
+            "/api/v1/metadata/lookup?kind=movie&q=Shared%20Fixture%20Title",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(op_lookup.status(), StatusCode::OK);
+        let lookup_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(op_lookup.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lookup_json["total"], 1);
+        assert_eq!(lookup_json["results"][0]["id"], PUBLIC_ID);
+
+        // 3. Artwork outcomes for public ID vs hidden ID across anonymous, ordinary, and operator.
+        for caller in [
+            Caller::Anonymous,
+            Caller::Ordinary,
+            Caller::OperatorBearer("op-token-1"),
+        ] {
+            let pub_art = send(
+                caller,
+                "GET",
+                "/api/v1/artwork/pub-movie-1?exp=9999999999&sig=pub-sig",
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pub_art.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(pub_art.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), PUBLIC_ARTWORK_BYTES);
+
+            let hidden_art = send(
+                caller,
+                "GET",
+                "/api/v1/artwork/hidden-restricted-1?exp=9999999999&sig=hidden-sig",
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(hidden_art.status(), StatusCode::FORBIDDEN);
+            let hidden_bytes = axum::body::to_bytes(hidden_art.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_ne!(hidden_bytes.as_ref(), RESTRICTED_ARTWORK_BYTES);
+        }
+
+        assert_eq!(
+            send(
+                Caller::Anonymous,
+                "GET",
+                "/api/v1/library/pub-movie-1/artwork/candidates",
+                None
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(
+                Caller::Ordinary,
+                "GET",
+                "/api/v1/library/pub-movie-1/artwork/candidates",
+                None
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                Caller::OperatorBearer("op-token-1"),
+                "GET",
+                "/api/v1/library/pub-movie-1/artwork/candidates",
+                None
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK
+        );
+
+        // 4. Access refusal for hidden ID across detail and artwork candidate endpoints,
+        //    matching hidden against absent IDs with no restricted disclosure.
+        for (hidden_uri, absent_uri) in [
+            (
+                "/api/v1/movies/hidden-restricted-1",
+                "/api/v1/movies/absent-item-1",
+            ),
+            ("/api/v1/tv/hidden-restricted-1", "/api/v1/tv/absent-item-1"),
+            (
+                "/api/v1/library/hidden-restricted-1/artwork/candidates",
+                "/api/v1/library/absent-item-1/artwork/candidates",
+            ),
+        ] {
+            assert_eq!(
+                send(Caller::Anonymous, "GET", hidden_uri, None)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+            assert_eq!(
+                send(Caller::Ordinary, "GET", hidden_uri, None)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            let op_hidden = send(
+                Caller::OperatorBearer("op-token-1"),
+                "GET",
+                hidden_uri,
+                None,
+            )
+            .await
+            .unwrap();
+            let op_absent = send(
+                Caller::OperatorBearer("op-token-1"),
+                "GET",
+                absent_uri,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(op_hidden.status(), StatusCode::FORBIDDEN);
+            assert_eq!(op_absent.status(), StatusCode::FORBIDDEN);
+            let h_bytes = axum::body::to_bytes(op_hidden.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let a_bytes = axum::body::to_bytes(op_absent.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                h_bytes, a_bytes,
+                "hidden vs absent mismatch on {hidden_uri}"
+            );
+            assert_no_restricted_disclosure(&h_bytes, hidden_uri);
+        }
+
+        // 4b. /api/v1/posters/{id}: portal-allowed for Ordinary on public ID, identical refusal
+        //     for hidden vs absent IDs across Ordinary and Operator, 401 for Anonymous.
+        for uri in [
+            format!("/api/v1/posters/{PUBLIC_ID}"),
+            format!("/api/v1/posters/{HIDDEN_ID}"),
+            format!("/api/v1/posters/{ABSENT_ID}"),
+        ] {
+            let anon = send(Caller::Anonymous, "GET", &uri, None).await.unwrap();
+            assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+            let anon_bytes = axum::body::to_bytes(anon.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_no_restricted_disclosure(&anon_bytes, &uri);
+        }
+        for caller in [Caller::Ordinary, Caller::OperatorBearer("op-token-1")] {
+            let pub_poster = send(caller, "GET", &format!("/api/v1/posters/{PUBLIC_ID}"), None)
+                .await
+                .unwrap();
+            assert_eq!(pub_poster.status(), StatusCode::OK);
+            let pub_bytes = axum::body::to_bytes(pub_poster.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(pub_bytes.as_ref(), PUBLIC_ARTWORK_BYTES);
+
+            let hid_poster = send(caller, "GET", &format!("/api/v1/posters/{HIDDEN_ID}"), None)
+                .await
+                .unwrap();
+            let abs_poster = send(caller, "GET", &format!("/api/v1/posters/{ABSENT_ID}"), None)
+                .await
+                .unwrap();
+            assert_eq!(hid_poster.status(), StatusCode::FORBIDDEN);
+            assert_eq!(abs_poster.status(), StatusCode::FORBIDDEN);
+            let hid_bytes = axum::body::to_bytes(hid_poster.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let abs_bytes = axum::body::to_bytes(abs_poster.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(hid_bytes, abs_bytes);
+            assert_no_restricted_disclosure(&hid_bytes, "/api/v1/posters/{hidden}");
+        }
+
+        // 4c. Native library read/probe routes: provenance, files/{file_id}/probe, nodes,
+        //     interactive-search, rename-preview.
+        for (method, pub_uri, hid_uri, abs_uri, body, expected_key) in [
+            (
+                "GET",
+                format!("/api/v1/library/{PUBLIC_ID}/provenance"),
+                format!("/api/v1/library/{HIDDEN_ID}/provenance"),
+                format!("/api/v1/library/{ABSENT_ID}/provenance"),
+                None,
+                "item",
+            ),
+            (
+                "POST",
+                format!("/api/v1/library/{PUBLIC_ID}/files/{PUBLIC_FILE_ID}/probe"),
+                format!("/api/v1/library/{HIDDEN_ID}/files/{HIDDEN_FILE_ID}/probe"),
+                format!("/api/v1/library/{ABSENT_ID}/files/{ABSENT_FILE_ID}/probe"),
+                None,
+                "file_id",
+            ),
+            (
+                "GET",
+                format!("/api/v1/library/{PUBLIC_ID}/nodes"),
+                format!("/api/v1/library/{HIDDEN_ID}/nodes"),
+                format!("/api/v1/library/{ABSENT_ID}/nodes"),
+                None,
+                "nodes",
+            ),
+            (
+                "POST",
+                format!("/api/v1/library/{PUBLIC_ID}/interactive-search"),
+                format!("/api/v1/library/{HIDDEN_ID}/interactive-search"),
+                format!("/api/v1/library/{ABSENT_ID}/interactive-search"),
+                Some("{}"),
+                "results",
+            ),
+            (
+                "GET",
+                format!("/api/v1/library/{PUBLIC_ID}/rename-preview"),
+                format!("/api/v1/library/{HIDDEN_ID}/rename-preview"),
+                format!("/api/v1/library/{ABSENT_ID}/rename-preview"),
+                None,
+                "changes",
+            ),
+        ] {
+            let anon = send(Caller::Anonymous, method, &pub_uri, body)
+                .await
+                .unwrap();
+            assert_eq!(
+                anon.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {pub_uri}"
+            );
+            let anon_bytes = axum::body::to_bytes(anon.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_no_restricted_disclosure(&anon_bytes, &pub_uri);
+
+            let ord = send(Caller::Ordinary, method, &pub_uri, body)
+                .await
+                .unwrap();
+            assert_eq!(ord.status(), StatusCode::FORBIDDEN, "{method} {pub_uri}");
+            let ord_bytes = axum::body::to_bytes(ord.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_no_restricted_disclosure(&ord_bytes, &pub_uri);
+
+            let op_pub = send(Caller::OperatorBearer("op-token-1"), method, &pub_uri, body)
+                .await
+                .unwrap();
+            assert_eq!(op_pub.status(), StatusCode::OK, "{method} {pub_uri}");
+            let pub_bytes = axum::body::to_bytes(op_pub.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert_no_restricted_disclosure(&pub_bytes, &pub_uri);
+            let pub_json: Value = serde_json::from_slice(&pub_bytes).unwrap();
+            assert!(
+                pub_json.get(expected_key).is_some(),
+                "expected '{expected_key}' in {pub_uri}: {pub_json}"
+            );
+
+            let op_hid = send(Caller::OperatorBearer("op-token-1"), method, &hid_uri, body)
+                .await
+                .unwrap();
+            let op_abs = send(Caller::OperatorBearer("op-token-1"), method, &abs_uri, body)
+                .await
+                .unwrap();
+            assert_eq!(op_hid.status(), StatusCode::FORBIDDEN, "{method} {hid_uri}");
+            assert_eq!(op_abs.status(), StatusCode::FORBIDDEN, "{method} {abs_uri}");
+            let hid_bytes = axum::body::to_bytes(op_hid.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let abs_bytes = axum::body::to_bytes(op_abs.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                hid_bytes, abs_bytes,
+                "hidden vs absent mismatch on {method} {hid_uri}"
+            );
+            assert_no_restricted_disclosure(&hid_bytes, &hid_uri);
+        }
+
+        // 4d. Refused mutations (/artwork/pin, /files/{file_id} DELETE, /library/{id} PATCH):
+        //     verify role gates, hidden-vs-absent equivalence, no disclosure, and zero writer calls.
+        for (method, pub_uri, hid_uri, abs_uri, body) in [
+            (
+                "POST",
+                format!("/api/v1/library/{PUBLIC_ID}/artwork/pin"),
+                format!("/api/v1/library/{HIDDEN_ID}/artwork/pin"),
+                format!("/api/v1/library/{ABSENT_ID}/artwork/pin"),
+                Some(r#"{"kind":"poster","source":"tmdb"}"#),
+            ),
+            (
+                "DELETE",
+                format!("/api/v1/library/{PUBLIC_ID}/files/{PUBLIC_FILE_ID}"),
+                format!("/api/v1/library/{HIDDEN_ID}/files/{HIDDEN_FILE_ID}"),
+                format!("/api/v1/library/{ABSENT_ID}/files/{ABSENT_FILE_ID}"),
+                None,
+            ),
+            (
+                "PATCH",
+                format!("/api/v1/library/{PUBLIC_ID}"),
+                format!("/api/v1/library/{HIDDEN_ID}"),
+                format!("/api/v1/library/{ABSENT_ID}"),
+                Some(r#"{"monitored":false}"#),
+            ),
+        ] {
+            let attempts_before = ctrl.mutation_attempts.load(Ordering::SeqCst);
+            let writes_before = ctrl.writer_calls.load(Ordering::SeqCst);
+
+            let anon = send(Caller::Anonymous, method, &hid_uri, body)
+                .await
+                .unwrap();
+            assert_eq!(
+                anon.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {hid_uri}"
+            );
+            let anon_bytes = axum::body::to_bytes(anon.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_no_restricted_disclosure(&anon_bytes, &hid_uri);
+
+            let ord = send(Caller::Ordinary, method, &pub_uri, body)
+                .await
+                .unwrap();
+            assert_eq!(ord.status(), StatusCode::FORBIDDEN, "{method} {pub_uri}");
+            let ord_bytes = axum::body::to_bytes(ord.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_no_restricted_disclosure(&ord_bytes, &pub_uri);
+            assert_eq!(
+                ctrl.mutation_attempts.load(Ordering::SeqCst),
+                attempts_before,
+                "unauthenticated/ordinary callers must not reach ControlPlane writer on {method} {pub_uri}"
+            );
+
+            let op_hid = send(Caller::OperatorBearer("op-token-1"), method, &hid_uri, body)
+                .await
+                .unwrap();
+            let op_abs = send(Caller::OperatorBearer("op-token-1"), method, &abs_uri, body)
+                .await
+                .unwrap();
+            assert_eq!(op_hid.status(), StatusCode::FORBIDDEN, "{method} {hid_uri}");
+            assert_eq!(op_abs.status(), StatusCode::FORBIDDEN, "{method} {abs_uri}");
+            let hid_bytes = axum::body::to_bytes(op_hid.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            let abs_bytes = axum::body::to_bytes(op_abs.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(
+                hid_bytes, abs_bytes,
+                "hidden vs absent mismatch on {method} {hid_uri}"
+            );
+            assert_no_restricted_disclosure(&hid_bytes, &hid_uri);
+            assert_eq!(
+                ctrl.writer_calls.load(Ordering::SeqCst),
+                writes_before,
+                "refused mutation {method} {hid_uri} must not invoke writer"
+            );
+        }
+    }
+
+    // 5. Cache invalidation / refusal when authorization changes (token rotation & session demotion/revocation).
+    live_cfg.write().await.auth_token = Some(SecretString::new("op-token-2"));
+    assert_eq!(
+        send(
+            Caller::OperatorBearer("op-token-1"),
+            "GET",
+            "/api/v1/library",
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            Caller::OperatorBearer("op-token-2"),
+            "GET",
+            "/api/v1/library",
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK
+    );
+
+    ctrl.operator_session_demoted.store(true, Ordering::SeqCst);
+    assert_eq!(
+        send(Caller::OperatorSession, "GET", "/api/v1/library", None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    ctrl.operator_session_revoked.store(true, Ordering::SeqCst);
+    assert_eq!(
+        send(Caller::OperatorSession, "GET", "/api/v1/library", None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 6. WebReadCache strips restricted items from wanted/calendar/arr-compat caches and invalidates cleanly.
+    let cache = WebReadCache::new();
+    let wanted_val = cache.get_wanted_missing(&state, None).await.unwrap();
+    assert_eq!(wanted_val["total"], 1);
+    assert_eq!(wanted_val["count"], 1);
+    assert_eq!(wanted_val["items"].as_array().unwrap().len(), 1);
+    assert_eq!(wanted_val["items"][0]["id"], PUBLIC_ID);
+
+    let cal_bytes = cache
+        .get_calendar_json(&state, None, None, false, None)
+        .await
+        .unwrap();
+    let cal_val: Value = serde_json::from_slice(cal_bytes.as_ref()).unwrap();
+    assert_eq!(cal_val["count"], 1);
+    assert_eq!(cal_val["items"].as_array().unwrap().len(), 1);
+    assert_eq!(cal_val["items"][0]["id"], PUBLIC_ID);
+
+    let sonarr_bytes = cache.get_sonarr_series_all_json(&state).await.unwrap();
+    let sonarr_val: Value = serde_json::from_slice(sonarr_bytes.as_ref()).unwrap();
+    assert_eq!(sonarr_val.as_array().unwrap().len(), 1);
+
+    let radarr_bytes = cache.get_radarr_movies_all_json(&state).await.unwrap();
+    let radarr_val: Value = serde_json::from_slice(radarr_bytes.as_ref()).unwrap();
+    assert_eq!(radarr_val.as_array().unwrap().len(), 1);
+
+    let calls_before_inv = ctrl.list_library_calls.load(Ordering::SeqCst);
+    let _ = cache.get_library_all(&state).await.unwrap();
+    assert_eq!(
+        ctrl.list_library_calls.load(Ordering::SeqCst),
+        calls_before_inv + 1
+    );
+    let _ = cache.get_library_all(&state).await.unwrap();
+    assert_eq!(
+        ctrl.list_library_calls.load(Ordering::SeqCst),
+        calls_before_inv + 1
+    );
+    cache.invalidate_all().await;
+    let _ = cache.get_library_all(&state).await.unwrap();
+    assert_eq!(
+        ctrl.list_library_calls.load(Ordering::SeqCst),
+        calls_before_inv + 2
+    );
+}
+
+fn dashboard_token_sha256_hex(token: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+
+    let digest = Sha256::digest(token.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[tokio::test]
+async fn dashboard_token_health_and_metrics_scope_and_rotation() {
+    let token_1 = format!("monarr_dash_{}", "a".repeat(64));
+    let digest_1 = dashboard_token_sha256_hex(&token_1);
+    let token_2 = format!("monarr_dash_{}", "b".repeat(64));
+    let digest_2 = dashboard_token_sha256_hex(&token_2);
+    let wrong_token = format!("monarr_dash_{}", "c".repeat(64));
+    let upper_token = format!("monarr_dash_{}", "A".repeat(64));
+
+    let mut cfg = MonarrConfig::default();
+    cfg.web.auth_token = Some(SecretString::new("admin-secret"));
+    cfg.web.auth_bypass_local_lan = false;
+    cfg.web.dashboard_token_sha256 = Some(digest_1);
+
+    let control: Arc<dyn ControlPlane> = Arc::new(TestControl::with_cfg(cfg.clone()));
+    let live_cfg = Arc::new(RwLock::new(cfg.web.clone()));
+    let state = WebAppState {
+        cfg: cfg.web,
+        control,
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let app = build_router_with_live_config(state, None, Arc::clone(&live_cfg));
+
+    let send_bearer = |uri: &str, token: Option<&str>| {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        app.clone().oneshot(builder.body(Body::empty()).unwrap())
+    };
+
+    // Missing or admin token cannot access /api/v1/dashboard/health.
+    for tok in [None, Some("admin-secret")] {
+        let resp = send_bearer("/api/v1/dashboard/health", tok).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
+
+    // Valid dashboard token succeeds on /api/v1/dashboard/health with no-store and redacted payload.
+    let health_resp = send_bearer("/api/v1/dashboard/health", Some(&token_1))
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+    assert_eq!(
+        health_resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let health_bytes = axum::body::to_bytes(health_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(
+        health_json,
+        json!({
+            "status": "ok",
+            "service": "monarr",
+            "jobs": { "known": false }
+        })
+    );
+    let health_text = String::from_utf8_lossy(&health_bytes);
+    assert!(!health_text.contains("monarr-test"));
+    assert!(!health_text.contains("running_modules"));
+
+    // Valid dashboard token succeeds on /api/v1/metrics with no-store.
+    let metrics_resp = send_bearer("/api/v1/metrics", Some(&token_1))
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_cc = metrics_resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        metrics_cc.contains("no-store"),
+        "expected no-store on /api/v1/metrics, got '{metrics_cc}'"
+    );
+    let metrics_bytes = axum::body::to_bytes(metrics_resp.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8_lossy(&metrics_bytes);
+    assert!(metrics_text.contains("monarr_runtime_up 1"));
+    assert!(metrics_text.contains("monarr_metrics_source_known{source=\"jobs\"} 0"));
+
+    // Wrong or non-canonical dashboard tokens fail closed.
+    for bad in [&wrong_token, &upper_token, "monarr_dash_short"] {
+        for path in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+            let resp = send_bearer(path, Some(bad)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path} {bad}");
+        }
+    }
+
+    // Live rotation invalidates old token and accepts new token.
+    live_cfg.write().await.dashboard_token_sha256 = Some(digest_2.clone());
+    for path in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+        assert_eq!(
+            send_bearer(path, Some(&token_1)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send_bearer(path, Some(&token_2)).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+
+    // Removing the digest disables dashboard token access.
+    live_cfg.write().await.dashboard_token_sha256 = None;
+    for path in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+        assert_eq!(
+            send_bearer(path, Some(&token_2)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // Empty or absent web.auth_token disables dashboard token even when digest is configured.
+    {
+        let mut cfg_guard = live_cfg.write().await;
+        cfg_guard.dashboard_token_sha256 = Some(digest_2.clone());
+        cfg_guard.auth_token = Some(SecretString::new(""));
+    }
+    for path in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+        assert_eq!(
+            send_bearer(path, Some(&token_2)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    live_cfg.write().await.auth_token = None;
+    for path in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+        assert_eq!(
+            send_bearer(path, Some(&token_2)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // Normal admin bearer token continues to work for status, metrics, and module toggle.
+    live_cfg.write().await.auth_token = Some(SecretString::new("admin-secret"));
+    assert_eq!(
+        send_bearer("/api/v1/status", Some("admin-secret"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_bearer("/api/v1/metrics", Some("admin-secret"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let toggle_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/modules/indexers/toggle")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggle_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn dashboard_token_refuses_admin_mutations_ambiguous_headers_and_lan_bypass() {
+    let token = format!("monarr_dash_{}", "d".repeat(64));
+    let digest = dashboard_token_sha256_hex(&token);
+
+    let mut cfg = MonarrConfig::default();
+    cfg.web.auth_token = Some(SecretString::new("admin-secret"));
+    cfg.web.auth_bypass_local_lan = false;
+    cfg.web.dashboard_token_sha256 = Some(digest.clone());
+    cfg.web.enable_sonarr_compat = true;
+    cfg.web.sonarr_compat_api_key = Some(SecretString::new("sonarr-compat-key"));
+
+    let control: Arc<dyn ControlPlane> = Arc::new(TestControl::with_cfg(cfg.clone()));
+    let state = WebAppState {
+        cfg: cfg.web.clone(),
+        control: Arc::clone(&control),
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let app = build_router(state, None);
+
+    // Admin status, config, modules, compat, and mutations are refused for dashboard token.
+    for (method, uri, body) in [
+        ("GET", "/api/v1/status", None),
+        ("GET", "/api/v1/config", None),
+        ("GET", "/api/v1/modules", None),
+        ("GET", "/sonarr/api/v3/series", None),
+        (
+            "POST",
+            "/api/v1/modules/indexers/toggle",
+            Some(r#"{"enabled":false}"#),
+        ),
+        (
+            "PATCH",
+            "/api/v1/config",
+            Some(r#"{"bind_addr":"0.0.0.0:8484"}"#),
+        ),
+        ("POST", "/api/v1/dashboard/health", None),
+        ("POST", "/api/v1/metrics", None),
+    ] {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if body.is_some() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::from(body.unwrap_or(""))).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+    }
+
+    // Reserved dashboard token in x-api-key is rejected on compat routes.
+    let compat_x_api_key = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/sonarr/api/v3/series")
+                .header("x-api-key", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(compat_x_api_key.status(), StatusCode::UNAUTHORIZED);
+
+    // Multiple Authorization headers are rejected on both dashboard endpoints.
+    for path in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+
+    // Query params, cookies, upgrade headers, and conflicting credential headers are refused.
+    for path in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+        let with_query = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("{path}?foo=1"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_query.status(), StatusCode::FORBIDDEN, "{path} query");
+
+        for (hdr_name, hdr_val) in [
+            (header::COOKIE.as_str(), "monarr_session=sess-tok"),
+            ("x-api-key", "sonarr-compat-key"),
+            (header::PROXY_AUTHORIZATION.as_str(), "Basic dGVzdDp0ZXN0"),
+            ("x-emby-authorization", "MediaBrowser UserId=\"1\""),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .header(hdr_name, hdr_val)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{path} {hdr_name}");
+        }
+
+        let upgrade_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "Upgrade")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            upgrade_resp.status(),
+            StatusCode::FORBIDDEN,
+            "{path} upgrade"
+        );
+    }
+
+    // With LAN bypass enabled, dashboard token is disabled and /api/v1/dashboard/health stays protected.
+    let mut lan_cfg = cfg.web;
+    lan_cfg.auth_bypass_local_lan = true;
+    lan_cfg.dashboard_token_sha256 = Some(digest);
+    let lan_app = build_router(
+        WebAppState {
+            cfg: lan_cfg,
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+
+    let send_lan = |uri: &str, auth_header: Option<&str>| {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(h) = auth_header {
+            builder = builder.header(header::AUTHORIZATION, h);
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 168, 1, 50], 43210))));
+        lan_app.clone().oneshot(req)
+    };
+
+    assert_eq!(
+        send_lan("/api/v1/dashboard/health", None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let bearer_val = format!("Bearer {token}");
+    for path in [
+        "/api/v1/dashboard/health",
+        "/api/v1/metrics",
+        "/api/v1/status",
+    ] {
+        assert_eq!(
+            send_lan(path, Some(&bearer_val)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED,
+            "LAN bypass must not allow dashboard token on {path}"
+        );
+    }
+    assert_eq!(
+        send_lan("/api/v1/status", None).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        send_lan("/api/v1/status", Some("Bearer admin-secret"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn ingress_prefix_retained_stripping_proxy_enforces_exact_prefix_and_auth() {
+    let valid_token = "edge-admin-secret";
+
+    let mut cfg = MonarrConfig::default();
+    cfg.web.auth_token = Some(SecretString::new(valid_token));
+    cfg.web.auth_bypass_local_lan = false;
+
+    let control: Arc<dyn ControlPlane> = Arc::new(TestControl::with_cfg(cfg.clone()));
+    let state = WebAppState {
+        cfg: cfg.web,
+        control,
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let app = build_router(state, None);
+    let edge_app = Router::new().nest("/edge", app);
+
+    let send_edge = |uri: &str, auth_header: Option<&str>| {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(hdr) = auth_header {
+            builder = builder.header(header::AUTHORIZATION, hdr);
+        }
+        edge_app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+    };
+
+    // Exact versioned status path with valid bearer token returns real JSON from api_status.
+    let valid_auth = format!("Bearer {valid_token}");
+    let ok_resp = send_edge("/edge/api/v1/status", Some(&valid_auth))
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_ct = ok_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        ok_ct.contains("application/json"),
+        "expected application/json content-type, got '{ok_ct}'"
+    );
+    let ok_bytes = axum::body::to_bytes(ok_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let ok_json: Value = serde_json::from_slice(&ok_bytes).unwrap();
+    assert_eq!(ok_json["instance_name"], "monarr-test");
+    assert_eq!(ok_json["running_modules"], 3);
+
+    // Missing, wrong, empty, or non-bearer tokens are denied on the exact prefixed status path.
+    for bad_auth in [
+        None,
+        Some("Bearer wrong-secret"),
+        Some("Bearer "),
+        Some("Basic ZWRnZQ=="),
+    ] {
+        let resp = send_edge("/edge/api/v1/status", bad_auth).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected 401 for auth={bad_auth:?}"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("monarr-test") && !text.contains("running_modules"),
+            "unauthorized request leaked status payload: {text}"
+        );
+    }
+
+    // Wrong prefix, lookalike prefix, unprefixed, and encoded-ambiguity paths must not reach
+    // authenticated handlers even when carrying a valid bearer token.
+    for rejected_path in [
+        // Wrong prefix
+        "/other/api/v1/status",
+        "/monarr/api/v1/status",
+        "/v1/edge/api/v1/status",
+        // Lookalike prefix
+        "/edge-admin/api/v1/status",
+        "/edge2/api/v1/status",
+        "/edges/api/v1/status",
+        "/edge_proxy/api/v1/status",
+        // Unprefixed
+        "/api/v1/status",
+        "/api/v1/modules",
+        "/api/v1/config",
+        // Encoded / path-shape ambiguity
+        "/%65dge/api/v1/status",
+        "/edge%2fapi/v1/status",
+        "/edge/api%2fv1/status",
+        "/edge/%2e%2e/api/v1/status",
+        "/edge/..%2fapi/v1/status",
+        "/edge//api/v1/status",
+        "/edge/./api/v1/status",
+        "/edge/api/v1/%73tatus",
+    ] {
+        let resp = send_edge(rejected_path, Some(&valid_auth)).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 for rejected path '{rejected_path}'"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            !text.contains("monarr-test") && !text.contains("running_modules"),
+            "rejected path '{rejected_path}' reached authenticated status handler"
+        );
+    }
+}
+
+#[tokio::test]
+async fn p08_livetv_route_layer_preserves_503_without_hijacking_fallbacks_or_panicking_when_empty()
+{
+    let mut cfg = MonarrConfig::default();
+    cfg.modules.set_enabled(ModuleId::LiveTv, false);
+    cfg.modules.set_enabled(ModuleId::MediaMusic, true);
+    cfg.web.auth_token = Some(SecretString::new("admin-secret"));
+    cfg.web.auth_bypass_local_lan = false;
+    cfg.web.enable_lidarr_compat = true;
+    cfg.web.lidarr_compat_api_key = Some(SecretString::new("lidarr-secret"));
+
+    let control: Arc<dyn ControlPlane> = Arc::new(TestControl::with_cfg(cfg.clone()));
+    let state = WebAppState {
+        cfg: cfg.web.clone(),
+        control: Arc::clone(&control),
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let injected_livetv = Router::new().route("/hdhr/discover.json", get(|| async { "ok" }));
+    let app = build_router_with_livetv(state, None, Some(injected_livetv));
+
+    // Matched injected Live TV endpoint still enforces ModuleId::LiveTv -> 503.
+    let livetv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/hdhr/discover.json")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(livetv_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let livetv_bytes = axum::body::to_bytes(livetv_resp.into_body(), 16 * 1024)
+        .await
+        .unwrap();
+    let livetv_json: Value = serde_json::from_slice(&livetv_bytes).unwrap();
+    assert_eq!(livetv_json["code"], "module_disabled");
+    assert_eq!(livetv_json["module"], "live-tv");
+    assert_eq!(livetv_json["state"], "disabled");
+
+    // Unknown Lidarr route falls through to 404 rather than Live TV 503.
+    let lidarr_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/lidarr/api/v1/history/999999")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .header("x-api-key", "lidarr-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lidarr_resp.status(), StatusCode::NOT_FOUND);
+
+    // Unrelated unknown route also returns 404.
+    let unknown_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/unrelated/unknown-route")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown_resp.status(), StatusCode::NOT_FOUND);
+
+    // Empty injected Live TV router must not panic on route_layer.
+    let empty_app = build_router_with_livetv(
+        WebAppState {
+            cfg: cfg.web,
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+        Some(Router::new()),
+    );
+    let empty_unknown_resp = empty_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/unrelated/unknown-route")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_unknown_resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[path = "../ui_bundle.rs"]
+mod p17b_ui_bundle;
+
+#[tokio::test]
+async fn p17b_served_boot_asset_matches_ui_bundle_and_fits_1mib_budget() {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+
+    // 1. Startup gzipped bundle fits strictly inside 1 MiB (1,048,576 B) and lazy globe fits inside 64 KiB (65,536 B).
+    let startup_total_gz = assets::MONARR_UI_WASM_GZ.len()
+        + assets::MONARR_UI_JS_GZ.len()
+        + assets::MONARR_UI_CSS_GZ.len()
+        + assets::MONARR_BOOT_JS_GZ.len();
+    assert!(
+        startup_total_gz <= 1_048_576,
+        "startup gzipped UI bundle ({startup_total_gz} B) exceeds 1 MiB budget"
+    );
+
+    let lazy_globe_gz =
+        assets::GLOBE_JS_GZ.len() + assets::GEOMETRY_JS_GZ.len() + assets::GEOMETRY_WASM_GZ.len();
+    assert!(
+        lazy_globe_gz <= 65_536,
+        "lazy globe gzipped bundle ({lazy_globe_gz} B) exceeds 64 KiB budget"
+    );
+
+    // 2. HTTP GET /assets/monarr-boot.js with Accept-Encoding: gzip serves exact embedded gz bytes + ETag.
+    let cfg = MonarrConfig::default();
+    let control: Arc<dyn ControlPlane> = Arc::new(TestControl::with_cfg(cfg.clone()));
+    let app = build_router(
+        WebAppState {
+            cfg: cfg.web,
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+
+    let gz_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/assets/monarr-boot.js")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert_eq!(
+        gz_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(assets::MONARR_BOOT_JS_ETAG)
+    );
+    let served_gz = axum::body::to_bytes(gz_resp.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(served_gz.as_ref(), assets::MONARR_BOOT_JS_GZ);
+
+    let mut served_boot = String::new();
+    GzDecoder::new(served_gz.as_ref())
+        .read_to_string(&mut served_boot)
+        .expect("gunzip served /assets/monarr-boot.js");
+
+    // 3. Exact byte parity with ui_bundle::render_boot_with_all_modules and zero unresolved __*_V__ tokens.
+    let raw_boot = include_str!("ui/dist/monarr_boot.js");
+    let expected_boot = p17b_ui_bundle::render_boot_with_all_modules(
+        raw_boot,
+        assets::MONARR_UI_JS_ETAG.trim_matches('"'),
+        assets::PLAYER_JS_ETAG.trim_matches('"'),
+        assets::READER_JS_ETAG.trim_matches('"'),
+        assets::BACKLOG_JS_ETAG.trim_matches('"'),
+        assets::WORKFLOWS_JS_ETAG.trim_matches('"'),
+        assets::MONARR_UI_WASM_ETAG.trim_matches('"'),
+    );
+    assert_eq!(served_boot.as_bytes(), expected_boot.as_bytes());
+    assert_eq!(
+        p17b_ui_bundle::short_hash(expected_boot.as_bytes()),
+        assets::MONARR_BOOT_JS_ETAG.trim_matches('"')
+    );
+    assert_eq!(
+        p17b_ui_bundle::compress_gzip(expected_boot.as_bytes()),
+        assets::MONARR_BOOT_JS_GZ
+    );
+    for token in [
+        "__WASM_JS_V__",
+        "__PLAYER_V__",
+        "__READER_V__",
+        "__BACKLOG_V__",
+        "__WORKFLOWS_V__",
+        "__WASM_V__",
+        "__CSS_V__",
+        "__BOOT_V__",
+        "__GLOBE_V__",
+        "__GLOBE_JS_V__",
+        "__GLOBE_WASM_V__",
+    ] {
+        assert!(
+            !served_boot.contains(token),
+            "served /assets/monarr-boot.js still contains unresolved token {token}"
+        );
+    }
+    assert!(
+        p17b_ui_bundle::ensure_on_demand_modules_lazy(&served_boot).is_ok(),
+        "served /assets/monarr-boot.js must keep all on-demand UI modules strictly lazy"
+    );
+    assert!(
+        served_boot.contains("monarr-workflows-bar"),
+        "served /assets/monarr-boot.js must mount inline #monarr-workflows-bar"
+    );
+    let eager_mutated = format!(
+        "{served_boot}\n(async()=>{{await import('/assets/monarr-workflows.js?v=1234');}})();"
+    );
+    assert!(
+        p17b_ui_bundle::ensure_on_demand_modules_lazy(&eager_mutated).is_err(),
+        "ensure_on_demand_modules_lazy must reject eager startup import of workflows.js"
+    );
+
+    // 4. Verify on-demand /assets/monarr-workflows.js serves embedded gzipped ES module cleanly.
+    let wf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/assets/monarr-workflows.js")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf_resp.status(), StatusCode::OK);
+    assert_eq!(
+        wf_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok()),
+        Some(assets::WORKFLOWS_JS_ETAG)
+    );
+    let wf_gz = axum::body::to_bytes(wf_resp.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(wf_gz.as_ref(), assets::WORKFLOWS_JS_GZ);
+    let mut wf_js = String::new();
+    GzDecoder::new(wf_gz.as_ref())
+        .read_to_string(&mut wf_js)
+        .expect("gunzip served /assets/monarr-workflows.js");
+    assert!(wf_js.contains("export async function openWorkflow"));
+    assert!(!wf_js.contains("innerHTML"));
+
+    // Also verify served globe.js parity with ui_bundle::render_globe and zero unresolved tokens.
+    let mut served_globe = String::new();
+    GzDecoder::new(assets::GLOBE_JS_GZ)
+        .read_to_string(&mut served_globe)
+        .expect("gunzip embedded globe.js");
+    let expected_globe = p17b_ui_bundle::render_globe(
+        include_str!("ui/dist/globe.min.js"),
+        assets::GEOMETRY_JS_ETAG.trim_matches('"'),
+        assets::GEOMETRY_WASM_ETAG.trim_matches('"'),
+    );
+    assert_eq!(served_globe.as_bytes(), expected_globe.as_bytes());
+    assert!(!served_globe.contains("__GLOBE_JS_V__"));
+    assert!(!served_globe.contains("__GLOBE_WASM_V__"));
+}
+
+#[tokio::test]
+async fn w03_modules_ecosystem_provenance_csp_contract() {
+    use monarr_core::{
+        CatalogItem, MediaKind, ModuleDescriptor, ModuleId, ModuleState, MonarrError,
+        ProvenanceFileSummary, ProvenanceTransferSummary, ProvenanceView, SafetyVerdict,
+        TransferBinding, TransferBindingState, TransferInfo,
+    };
+
+    struct W03Control;
+    #[async_trait]
+    impl ControlPlane for W03Control {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            ModuleId::ALL
+                .iter()
+                .map(|&id| {
+                    let enabled = !matches!(id, ModuleId::BtExternal | ModuleId::Usenet);
+                    ModuleDescriptor {
+                        id,
+                        display_name: id.as_str().into(),
+                        description: "d".into(),
+                        compiled: true,
+                        enabled,
+                        state: if enabled {
+                            ModuleState::Running
+                        } else {
+                            ModuleState::Disabled
+                        },
+                        last_error: None,
+                    }
+                })
+                .collect()
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            if id == ModuleId::Web && !enabled {
+                return Err(MonarrError::Policy(
+                    "web listener cannot be stopped at runtime; shut down daemon".into(),
+                ));
+            }
+            Ok(ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: "d".into(),
+                compiled: true,
+                enabled,
+                state: if enabled {
+                    ModuleState::Running
+                } else {
+                    ModuleState::Disabled
+                },
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn ecosystem_overview(&self) -> Result<Value> {
+            Ok(json!({ "total_modules": 26, "archetypes": [] }))
+        }
+        async fn library_item_provenance(&self, item_id: &str) -> Result<Value> {
+            let now = chrono::Utc::now();
+            let mk_item = |id: &str, title: &str| CatalogItem {
+                id: id.into(),
+                kind: MediaKind::Movie,
+                title: title.into(),
+                year: Some(2025),
+                external_id: Some("tmdb:100".into()),
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: std::path::PathBuf::from("/media"),
+                status: "downloaded".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            };
+            let mk_binding = |id: &str, title: &str, hnr: bool| TransferBinding {
+                id: id.into(),
+                info_hash: format!("{id:0<40}"),
+                catalog_item_id: item_id.into(),
+                node_ids: vec![],
+                indexer_id: Some("btn".into()),
+                release_title: title.into(),
+                grab_score: Some(1000),
+                grab_cf_score: 0,
+                grab_explanation: json!({}),
+                state: TransferBindingState::Seeding,
+                hnr_protected: hnr,
+                blocklisted: false,
+                blocklist_reason: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let mk_live = |id: &str, state: &str, ratio: f64| -> TransferInfo {
+                serde_json::from_value(json!({
+                    "id": id,
+                    "info_hash": format!("{id:0<40}"),
+                    "name": format!("{id}.release"),
+                    "backend": "qbittorrent",
+                    "instance_id": "qbit-main",
+                    "state": state,
+                    "is_private": true,
+                    "tracker_domain": "priv.example",
+                    "tracker_status": "working",
+                    "category": "movies",
+                    "tags": [],
+                    "save_path": "/downloads",
+                    "total_bytes": 2048,
+                    "downloaded_bytes": 2048,
+                    "uploaded_bytes": (2048.0 * ratio) as u64,
+                    "download_rate_bps": 0,
+                    "upload_rate_bps": 1024,
+                    "progress": 1.0,
+                    "ratio": ratio,
+                    "seed_time_secs": 3600,
+                    "added_at": now,
+                    "completed_at": now,
+                    "files": [],
+                }))
+                .unwrap()
+            };
+
+            let view = match item_id {
+                "unavailable-inventory" => {
+                    return Err(MonarrError::ModuleUnavailable(
+                        "transfer inventory unavailable".into(),
+                    ));
+                }
+                "protected-seed" => ProvenanceView {
+                    item: mk_item(item_id, "Protected Seed Movie"),
+                    external_ids: vec![],
+                    nodes: vec![],
+                    transfers: vec![ProvenanceTransferSummary {
+                        binding: mk_binding("p1", "Protected.Seed.1080p", true),
+                        live_transfer: Some(mk_live("p1", "seeding", 0.45)),
+                    }],
+                    files: vec![ProvenanceFileSummary {
+                        media_file_id: "mf-p1".into(),
+                        path: std::path::PathBuf::from("/media/Protected.mkv"),
+                        size_bytes: 2048,
+                        dev: 1,
+                        ino: 100,
+                        nlink: 2,
+                        quality_label: "Bluray-1080p".into(),
+                        score: 1000,
+                        source_info_hash: Some(format!("{:0<40}", "p1")),
+                        sibling_info_hashes: vec![format!("{:0<40}", "p2")],
+                        safety: SafetyVerdict {
+                            safe_to_delete_file: false,
+                            safe_to_transcode_in_place: false,
+                            hardlink_count: 2,
+                            hnr_locked: true,
+                            reasons: vec!["Active HnR lock; 2 hardlinks".into()],
+                        },
+                    }],
+                    file_bindings: vec![],
+                    grab_history: vec![],
+                    overall_safety: SafetyVerdict {
+                        safe_to_delete_file: false,
+                        safe_to_transcode_in_place: false,
+                        hardlink_count: 2,
+                        hnr_locked: true,
+                        reasons: vec!["Active HnR lock; 2 hardlinks".into()],
+                    },
+                    explain_summary: "Protected by HnR rule".into(),
+                },
+                "ambiguous-mirror" => ProvenanceView {
+                    item: mk_item(item_id, "Ambiguous Mirror Movie"),
+                    external_ids: vec![],
+                    nodes: vec![],
+                    transfers: vec![ProvenanceTransferSummary {
+                        binding: mk_binding("m1", "Ambiguous.Mirror.1080p", false),
+                        live_transfer: Some(mk_live("m1", "seeding", 1.5)),
+                    }],
+                    files: vec![ProvenanceFileSummary {
+                        media_file_id: "mf-m1".into(),
+                        path: std::path::PathBuf::from("/media/Ambiguous.mkv"),
+                        size_bytes: 2048,
+                        dev: 1,
+                        ino: 101,
+                        nlink: 1,
+                        quality_label: "WEB-1080p".into(),
+                        score: 900,
+                        source_info_hash: Some(format!("{:0<40}", "m1")),
+                        sibling_info_hashes: vec![format!("{:0<40}", "m2")],
+                        safety: SafetyVerdict {
+                            safe_to_delete_file: false,
+                            safe_to_transcode_in_place: false,
+                            hardlink_count: 1,
+                            hnr_locked: false,
+                            reasons: vec!["ambiguous mirror ownership".into()],
+                        },
+                    }],
+                    file_bindings: vec![],
+                    grab_history: vec![],
+                    overall_safety: SafetyVerdict {
+                        safe_to_delete_file: false,
+                        safe_to_transcode_in_place: false,
+                        hardlink_count: 1,
+                        hnr_locked: false,
+                        reasons: vec!["ambiguous mirror ownership".into()],
+                    },
+                    explain_summary: "Ambiguous transfer ownership".into(),
+                },
+                _ => ProvenanceView {
+                    item: mk_item(item_id, "Verified Safe Movie"),
+                    external_ids: vec![],
+                    nodes: vec![],
+                    transfers: vec![ProvenanceTransferSummary {
+                        binding: mk_binding("s1", "Safe.Release.1080p", false),
+                        live_transfer: Some(mk_live("s1", "completed", 2.5)),
+                    }],
+                    files: vec![ProvenanceFileSummary {
+                        media_file_id: "mf-s1".into(),
+                        path: std::path::PathBuf::from("/media/Safe.mkv"),
+                        size_bytes: 2048,
+                        dev: 1,
+                        ino: 102,
+                        nlink: 1,
+                        quality_label: "Bluray-1080p".into(),
+                        score: 1100,
+                        source_info_hash: Some(format!("{:0<40}", "s1")),
+                        sibling_info_hashes: vec![],
+                        safety: SafetyVerdict {
+                            safe_to_delete_file: true,
+                            safe_to_transcode_in_place: true,
+                            hardlink_count: 1,
+                            hnr_locked: false,
+                            reasons: vec![],
+                        },
+                    }],
+                    file_bindings: vec![],
+                    grab_history: vec![],
+                    overall_safety: SafetyVerdict {
+                        safe_to_delete_file: true,
+                        safe_to_transcode_in_place: true,
+                        hardlink_count: 1,
+                        hnr_locked: false,
+                        reasons: vec![],
+                    },
+                    explain_summary: "Verified safe".into(),
+                },
+            };
+            serde_json::to_value(view).map_err(|e| MonarrError::Internal(e.to_string()))
+        }
+    }
+
+    let app = build_router(
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("w03-tok")),
+                ..Default::default()
+            },
+            control: Arc::new(W03Control),
+            mcp: None,
+            events: EventBus::default(),
+        },
+        None,
+    );
+
+    // 1. /api/v1/modules returns all 26 modules with lifecycle, dependency & qualification truth.
+    let mods_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/modules")
+                .header(header::AUTHORIZATION, "Bearer w03-tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mods_resp.status(), StatusCode::OK);
+    let mods_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(mods_resp.into_body(), 256 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mods = mods_body["modules"].as_array().unwrap();
+    assert_eq!(mods.len(), 26);
+
+    let find_mod = |id: &str| mods.iter().find(|m| m["id"] == id).unwrap().clone();
+    let crossseed = find_mod("cross-seed");
+    assert_eq!(crossseed["dependency_satisfied"], json!(false));
+    assert_eq!(crossseed["blocked_dependencies"], json!(["bt-external"]));
+    assert_eq!(crossseed["available_actions"], json!(false));
+    let guardian = find_mod("guardian");
+    assert_eq!(guardian["dependency_satisfied"], json!(false));
+    assert_eq!(guardian["blocked_dependencies"], json!(["bt-external"]));
+    let web = find_mod("web");
+    assert_eq!(web["runtime_toggleable"], json!(false));
+    assert_eq!(web["stop_requires_daemon_shutdown"], json!(true));
+    assert_eq!(find_mod("usenet")["operationally_qualified"], json!(false));
+    assert_eq!(
+        find_mod("media-music")["operationally_qualified"],
+        json!(false)
+    );
+    assert_eq!(
+        find_mod("media-books")["operationally_qualified"],
+        json!(false)
+    );
+    assert_eq!(
+        find_mod("media-illustrated")["operationally_qualified"],
+        json!(false)
+    );
+    assert_eq!(
+        find_mod("retention")["operationally_qualified"],
+        json!(false)
+    );
+    assert_eq!(find_mod("media-tv")["healthy"], json!(true));
+    assert_eq!(find_mod("media-tv")["operationally_qualified"], json!(true));
+
+    // Web runtime disable rejected fail-closed.
+    let web_stop = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/modules/web/toggle")
+                .header(header::AUTHORIZATION, "Bearer w03-tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(web_stop.status(), StatusCode::FORBIDDEN);
+
+    // 2. ProvenanceView contract responses for protected seed, ambiguous mirror, unavailable inventory, verified safe.
+    for (id, expect_status, expect_del, expect_hnr, expect_reason) in [
+        (
+            "protected-seed",
+            StatusCode::OK,
+            false,
+            true,
+            "Active HnR lock",
+        ),
+        (
+            "ambiguous-mirror",
+            StatusCode::OK,
+            false,
+            false,
+            "ambiguous mirror",
+        ),
+        ("verified-safe", StatusCode::OK, true, false, ""),
+        (
+            "unavailable-inventory",
+            StatusCode::SERVICE_UNAVAILABLE,
+            false,
+            false,
+            "",
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/library/{id}/provenance"))
+                    .header(header::AUTHORIZATION, "Bearer w03-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expect_status);
+        if expect_status == StatusCode::OK {
+            let v: Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 256 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                v["overall_safety"]["safe_to_delete_file"],
+                json!(expect_del)
+            );
+            assert_eq!(v["overall_safety"]["hnr_locked"], json!(expect_hnr));
+            assert!(v["transfers"][0]["binding"]["release_title"].is_string());
+            assert!(v["transfers"][0]["live_transfer"]["state"].is_string());
+            assert!(v["files"][0]["safety"]["safe_to_delete_file"].is_boolean());
+            if !expect_reason.is_empty() {
+                assert!(v["overall_safety"]["reasons"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains(expect_reason));
+            }
+        }
+    }
+
+    // 3. Index CSP keeps strict 'wasm-unsafe-eval' and zero inline scripts.
+    let idx = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(idx.status(), StatusCode::OK);
+    let csp = idx
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("'wasm-unsafe-eval'"));
+    assert!(csp.contains("object-src 'none'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    let html = String::from_utf8(
+        axum::body::to_bytes(idx.into_body(), 256 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!html.contains("unsafe-inline"));
+    assert!(!html.contains("<script>"));
 }

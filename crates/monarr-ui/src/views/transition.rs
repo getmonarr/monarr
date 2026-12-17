@@ -11,51 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const STORE_SESSION_KEY: &str = "monarr_transition_session_id";
 
-const APP_KINDS: [&str; 24] = [
-    "sonarr",
-    "radarr",
-    "prowlarr",
-    "jackett",
-    "lidarr",
-    "bazarr",
-    "qbittorrent",
-    "transmission",
-    "sabnzbd",
-    "nzbget",
-    "plex",
-    "jellyfin",
-    "overseerr",
-    "jellyseerr",
-    "seerr",
-    "autobrr",
-    "cross_seed",
-    "recyclarr",
-    "readarr",
-    "chaptarr",
-    "whisparr",
-    "kapowarr",
-    "maintainerr",
-    "tautulli",
-];
-
-const CUTOVER_DOMAINS: [(&str, &str); 13] = [
-    ("tv", "TV Series (Sonarr)"),
-    ("movies", "Movies (Radarr)"),
-    ("music", "Music (Lidarr)"),
-    ("books", "Books (Readarr/Chaptarr)"),
-    ("subtitles", "Subtitles (Bazarr)"),
-    ("indexers", "Indexers (Prowlarr/Jackett)"),
-    ("racer", "IRC Racer (autobrr)"),
-    ("cross_seed", "Cross-Seed"),
-    ("requests", "Requests (Seerr)"),
-    ("retention", "Retention (Maintainerr)"),
-    ("transfers", "Download Clients & Guardian"),
-    ("compat_shims", "*arr Compat Shims"),
-    ("plex", "Plex Integration"),
-];
-
 #[derive(Clone, Copy)]
 struct TxCtx {
+    revision: RwSignal<u64>,
     status_val: RwSignal<Value>,
     live_cfg: RwSignal<Value>,
     artifacts_val: RwSignal<Value>,
@@ -115,35 +73,27 @@ fn infer_domains_from_status(st: &Value) -> BTreeSet<String> {
             .collect();
     }
     let mut set = BTreeSet::new();
-    for a in st
-        .get("discovery")
-        .map(|d| arr_field(d, &["apps"]))
-        .unwrap_or(&[])
-    {
-        let dom = match s_field(a, &["kind"]) {
-            "sonarr" => {
-                set.insert("compat_shims".to_string());
-                "tv"
-            }
-            "radarr" => {
-                set.insert("compat_shims".to_string());
-                "movies"
-            }
-            "lidarr" => "music",
-            "readarr" | "chaptarr" => "books",
-            "bazarr" => "subtitles",
-            "prowlarr" | "jackett" => "indexers",
-            "autobrr" => "racer",
-            "cross_seed" | "crossseed" => "cross_seed",
-            "overseerr" | "jellyseerr" | "seerr" => "requests",
-            "maintainerr" => "retention",
-            "qbittorrent" | "transmission" => "transfers",
-            "plex" => "plex",
-            _ => continue,
-        };
-        set.insert(dom.to_string());
+    for app in arr_field(st, &["capabilities"]) {
+        if s_field(app, &["disposition"]) != "candidate" {
+            continue;
+        }
+        let domain = normalize_domain(s_field(app, &["domain"]));
+        if matches!(domain.as_str(), "tv" | "movies") {
+            set.insert("compat_shims".to_string());
+        }
+        if !domain.is_empty() {
+            set.insert(domain);
+        }
     }
     set
+}
+
+fn available_domains(st: &Value) -> Vec<String> {
+    arr_field(st, &["cutover_domains_available"])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(normalize_domain)
+        .collect()
 }
 
 fn parse_path_list(raw: &str) -> Vec<String> {
@@ -162,6 +112,9 @@ fn str_list(v: &Value, key: &str) -> Vec<String> {
 }
 
 fn apply_status_snapshot(ctx: TxCtx, v: Value) {
+    if ctx.status_val.is_disposed() {
+        return;
+    }
     let sid = s_field(&v, &["session_id"]).to_string();
     if !sid.is_empty() {
         set_stored(STORE_SESSION_KEY, &sid, true);
@@ -189,11 +142,19 @@ fn apply_status_snapshot(ctx: TxCtx, v: Value) {
 }
 
 fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
+    let Some(previous) = ctx.revision.try_get_untracked() else {
+        return;
+    };
+    let revision = previous.wrapping_add(1);
+    ctx.revision.set(revision);
     spawn_req_res(
         "GET",
         "/api/v1/transition/status".to_string(),
         None,
         Box::new(move |res| {
+            if ctx.revision.try_get_untracked() != Some(revision) {
+                return;
+            }
             if let Ok(v) = res {
                 apply_status_snapshot(ctx, v);
             }
@@ -204,6 +165,9 @@ fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
         "/api/v1/config".to_string(),
         None,
         Box::new(move |res| {
+            if ctx.revision.try_get_untracked() != Some(revision) {
+                return;
+            }
             if let Ok(cfg) = res {
                 let _ = ctx.live_cfg.try_set(cfg);
             }
@@ -563,23 +527,29 @@ fn secret_slot_row(
     .into_any()
 }
 
-fn domain_checkbox(
-    dk: &'static str,
-    dl: &'static str,
-    selected_domains: RwSignal<BTreeSet<String>>,
-) -> AnyView {
+fn domain_checkbox(dk: String, selected_domains: RwSignal<BTreeSet<String>>) -> AnyView {
+    let dl = match dk.as_str() {
+        "tv" => "TV series",
+        "cross_seed" => "Cross-seed",
+        "live_tv" => "Live TV",
+        "compat_shims" => "Compatibility APIs",
+        "racer" => "IRC Racer",
+        other => other,
+    }
+    .to_owned();
+    let key = dk.clone();
     view! {
         <label class="subbox check-row">
             <input
                 type="checkbox"
-                prop:checked=move || selected_domains.get().contains(dk)
+                prop:checked=move || selected_domains.get().contains(&key)
                 on:change=move |ev| {
                     let on = event_target_checked(&ev);
                     selected_domains.update(|s| {
                         if on {
                             s.insert(dk.to_string());
                         } else {
-                            s.remove(dk);
+                            s.remove(&dk);
                         }
                     });
                 }
@@ -593,6 +563,7 @@ fn domain_checkbox(
 pub fn transition_workspace() -> AnyView {
     let app = expect_context::<AppState>();
     let ctx = TxCtx {
+        revision: RwSignal::new(0),
         status_val: RwSignal::new(Value::Null),
         live_cfg: RwSignal::new(Value::Null),
         artifacts_val: RwSignal::new(Value::Null),
@@ -698,7 +669,7 @@ pub fn transition_workspace() -> AnyView {
                     "",
                     vec![
                         strong_t("Runtime Mutations Locked".to_string()),
-                        text(" — discovery and dry-run previews work; live shadow sync, secret sealing, cutover, and rollback require unlocking mutations in System settings."),
+                        text(" — you can review status. Discovery, parity checks and live changes require write access."),
                     ],
                 )],
             ),
@@ -856,11 +827,6 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
         );
     };
 
-    let app_opts: Vec<(String, String)> = APP_KINDS
-        .into_iter()
-        .map(|k| (k.to_string(), k.to_string()))
-        .collect();
-
     let scan_card = el(
         "card",
         vec![
@@ -976,7 +942,13 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                                 el(
                                     "flex wrap",
                                     vec![
-                                        select_sig("", app_opts, ctx.remote_kind),
+                                        dyn_v(move || {
+                                            let options = str_list(&ctx.status_val.get(), "app_kinds")
+                                                .into_iter()
+                                                .map(|kind| (kind.clone(), kind))
+                                                .collect();
+                                            select_sig("", options, ctx.remote_kind)
+                                        }),
                                         input_sig(
                                             "url",
                                             "f-190",
@@ -2040,7 +2012,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                     ("caddy_snippet", "Caddy"),
                     ("nginx_snippet", "Nginx"),
                     ("traefik_snippet", "Traefik"),
-                    ("runbooks", "Runbooks"),
+                    ("runbooks", "Instance evidence"),
                 ],
                 art_tab,
             ),
@@ -2055,25 +2027,9 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                         .unwrap_or(Value::Null)
                 };
                 if tab == "runbooks" {
-                    let stops = arr_field(&art, &["stop_commands"]).to_vec();
-                    let stops_val = art.get("stop_commands").cloned().unwrap_or(Value::Null);
-                    return el(
-                        "stack",
-                        vec![
-                            cmd_runbook_checklist(
-                                &stops,
-                                "stop_command",
-                                "Copy Stop Commands",
-                                "Copied stop commands",
-                                "No stop commands generated yet.",
-                                app,
-                            ),
-                            if stops_val.is_null() {
-                                empty()
-                            } else {
-                                fallback_structured(stops_val, "No runbooks yet.")
-                            },
-                        ],
+                    return fallback_structured(
+                        st.get("capabilities").cloned().unwrap_or(Value::Null),
+                        "No instance evidence.",
                     );
                 }
                 let content = s_field(&art, &[tab.as_str()]).to_string();
@@ -2500,6 +2456,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         bullet_banner("banner danger", "Cutover Blockers", blockers),
                         bullet_banner("banner warn", "Parity Warnings", warnings),
                         el("auto-grid", dim_cards),
+                        fallback_structured(st.get("capabilities").cloned().unwrap_or(Value::Null), "No instance evidence."),
                         fallback_structured(parity.clone(), "No parity data."),
                     ],
                 )
@@ -2510,19 +2467,26 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
     el("stack", vec![secrets_card, parity_card])
 }
 
-fn render_cutover_summary(res: Value, app: AppState) -> AnyView {
+fn render_cutover_summary(mut res: Value) -> AnyView {
+    if let Some(result) = res.as_object_mut() {
+        result.remove("stop_commands");
+    }
     if res.is_null() {
         return div_t(
             "field-hint",
-            "Run Dry-Run Cutover or Apply Live Cutover above to inspect stop commands, proxy snippets, and enabled modules.".to_string(),
+            "Preview the affected modules and check who can still write.".to_string(),
         );
     }
     let dry_run = b_field(&res, &["dry_run"]);
     let snap_id = s_field(&res, &["snapshot_id"]);
     let domains = str_list(&res, "domains");
     let modules = str_list(&res, "enabled_modules");
-    let stops = arr_field(&res, &["stop_commands"]).to_vec();
+
     let warnings = str_list(&res, "warnings");
+    let blockers = res
+        .pointer("/writer_fence/verdict")
+        .map(|v| str_list(v, "blockers"))
+        .unwrap_or_default();
     let transfer_mig = res.get("transfer_migration").filter(|v| !v.is_null());
 
     let banner = el(
@@ -2540,9 +2504,9 @@ fn render_cutover_summary(res: Value, app: AppState) -> AnyView {
                         },
                     ),
                     strong_t(if dry_run {
-                        "Dry-Run Cutover Plan Ready — no live settings changed".to_string()
+                        "Preview only. Live settings are unchanged.".to_string()
                     } else {
-                        "Cutover Active — stop legacy *arr apps below to avoid duplicate grabs"
+                        "Settings applied. Verify ownership before changing any other service."
                             .to_string()
                     }),
                 ],
@@ -2566,11 +2530,6 @@ fn render_cutover_summary(res: Value, app: AppState) -> AnyView {
         ),
         ("Domains", domains.len().to_string(), "kv-val mono"),
         ("Modules Enabled", modules.len().to_string(), "kv-val mono"),
-        (
-            "Legacy Apps to Stop",
-            stops.len().to_string(),
-            "kv-val mono",
-        ),
     ];
 
     let mig_row = match transfer_mig {
@@ -2622,19 +2581,12 @@ fn render_cutover_summary(res: Value, app: AppState) -> AnyView {
         "stack",
         vec![
             banner,
+            bullet_banner("banner danger", "Ownership checks failed", blockers),
             kv_grid(stats),
             pill_strip("Cutover Domains", domains, "badge accent"),
             pill_strip("Enabled Modules", modules, "badge ok"),
             bullet_banner("banner warn", "Cutover Notes & Warnings", warnings),
             mig_row,
-            cmd_runbook_checklist(
-                &stops,
-                "stop_command",
-                "Copy Stop Commands",
-                "Copied stop commands",
-                "No legacy stop commands needed for selected domains.",
-                app,
-            ),
             fallback_structured(res, "No cutover output yet."),
         ],
     )
@@ -2759,6 +2711,11 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
         if ctx.busy.get_untracked() {
             return;
         }
+        if ctx.selected_domains.get_untracked().is_empty() {
+            ctx.action_err
+                .set(Some("Select at least one domain.".into()));
+            return;
+        }
         ctx.action_err.set(None);
         ctx.busy.set(true);
         let payload = json!({
@@ -2842,17 +2799,12 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
         );
     };
 
-    let domain_boxes: Vec<AnyView> = CUTOVER_DOMAINS
-        .into_iter()
-        .map(|(dk, dl)| domain_checkbox(dk, dl, ctx.selected_domains))
-        .collect();
-
     let cutover_card = el(
         "card",
         vec![
             card_head(
                 "4A. Progressive Per-Domain Cutover",
-                "Promote selected domains to live automation & compat shims",
+                "Applies to entire domains. Include all active domains. A folder or category cannot limit this change.",
                 vec![
                     btn_busy("btn sm", "Dry-Run Cutover", ctx.busy, move || {
                         run_cutover(true)
@@ -2927,7 +2879,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                             dyn_v(move || {
                                 span_t(
                                     "badge mono",
-                                    crate::api::sbuf!(ctx.selected_domains.get().len(), " / ", CUTOVER_DOMAINS.len(), " selected"),
+                                    crate::api::sbuf!(ctx.selected_domains.get().len(), " / ", available_domains(&ctx.status_val.get()).len(), " selected"),
                                 )
                             }),
                         ],
@@ -2941,9 +2893,8 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                             }),
                             btn("btn xs", "Select All", move || {
                                 ctx.selected_domains.set(
-                                    CUTOVER_DOMAINS
-                                        .iter()
-                                        .map(|(k, _)| k.to_string())
+                                    available_domains(&ctx.status_val.get_untracked())
+                                        .into_iter()
                                         .collect(),
                                 )
                             }),
@@ -2954,7 +2905,13 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                     ),
                 ],
             ),
-            el("domain-grid", domain_boxes),
+            dyn_v(move || {
+                let boxes = available_domains(&ctx.status_val.get())
+                    .into_iter()
+                    .map(|key| domain_checkbox(key, ctx.selected_domains))
+                    .collect();
+                el("domain-grid", boxes)
+            }),
             checkbox_row(
                 "check-row",
                 "Enable /sonarr & /radarr compatibility shims",
@@ -2968,7 +2925,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                         strong_t("Confirm Live Cutover Execution".to_string()),
                         checkbox_row(
                             "check-row",
-                            "I verified the dry-run scope and will stop legacy *arr services immediately after cutover.",
+                            "I verified the preview, rollback snapshot and which services must remain active.",
                             cutover_ack,
                         ),
                         el(
@@ -2986,7 +2943,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                     ],
                 )],
             ),
-            dyn_v(move || render_cutover_summary(ctx.cutover_out.get(), app)),
+            dyn_v(move || render_cutover_summary(ctx.cutover_out.get())),
         ],
     );
 

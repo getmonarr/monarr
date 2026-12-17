@@ -557,6 +557,7 @@ pub(crate) fn err_status(e: &MonarrError) -> StatusCode {
         | MonarrError::Internal(_)
         | MonarrError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         MonarrError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+        MonarrError::InsufficientPar2Recovery => StatusCode::UNPROCESSABLE_ENTITY,
         MonarrError::Parse(_) | MonarrError::Config(_) => StatusCode::BAD_REQUEST,
     }
 }
@@ -588,7 +589,14 @@ pub(crate) fn monarr_err_response(e: &MonarrError) -> Response {
         );
         return resp;
     }
-    json_err(err_status(e), e.to_string())
+    let mut response = json_err(err_status(e), e.to_string());
+    if let MonarrError::RateLimited { retry_after_ms } = e {
+        let seconds = retry_after_ms.div_ceil(1_000).max(1);
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+    }
+    response
 }
 
 pub(crate) fn torznab_xml_unavailable_response(e: &MonarrError) -> Response {
@@ -633,11 +641,38 @@ pub(crate) async fn require_module_middleware(
     next.run(req).await
 }
 
+fn is_prowlarr_ping_probe(req: &axum::extract::Request) -> bool {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return false;
+    }
+    let req_path = req.uri().path();
+    if req_path != "/prowlarr/ping" {
+        return false;
+    }
+    match req.extensions().get::<axum::extract::OriginalUri>() {
+        Some(orig) => orig.0.path() == "/prowlarr/ping",
+        None => true,
+    }
+}
+
 pub(crate) async fn prowlarr_gate_middleware(
     State(gate): State<CompatRouterGateState>,
     req: axum::extract::Request,
     next: Next,
 ) -> Response {
+    if let Err(e) = gate
+        .control
+        .require_module_enabled(ModuleId::Indexers)
+        .await
+    {
+        return monarr_err_response(&e);
+    }
+    if is_prowlarr_ping_probe(&req) {
+        return next.run(req).await;
+    }
     let live_cfg = gate.resolve_web_config().await;
     let q_apikey = req.uri().query().and_then(|q| {
         url::form_urlencoded::parse(q.as_bytes())
@@ -667,17 +702,10 @@ pub(crate) async fn prowlarr_gate_middleware(
         )
             .into_response();
     }
-    if let Err(e) = gate
-        .control
-        .require_module_enabled(ModuleId::Indexers)
-        .await
-    {
-        return monarr_err_response(&e);
-    }
     next.run(req).await
 }
 
-pub(crate) const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+pub(crate) const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 fn parse_validated_csp_host(raw: &str) -> Option<String> {
     if raw.is_empty()
@@ -735,7 +763,7 @@ fn build_csp_header_value(raw_host: Option<&str>, status: StatusCode) -> HeaderV
     if status != StatusCode::FORBIDDEN {
         if let Some(host) = raw_host.and_then(parse_validated_csp_host) {
             let csp = format!(
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; connect-src 'self' ws://{host} wss://{host}; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob:; connect-src 'self' ws://{host} wss://{host}; font-src 'self' data:; manifest-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
             );
             if let Ok(hv) = HeaderValue::from_str(&csp) {
                 return hv;
@@ -806,6 +834,12 @@ impl CompatRouterGateState {
                 if let Some(v) = shims.get("enable_radarr_compat").and_then(Value::as_bool) {
                     cfg.enable_radarr_compat = v;
                 }
+                if let Some(v) = shims.get("enable_lidarr_compat").and_then(Value::as_bool) {
+                    cfg.enable_lidarr_compat = v;
+                }
+                if let Some(v) = shims.get("enable_lidarr_rescan").and_then(Value::as_bool) {
+                    cfg.enable_lidarr_rescan = v;
+                }
                 if let Some(v) = shims.get("enable_torznab_proxy").and_then(Value::as_bool) {
                     cfg.enable_torznab_proxy = v;
                 }
@@ -828,8 +862,11 @@ fn non_empty_secret(sec: &Option<SecretString>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct TorznabGateVerified;
+#[derive(Clone)]
+pub(crate) struct TorznabGateVerified {
+    pub(crate) principal: Option<String>,
+    pub(crate) include_link_key: bool,
+}
 
 async fn control_has_db_users(control: &Arc<dyn ControlPlane>) -> bool {
     match control.seerr_auth_check().await {
@@ -856,33 +893,37 @@ pub(crate) async fn validate_torznab_api_key(
     headers: &HeaderMap,
     query_apikey: Option<&str>,
     connect_info: Option<SocketAddr>,
-) -> bool {
+) -> Option<TorznabGateVerified> {
+    use sha2::{Digest, Sha256};
     let expected =
         non_empty_secret(&cfg.torznab_api_key).or_else(|| non_empty_secret(&cfg.auth_token));
     if let Some(expected) = expected {
         let expected_sec = SecretString::new(expected.to_string());
-        if let Some(hdr) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-            if SecretString::new(hdr.trim().to_string()) == expected_sec {
-                return true;
-            }
-        }
-        if let Some(qk) = query_apikey {
-            if SecretString::new(qk.trim().to_string()) == expected_sec {
-                return true;
-            }
-        }
-        return false;
+        let matches = |value: &str| SecretString::new(value.trim()) == expected_sec;
+        let header_valid = headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(matches);
+        let include_link_key = query_apikey.is_some_and(matches);
+        return (header_valid || include_link_key).then(|| TorznabGateVerified {
+            principal: Some(format!("{:x}", Sha256::digest(expected.as_bytes()))),
+            include_link_key,
+        });
     }
+    let open = TorznabGateVerified {
+        principal: None,
+        include_link_key: false,
+    };
     if cfg.allow_unauthenticated_non_loopback {
-        return true;
+        return Some(open);
     }
     let peer_ip = connect_info.map(|sa| monarr_core::net::canonicalize_ip(sa.ip()));
     let direct_loopback =
         peer_ip.is_some_and(|ip| ip.is_loopback()) && !has_proxy_forwarding_header(headers);
     if !direct_loopback {
-        return false;
+        return None;
     }
-    !control_has_db_users(control).await
+    (!control_has_db_users(control).await).then_some(open)
 }
 
 pub(crate) async fn torznab_gate_middleware(
@@ -895,16 +936,24 @@ pub(crate) async fn torznab_gate_middleware(
     if !live_cfg.enable_torznab_proxy {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let q_apikey = req.uri().query().and_then(|q| {
-        url::form_urlencoded::parse(q.as_bytes())
-            .find(|(k, _)| k == "apikey")
-            .map(|(_, v)| v.into_owned())
-    });
+    let mut q_apikey = None;
+    let mut has_walk = false;
+    let mut ambiguous = false;
+    for (name, value) in
+        url::form_urlencoded::parse(req.uri().query().unwrap_or_default().as_bytes())
+    {
+        match name.as_ref() {
+            "apikey" if q_apikey.is_none() => q_apikey = Some(value.into_owned()),
+            "walkId" if !has_walk => has_walk = true,
+            "apikey" | "walkId" => ambiguous = true,
+            _ => {}
+        }
+    }
     let connect_info = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(sa)| *sa);
-    if !validate_torznab_api_key(
+    let Some(verified) = validate_torznab_api_key(
         &live_cfg,
         &gate.control,
         req.headers(),
@@ -912,8 +961,16 @@ pub(crate) async fn torznab_gate_middleware(
         connect_info,
     )
     .await
-    {
+    else {
         return prowlarr_routes::torznab_unauth_xml();
+    };
+    if ambiguous {
+        return (
+            StatusCode::BAD_REQUEST,
+            [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+            r#"<error code="201" description="Ambiguous search credentials or walk ID"/>"#,
+        )
+            .into_response();
     }
     if let Err(e) = gate
         .control
@@ -922,8 +979,35 @@ pub(crate) async fn torznab_gate_middleware(
     {
         return torznab_xml_unavailable_response(&e);
     }
-    req.extensions_mut().insert(TorznabGateVerified);
+    req.extensions_mut().insert(verified);
     next.run(req).await
+}
+
+fn is_arr_compat_ping_probe(
+    req: &axum::extract::Request,
+    domain: arr_compat::ArrCompatDomain,
+) -> bool {
+    if !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD
+    ) {
+        return false;
+    }
+    let expected_prefixed = match domain {
+        arr_compat::ArrCompatDomain::Sonarr => "/sonarr/ping",
+        arr_compat::ArrCompatDomain::Radarr => "/radarr/ping",
+    };
+    let req_path = req.uri().path();
+    if req_path != "/ping" && req_path != expected_prefixed {
+        return false;
+    }
+    match req.extensions().get::<axum::extract::OriginalUri>() {
+        Some(orig) => {
+            let orig_path = orig.0.path();
+            orig_path == "/ping" || orig_path == expected_prefixed
+        }
+        None => true,
+    }
 }
 
 pub(crate) async fn arr_compat_gate_middleware(
@@ -938,6 +1022,9 @@ pub(crate) async fn arr_compat_gate_middleware(
     };
     if !enabled {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if is_arr_compat_ping_probe(&req, domain) {
+        return next.run(req).await;
     }
     let q_apikey = req.uri().query().and_then(|q| {
         url::form_urlencoded::parse(q.as_bytes())
@@ -978,6 +1065,58 @@ pub(crate) async fn seerr_compat_gate_middleware(
     if !live_cfg.enable_seerr_compat {
         return StatusCode::NOT_FOUND.into_response();
     }
+    let principal = req
+        .extensions()
+        .get::<Option<auth::AuthPrincipal>>()
+        .and_then(|p| p.as_ref());
+    if let Some(p) = principal {
+        if p.kind == "session" {
+            if !live_cfg.enable_requests_portal {
+                return json_err(StatusCode::FORBIDDEN, "forbidden: requests portal disabled");
+            }
+            let allowed_route =
+                if let Some(orig) = req.extensions().get::<axum::extract::OriginalUri>() {
+                    auth::seerr_session_read_route(req.method(), orig.0.path(), false)
+                } else {
+                    auth::seerr_session_read_route(req.method(), req.uri().path(), true)
+                };
+            if !allowed_route {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: admin role required for this endpoint",
+                );
+            }
+            if auth::has_seerr_api_key_credential(req.headers(), req.uri().query()) {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: mixed session and api key credentials",
+                );
+            }
+            if p.user_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                return seerr_compat::unauth_response();
+            }
+            return next.run(req).await;
+        }
+        if !matches!(p.kind.as_str(), "admin_token" | "lan_bypass") {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: admin role required for this endpoint",
+            );
+        }
+    } else if auth::extract_session_cookie(req.headers()).is_some() {
+        return seerr_compat::unauth_response();
+    } else if let Some(bearer) = auth::extract_bearer_token(req.headers()) {
+        if auth::has_seerr_api_key_credential(req.headers(), req.uri().query()) {
+            let bearer_sec = SecretString::new(bearer);
+            let matches_key = non_empty_secret(&live_cfg.seerr_compat_api_key)
+                .is_some_and(|k| SecretString::new(k.to_string()) == bearer_sec)
+                || non_empty_secret(&live_cfg.auth_token)
+                    .is_some_and(|k| SecretString::new(k.to_string()) == bearer_sec);
+            if !matches_key {
+                return seerr_compat::unauth_response();
+            }
+        }
+    }
     let q_apikey = req.uri().query().and_then(|q| {
         url::form_urlencoded::parse(q.as_bytes())
             .find(|(k, _)| k == "apikey")
@@ -985,6 +1124,95 @@ pub(crate) async fn seerr_compat_gate_middleware(
     });
     if !seerr_compat::check_seerr_auth(&live_cfg, req.headers(), q_apikey.as_deref()) {
         return seerr_compat::unauth_response();
+    }
+    next.run(req).await
+}
+
+fn valid_lidarr_compat_key(sec: &Option<SecretString>) -> Option<SecretString> {
+    sec.as_ref().and_then(|s| {
+        let trimmed = s.expose_secret().trim();
+        (!trimmed.is_empty() && !trimmed.contains("${") && trimmed != "[REDACTED]")
+            .then(|| SecretString::new(trimmed.to_string()))
+    })
+}
+
+fn has_query_credentials(query: Option<&str>) -> bool {
+    let Some(q) = query else {
+        return false;
+    };
+    url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| {
+        matches!(
+            k.to_ascii_lowercase().as_str(),
+            "apikey" | "api_key" | "x-api-key" | "token" | "access_token" | "ticket"
+        )
+    })
+}
+
+fn lidarr_x_api_key_matches(headers: &HeaderMap, expected: &SecretString) -> bool {
+    let mut values = headers.get_all("x-api-key").iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && SecretString::new(trimmed.to_string()) == *expected
+}
+
+pub(crate) async fn lidarr_compat_gate_middleware(
+    State(gate): State<CompatRouterGateState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let live_cfg = gate.resolve_web_config().await;
+    if !live_cfg.enable_lidarr_compat {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let authorized = valid_lidarr_compat_key(&live_cfg.lidarr_compat_api_key)
+        .filter(|_| !has_query_credentials(req.uri().query()))
+        .is_some_and(|expected| lidarr_x_api_key_matches(req.headers(), &expected));
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "message": "Unauthorized" })),
+        )
+            .into_response();
+    }
+    let path = req.uri().path();
+    let is_command_collection = path == "/api/v1/command";
+    let is_command_path = is_command_collection || path.starts_with("/api/v1/command/");
+    if !live_cfg.enable_lidarr_rescan {
+        if *req.method() != axum::http::Method::GET {
+            return (
+                StatusCode::METHOD_NOT_ALLOWED,
+                [(header::ALLOW, HeaderValue::from_static("GET"))],
+                Json(json!({ "message": "Method Not Allowed" })),
+            )
+                .into_response();
+        }
+        if is_command_path {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        return next.run(req).await;
+    }
+    let allowed_method = *req.method() == axum::http::Method::GET
+        || (*req.method() == axum::http::Method::POST && is_command_collection);
+    if !allowed_method {
+        let allow = if is_command_collection {
+            HeaderValue::from_static("GET, POST")
+        } else {
+            HeaderValue::from_static("GET")
+        };
+        return (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, allow)],
+            Json(json!({ "message": "Method Not Allowed" })),
+        )
+            .into_response();
     }
     next.run(req).await
 }
@@ -1033,5 +1261,506 @@ pub(crate) fn json_control_result(res: Result<Value>) -> Response {
             Json(v).into_response()
         }
         Err(e) => monarr_err_response(&e),
+    }
+}
+
+/// Map catalog `NotFound` errors to a fixed 404 payload without echoing caller-supplied IDs.
+pub(crate) fn catalog_err_response(e: &MonarrError) -> Response {
+    match e {
+        MonarrError::NotFound(_) => json_err(StatusCode::NOT_FOUND, "catalog item not found"),
+        _ => monarr_err_response(e),
+    }
+}
+
+/// Like [`json_control_result`], but normalizes `MonarrError::NotFound` via [`catalog_err_response`].
+pub(crate) fn catalog_json_control_result(res: Result<Value>) -> Response {
+    match res {
+        Ok(mut v) => {
+            sanitize_unsigned_artwork_urls(&mut v);
+            Json(v).into_response()
+        }
+        Err(e) => catalog_err_response(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_query_credentials, lidarr_x_api_key_matches, valid_lidarr_compat_key};
+    use axum::http::{HeaderMap, HeaderValue};
+    use monarr_core::SecretString;
+
+    #[test]
+    fn lidarr_compat_gate_rejects_placeholders_multi_headers_and_query_credentials() {
+        assert!(valid_lidarr_compat_key(&None).is_none());
+        assert!(valid_lidarr_compat_key(&Some(SecretString::new(""))).is_none());
+        assert!(valid_lidarr_compat_key(&Some(SecretString::new("   "))).is_none());
+        assert!(valid_lidarr_compat_key(&Some(SecretString::new("${LIDARR_API_KEY}"))).is_none());
+        assert!(valid_lidarr_compat_key(&Some(SecretString::new("[REDACTED]"))).is_none());
+
+        let expected = valid_lidarr_compat_key(&Some(SecretString::new("lidarr-secret")))
+            .expect("valid key should resolve");
+
+        let mut headers = HeaderMap::new();
+        assert!(!lidarr_x_api_key_matches(&headers, &expected));
+
+        headers.insert("x-api-key", HeaderValue::from_static("lidarr-secret"));
+        assert!(lidarr_x_api_key_matches(&headers, &expected));
+
+        headers.append("x-api-key", HeaderValue::from_static("lidarr-secret"));
+        assert!(!lidarr_x_api_key_matches(&headers, &expected));
+
+        assert!(!has_query_credentials(None));
+        assert!(!has_query_credentials(Some("page=1&pageSize=20")));
+        assert!(has_query_credentials(Some("apikey=lidarr-secret")));
+        assert!(has_query_credentials(Some("api_key=lidarr-secret")));
+        assert!(has_query_credentials(Some("token=lidarr-secret")));
+    }
+
+    struct GateTestControl;
+
+    #[async_trait::async_trait]
+    impl monarr_kernel::ControlPlane for GateTestControl {
+        async fn status_json(&self) -> monarr_core::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+
+        async fn toggle_module(
+            &self,
+            id: monarr_core::ModuleId,
+            _enabled: bool,
+        ) -> monarr_core::Result<monarr_core::ModuleDescriptor> {
+            Err(monarr_core::MonarrError::ModuleNotCompiled(id))
+        }
+
+        async fn get_redacted_config(&self) -> monarr_core::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+
+        async fn patch_config(
+            &self,
+            _patch: serde_json::Value,
+        ) -> monarr_core::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    fn lidarr_gate_test_app(
+        enable_lidarr_compat: bool,
+        enable_lidarr_rescan: bool,
+    ) -> axum::Router {
+        use axum::routing::get;
+        let cfg = monarr_core::config::WebConfig {
+            enable_lidarr_compat,
+            enable_lidarr_rescan,
+            lidarr_compat_api_key: Some(SecretString::new("lidarr-secret")),
+            ..Default::default()
+        };
+        let gate = super::CompatRouterGateState {
+            boot_cfg: cfg,
+            control: std::sync::Arc::new(GateTestControl),
+            live_web_cfg: None,
+        };
+        axum::Router::new()
+            .route("/api/v1/artist", get(|| async { "ok" }))
+            .route(
+                "/api/v1/command",
+                get(|| async { "ok" }).post(|| async { "ok" }),
+            )
+            .route("/api/v1/command/{id}", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                gate,
+                super::lidarr_compat_gate_middleware,
+            ))
+    }
+
+    #[tokio::test]
+    async fn lidarr_compat_gate_enforces_command_scope_and_read_only_readers() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use tower::ServiceExt;
+
+        let disabled = lidarr_gate_test_app(false, true);
+        let resp = disabled
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/command")
+                    .header("x-api-key", "lidarr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        let read_only = lidarr_gate_test_app(true, false);
+        for (method, uri, expected) in [
+            (Method::GET, "/api/v1/artist", StatusCode::OK),
+            (
+                Method::POST,
+                "/api/v1/artist",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::POST,
+                "/api/v1/command",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (Method::GET, "/api/v1/command", StatusCode::NOT_FOUND),
+            (Method::GET, "/api/v1/command/1", StatusCode::NOT_FOUND),
+        ] {
+            let resp = read_only
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-api-key", "lidarr-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{uri}");
+        }
+
+        let rescan_enabled = lidarr_gate_test_app(true, true);
+        for (method, uri, expected) in [
+            (Method::GET, "/api/v1/artist", StatusCode::OK),
+            (
+                Method::POST,
+                "/api/v1/artist",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (Method::GET, "/api/v1/command", StatusCode::OK),
+            (Method::GET, "/api/v1/command/1", StatusCode::OK),
+            (Method::POST, "/api/v1/command", StatusCode::OK),
+            (
+                Method::POST,
+                "/api/v1/command/",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::POST,
+                "/api/v1/command/1",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            (
+                Method::PUT,
+                "/api/v1/command",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+        ] {
+            let resp = rescan_enabled
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("x-api-key", "lidarr-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{uri}");
+        }
+    }
+
+    fn seerr_gate_test_app(
+        enable_seerr_compat: bool,
+        enable_requests_portal: bool,
+        injected_principal: Option<crate::auth::AuthPrincipal>,
+    ) -> axum::Router {
+        use axum::routing::get;
+        let cfg = monarr_core::config::WebConfig {
+            enable_seerr_compat,
+            enable_requests_portal,
+            seerr_compat_api_key: Some(SecretString::new("seerr-secret")),
+            ..Default::default()
+        };
+        let gate = super::CompatRouterGateState {
+            boot_cfg: cfg,
+            control: std::sync::Arc::new(GateTestControl),
+            live_web_cfg: None,
+        };
+        let inner = axum::Router::new()
+            .route(
+                "/api/v1/request",
+                get(|| async { "ok" }).post(|| async { "ok" }),
+            )
+            .route("/api/v1/request/count", get(|| async { "ok" }))
+            .route("/api/v1/request/{id}", get(|| async { "ok" }))
+            .route("/api/v1/status", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                gate,
+                super::seerr_compat_gate_middleware,
+            ))
+            .layer(axum::Extension(injected_principal));
+        axum::Router::new().nest("/seerr", inner)
+    }
+
+    fn test_session_principal(user_id: Option<&str>, is_admin: bool) -> crate::auth::AuthPrincipal {
+        crate::auth::AuthPrincipal {
+            kind: "session".to_string(),
+            user_id: user_id.map(ToOwned::to_owned),
+            username: "alice".to_string(),
+            role: if is_admin { "admin" } else { "requester" }.to_string(),
+            is_admin,
+            movie_quota_limit: None,
+            tv_quota_limit: None,
+            raw_user: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn p08e_seerr_compat_gate_scopes_sessions_and_preserves_static_keys() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use tower::ServiceExt;
+
+        // Disabled service still returns 404 for both static keys and sessions.
+        let disabled = seerr_gate_test_app(
+            false,
+            true,
+            Some(test_session_principal(Some("u-1"), false)),
+        );
+        let resp = disabled
+            .oneshot(
+                Request::builder()
+                    .uri("/seerr/api/v1/request")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // When portal is disabled, static key clients still work, but sessions are denied.
+        let portal_off_key = seerr_gate_test_app(true, false, None);
+        let resp = portal_off_key
+            .oneshot(
+                Request::builder()
+                    .uri("/seerr/api/v1/request")
+                    .header("x-api-key", "seerr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let portal_off_sess = seerr_gate_test_app(
+            true,
+            false,
+            Some(test_session_principal(Some("u-1"), false)),
+        );
+        let resp = portal_off_sess
+            .oneshot(
+                Request::builder()
+                    .uri("/seerr/api/v1/request")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Valid session (even admin) only gets GET /request, /request/count, /request/{id}.
+        for is_admin in [false, true] {
+            let app = seerr_gate_test_app(
+                true,
+                true,
+                Some(test_session_principal(Some("u-1"), is_admin)),
+            );
+            for (method, uri, expected) in [
+                (Method::GET, "/seerr/api/v1/request", StatusCode::OK),
+                (Method::GET, "/seerr/api/v1/request/count", StatusCode::OK),
+                (Method::GET, "/seerr/api/v1/request/req-1", StatusCode::OK),
+                (Method::POST, "/seerr/api/v1/request", StatusCode::FORBIDDEN),
+                (Method::GET, "/seerr/api/v1/status", StatusCode::FORBIDDEN),
+            ] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), expected, "{uri} is_admin={is_admin}");
+            }
+
+            // Mixed session + API key (header or query) must be rejected.
+            for (uri, hdr) in [
+                ("/seerr/api/v1/request", Some("seerr-secret")),
+                ("/seerr/api/v1/request?apikey=seerr-secret", None),
+            ] {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(k) = hdr {
+                    builder = builder.header("x-api-key", k);
+                }
+                let resp = app
+                    .clone()
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+            }
+        }
+
+        // Session with blank user_id is rejected.
+        let blank_uid =
+            seerr_gate_test_app(true, true, Some(test_session_principal(Some("  "), false)));
+        let resp = blank_uid
+            .oneshot(
+                Request::builder()
+                    .uri("/seerr/api/v1/request")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Revoked/unvalidated session cookie with valid API key must not fall through to global key.
+        let revoked = seerr_gate_test_app(true, true, None);
+        let resp = revoked
+            .oneshot(
+                Request::builder()
+                    .uri("/seerr/api/v1/request")
+                    .header("cookie", "monarr_session=revoked-tok")
+                    .header("x-api-key", "seerr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn arr_gate_test_app(
+        domain: crate::arr_compat::ArrCompatDomain,
+        enabled: bool,
+    ) -> axum::Router {
+        use axum::routing::get;
+        let cfg = monarr_core::config::WebConfig {
+            enable_sonarr_compat: matches!(domain, crate::arr_compat::ArrCompatDomain::Sonarr)
+                && enabled,
+            enable_radarr_compat: matches!(domain, crate::arr_compat::ArrCompatDomain::Radarr)
+                && enabled,
+            sonarr_compat_api_key: Some(SecretString::new("sonarr-secret")),
+            radarr_compat_api_key: Some(SecretString::new("radarr-secret")),
+            ..Default::default()
+        };
+        let gate = super::CompatRouterGateState {
+            boot_cfg: cfg,
+            control: std::sync::Arc::new(GateTestControl),
+            live_web_cfg: None,
+        };
+        let prefix = match domain {
+            crate::arr_compat::ArrCompatDomain::Sonarr => "/sonarr",
+            crate::arr_compat::ArrCompatDomain::Radarr => "/radarr",
+        };
+        let inner = axum::Router::new()
+            .route(
+                "/ping",
+                get(|| async { "ok" })
+                    .head(|| async { "ok" })
+                    .post(|| async { "ok" }),
+            )
+            .route("/ping/extra", get(|| async { "ok" }))
+            .route("/api", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                (gate, domain),
+                super::arr_compat_gate_middleware,
+            ));
+        axum::Router::new().nest(prefix, inner)
+    }
+
+    #[tokio::test]
+    async fn arr_compat_gate_allows_unauth_ping_probe_when_enabled_and_guards_other_routes() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode};
+        use tower::ServiceExt;
+
+        for (domain, prefix, api_key) in [
+            (
+                crate::arr_compat::ArrCompatDomain::Radarr,
+                "/radarr",
+                "radarr-secret",
+            ),
+            (
+                crate::arr_compat::ArrCompatDomain::Sonarr,
+                "/sonarr",
+                "sonarr-secret",
+            ),
+        ] {
+            let disabled = arr_gate_test_app(domain, false);
+            let resp = disabled
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("{prefix}/ping"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "disabled {prefix}/ping"
+            );
+
+            let enabled = arr_gate_test_app(domain, true);
+            for (method, path, expected) in [
+                (Method::GET, "/ping", StatusCode::OK),
+                (Method::HEAD, "/ping", StatusCode::OK),
+                (Method::POST, "/ping", StatusCode::UNAUTHORIZED),
+                (Method::GET, "/ping/extra", StatusCode::UNAUTHORIZED),
+                (Method::GET, "/api", StatusCode::UNAUTHORIZED),
+            ] {
+                let resp = enabled
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method.clone())
+                            .uri(format!("{prefix}{path}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), expected, "unauth {method} {prefix}{path}");
+            }
+
+            let authed_api = enabled
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(format!("{prefix}/api"))
+                        .header("x-api-key", api_key)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(authed_api.status(), StatusCode::OK, "authed {prefix}/api");
+        }
+    }
+
+    #[test]
+    fn err_status_maps_insufficient_par2_recovery_to_422() {
+        assert_eq!(
+            super::err_status(&monarr_core::MonarrError::InsufficientPar2Recovery),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
     }
 }

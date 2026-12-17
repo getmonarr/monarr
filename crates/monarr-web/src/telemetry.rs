@@ -147,9 +147,13 @@ pub(crate) struct WebTelemetryState {
     pub(crate) ws_errors: AtomicU64,
     ws_conn_sem: Arc<Semaphore>,
     pub(crate) auto_remediate_enabled: AtomicBool,
+    auto_repair_allowed: AtomicBool,
+    auto_triage_allowed: AtomicBool,
     remediate_semaphore: Arc<Semaphore>,
     events: Option<EventBus>,
     assistant_url: String,
+    pub(crate) native_incidents:
+        std::sync::OnceLock<std::sync::Weak<dyn monarr_kernel::ControlPlane>>,
     pub(crate) buffers: Mutex<TelemetryBuffers>,
 }
 
@@ -182,9 +186,12 @@ impl WebTelemetryState {
             ws_errors: AtomicU64::new(0),
             ws_conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_WS_CONNECTIONS)),
             auto_remediate_enabled: AtomicBool::new(true),
+            auto_repair_allowed: AtomicBool::new(false),
+            auto_triage_allowed: AtomicBool::new(true),
             remediate_semaphore: Arc::new(Semaphore::new(1)),
             events,
             assistant_url,
+            native_incidents: Default::default(),
             buffers: Mutex::new(TelemetryBuffers::default()),
         }
     }
@@ -487,6 +494,7 @@ fn capture_site_error(
             .last_remediated_instant
             .is_none_or(|t| now_inst.saturating_duration_since(t) >= AUTO_REMEDIATE_COOLDOWN);
         let auto_ok = tel.auto_remediate_enabled.load(Ordering::Relaxed)
+            && tel.auto_triage_allowed.load(Ordering::Relaxed)
             && cooldown_ok
             && hour_budget_ok
             && entry.remediation_stage != "researching_and_planning";
@@ -499,7 +507,9 @@ fn capture_site_error(
         bus.publish(MonarrEvent::SiteErrorCaptured {
             fingerprint: fp.clone(),
             severity: sev,
-            source: clean_src,
+            // The bus source identifies the owner of triage. Keep the
+            // browser's supplied label in the error record for display only.
+            source: "monarr-web".into(),
             message: clean_msg,
             route_or_tab: clean_route,
             count,
@@ -536,7 +546,7 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
         bus.publish(MonarrEvent::AutoRemediationUpdated {
             fingerprint: entry.fingerprint.clone(),
             stage: "researching_and_planning".to_string(),
-            summary: "AGY is researching root cause & drafting a first-principles plan...".into(),
+            summary: "Investigating the reported issue".into(),
             plan_excerpt: None,
             branch: None,
             pr_url: None,
@@ -578,13 +588,24 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
                 "count": entry.count,
             },
             "recent_events": recent_events,
-            "apply": true,
-            "auto_repair": true,
+            "apply": tel.auto_repair_allowed.load(Ordering::Relaxed),
+            "auto_repair": tel.auto_repair_allowed.load(Ordering::Relaxed),
             "force": force,
             "async_mode": true,
         });
         monarr_core::secret::redact_json_secrets(&mut body);
-        let (status, resp) = assistant_json_post(url, body, 15).await;
+        let (status, resp) = if let Some(weak) = tel.native_incidents.get() {
+            let Some(control) = weak.upgrade() else {
+                return;
+            };
+            crate::assistant_proxy::local_command(
+                control.as_ref(),
+                monarr_kernel::control::IncidentCommand::Submit(body),
+            )
+            .await
+        } else {
+            assistant_json_post(url, body, 15).await
+        };
         let inc = resp.get("incident").and_then(Value::as_object);
         let skipped_reason = resp.get("skipped").and_then(Value::as_str);
         let stage = if skipped_reason.is_some() {
@@ -637,7 +658,7 @@ fn spawn_auto_remediate(tel: Arc<WebTelemetryState>, entry: ActiveErrorEntry, fo
                     .and_then(Value::as_str)
                     .map(|s| truncate_ascii(s, 1800))
             })
-            .unwrap_or_else(|| format!("AGY finished with HTTP {status}"));
+            .unwrap_or_else(|| format!("Assistant returned HTTP {status}"));
 
         {
             let mut guard = tel.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -809,7 +830,7 @@ fn normalize_api_v1_route(segs: &[&str]) -> Option<String> {
             5 if segs[3] == "exclusions" => Some("/api/v1/movies/exclusions/:id".to_string()),
             4 if !matches!(
                 segs[3],
-                "discover" | "rss-sync" | "refresh-metadata" | "collections" | "exclusions"
+                "discover" | "rss-sync" | "refresh-metadata" | "collections" | "exclusions" | "bulk-edit"
             ) =>
             {
                 Some("/api/v1/movies/:id".to_string())
@@ -868,11 +889,11 @@ fn normalize_api_v1_route(segs: &[&str]) -> Option<String> {
             ("channels", 5) if segs[4] != "bulk-select" => {
                 Some("/api/v1/youtube/channels/:id".to_string())
             }
-            ("channels", 6) if segs[5] == "poll" => {
-                Some("/api/v1/youtube/channels/:id/poll".to_string())
+            ("channels", 6) if matches!(segs[5], "poll" | "grab-all") => {
+                Some(format!("/api/v1/youtube/channels/:id/{}", segs[5]))
             }
-            ("videos", 6) if segs[5] == "action" => {
-                Some("/api/v1/youtube/videos/:id/action".to_string())
+            ("videos", 6) if matches!(segs[5], "action" | "channel") => {
+                Some(format!("/api/v1/youtube/videos/:id/{}", segs[5]))
             }
             ("presets", 5) => Some("/api/v1/youtube/presets/:id".to_string()),
             _ => None,
@@ -1225,6 +1246,10 @@ pub(crate) fn should_capture_http_site_error(norm_path: &str, status: u16) -> bo
 }
 
 fn is_request_authenticated_for_telemetry(cfg: &WebConfig, req: &axum::extract::Request) -> bool {
+    let path = req.uri().path();
+    if path == "/lidarr" || path.starts_with("/lidarr/") {
+        return false;
+    }
     if check_auth(cfg, req.headers()) {
         return true;
     }
@@ -1406,6 +1431,9 @@ pub(crate) async fn web_telemetry_middleware(
 ) -> Response {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
+    if path == "/lidarr" || path.starts_with("/lidarr/") {
+        return next.run(req).await;
+    }
     let norm_path = normalize_route_path(&path);
     let is_internal_ui = norm_path == "/"
         || norm_path == "/favicon.ico"
@@ -1417,6 +1445,10 @@ pub(crate) async fn web_telemetry_middleware(
         None
     };
     let eff_cfg = live_snapshot.as_ref().unwrap_or(&cfg);
+    tel.auto_triage_allowed
+        .store(eff_cfg.assistant_auto_triage, Ordering::Relaxed);
+    tel.auto_repair_allowed
+        .store(eff_cfg.assistant_auto_repair, Ordering::Relaxed);
     let is_authenticated = is_request_authenticated_for_telemetry(eff_cfg, &req);
     let started = Instant::now();
     let _in_flight = InFlightGuard::enter(Arc::clone(&tel));
@@ -1529,6 +1561,9 @@ pub(crate) async fn api_web_errors_config(
     }
     tel.auto_remediate_enabled
         .store(body.auto_remediate_enabled, Ordering::Relaxed);
+    if st.cfg.assistant_native_incidents {
+        return Json(tel.errors_snapshot()).into_response();
+    }
     let url = format!("{}/v1/config", resolved_assistant_url(&st.cfg));
     let enabled = body.auto_remediate_enabled;
     tokio::spawn(async move {

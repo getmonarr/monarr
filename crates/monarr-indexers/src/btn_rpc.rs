@@ -65,16 +65,23 @@ pub fn build_no_proxy_http_client(context: &str) -> Result<Client> {
             "proxy environment variables detected; forcing direct .no_proxy() transport for strict private tracker compliance"
         );
     }
-    Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .dns_resolver(Arc::new(
-            SsrfValidatingResolver::allow_private_block_metadata(),
-        ))
-        .timeout(Duration::from_secs(20))
-        .user_agent("Monarr/0.1.0")
-        .build()
-        .map_err(|e| MonarrError::Network(format!("no_proxy http client build failed: {e}")))
+    static SHARED_NO_PROXY_CLIENT: std::sync::OnceLock<std::result::Result<Client, String>> =
+        std::sync::OnceLock::new();
+    match SHARED_NO_PROXY_CLIENT.get_or_init(|| {
+        Client::builder()
+            .no_proxy()
+            .redirect(Policy::none())
+            .dns_resolver(Arc::new(
+                SsrfValidatingResolver::allow_private_block_metadata(),
+            ))
+            .timeout(Duration::from_secs(20))
+            .user_agent("Monarr/0.1.0")
+            .build()
+            .map_err(|e| format!("no_proxy http client build failed: {e}"))
+    }) {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(MonarrError::Network(msg.clone())),
+    }
 }
 
 fn is_btn_host_str(host: &str) -> bool {
@@ -954,6 +961,7 @@ pub struct BtnJsonRpcClient {
     intel_cache: Arc<RwLock<Option<(Instant, BtnIntelSnapshot)>>>,
     intel_lock: Arc<tokio::sync::Mutex<()>>,
     budget: Arc<PersistentHourlyQuotaBudget>,
+    gate: Arc<std::sync::RwLock<Option<Arc<crate::gate::ProviderGateCore>>>>,
 }
 
 impl BtnJsonRpcClient {
@@ -995,7 +1003,17 @@ impl BtnJsonRpcClient {
             intel_cache: Arc::new(RwLock::new(None)),
             intel_lock: Arc::new(tokio::sync::Mutex::new(())),
             budget,
+            gate: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    pub(crate) fn with_gate(self, gate: Arc<crate::gate::ProviderGateCore>) -> Self {
+        self.set_gate(gate);
+        self
+    }
+
+    pub(crate) fn set_gate(&self, gate: Arc<crate::gate::ProviderGateCore>) {
+        *self.gate.write().unwrap_or_else(|e| e.into_inner()) = Some(gate);
     }
 
     pub fn new_with_client(cfg: &IndexerConfig, http: Client) -> Result<Self> {
@@ -1042,12 +1060,53 @@ impl BtnJsonRpcClient {
             ))));
         }
 
-        self.budget.try_acquire(intent).await.map_err(|msg| {
-            BtnRpcCallError::Other(MonarrError::Indexer {
-                indexer: self.indexer_id.clone(),
-                message: msg,
-            })
-        })?;
+        let active_gate = crate::gate::ACTIVE_SEND_GATE.try_with(Clone::clone).ok();
+        let cancel = active_gate
+            .as_ref()
+            .map(|g| g.cancel.clone())
+            .unwrap_or_default();
+        let owned_gate = self.gate.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let effective_gate = owned_gate
+            .as_deref()
+            .or_else(|| active_gate.as_ref().map(|g| &g.core));
+
+        let _arbiter_permit = if let Some(gate) = effective_gate {
+            if let Some(ref ag) = active_gate {
+                ag.clear_rejection();
+            }
+            match gate.authorize_send(intent, &cancel, true).await {
+                Ok(permit) => {
+                    if let Some(ref ag) = active_gate {
+                        ag.send_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(permit)
+                }
+                Err(rej) => {
+                    let msg = rej.message();
+                    if let Some(ref ag) = active_gate {
+                        ag.record_rejection(&rej);
+                    }
+                    return Err(BtnRpcCallError::Other(MonarrError::Indexer {
+                        indexer: self.indexer_id.clone(),
+                        message: msg,
+                    }));
+                }
+            }
+        } else {
+            if cancel.is_cancelled() {
+                return Err(BtnRpcCallError::Other(MonarrError::Indexer {
+                    indexer: self.indexer_id.clone(),
+                    message: "search cancelled".into(),
+                }));
+            }
+            self.budget.try_acquire(intent).await.map_err(|msg| {
+                BtnRpcCallError::Other(MonarrError::Indexer {
+                    indexer: self.indexer_id.clone(),
+                    message: msg,
+                })
+            })?;
+            None
+        };
 
         let mut full_params = Vec::with_capacity(1 + params.len());
         full_params.push(serde_json::Value::String(
@@ -1108,6 +1167,19 @@ impl BtnJsonRpcClient {
         // Check `error` BEFORE inspecting or deserializing `result` so a falsy non-null `result`
         // (e.g. `result: false`) can never mask a JSON-RPC error.
         if let Some(err) = rpc_resp.error {
+            if err.code == -32002 {
+                if let Some(gate) = effective_gate {
+                    let (_, _, _, reset_in_secs) = gate.quota.snapshot();
+                    let backoff_secs = i64::try_from(reset_in_secs).unwrap_or(3600).max(60);
+                    let _ = gate.breaker.record_permanent_failure_transition(
+                        format!(
+                            "BTN API rate/call limit exceeded (-32002): {} — backoff until hourly quota resets",
+                            err.message
+                        ),
+                        backoff_secs,
+                    );
+                }
+            }
             return Err(BtnRpcCallError::Rpc {
                 code: err.code,
                 message: err.message,
@@ -1197,9 +1269,12 @@ impl BtnJsonRpcClient {
     }
 
     pub async fn user_info(&self) -> Result<BtnUserInfo> {
-        let raw = self
-            .call_raw("userInfo", Vec::new(), IndexerSearchIntent::Interactive)
-            .await?;
+        self.user_info_with_intent(IndexerSearchIntent::Interactive)
+            .await
+    }
+
+    pub async fn user_info_with_intent(&self, intent: IndexerSearchIntent) -> Result<BtnUserInfo> {
+        let raw = self.call_raw("userInfo", Vec::new(), intent).await?;
         serde_json::from_value::<BtnUserInfo>(raw).map_err(|e| MonarrError::Indexer {
             indexer: self.indexer_id.clone(),
             message: format!("failed to decode BTN userInfo payload: {e}"),
@@ -1211,6 +1286,20 @@ impl BtnJsonRpcClient {
         results_limit: usize,
         offset: usize,
     ) -> Result<BtnSnatchlistResult> {
+        self.get_user_snatchlist_with_intent(
+            results_limit,
+            offset,
+            IndexerSearchIntent::Interactive,
+        )
+        .await
+    }
+
+    pub async fn get_user_snatchlist_with_intent(
+        &self,
+        results_limit: usize,
+        offset: usize,
+        intent: IndexerSearchIntent,
+    ) -> Result<BtnSnatchlistResult> {
         let raw = self
             .call_raw(
                 "getUserSnatchlist",
@@ -1218,7 +1307,7 @@ impl BtnJsonRpcClient {
                     serde_json::json!(results_limit.clamp(1, 250)),
                     serde_json::json!(offset),
                 ],
-                IndexerSearchIntent::Interactive,
+                intent,
             )
             .await?;
         serde_json::from_value::<BtnSnatchlistResult>(raw).map_err(|e| MonarrError::Indexer {
@@ -1280,6 +1369,7 @@ impl BtnJsonRpcClient {
         let mut out = Vec::new();
         let mut seen_tids = std::collections::HashSet::new();
         for chunk in normalized.chunks(25) {
+            crate::gate::check_cancelled()?;
             let filter = BtnSearchFilter {
                 hash: Some(serde_json::json!(chunk)),
                 ..Default::default()
@@ -1792,7 +1882,16 @@ impl IndexerClient for BtnJsonRpcClient {
     }
 
     async fn test_connection(&self) -> Result<String> {
-        let info = self.user_info().await?;
+        // A user-initiated test must spend the normal quota and bypass cached userInfo.
+        let info: BtnUserInfo = self
+            .call_typed("userInfo", Vec::new(), IndexerSearchIntent::Interactive)
+            .await?;
+        if info.user_id.is_none() && info.username.is_empty() && info.class.is_empty() {
+            return Err(MonarrError::Indexer {
+                indexer: self.indexer_id.clone(),
+                message: "BTN did not return account information".into(),
+            });
+        }
         Ok(format!(
             "BTN JSON-RPC v1 OK (class: {}, lumens: {})",
             if info.class.is_empty() {
@@ -2062,6 +2161,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(ip_err, MonarrError::Policy(_)));
+        assert!(crate::is_permanent_auth_error(&ip_err.to_string()));
 
         // 3. -32002 returns Indexer rate-limit error.
         let rate_err = client
@@ -2077,6 +2177,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(rate_err, MonarrError::Indexer { .. }));
+        assert!(!crate::is_permanent_auth_error(&rate_err.to_string()));
 
         // 4. Search maps string/int fields + caches repeated calls.
         let before = calls.load(Ordering::Relaxed);

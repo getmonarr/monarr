@@ -3,6 +3,7 @@ pub mod library;
 pub mod livetv;
 pub mod ops;
 pub mod overview;
+mod readiness;
 pub mod pipeline;
 pub mod qbit_drawers;
 pub mod requests;

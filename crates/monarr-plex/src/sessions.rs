@@ -256,6 +256,32 @@ pub async fn run_sse_supervisor_step(
     cancel: &CancellationToken,
     poll_fallback_secs: u64,
 ) -> Duration {
+    run_sse_supervisor_step_with_engine(
+        client,
+        db,
+        live,
+        events,
+        mask_usernames,
+        include_ips,
+        cancel,
+        poll_fallback_secs,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_sse_supervisor_step_with_engine(
+    client: &PlexClient,
+    db: &Database,
+    live: &Arc<RwLock<PlexLiveState>>,
+    events: &EventBus,
+    mask_usernames: bool,
+    include_ips: bool,
+    cancel: &CancellationToken,
+    poll_fallback_secs: u64,
+    engine: Option<&crate::PlexEngine>,
+) -> Duration {
     match client.identity().await {
         Ok(id) => {
             let mut g = live.write().unwrap_or_else(|e| e.into_inner());
@@ -318,7 +344,31 @@ pub async fn run_sse_supervisor_step(
                         return Duration::from_secs(wait.max(5));
                     }
                     if is_stop {
-                        let _ = crate::history::sync_watch_history(client, db, events, mask_usernames).await;
+                        if let Some(eng) = engine {
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    sse_cancel.cancel();
+                                    let _ = sse_handle.await;
+                                    return Duration::from_secs(0);
+                                }
+                                sync_res = eng.sync_now() => {
+                                    if let Err(e) = sync_res {
+                                        debug!(
+                                            error = %monarr_core::redact_audit_detail(&e.to_string()),
+                                            "plex stop-triggered sync failed"
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Err(e) =
+                            crate::history::sync_watch_history(client, db, events, mask_usernames)
+                                .await
+                        {
+                            debug!(
+                                error = %monarr_core::redact_audit_detail(&e.to_string()),
+                                "plex stop-triggered watch history sync failed"
+                            );
+                        }
                     }
                 }
             }

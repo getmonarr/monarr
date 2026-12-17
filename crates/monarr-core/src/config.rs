@@ -36,16 +36,28 @@ pub struct MonarrConfig {
 }
 
 impl MonarrConfig {
+    fn parse_toml_with_context(raw: &str, path: Option<&Path>) -> Result<Self> {
+        warn_deprecated_toml_keys(raw);
+        let mut cfg: Self = toml::from_str(raw).map_err(|e| match path {
+            Some(p) => MonarrError::Config(format!("failed to parse TOML '{}': {e}", p.display())),
+            None => MonarrError::Config("failed to parse TOML configuration".to_string()),
+        })?;
+        cfg.rebase_default_data_paths();
+        if cfg.modules.usenet {
+            cfg.usenet.validate_native_only()?;
+        }
+        Ok(cfg)
+    }
+
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        Self::parse_toml_with_context(raw, None)
+    }
+
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path).map_err(|e| {
             MonarrError::Config(format!("failed to read config '{}': {e}", path.display()))
         })?;
-        warn_deprecated_toml_keys(&raw);
-        let mut cfg: Self = toml::from_str(&raw).map_err(|e| {
-            MonarrError::Config(format!("failed to parse TOML '{}': {e}", path.display()))
-        })?;
-        cfg.rebase_default_data_paths();
-        Ok(cfg)
+        Self::parse_toml_with_context(&raw, Some(path))
     }
 
     pub fn load_or_default(path: &Path) -> Result<Self> {
@@ -146,9 +158,25 @@ impl MonarrConfig {
         eff
     }
 
-    /// Returns a JSON representation with all `SecretString` fields redacted automatically.
+    /// Returns a JSON representation with all `SecretString` fields and Plex history link
+    /// identifiers redacted automatically.
     pub fn to_redacted_json(&self) -> Result<serde_json::Value> {
-        serde_json::to_value(self).map_err(|e| MonarrError::Config(e.to_string()))
+        let mut value =
+            serde_json::to_value(self).map_err(|e| MonarrError::Config(e.to_string()))?;
+        if let Some(links) = value
+            .get_mut("plex")
+            .and_then(|plex| plex.get_mut("history_links"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            for link in links {
+                if let Some(obj) = link.as_object_mut() {
+                    for val in obj.values_mut() {
+                        *val = serde_json::Value::String("[REDACTED]".to_string());
+                    }
+                }
+            }
+        }
+        Ok(value)
     }
 
     /// Apply a shallow/nested JSON merge patch to non-secret config fields.
@@ -161,9 +189,24 @@ impl MonarrConfig {
         let _scope = crate::secret::SecretRoundtripScope::enter()?;
         let mut current =
             serde_json::to_value(&*self).map_err(|e| MonarrError::Config(e.to_string()))?;
+        transmission::bind_instance_patches(&mut current, &normalized_patch)?;
         merge_json_preserving_redacted(&mut current, &normalized_patch);
         let updated: MonarrConfig = serde_json::from_value(current)
             .map_err(|e| MonarrError::Config(format!("invalid config patch: {e}")))?;
+        if self.mcp.agents != updated.mcp.agents {
+            return Err(MonarrError::Policy(
+                "MCP agent grants must be edited offline in the configuration file".into(),
+            ));
+        }
+        if self.plex.history_links != updated.plex.history_links {
+            return Err(MonarrError::Policy(
+                "Plex history grants must be edited offline in the configuration file".into(),
+            ));
+        }
+        updated.validate_transmission_instances()?;
+        if updated.modules.usenet {
+            updated.usenet.validate_native_only()?;
+        }
         *self = updated;
         Ok(())
     }
@@ -193,6 +236,9 @@ const KNOWN_MODULES_CONFIG_KEYS: &[&str] = &[
     "media_movies",
     "media_subtitles",
     "media_feeds",
+    "music_catalog",
+    "book_catalog",
+    "illustrated_catalog",
     "crossseed",
     "cross-seed",
     "guardian",
@@ -463,6 +509,9 @@ pub struct MutationPolicy {
 
 impl MutationPolicy {
     pub fn allows_kind(&self, kind: MediaKind) -> bool {
+        if kind.is_restricted() {
+            return false;
+        }
         if !self.lock_runtime_mutations {
             return true;
         }
@@ -474,6 +523,7 @@ impl MutationPolicy {
     }
 
     pub fn ensure_allowed(&self, kind: MediaKind, action: &str) -> Result<()> {
+        kind.ensure_public_catalog()?;
         if !self.allows_kind(kind) {
             return Err(MonarrError::Policy(format!(
                 "runtime mutations are locked in config; '{action}' refused"
@@ -493,11 +543,7 @@ impl MutationPolicy {
         kind: MediaKind,
         touches_disk_or_transfers: bool,
     ) -> bool {
-        if !touches_disk_or_transfers {
-            true
-        } else {
-            self.allows_kind(kind)
-        }
+        !kind.is_restricted() && (!touches_disk_or_transfers || self.allows_kind(kind))
     }
 }
 
@@ -557,6 +603,9 @@ pub struct ModulesConfig {
     pub media_movies: bool,
     pub media_subtitles: bool,
     pub media_feeds: bool,
+    pub music_catalog: bool,
+    pub book_catalog: bool,
+    pub illustrated_catalog: bool,
     #[serde(alias = "cross-seed")]
     pub crossseed: bool,
     pub guardian: bool,
@@ -587,6 +636,9 @@ impl Default for ModulesConfig {
             media_movies: true,
             media_subtitles: false,
             media_feeds: false,
+            music_catalog: false,
+            book_catalog: false,
+            illustrated_catalog: false,
             crossseed: true,
             guardian: true,
             racer: false,
@@ -617,6 +669,9 @@ impl ModulesConfig {
             ModuleId::MediaMovies => self.media_movies,
             ModuleId::MediaSubtitles => self.media_subtitles,
             ModuleId::MediaFeeds => self.media_feeds,
+            ModuleId::MediaMusic => self.music_catalog,
+            ModuleId::MediaBooks => self.book_catalog,
+            ModuleId::MediaIllustrated => self.illustrated_catalog,
             ModuleId::CrossSeed => self.crossseed,
             ModuleId::Guardian => self.guardian,
             ModuleId::Racer => self.racer,
@@ -645,6 +700,9 @@ impl ModulesConfig {
             ModuleId::MediaMovies => self.media_movies = enabled,
             ModuleId::MediaSubtitles => self.media_subtitles = enabled,
             ModuleId::MediaFeeds => self.media_feeds = enabled,
+            ModuleId::MediaMusic => self.music_catalog = enabled,
+            ModuleId::MediaBooks => self.book_catalog = enabled,
+            ModuleId::MediaIllustrated => self.illustrated_catalog = enabled,
             ModuleId::CrossSeed => self.crossseed = enabled,
             ModuleId::Guardian => self.guardian = enabled,
             ModuleId::Racer => self.racer = enabled,
@@ -663,6 +721,41 @@ impl ModulesConfig {
             ModuleId::Mcp => self.mcp = enabled,
         }
     }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsenetCompatConfig {
+    pub enabled: bool,
+    pub api_key: Option<SecretString>,
+    pub writable: bool,
+    /// Allow a submitting Monarr adapter to retrieve its verified media manifest.
+    pub verified_handoff: bool,
+    /// Optional, dedicated output for a trusted NZBGet-compatible consumer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nzbget_export: Option<NzbgetExportConfig>,
+    /// Optional, dedicated output for a trusted SABnzbd-compatible consumer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sabnzbd_export: Option<NzbgetExportConfig>,
+    /// Exact category names. An empty string selects uncategorized jobs.
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NzbgetExportConfig {
+    /// Private, pre-existing staging and export volume on this host.
+    pub directory: PathBuf,
+    /// Absolute alias where the consumer mounts the output volume.
+    pub client_root: String,
+}
+
+/// Opt-in diagnostics only. The model has no tools, repository or repair privileges.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalDiagnostics {
+    pub address: std::net::SocketAddr,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -689,8 +782,24 @@ pub struct WebConfig {
     /// Optional dedicated API key for `/radarr/api/v3/*` (falls back to `web.auth_token` if unset).
     #[serde(default)]
     pub radarr_compat_api_key: Option<SecretString>,
+    /// Opt-in Lidarr v1 API compatibility shim for read-only consumers.
+    #[serde(default)]
+    pub enable_lidarr_compat: bool,
+    /// Opt-in Lidarr v1 `RescanFolders` command compatibility scope.
+    #[serde(default)]
+    pub enable_lidarr_rescan: bool,
+    /// Dedicated header-only API key for the read-only Lidarr compatibility shim.
+    #[serde(default)]
+    pub lidarr_compat_api_key: Option<SecretString>,
+    /// Dedicated credentials and category scope for the native NZB client endpoints.
+    pub usenet_compat: UsenetCompatConfig,
     /// Optional URL of the local `monarr-assistant` sidecar (`http://127.0.0.1:8788`).
     pub assistant_url: Option<String>,
+    /// Direct read-only diagnosis on an explicitly configured local Ollama instance.
+    pub assistant_ollama: Option<LocalDiagnostics>,
+    /// Route incident tracking and automatic diagnosis to the local runtime.
+    /// Requires assistant_ollama and disabled automatic repair.
+    pub assistant_native_incidents: bool,
     /// Optional URL of the living-room TV gateway alert queue (`http://127.0.0.1:8765`).
     pub tv_gateway_url: Option<String>,
     /// Automatically dispatch warnings/faults from the live EventBus to the AGY assistant sidecar.
@@ -738,9 +847,26 @@ pub struct WebConfig {
     /// Optional dedicated API key for `/seerr/api/v1/*` (falls back to `web.auth_token` if unset).
     #[serde(default)]
     pub seerr_compat_api_key: Option<SecretString>,
+    /// Opt-in integer request IDs on global `/seerr/api/v1/*` responses instead of native UUIDs.
+    #[serde(default)]
+    pub seerr_compat_numeric_ids: bool,
     /// Number of trusted loopback reverse-proxy hops for `X-Forwarded-For` right-to-left parsing (`0` ignores proxy headers).
     #[serde(default)]
     pub trusted_proxy_hops: usize,
+    /// Canonical 64-character lowercase hex SHA-256 digest of the read-only dashboard Bearer token.
+    ///
+    /// Dashboard read access is enabled only when `web.auth_token` is non-empty,
+    /// `web.auth_bypass_local_lan` is `false`, and this field is a valid 64-character
+    /// lowercase hex SHA-256 digest of the full credential literal (`"monarr_dash_"` + 64 lowercase hex chars).
+    /// Store only the digest here; plaintext token material is never stored or serialized.
+    ///
+    /// Secret generation:
+    /// ```text
+    /// TOKEN="monarr_dash_$(openssl rand -hex 32)"
+    /// printf '%s' "$TOKEN" | sha256sum
+    /// ```
+    #[serde(default)]
+    pub dashboard_token_sha256: Option<String>,
 }
 
 fn default_web_session_ttl_days() -> u32 {
@@ -763,6 +889,32 @@ fn default_web_auth_ban_secs() -> u64 {
     900
 }
 
+impl WebConfig {
+    /// Only a resolved, dedicated credential authorizes queue access or delivery.
+    pub fn usenet_queue_key(&self) -> Option<&SecretString> {
+        self.usenet_compat.api_key.as_ref().filter(|secret| {
+            let raw = secret.expose_secret();
+            self.usenet_compat.enabled
+                && !raw.trim().is_empty()
+                && !raw.starts_with("${")
+                && raw != "[REDACTED]"
+                && self.auth_token.as_ref() != Some(secret)
+        })
+    }
+
+    /// Only a resolved, dedicated credential authorizes read-only Lidarr compatibility access.
+    pub fn lidarr_compat_key(&self) -> Option<&SecretString> {
+        self.lidarr_compat_api_key.as_ref().filter(|secret| {
+            let trimmed = secret.expose_secret().trim();
+            self.enable_lidarr_compat
+                && !trimmed.is_empty()
+                && !trimmed.starts_with("${")
+                && trimmed != "[REDACTED]"
+                && self.auth_token.as_ref() != Some(secret)
+        })
+    }
+}
+
 impl Default for WebConfig {
     fn default() -> Self {
         Self {
@@ -776,7 +928,13 @@ impl Default for WebConfig {
             sonarr_compat_api_key: None,
             enable_radarr_compat: false,
             radarr_compat_api_key: None,
+            enable_lidarr_compat: false,
+            enable_lidarr_rescan: false,
+            lidarr_compat_api_key: None,
+            usenet_compat: UsenetCompatConfig::default(),
             assistant_url: Some("http://127.0.0.1:8788".to_string()),
+            assistant_ollama: None,
+            assistant_native_incidents: false,
             tv_gateway_url: Some("http://127.0.0.1:8765".to_string()),
             assistant_auto_triage: true,
             assistant_auto_repair: false,
@@ -793,8 +951,30 @@ impl Default for WebConfig {
             enable_requests_portal: true,
             enable_seerr_compat: true,
             seerr_compat_api_key: None,
+            seerr_compat_numeric_ids: false,
             trusted_proxy_hops: 0,
+            dashboard_token_sha256: None,
         }
+    }
+}
+
+/// An explicit observer grant. Only the digest of the random bearer is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAgent {
+    pub actor_id: String,
+    pub token_sha256: String,
+    pub allowed_tools: Vec<String>,
+}
+
+impl McpAgent {
+    pub fn matches_token(&self, token: &str) -> bool {
+        let Some(raw) = token.strip_prefix("cap1.") else { return false };
+        if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+        SecretString::new(hex::encode(digest.as_ref())) == SecretString::new(self.token_sha256.clone())
     }
 }
 
@@ -805,6 +985,10 @@ pub struct McpConfig {
     pub enable_http: bool,
     pub http_path: String,
     pub auth_token: Option<SecretString>,
+    /// With any grants configured HTTP requires an agent or dedicated MCP token,
+    /// even on a trusted LAN. Empty by default for installations without agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<McpAgent>,
     /// When true, all mutating MCP tools fail closed with a policy error.
     pub read_only: bool,
     /// Safe default: destructive MCP actions default to dry-run unless explicitly confirmed.
@@ -823,6 +1007,7 @@ impl Default for McpConfig {
             enable_http: true,
             http_path: "/mcp".to_string(),
             auth_token: None,
+            agents: Vec::new(),
             read_only: false,
             require_explicit_confirm_for_destructive: true,
             fence_untrusted_data: true,
@@ -867,6 +1052,9 @@ pub struct ExternalClientsConfig {
     #[serde(default)]
     pub qbittorrent_instances: Vec<QbittorrentConfig>,
     pub transmission: Option<TransmissionConfig>,
+    /// Extra RPC endpoints have explicit, stable routing names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transmission_instances: Vec<NamedTransmissionConfig>,
     /// Bounded automatic reannounce for recently added torrents reporting unregistered status.
     #[serde(default)]
     pub auto_reannounce_unregistered: bool,
@@ -900,6 +1088,7 @@ impl Default for ExternalClientsConfig {
             qbittorrent: None,
             qbittorrent_instances: Vec::new(),
             transmission: None,
+            transmission_instances: Vec::new(),
             auto_reannounce_unregistered: false,
             reannounce_grace_secs: default_reannounce_grace_secs(),
             enable_delta_sync: true,
@@ -1105,7 +1294,10 @@ fn default_qbit_tuner_dry_run() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+mod transmission;
+pub use transmission::NamedTransmissionConfig;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransmissionConfig {
     pub url: String,
     #[serde(default)]
@@ -1115,6 +1307,19 @@ pub struct TransmissionConfig {
     /// When true, adapter refuses all transfer mutations fail-closed.
     #[serde(default)]
     pub read_only: bool,
+    /// Path mappings from container/daemon Transmission paths to Monarr host paths.
+    #[serde(default)]
+    pub path_mappings: Vec<RemotePathMapping>,
+}
+
+impl TransmissionConfig {
+    pub fn translate_remote_to_local(&self, remote: &Path) -> Result<PathBuf> {
+        translate_remote_to_local(&self.path_mappings, remote)
+    }
+
+    pub fn translate_local_to_remote(&self, local: &Path) -> Result<PathBuf> {
+        translate_local_to_remote(&self.path_mappings, local)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1294,6 +1499,8 @@ pub struct ArrSourceConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaConfig {
+    /// Permit guarded acquisition of replacements requested by Guardian.
+    pub withdrawal_repair_enabled: bool,
     pub tv_root: PathBuf,
     pub movie_root: PathBuf,
     pub music_root: PathBuf,
@@ -1313,6 +1520,9 @@ pub struct MediaConfig {
     pub tv_canary_item_ids: Vec<String>,
     /// Category assigned to TV downloads in qBittorrent (e.g. `"tv"` or `"tv-sonarr"`).
     pub tv_download_category: String,
+    /// Optional explicit torrent client instance ID for default TV torrent grabs.
+    #[serde(default)]
+    pub tv_torrent_instance: Option<String>,
     /// Interval in seconds between periodic TV metadata/episode refreshes.
     pub tv_metadata_refresh_interval_secs: u64,
     /// Master toggle for automated Movie RSS sync and backlog grabbing.
@@ -1323,8 +1533,54 @@ pub struct MediaConfig {
     pub movie_canary_item_ids: Vec<String>,
     /// Category assigned to Movie downloads in qBittorrent (e.g. `"movies"` or `"radarr"`).
     pub movie_download_category: String,
+    /// Optional explicit torrent client instance ID for default Movie torrent grabs.
+    #[serde(default)]
+    pub movie_torrent_instance: Option<String>,
+    /// Dedicated private (`0700`) scratch root for selected completed torrents.
+    ///
+    /// Requires the native `monarr-archive` processor, is off (`None`) by default, and is never
+    /// inferred from generic Usenet processing. When configured, it must be an existing absolute
+    /// configured download root disjoint from torrent inputs and any library; validation takes
+    /// place in the runtime service at point of use.
+    #[serde(default)]
+    pub torrent_archive_root: Option<PathBuf>,
+    /// Dedicated explicit opt-in archive inbox directory (one release per private child directory).
+    ///
+    /// Off (`None`) by default. When configured, it must be an existing absolute path matching a
+    /// dedicated exact `storage.download_roots` entry, paired with `media.torrent_archive_root`
+    /// output, `usenet.processing.enabled = true`, `archive_bin == "monarr-archive"`,
+    /// `general.lock_runtime_mutations = false`, and an enabled media module; validation takes
+    /// place in the runtime service at point of use.
+    #[serde(default)]
+    pub archive_watch_dir: Option<PathBuf>,
     /// Interval in seconds between periodic Movie metadata/availability refreshes.
     pub movie_metadata_refresh_interval_secs: u64,
+    /// Master toggle for automated native monitored Music missing-track search.
+    ///
+    /// Strict canary behavior: Music automation performs no search when disabled (`false`) or
+    /// when `music_canary_item_ids` is empty.
+    pub music_automation_enabled: bool,
+    /// Safe default: simulate Music missing-track automation without live grabs until ready for
+    /// canary/cutover.
+    pub music_automation_dry_run: bool,
+    /// Strict canary allowlist of monitored Music artist item IDs.
+    ///
+    /// Unlike TV/Movie where an empty list is unrestricted, Music automation performs no search
+    /// when this list is empty; LIVE mode only targets explicitly allowlisted monitored artists
+    /// with missing named track occurrences, valid available roots, and no pending/unverified
+    /// held work or duplicate acquisition.
+    pub music_canary_item_ids: Vec<String>,
+    /// Category assigned to Music downloads in qBittorrent (e.g. `"music"`).
+    pub music_download_category: String,
+    /// Interval in seconds between periodic Music missing-track automation cycles.
+    pub music_search_interval_secs: u64,
+    /// Typed nested automation configuration for reader/catalog domains
+    /// (`book`, `audiobook`, `comic`, `manga`).
+    ///
+    /// Defaults off and dry-run; live automation must never be enabled without explicit
+    /// `canary_item_ids` and a non-blank `download_category`.
+    #[serde(default)]
+    pub reader_automation: ReaderAutomationConfig,
     /// Optional Plex server base URL (e.g. `"http://127.0.0.1:32400"`).
     pub plex_refresh_url: Option<String>,
     /// Optional Plex authentication token (`X-Plex-Token`).
@@ -1388,6 +1644,17 @@ fn default_tv_metadata_batch_size() -> usize {
     20
 }
 
+/// Validate that a backend instance ID is non-empty, trimmed, bounded, and uses safe identifier characters.
+pub fn is_valid_instance_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.trim() == id
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn default_rss_quiet_interval_secs() -> u64 {
     2700
 }
@@ -1399,6 +1666,57 @@ fn default_artwork_cache_max_mb() -> u64 {
 }
 fn default_metadata_refresh_interval_secs() -> u64 {
     86400
+}
+
+/// Per-domain automation settings for a single reader/catalog domain
+/// (`book`, `audiobook`, `comic`, `manga`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderDomainAutomationConfig {
+    /// Master toggle for automated missing-item search in this domain.
+    pub enabled: bool,
+    /// Safe default: simulate automation without live grabs until explicitly disabled.
+    pub dry_run: bool,
+    /// Explicit catalog item IDs allowed for automation; empty disables live expansion.
+    pub canary_item_ids: Vec<String>,
+    /// Download category assigned in qBittorrent; blank blocks live grabs.
+    pub download_category: String,
+    /// Interval in seconds between periodic missing-item automation cycles.
+    pub search_interval_secs: u64,
+}
+
+impl Default for ReaderDomainAutomationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dry_run: true,
+            canary_item_ids: Vec::new(),
+            download_category: String::new(),
+            search_interval_secs: 3600,
+        }
+    }
+}
+
+impl ReaderDomainAutomationConfig {
+    fn to_domain_automation(&self) -> DomainAutomationConfig {
+        DomainAutomationConfig {
+            enabled: self.enabled,
+            dry_run: self.dry_run,
+            canary_item_ids: self.canary_item_ids.clone(),
+            download_category: self.download_category.clone(),
+            metadata_refresh_interval_secs: self.search_interval_secs,
+        }
+    }
+}
+
+/// Nested `[media.reader_automation.<kind>]` configuration for reader/catalog domains.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReaderAutomationConfig {
+    pub book: ReaderDomainAutomationConfig,
+    pub audiobook: ReaderDomainAutomationConfig,
+    pub comic: ReaderDomainAutomationConfig,
+    pub manga: ReaderDomainAutomationConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -1427,6 +1745,17 @@ impl MediaConfig {
                 download_category: self.movie_download_category.clone(),
                 metadata_refresh_interval_secs: self.movie_metadata_refresh_interval_secs,
             },
+            MediaKind::Music => DomainAutomationConfig {
+                enabled: self.music_automation_enabled,
+                dry_run: self.music_automation_dry_run,
+                canary_item_ids: self.music_canary_item_ids.clone(),
+                download_category: self.music_download_category.clone(),
+                metadata_refresh_interval_secs: self.music_search_interval_secs,
+            },
+            MediaKind::Book => self.reader_automation.book.to_domain_automation(),
+            MediaKind::Audiobook => self.reader_automation.audiobook.to_domain_automation(),
+            MediaKind::Comic => self.reader_automation.comic.to_domain_automation(),
+            MediaKind::Manga => self.reader_automation.manga.to_domain_automation(),
             _ => DomainAutomationConfig {
                 enabled: false,
                 dry_run: true,
@@ -1469,6 +1798,7 @@ impl MediaConfig {
 impl Default for MediaConfig {
     fn default() -> Self {
         Self {
+            withdrawal_repair_enabled: false,
             tv_root: PathBuf::from("./monarr-data/media/tv"),
             movie_root: PathBuf::from("./monarr-data/media/movies"),
             music_root: PathBuf::from("./monarr-data/media/music"),
@@ -1484,12 +1814,22 @@ impl Default for MediaConfig {
             tv_automation_dry_run: true,
             tv_canary_item_ids: Vec::new(),
             tv_download_category: "tv".to_string(),
+            tv_torrent_instance: None,
             tv_metadata_refresh_interval_secs: 21600,
             movie_automation_enabled: false,
             movie_automation_dry_run: true,
             movie_canary_item_ids: Vec::new(),
             movie_download_category: "movies".to_string(),
+            movie_torrent_instance: None,
+            torrent_archive_root: None,
+            archive_watch_dir: None,
             movie_metadata_refresh_interval_secs: 21600,
+            music_automation_enabled: false,
+            music_automation_dry_run: true,
+            music_canary_item_ids: Vec::new(),
+            music_download_category: "music".to_string(),
+            music_search_interval_secs: 3600,
+            reader_automation: ReaderAutomationConfig::default(),
             plex_refresh_url: None,
             plex_token: None,
             plex_tv_section_id: None,
@@ -1633,6 +1973,8 @@ pub struct GuardianConfig {
     /// Opt-in flag for scheduled automatic background pruning (default `false` = manual approval only).
     /// Automatic background pruning only runs when `auto_prune = true`, `dry_run = false`, and `lock_dry_run = false`.
     pub auto_prune: bool,
+    /// Limit scheduled cleanup to confirmed tracker withdrawals with verified replacements.
+    pub auto_replace_unregistered: bool,
     pub enforce_hnr: bool,
     pub check_interval_secs: u64,
     pub default_min_seed_hours: f64,
@@ -1672,6 +2014,7 @@ impl Default for GuardianConfig {
             dry_run: true,
             lock_dry_run: false,
             auto_prune: false,
+            auto_replace_unregistered: false,
             enforce_hnr: true,
             check_interval_secs: 3600,
             default_min_seed_hours: 72.0,
@@ -1712,9 +2055,23 @@ impl Default for GuardianConfig {
 }
 
 impl GuardianConfig {
+    /// Opting into verified withdrawals never grants general cleanup permission.
+    pub fn general_cleanup_locked(&self) -> bool {
+        self.lock_dry_run || self.auto_replace_unregistered
+    }
+
     /// Returns true only when scheduled background auto-pruning is explicitly opted in and unlocked.
     pub fn effective_auto_prune(&self) -> bool {
-        self.auto_prune && !self.dry_run && !self.lock_dry_run
+        self.auto_prune && !self.auto_replace_unregistered && !self.dry_run && !self.lock_dry_run
+    }
+
+    pub fn effective_withdrawal_repair(&self) -> bool {
+        self.auto_replace_unregistered && !self.auto_prune && self.prune_unregistered
+            && self.exhaustive_client_audit && self.enforce_hnr
+            && !self.dry_run && !self.lock_dry_run
+            && self.max_unregistered_per_pass > 0
+            && self.unregistered_grace_secs >= 900
+            && self.default_delete_policy == DeletePolicy::SafeHardlink
     }
 }
 
@@ -1918,6 +2275,119 @@ fn default_max_invites_per_hour() -> u32 {
     3
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UsenetQueueDriver {
+    #[default]
+    Sabnzbd,
+    Nzbget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsenetQueueConfig {
+    pub id: String,
+    pub enabled: bool,
+    pub driver: UsenetQueueDriver,
+    pub url: String,
+    pub username: Option<String>,
+    pub api_key: Option<SecretString>,
+    pub password: Option<SecretString>,
+    pub read_only: bool,
+    /// Require the native Monarr manifest instead of a third-party destination.
+    pub verified_handoff: bool,
+    pub categories: Vec<String>,
+    pub remote_root: PathBuf,
+    pub local_root: PathBuf,
+    pub timeout_secs: u64,
+    pub poll_interval_secs: u64,
+}
+
+impl Default for UsenetQueueConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: false,
+            driver: UsenetQueueDriver::Sabnzbd,
+            url: String::new(),
+            username: None,
+            api_key: None,
+            password: None,
+            read_only: true,
+            verified_handoff: false,
+            categories: Vec::new(),
+            remote_root: PathBuf::new(),
+            local_root: PathBuf::new(),
+            timeout_secs: 15,
+            poll_interval_secs: 10,
+        }
+    }
+}
+
+/// Opt-in, fail-closed native completion hook executed only after Usenet
+/// processing finishes cleanly.
+///
+/// Safety model:
+/// - Disabled by default (`None`); omitted when serialized as `None`.
+/// - Linux/macOS pinned native executable only: `executable` must be an
+///   absolute path to a regular, non-world-writable binary with strict
+///   permissions, verified against `sha256` (64 lowercase hex characters) before
+///   invocation.
+/// - Executed directly without a shell, `PATH` lookup, network access, host
+///   library mounts, or unsandboxed fallback.
+/// - Bounded by `timeout_ms` (`10..=30000` ms).
+/// - Receives only private anonymous counts (`files`, `bytes`); never receives
+///   paths, IDs, executable arguments, tokens, filenames, or job data.
+/// - Any invalid config, timeout, non-zero exit, or ambiguous completion holds
+///   the job rather than silently succeeding or falling back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsenetCompletionHookConfig {
+    /// Absolute path to a pinned native executable on Linux/macOS with strict
+    /// permissions (never resolved via `PATH` or invoked through a shell).
+    pub executable: PathBuf,
+    /// Required 64-character lowercase SHA-256 hex digest pinning `executable`.
+    pub sha256: String,
+    /// Strict execution timeout in milliseconds (`10..=30000`).
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UsenetProcessingConfig {
+    pub enabled: bool,
+    pub repair: bool,
+    /// Resolve one vault slot per native NZB for authenticated ZIP members.
+    pub encrypted_zip: bool,
+    pub par2_bin: String,
+    pub archive_bin: String,
+    pub worker_dir: Option<PathBuf>,
+    pub max_output_bytes: u64,
+    pub max_files: usize,
+    pub timeout_secs: u64,
+    /// Optional, fail-closed native completion hook receiving private anonymous
+    /// counts (`files`, `bytes`) only; holds on ambiguous completion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_hook: Option<UsenetCompletionHookConfig>,
+}
+
+impl Default for UsenetProcessingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            repair: false,
+            encrypted_zip: false,
+            par2_bin: "par2".into(),
+            archive_bin: "bsdtar".into(),
+            worker_dir: None,
+            max_output_bytes: 64 * 1024 * 1024 * 1024,
+            max_files: 1024,
+            timeout_secs: 1800,
+            completion_hook: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RacerFilterConfig {
     pub name: String,
@@ -1948,12 +2418,31 @@ pub struct RacerFilterConfig {
     pub categories: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UsenetConfig {
     pub servers: Vec<NntpServerConfig>,
     pub download_dir: PathBuf,
+    /// Native network jobs only. Archive work uses separate admission.
+    pub max_active_downloads: usize,
+    /// Optional daily NNTP BODY allowance across all native providers, in UTC.
+    pub daily_quota_bytes: Option<u64>,
+    /// Global encoded BODY pace. A single article may arrive in a burst.
+    pub speed_limit_bytes_per_second: Option<u64>,
+    /// Enable per-device download and scratch reservations with this free floor.
+    pub min_free_space_bytes: Option<u64>,
+    /// Wait after the newest posting date before requesting articles.
+    pub propagation_delay_secs: u64,
+    /// Absolute UTC gate for native queue dispatch, independent of manual holds.
+    pub pause_until: Option<chrono::DateTime<chrono::Utc>>,
+    /// Optional read-only inbox for atomically published native NZB files.
+    pub watch_dir: Option<PathBuf>,
+    pub watch_category: Option<String>,
+    pub watch_require_sha256: bool,
     pub verify_par2: bool,
+    pub processing: UsenetProcessingConfig,
+    pub default_instance: Option<String>,
+    pub queues: Vec<UsenetQueueConfig>,
 }
 
 impl Default for UsenetConfig {
@@ -1961,12 +2450,45 @@ impl Default for UsenetConfig {
         Self {
             servers: Vec::new(),
             download_dir: PathBuf::from("./monarr-data/downloads/usenet"),
+            max_active_downloads: 4,
+            daily_quota_bytes: None,
+            speed_limit_bytes_per_second: None,
+            min_free_space_bytes: None,
+            propagation_delay_secs: 0,
+            pause_until: None,
+            watch_dir: None,
+            watch_category: None,
+            watch_require_sha256: false,
             verify_par2: true,
+            processing: UsenetProcessingConfig::default(),
+            default_instance: None,
+            queues: Vec::new(),
         }
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl UsenetConfig {
+    /// Rejects enabled legacy outbound `[[usenet.queues]]` entries or any non-native
+    /// `default_instance` when `[modules].usenet` is enabled.
+    pub fn validate_native_only(&self) -> Result<()> {
+        if self.queues.iter().any(|q| q.enabled) {
+            return Err(MonarrError::Config(
+                "enabled legacy [[usenet.queues]] entries are no longer supported; disable or remove them, run offline migration, and configure native [usenet] with [[usenet.servers]]".to_string(),
+            ));
+        }
+        if let Some(instance) = self.default_instance.as_deref() {
+            let trimmed = instance.trim();
+            if trimmed.is_empty() || !trimmed.eq_ignore_ascii_case("usenet") {
+                return Err(MonarrError::Config(
+                    "invalid usenet.default_instance: only native \"usenet\" is supported; run offline migration and configure native [usenet] with [[usenet.servers]]".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NntpServerConfig {
     pub name: String,
     pub host: String,
@@ -2038,6 +2560,9 @@ pub struct MediaServerConfig {
     pub ffmpeg_bin: String,
     pub hw_accel: HwAccelMode,
     pub external_webhooks: Vec<ExternalMediaWebhook>,
+    /// Opt-in to recording local per-session watch history on explicit stop.
+    #[serde(default)]
+    pub record_playback_history: bool,
 }
 
 impl Default for MediaServerConfig {
@@ -2050,6 +2575,7 @@ impl Default for MediaServerConfig {
             ffmpeg_bin: "ffmpeg".to_string(),
             hw_accel: HwAccelMode::None,
             external_webhooks: Vec::new(),
+            record_playback_history: false,
         }
     }
 }
@@ -2855,6 +3381,17 @@ pub struct PlexPathMapping {
     pub plex_prefix: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlexHistoryLink {
+    pub machine_id: String,
+    pub section_key: String,
+    pub section_uuid: String,
+    pub account_id: String,
+    pub local_profile: String,
+    pub principal_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlexConfig {
@@ -2865,6 +3402,8 @@ pub struct PlexConfig {
     pub client_identifier: Option<String>,
     pub sections: Vec<u32>,
     pub path_mappings: Vec<PlexPathMapping>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_links: Vec<PlexHistoryLink>,
     pub scan_debounce_secs: u64,
     pub sync_interval_secs: u64,
     pub session_poll_fallback_secs: u64,
@@ -2886,6 +3425,7 @@ impl Default for PlexConfig {
             client_identifier: None,
             sections: Vec::new(),
             path_mappings: Vec::new(),
+            history_links: Vec::new(),
             scan_debounce_secs: 8,
             sync_interval_secs: 21600,
             session_poll_fallback_secs: 30,
@@ -3050,6 +3590,7 @@ mod tests {
             username: Some("tr".into()),
             password: Some(SecretString::new("tr-pw-1")),
             read_only: false,
+            path_mappings: Vec::new(),
         });
         cfg.indexers.push(IndexerConfig {
             id: "ptp-native".into(),
@@ -3348,7 +3889,13 @@ mod tests {
 
     #[test]
     fn module_id_as_str_matches_serde_kebab_case_and_aliases() {
-        assert_eq!(ModuleId::ALL.len(), 23);
+        assert_eq!(ModuleId::ALL.len(), 26);
+        let distinct: std::collections::HashSet<ModuleId> = ModuleId::ALL.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            26,
+            "ModuleId::ALL must contain 26 distinct modules"
+        );
         for &id in ModuleId::ALL {
             let serialized = serde_json::to_value(id).expect("serialize ModuleId");
             assert_eq!(
@@ -3361,13 +3908,37 @@ mod tests {
                 Some(id),
                 "ModuleId::parse must round-trip canonical as_str()"
             );
+            assert!(
+                crate::arr::ArrArchetype::ALL.contains(&id.archetype()),
+                "ModuleId::{id:?} must belong to one of the 6 ArrArchetype groups"
+            );
         }
-        assert_eq!(ModuleId::CrossSeed.as_str(), "cross-seed");
-        assert_eq!(ModuleId::MediaServer.as_str(), "media-server");
-        assert_eq!(ModuleId::parse("crossseed"), Some(ModuleId::CrossSeed));
-        assert_eq!(ModuleId::parse("cross-seed"), Some(ModuleId::CrossSeed));
-        assert_eq!(ModuleId::parse("mediaserver"), Some(ModuleId::MediaServer));
-        assert_eq!(ModuleId::parse("media-server"), Some(ModuleId::MediaServer));
+        for (alias, expected) in [
+            ("crossseed", ModuleId::CrossSeed),
+            ("cross-seed", ModuleId::CrossSeed),
+            ("cross_seed", ModuleId::CrossSeed),
+            ("mediaserver", ModuleId::MediaServer),
+            ("media-server", ModuleId::MediaServer),
+            ("media_server", ModuleId::MediaServer),
+            ("media-music", ModuleId::MediaMusic),
+            ("music_catalog", ModuleId::MediaMusic),
+            ("lidarr", ModuleId::MediaMusic),
+            ("media-books", ModuleId::MediaBooks),
+            ("book_catalog", ModuleId::MediaBooks),
+            ("media-illustrated", ModuleId::MediaIllustrated),
+            ("illustrated_catalog", ModuleId::MediaIllustrated),
+            ("live-tv", ModuleId::LiveTv),
+            ("live_tv", ModuleId::LiveTv),
+            ("dispatcharr", ModuleId::LiveTv),
+        ] {
+            assert_eq!(
+                ModuleId::parse(alias),
+                Some(expected),
+                "alias '{alias}' must parse to {expected:?}"
+            );
+        }
+        assert_eq!(ModuleId::parse(""), None);
+        assert_eq!(ModuleId::parse("nonexistent-module"), None);
     }
 
     #[test]
@@ -3944,5 +4515,1119 @@ movie_root = "/mnt/fast/movies"
             .expect("partial [web] TOML must deserialize");
         assert!(parsed.web.assistant_auto_triage);
         assert!(!parsed.web.assistant_auto_repair);
+    }
+
+    #[test]
+    fn music_catalog_defaults_off_explicit_on_and_legacy_media_music_ignored() {
+        let def = MonarrConfig::default();
+        assert!(!def.modules.music_catalog);
+        assert!(!def.modules.is_enabled(ModuleId::MediaMusic));
+
+        let explicit_on: MonarrConfig = toml::from_str("[modules]\nmusic_catalog = true\n")
+            .expect("explicit music_catalog TOML must deserialize");
+        assert!(explicit_on.modules.music_catalog);
+        assert!(explicit_on.modules.is_enabled(ModuleId::MediaMusic));
+        assert!(warn_deprecated_toml_keys("[modules]\nmusic_catalog = true\n").is_empty());
+
+        let legacy_raw = "[modules]\nmedia_music = true\n";
+        assert_eq!(
+            warn_deprecated_toml_keys(legacy_raw),
+            vec!["media_music".to_string()]
+        );
+        let legacy_cfg: MonarrConfig =
+            toml::from_str(legacy_raw).expect("legacy media_music TOML must deserialize");
+        assert!(!legacy_cfg.modules.music_catalog);
+        assert!(!legacy_cfg.modules.is_enabled(ModuleId::MediaMusic));
+
+        let mut patched = MonarrConfig::default();
+        patched
+            .apply_json_patch(&serde_json::json!({ "modules": { "media_music": true } }))
+            .expect("legacy media_music JSON patch must be ignored non-fatally");
+        assert!(!patched.modules.music_catalog);
+        assert!(!patched.modules.is_enabled(ModuleId::MediaMusic));
+
+        patched
+            .apply_json_patch(&serde_json::json!({ "modules": { "music_catalog": true } }))
+            .expect("explicit music_catalog JSON patch must apply");
+        assert!(patched.modules.music_catalog);
+        assert!(patched.modules.is_enabled(ModuleId::MediaMusic));
+    }
+
+    #[test]
+    fn reading_catalog_defaults_off_explicit_on_and_legacy_ignored() {
+        let mut def = MonarrConfig::default();
+        assert!(!def.modules.book_catalog);
+        assert!(!def.modules.illustrated_catalog);
+        assert!(!def.modules.is_enabled(ModuleId::MediaBooks));
+        assert!(!def.modules.is_enabled(ModuleId::MediaIllustrated));
+
+        def.modules.set_enabled(ModuleId::MediaBooks, true);
+        def.modules.set_enabled(ModuleId::MediaIllustrated, true);
+        assert!(def.modules.book_catalog);
+        assert!(def.modules.illustrated_catalog);
+        assert!(def.modules.is_enabled(ModuleId::MediaBooks));
+        assert!(def.modules.is_enabled(ModuleId::MediaIllustrated));
+
+        let explicit_on: MonarrConfig =
+            toml::from_str("[modules]\nbook_catalog = true\nillustrated_catalog = true\n")
+                .expect("explicit reading catalog TOML must deserialize");
+        assert!(explicit_on.modules.book_catalog);
+        assert!(explicit_on.modules.illustrated_catalog);
+        assert!(explicit_on.modules.is_enabled(ModuleId::MediaBooks));
+        assert!(explicit_on.modules.is_enabled(ModuleId::MediaIllustrated));
+        assert!(warn_deprecated_toml_keys(
+            "[modules]\nbook_catalog = true\nillustrated_catalog = true\n"
+        )
+        .is_empty());
+
+        let legacy_raw = "[modules]\nmedia_books = true\nmedia_illustrated = true\n";
+        assert_eq!(
+            warn_deprecated_toml_keys(legacy_raw),
+            vec!["media_books".to_string(), "media_illustrated".to_string()]
+        );
+        let legacy_cfg: MonarrConfig =
+            toml::from_str(legacy_raw).expect("legacy reading module TOML must deserialize");
+        assert!(!legacy_cfg.modules.book_catalog);
+        assert!(!legacy_cfg.modules.illustrated_catalog);
+        assert!(!legacy_cfg.modules.is_enabled(ModuleId::MediaBooks));
+        assert!(!legacy_cfg.modules.is_enabled(ModuleId::MediaIllustrated));
+
+        let mut patched = MonarrConfig::default();
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "modules": { "media_books": true, "media_illustrated": true }
+            }))
+            .expect("legacy reading module JSON patch must be ignored non-fatally");
+        assert!(!patched.modules.book_catalog);
+        assert!(!patched.modules.illustrated_catalog);
+        assert!(!patched.modules.is_enabled(ModuleId::MediaBooks));
+        assert!(!patched.modules.is_enabled(ModuleId::MediaIllustrated));
+
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "modules": { "book_catalog": true, "illustrated_catalog": true }
+            }))
+            .expect("explicit reading catalog JSON patch must apply");
+        assert!(patched.modules.book_catalog);
+        assert!(patched.modules.illustrated_catalog);
+        assert!(patched.modules.is_enabled(ModuleId::MediaBooks));
+        assert!(patched.modules.is_enabled(ModuleId::MediaIllustrated));
+    }
+
+    #[test]
+    fn from_toml_str_rebases_default_paths_and_redacts_parse_errors() {
+        let cfg = MonarrConfig::from_toml_str("[general]\ndata_dir = \"/srv/monarr\"\n")
+            .expect("valid TOML should parse via from_toml_str");
+        assert_eq!(cfg.media.tv_root, PathBuf::from("/srv/monarr/media/tv"));
+
+        let bad_toml = "[clients.qbittorrent]\npassword = \"super-secret-value\"\n[broken";
+        let err = MonarrConfig::from_toml_str(bad_toml)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("failed to parse TOML configuration"), "{err}");
+        assert!(!err.contains("super-secret-value"), "{err}");
+        assert!(!err.contains("broken"), "{err}");
+
+        let path = std::env::temp_dir().join(format!(
+            "monarr-config-parse-err-{}.toml",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, bad_toml).unwrap();
+        let path_err = MonarrConfig::load_from_path(&path).unwrap_err().to_string();
+        let _ = std::fs::remove_file(&path);
+        assert!(path_err.contains("failed to parse TOML"), "{path_err}");
+        assert!(path_err.contains(&path.display().to_string()), "{path_err}");
+    }
+
+    #[test]
+    fn media_torrent_instance_fields_default_none_and_validate_safe_ids() {
+        let def = MediaConfig::default();
+        assert!(def.tv_torrent_instance.is_none());
+        assert!(def.movie_torrent_instance.is_none());
+
+        let parsed: MonarrConfig = toml::from_str(
+            r#"
+            [media]
+            tv_torrent_instance = "qbit-tv"
+            movie_torrent_instance = "qbit-movies"
+            "#,
+        )
+        .expect("media torrent instance fields must parse");
+        assert_eq!(parsed.media.tv_torrent_instance.as_deref(), Some("qbit-tv"));
+        assert_eq!(
+            parsed.media.movie_torrent_instance.as_deref(),
+            Some("qbit-movies")
+        );
+
+        assert!(is_valid_instance_id("qbittorrent"));
+        assert!(is_valid_instance_id("qbit-tv_1.a"));
+        assert!(!is_valid_instance_id(""));
+        assert!(!is_valid_instance_id("   "));
+        assert!(!is_valid_instance_id(" qbit-tv"));
+        assert!(!is_valid_instance_id("qbit-tv "));
+        assert!(!is_valid_instance_id("-qbit"));
+        assert!(!is_valid_instance_id("qbit/tv"));
+        assert!(!is_valid_instance_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn media_torrent_archive_root_defaults_none_and_round_trips_explicit_path() {
+        let def = MediaConfig::default();
+        assert!(def.torrent_archive_root.is_none());
+
+        let omitted = MonarrConfig::from_toml_str(
+            r#"
+            [general]
+            data_dir = "/srv/monarr"
+
+            [media]
+            auto_import_on_complete = true
+            "#,
+        )
+        .expect("omitted torrent_archive_root must deserialize");
+        assert!(omitted.media.torrent_archive_root.is_none());
+
+        let explicit = MonarrConfig::from_toml_str(
+            r#"
+            [general]
+            data_dir = "/srv/monarr"
+
+            [media]
+            torrent_archive_root = "/srv/downloads/torrent-archive"
+            "#,
+        )
+        .expect("explicit torrent_archive_root must deserialize");
+        assert_eq!(
+            explicit.media.torrent_archive_root,
+            Some(PathBuf::from("/srv/downloads/torrent-archive"))
+        );
+
+        let serialized =
+            toml::to_string(&explicit).expect("serialize config with torrent_archive_root");
+        let reparsed = MonarrConfig::from_toml_str(&serialized)
+            .expect("round-trip TOML with torrent_archive_root");
+        assert_eq!(
+            reparsed.media.torrent_archive_root,
+            Some(PathBuf::from("/srv/downloads/torrent-archive"))
+        );
+
+        let mut patched = MonarrConfig::default();
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "media": {
+                    "torrent_archive_root": "/srv/downloads/torrent-archive"
+                }
+            }))
+            .expect("JSON patch setting torrent_archive_root must succeed");
+        assert_eq!(
+            patched.media.torrent_archive_root,
+            Some(PathBuf::from("/srv/downloads/torrent-archive"))
+        );
+
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "media": {
+                    "torrent_archive_root": null
+                }
+            }))
+            .expect("JSON patch clearing torrent_archive_root must succeed");
+        assert!(patched.media.torrent_archive_root.is_none());
+    }
+
+    #[test]
+    fn media_archive_watch_dir_defaults_none_and_round_trips_explicit_opt_in() {
+        let def = MediaConfig::default();
+        assert!(def.archive_watch_dir.is_none());
+
+        let omitted = MonarrConfig::from_toml_str(
+            r#"
+            [general]
+            data_dir = "/srv/monarr"
+
+            [media]
+            auto_import_on_complete = true
+            "#,
+        )
+        .expect("omitted archive_watch_dir must deserialize");
+        assert!(omitted.media.archive_watch_dir.is_none());
+
+        let explicit = MonarrConfig::from_toml_str(
+            r#"
+            [general]
+            data_dir = "/srv/monarr"
+
+            [media]
+            archive_watch_dir = "/srv/downloads/archive-inbox"
+            "#,
+        )
+        .expect("explicit archive_watch_dir must deserialize");
+        assert_eq!(
+            explicit.media.archive_watch_dir,
+            Some(PathBuf::from("/srv/downloads/archive-inbox"))
+        );
+
+        let serialized =
+            toml::to_string(&explicit).expect("serialize config with archive_watch_dir");
+        let reparsed = MonarrConfig::from_toml_str(&serialized)
+            .expect("round-trip TOML with archive_watch_dir");
+        assert_eq!(
+            reparsed.media.archive_watch_dir,
+            Some(PathBuf::from("/srv/downloads/archive-inbox"))
+        );
+
+        let mut patched = MonarrConfig::default();
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "media": {
+                    "archive_watch_dir": "/srv/downloads/archive-inbox"
+                }
+            }))
+            .expect("JSON patch setting archive_watch_dir must succeed");
+        assert_eq!(
+            patched.media.archive_watch_dir,
+            Some(PathBuf::from("/srv/downloads/archive-inbox"))
+        );
+
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "media": {
+                    "archive_watch_dir": null
+                }
+            }))
+            .expect("JSON patch clearing archive_watch_dir must succeed");
+        assert!(patched.media.archive_watch_dir.is_none());
+    }
+
+    #[test]
+    fn web_lidarr_compat_defaults_redaction_and_fail_closed_key_resolution() {
+        let def = WebConfig::default();
+        assert!(!def.enable_lidarr_compat);
+        assert!(!def.enable_lidarr_rescan);
+        assert!(def.lidarr_compat_api_key.is_none());
+        assert!(def.lidarr_compat_key().is_none());
+
+        let omitted: MonarrConfig = toml::from_str("").expect("empty config deserializes");
+        assert!(!omitted.web.enable_lidarr_compat);
+        assert!(!omitted.web.enable_lidarr_rescan);
+        assert!(omitted.web.lidarr_compat_api_key.is_none());
+
+        let mut cfg = MonarrConfig::default();
+        cfg.web.auth_token = Some(SecretString::new("primary-web-token"));
+        cfg.web.enable_lidarr_compat = true;
+        cfg.web.lidarr_compat_api_key = Some(SecretString::new("lidarr-dedicated-secret"));
+
+        let redacted = cfg.to_redacted_json().expect("redacted JSON");
+        assert_eq!(redacted["web"]["enable_lidarr_compat"], true);
+        assert_eq!(redacted["web"]["lidarr_compat_api_key"], "[REDACTED]");
+        assert!(!redacted.to_string().contains("lidarr-dedicated-secret"));
+
+        cfg.apply_json_patch(&serde_json::json!({
+            "web": {
+                "lidarr_compat_api_key": "[REDACTED]"
+            }
+        }))
+        .expect("redacted patch preserves lidarr_compat_api_key");
+        assert_eq!(
+            cfg.web.lidarr_compat_key().map(SecretString::expose_secret),
+            Some("lidarr-dedicated-secret")
+        );
+
+        // Fail closed when disabled, empty, unresolved placeholder, redacted literal, or reusing auth_token.
+        cfg.web.enable_lidarr_compat = false;
+        assert!(cfg.web.lidarr_compat_key().is_none());
+
+        cfg.web.enable_lidarr_compat = true;
+        for invalid in [
+            "",
+            "   ",
+            "${secret:web.lidarr_compat_api_key}",
+            "[REDACTED]",
+            "primary-web-token",
+        ] {
+            cfg.web.lidarr_compat_api_key = Some(SecretString::new(invalid));
+            assert!(
+                cfg.web.lidarr_compat_key().is_none(),
+                "expected fail-closed None for invalid lidarr_compat_api_key"
+            );
+        }
+
+        cfg.web.lidarr_compat_api_key = None;
+        assert!(cfg.web.lidarr_compat_key().is_none());
+    }
+
+    #[test]
+    fn web_lidarr_rescan_defaults_false_when_omitted() {
+        let def = WebConfig::default();
+        assert!(!def.enable_lidarr_rescan);
+
+        let omitted: MonarrConfig = toml::from_str("[web]\nenable_lidarr_compat = true\n")
+            .expect("partial [web] TOML without enable_lidarr_rescan deserializes");
+        assert!(omitted.web.enable_lidarr_compat);
+        assert!(!omitted.web.enable_lidarr_rescan);
+
+        let mut cfg = MonarrConfig::default();
+        cfg.apply_json_patch(&serde_json::json!({
+            "web": {
+                "enable_lidarr_rescan": true
+            }
+        }))
+        .expect("JSON patch enabling enable_lidarr_rescan succeeds");
+        assert!(cfg.web.enable_lidarr_rescan);
+    }
+
+    #[test]
+    fn usenet_completion_hook_defaults_none_omits_when_unset_and_denies_unknown_or_partial() {
+        let def = UsenetProcessingConfig::default();
+        assert!(def.completion_hook.is_none());
+
+        let serialized_toml =
+            toml::to_string(&def).expect("serialize default UsenetProcessingConfig");
+        assert!(
+            !serialized_toml.contains("completion_hook"),
+            "completion_hook must be omitted when None: {serialized_toml}"
+        );
+        let serialized_json =
+            serde_json::to_value(&def).expect("serialize default UsenetProcessingConfig to JSON");
+        assert!(
+            serialized_json.get("completion_hook").is_none(),
+            "completion_hook must be omitted from JSON when None"
+        );
+
+        let omitted: MonarrConfig = toml::from_str("[usenet.processing]\nenabled = true\n")
+            .expect("partial [usenet.processing] without completion_hook deserializes");
+        assert!(omitted.usenet.processing.completion_hook.is_none());
+
+        let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let explicit_toml = format!(
+            r#"
+            [usenet.processing]
+            enabled = true
+
+            [usenet.processing.completion_hook]
+            executable = "/usr/local/libexec/monarr-hook"
+            sha256 = "{digest}"
+            timeout_ms = 2500
+            "#
+        );
+        let explicit: MonarrConfig =
+            toml::from_str(&explicit_toml).expect("explicit completion_hook must deserialize");
+        assert_eq!(
+            explicit.usenet.processing.completion_hook,
+            Some(UsenetCompletionHookConfig {
+                executable: PathBuf::from("/usr/local/libexec/monarr-hook"),
+                sha256: digest.to_string(),
+                timeout_ms: 2500,
+            })
+        );
+
+        let missing_field = format!(
+            r#"
+            executable = "/usr/local/libexec/monarr-hook"
+            sha256 = "{digest}"
+            "#
+        );
+        assert!(
+            toml::from_str::<UsenetCompletionHookConfig>(&missing_field).is_err(),
+            "completion_hook must require all fields explicitly"
+        );
+
+        let unknown_field = format!(
+            r#"
+            executable = "/usr/local/libexec/monarr-hook"
+            sha256 = "{digest}"
+            timeout_ms = 2500
+            extra_flag = true
+            "#
+        );
+        assert!(
+            toml::from_str::<UsenetCompletionHookConfig>(&unknown_field).is_err(),
+            "completion_hook must deny unknown fields"
+        );
+    }
+
+    #[test]
+    fn web_usenet_compat_preserves_dedicated_key_resolution_without_sab_query_toggle() {
+        let mut cfg: MonarrConfig = toml::from_str(
+            r#"
+            [web]
+            bind_addr = "127.0.0.1:8787"
+            auth_token = "admin-token"
+            allow_loopback_sab_query = true
+
+            [web.usenet_compat]
+            enabled = true
+            api_key = "dedicated-sab-key"
+            categories = ["tv"]
+            "#,
+        )
+        .expect("legacy allow_loopback_sab_query TOML key is ignored non-fatally");
+
+        let redacted = cfg.to_redacted_json().expect("redacted JSON");
+        assert!(
+            redacted["web"].get("allow_loopback_sab_query").is_none(),
+            "dead allow_loopback_sab_query toggle must not exist in WebConfig"
+        );
+        assert_eq!(
+            cfg.web.usenet_queue_key().map(SecretString::expose_secret),
+            Some("dedicated-sab-key")
+        );
+
+        cfg.web.usenet_compat.api_key = Some(SecretString::new("admin-token"));
+        assert!(
+            cfg.web.usenet_queue_key().is_none(),
+            "reusing web.auth_token must fail closed"
+        );
+
+        cfg.web.usenet_compat.api_key = Some(SecretString::new("dedicated-sab-key"));
+        cfg.web.usenet_compat.enabled = false;
+        assert!(
+            cfg.web.usenet_queue_key().is_none(),
+            "disabled usenet_compat must fail closed"
+        );
+    }
+
+    #[test]
+    fn web_seerr_compat_numeric_ids_defaults_false_when_omitted() {
+        let def = WebConfig::default();
+        assert!(!def.seerr_compat_numeric_ids);
+
+        let omitted: MonarrConfig = toml::from_str("[web]\nenable_seerr_compat = true\n")
+            .expect("partial [web] TOML without seerr_compat_numeric_ids deserializes");
+        assert!(omitted.web.enable_seerr_compat);
+        assert!(!omitted.web.seerr_compat_numeric_ids);
+
+        let mut cfg = MonarrConfig::default();
+        cfg.apply_json_patch(&serde_json::json!({
+            "web": {
+                "seerr_compat_numeric_ids": true
+            }
+        }))
+        .expect("JSON patch enabling seerr_compat_numeric_ids succeeds");
+        assert!(cfg.web.seerr_compat_numeric_ids);
+    }
+
+    #[test]
+    fn music_automation_defaults_strict_canary_and_domain_automation_preserve_tv_movie_defaults() {
+        let def = MediaConfig::default();
+        assert!(!def.music_automation_enabled);
+        assert!(def.music_automation_dry_run);
+        assert!(def.music_canary_item_ids.is_empty());
+        assert_eq!(def.music_download_category, "music");
+        assert_eq!(def.music_search_interval_secs, 3600);
+
+        let music_auto = def.domain_automation(MediaKind::Music);
+        assert!(!music_auto.enabled);
+        assert!(music_auto.dry_run);
+        assert!(music_auto.canary_item_ids.is_empty());
+        assert_eq!(music_auto.download_category, "music");
+        assert_eq!(music_auto.metadata_refresh_interval_secs, 3600);
+
+        // Existing TV and Movie defaults remain unchanged.
+        let tv_auto = def.domain_automation(MediaKind::Tv);
+        assert!(!tv_auto.enabled);
+        assert!(tv_auto.dry_run);
+        assert!(tv_auto.canary_item_ids.is_empty());
+        assert_eq!(tv_auto.download_category, "tv");
+        assert_eq!(tv_auto.metadata_refresh_interval_secs, 21600);
+
+        let movie_auto = def.domain_automation(MediaKind::Movie);
+        assert!(!movie_auto.enabled);
+        assert!(movie_auto.dry_run);
+        assert!(movie_auto.canary_item_ids.is_empty());
+        assert_eq!(movie_auto.download_category, "movies");
+        assert_eq!(movie_auto.metadata_refresh_interval_secs, 21600);
+
+        let omitted: MonarrConfig = toml::from_str("[media]\nauto_import_on_complete = true\n")
+            .expect("partial [media] TOML without music automation fields deserializes");
+        assert!(!omitted.media.music_automation_enabled);
+        assert!(omitted.media.music_automation_dry_run);
+        assert!(omitted.media.music_canary_item_ids.is_empty());
+        assert_eq!(omitted.media.music_download_category, "music");
+        assert_eq!(omitted.media.music_search_interval_secs, 3600);
+
+        let explicit: MonarrConfig = toml::from_str(
+            r#"
+            [media]
+            music_automation_enabled = true
+            music_automation_dry_run = false
+            music_canary_item_ids = ["artist-1", "artist-2"]
+            music_download_category = "music-canary"
+            music_search_interval_secs = 1800
+            "#,
+        )
+        .expect("explicit music automation TOML deserializes");
+        let explicit_auto = explicit.media.domain_automation(MediaKind::Music);
+        assert!(explicit_auto.enabled);
+        assert!(!explicit_auto.dry_run);
+        assert_eq!(
+            explicit_auto.canary_item_ids,
+            vec!["artist-1".to_string(), "artist-2".to_string()]
+        );
+        assert_eq!(explicit_auto.download_category, "music-canary");
+        assert_eq!(explicit_auto.metadata_refresh_interval_secs, 1800);
+
+        let mut patched = MonarrConfig::default();
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "media": {
+                    "music_automation_enabled": true,
+                    "music_automation_dry_run": false,
+                    "music_canary_item_ids": ["artist-3"],
+                    "music_download_category": "music-live",
+                    "music_search_interval_secs": 7200
+                }
+            }))
+            .expect("JSON patch updating music automation fields succeeds");
+        let patched_auto = patched.media.domain_automation(MediaKind::Music);
+        assert!(patched_auto.enabled);
+        assert!(!patched_auto.dry_run);
+        assert_eq!(patched_auto.canary_item_ids, vec!["artist-3".to_string()]);
+        assert_eq!(patched_auto.download_category, "music-live");
+        assert_eq!(patched_auto.metadata_refresh_interval_secs, 7200);
+    }
+
+    #[test]
+    fn mediaserver_record_playback_history_defaults_false_when_omitted() {
+        let def = MediaServerConfig::default();
+        assert!(!def.record_playback_history);
+
+        let omitted: MonarrConfig = toml::from_str("[mediaserver]\nserver_name = \"Test Media\"\n")
+            .expect("partial [mediaserver] TOML without record_playback_history deserializes");
+        assert_eq!(omitted.mediaserver.server_name, "Test Media");
+        assert!(!omitted.mediaserver.record_playback_history);
+
+        let explicit: MonarrConfig =
+            toml::from_str("[mediaserver]\nrecord_playback_history = true\n")
+                .expect("explicit record_playback_history TOML deserializes");
+        assert!(explicit.mediaserver.record_playback_history);
+
+        let mut cfg = MonarrConfig::default();
+        cfg.apply_json_patch(&serde_json::json!({
+            "mediaserver": {
+                "record_playback_history": true
+            }
+        }))
+        .expect("JSON patch enabling record_playback_history succeeds");
+        assert!(cfg.mediaserver.record_playback_history);
+    }
+
+    #[test]
+    fn reader_automation_defaults_off_dry_isolated_and_maps_domain_automation() {
+        let def = MediaConfig::default();
+        for kind in [
+            MediaKind::Book,
+            MediaKind::Audiobook,
+            MediaKind::Comic,
+            MediaKind::Manga,
+        ] {
+            let auto = def.domain_automation(kind);
+            assert!(!auto.enabled, "{kind:?} must default disabled");
+            assert!(auto.dry_run, "{kind:?} must default dry_run=true");
+            assert!(
+                auto.canary_item_ids.is_empty(),
+                "{kind:?} must default empty canary_item_ids"
+            );
+            assert_eq!(auto.download_category, "");
+            assert_eq!(auto.metadata_refresh_interval_secs, 3600);
+        }
+
+        // Omitting [media.reader_automation] keeps all reader domains off and dry.
+        let omitted: MonarrConfig = toml::from_str("[media]\nauto_import_on_complete = true\n")
+            .expect("partial [media] TOML without reader_automation deserializes");
+        for kind in [
+            MediaKind::Book,
+            MediaKind::Audiobook,
+            MediaKind::Comic,
+            MediaKind::Manga,
+        ] {
+            let auto = omitted.media.domain_automation(kind);
+            assert!(!auto.enabled);
+            assert!(auto.dry_run);
+            assert!(auto.canary_item_ids.is_empty());
+            assert_eq!(auto.download_category, "");
+            assert_eq!(auto.metadata_refresh_interval_secs, 3600);
+        }
+
+        // Configuring one reader section does not expand to other reader kinds or other domains.
+        let explicit_book: MonarrConfig = toml::from_str(
+            r#"
+            [media.reader_automation.book]
+            enabled = true
+            dry_run = false
+            canary_item_ids = ["book-1"]
+            download_category = "books"
+            search_interval_secs = 1800
+            "#,
+        )
+        .expect("explicit [media.reader_automation.book] TOML deserializes");
+
+        let book_auto = explicit_book.media.domain_automation(MediaKind::Book);
+        assert!(book_auto.enabled);
+        assert!(!book_auto.dry_run);
+        assert_eq!(book_auto.canary_item_ids, vec!["book-1".to_string()]);
+        assert_eq!(book_auto.download_category, "books");
+        assert_eq!(book_auto.metadata_refresh_interval_secs, 1800);
+
+        for untouched in [
+            MediaKind::Audiobook,
+            MediaKind::Comic,
+            MediaKind::Manga,
+            MediaKind::Music,
+            MediaKind::Tv,
+            MediaKind::Movie,
+            MediaKind::Subtitle,
+            MediaKind::Adult,
+        ] {
+            let auto = explicit_book.media.domain_automation(untouched);
+            assert!(!auto.enabled, "{untouched:?} must remain disabled");
+            assert!(auto.dry_run, "{untouched:?} must remain dry_run=true");
+            assert!(
+                auto.canary_item_ids.is_empty(),
+                "{untouched:?} must remain without canaries"
+            );
+        }
+
+        let mut patched = MonarrConfig::default();
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "media": {
+                    "reader_automation": {
+                        "manga": {
+                            "enabled": true,
+                            "dry_run": false,
+                            "canary_item_ids": ["manga-9"],
+                            "download_category": "manga-canary",
+                            "search_interval_secs": 7200
+                        }
+                    }
+                }
+            }))
+            .expect("JSON patch updating reader_automation.manga succeeds");
+        let manga_auto = patched.media.domain_automation(MediaKind::Manga);
+        assert!(manga_auto.enabled);
+        assert!(!manga_auto.dry_run);
+        assert_eq!(manga_auto.canary_item_ids, vec!["manga-9".to_string()]);
+        assert_eq!(manga_auto.download_category, "manga-canary");
+        assert_eq!(manga_auto.metadata_refresh_interval_secs, 7200);
+        assert!(!patched.media.domain_automation(MediaKind::Book).enabled);
+        assert!(
+            !patched
+                .media
+                .domain_automation(MediaKind::Audiobook)
+                .enabled
+        );
+        assert!(!patched.media.domain_automation(MediaKind::Comic).enabled);
+    }
+
+    #[test]
+    fn web_usenet_compat_sabnzbd_export_defaults_none_and_roundtrips_safely() {
+        let def = UsenetCompatConfig::default();
+        assert!(def.nzbget_export.is_none());
+        assert!(def.sabnzbd_export.is_none());
+
+        let serialized_toml = toml::to_string(&def).expect("serialize default UsenetCompatConfig");
+        assert!(
+            !serialized_toml.contains("sabnzbd_export"),
+            "sabnzbd_export must be omitted when None: {serialized_toml}"
+        );
+        let serialized_json =
+            serde_json::to_value(&def).expect("serialize default UsenetCompatConfig to JSON");
+        assert!(
+            serialized_json.get("sabnzbd_export").is_none(),
+            "sabnzbd_export must be omitted from JSON when None"
+        );
+
+        let omitted: MonarrConfig = toml::from_str("[web.usenet_compat]\nenabled = true\n")
+            .expect("partial [web.usenet_compat] without sabnzbd_export deserializes");
+        assert!(omitted.web.usenet_compat.sabnzbd_export.is_none());
+
+        let explicit = MonarrConfig::from_toml_str(
+            r#"
+            [web.usenet_compat]
+            enabled = true
+            writable = true
+            api_key = "dedicated-sab-export-key"
+            categories = ["movies"]
+
+            [web.usenet_compat.sabnzbd_export]
+            directory = "/srv/usenet/sab-export"
+            client_root = "/downloads/sab"
+            "#,
+        )
+        .expect("explicit [web.usenet_compat.sabnzbd_export] TOML deserializes");
+        let expected = NzbgetExportConfig {
+            directory: PathBuf::from("/srv/usenet/sab-export"),
+            client_root: "/downloads/sab".to_string(),
+        };
+        assert_eq!(
+            explicit.web.usenet_compat.sabnzbd_export,
+            Some(expected.clone())
+        );
+        assert!(explicit.web.usenet_compat.nzbget_export.is_none());
+
+        let roundtripped = MonarrConfig::from_toml_str(
+            &toml::to_string(&explicit).expect("serialize explicit sabnzbd_export"),
+        )
+        .expect("round-trip TOML with sabnzbd_export");
+        assert_eq!(
+            roundtripped.web.usenet_compat.sabnzbd_export,
+            Some(expected)
+        );
+
+        let mut patched = MonarrConfig::default();
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "web": {
+                    "usenet_compat": {
+                        "sabnzbd_export": {
+                            "directory": "/srv/usenet/sab-patched",
+                            "client_root": "/imports/sab"
+                        }
+                    }
+                }
+            }))
+            .expect("JSON patch setting sabnzbd_export succeeds");
+        assert_eq!(
+            patched.web.usenet_compat.sabnzbd_export,
+            Some(NzbgetExportConfig {
+                directory: PathBuf::from("/srv/usenet/sab-patched"),
+                client_root: "/imports/sab".to_string(),
+            })
+        );
+        patched
+            .apply_json_patch(&serde_json::json!({
+                "web": {
+                    "usenet_compat": {
+                        "sabnzbd_export": null
+                    }
+                }
+            }))
+            .expect("JSON patch clearing sabnzbd_export succeeds");
+        assert!(patched.web.usenet_compat.sabnzbd_export.is_none());
+
+        assert!(
+            toml::from_str::<NzbgetExportConfig>(
+                r#"
+                directory = "/srv/usenet/sab-export"
+                "#,
+            )
+            .is_err(),
+            "sabnzbd_export must require client_root"
+        );
+        assert!(
+            toml::from_str::<NzbgetExportConfig>(
+                r#"
+                directory = "/srv/usenet/sab-export"
+                client_root = "/downloads/sab"
+                extra_field = true
+                "#,
+            )
+            .is_err(),
+            "sabnzbd_export must deny unknown fields"
+        );
+    }
+
+    #[test]
+    fn plex_history_links_defaults_empty_omits_when_unset_redacts_and_denies_unknown_fields() {
+        let def = PlexConfig::default();
+        assert!(def.history_links.is_empty());
+
+        let serialized_toml = toml::to_string(&def).expect("serialize default PlexConfig");
+        assert!(
+            !serialized_toml.contains("history_links"),
+            "history_links must be omitted when empty: {serialized_toml}"
+        );
+        let serialized_json =
+            serde_json::to_value(&def).expect("serialize default PlexConfig to JSON");
+        assert!(
+            serialized_json.get("history_links").is_none(),
+            "history_links must be omitted from JSON when empty"
+        );
+
+        let omitted: MonarrConfig = toml::from_str("[plex]\nenabled = true\n")
+            .expect("partial [plex] TOML without history_links deserializes");
+        assert!(omitted.plex.history_links.is_empty());
+
+        let mut explicit = MonarrConfig::from_toml_str(
+            r#"
+            [plex]
+            enabled = true
+
+            [[plex.history_links]]
+            machine_id = "plex-machine-1"
+            section_key = "1"
+            section_uuid = "sec-uuid-1"
+            account_id = "plex-acct-42"
+            local_profile = "alice-local"
+            principal_id = "principal-alice"
+            "#,
+        )
+        .expect("explicit [[plex.history_links]] TOML deserializes");
+        let expected = PlexHistoryLink {
+            machine_id: "plex-machine-1".to_string(),
+            section_key: "1".to_string(),
+            section_uuid: "sec-uuid-1".to_string(),
+            account_id: "plex-acct-42".to_string(),
+            local_profile: "alice-local".to_string(),
+            principal_id: "principal-alice".to_string(),
+        };
+        assert_eq!(explicit.plex.history_links, vec![expected.clone()]);
+
+        let roundtripped = MonarrConfig::from_toml_str(
+            &toml::to_string(&explicit).expect("serialize explicit history_links"),
+        )
+        .expect("round-trip TOML with history_links");
+        assert_eq!(roundtripped.plex.history_links, vec![expected.clone()]);
+
+        let redacted = explicit.to_redacted_json().expect("redacted JSON");
+        let redacted_str = redacted.to_string();
+        for sensitive in [
+            "plex-machine-1",
+            "sec-uuid-1",
+            "plex-acct-42",
+            "alice-local",
+            "principal-alice",
+        ] {
+            assert!(
+                !redacted_str.contains(sensitive),
+                "history_links identifier leaked in redacted JSON: {sensitive}"
+            );
+        }
+        assert_eq!(
+            redacted["plex"]["history_links"][0]["local_profile"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            redacted["plex"]["history_links"][0]["principal_id"],
+            "[REDACTED]"
+        );
+
+        let mut patch = redacted;
+        patch["plex"]["scan_debounce_secs"] = serde_json::json!(12);
+        explicit
+            .apply_json_patch(&patch)
+            .expect("round-trip apply_json_patch with redacted history_links succeeds");
+        assert_eq!(explicit.plex.scan_debounce_secs, 12);
+        assert!(explicit
+            .apply_json_patch(&serde_json::json!({"plex":{"history_links":[]}}))
+            .is_err());
+        assert!(MonarrConfig::default()
+            .apply_json_patch(&serde_json::json!({"plex":{"history_links":[expected]}}))
+            .is_err());
+        assert_eq!(explicit.plex.history_links, vec![expected]);
+
+        assert!(
+            toml::from_str::<PlexHistoryLink>(
+                r#"
+                machine_id = "plex-machine-1"
+                section_key = "1"
+                section_uuid = "sec-uuid-1"
+                account_id = "plex-acct-42"
+                local_profile = "alice-local"
+                "#,
+            )
+            .is_err(),
+            "PlexHistoryLink must require all exact fields"
+        );
+        assert!(
+            toml::from_str::<PlexHistoryLink>(
+                r#"
+                machine_id = "plex-machine-1"
+                section_key = "1"
+                section_uuid = "sec-uuid-1"
+                account_id = "plex-acct-42"
+                local_profile = "alice-local"
+                principal_id = "principal-alice"
+                extra_field = true
+                "#,
+            )
+            .is_err(),
+            "PlexHistoryLink must deny unknown fields"
+        );
+    }
+
+    #[test]
+    fn usenet_validate_native_only_accepts_compliant_native_and_disabled_legacy_configs() {
+        assert!(UsenetConfig::default().validate_native_only().is_ok());
+
+        for default_line in [
+            "",
+            "default_instance = \"usenet\"",
+            "default_instance = \"Usenet\"",
+            "default_instance = \"USENET\"",
+        ] {
+            let raw = format!(
+                r#"
+                [modules]
+                usenet = true
+
+                [usenet]
+                {default_line}
+
+                [[usenet.servers]]
+                name = "primary"
+                host = "news.example.com"
+                port = 563
+                use_tls = true
+
+                [[usenet.queues]]
+                id = "sab-old"
+                enabled = false
+                driver = "sabnzbd"
+                url = "http://127.0.0.1:8080"
+                api_key = "legacy-disabled-key"
+                "#
+            );
+            let mut cfg = MonarrConfig::from_toml_str(&raw)
+                .expect("native usenet config with disabled legacy queue must load");
+            cfg.usenet
+                .validate_native_only()
+                .expect("validate_native_only must accept compliant native config");
+            assert_eq!(cfg.usenet.queues.len(), 1);
+            assert!(!cfg.usenet.queues[0].enabled);
+
+            let redacted = cfg.to_redacted_json().expect("redacted JSON");
+            cfg.apply_json_patch(&redacted)
+                .expect("round-trip apply_json_patch must preserve user config");
+            assert_eq!(cfg.usenet.queues.len(), 1);
+            assert_eq!(cfg.usenet.queues[0].id, "sab-old");
+            assert_eq!(
+                cfg.usenet.queues[0]
+                    .api_key
+                    .as_ref()
+                    .map(|s| s.expose_secret()),
+                Some("legacy-disabled-key")
+            );
+        }
+
+        // Disabled [modules].usenet allows loading legacy config for offline migration.
+        let disabled_module = MonarrConfig::from_toml_str(
+            r#"
+            [modules]
+            usenet = false
+
+            [usenet]
+            default_instance = "sab-old"
+
+            [[usenet.queues]]
+            id = "sab-old"
+            enabled = true
+            driver = "sabnzbd"
+            url = "http://127.0.0.1:8080"
+            "#,
+        )
+        .expect("disabled usenet module should allow loading legacy config for migration");
+        assert!(disabled_module.usenet.queues[0].enabled);
+    }
+
+    #[test]
+    fn usenet_validate_native_only_rejects_enabled_legacy_queues_and_non_native_default_with_redacted_error(
+    ) {
+        let enabled_queue_toml = r#"
+            [modules]
+            usenet = true
+
+            [[usenet.queues]]
+            id = "sab-main"
+            enabled = true
+            driver = "sabnzbd"
+            url = "http://user:secret-pass@127.0.0.1:8080"
+            api_key = "secret-api-key"
+            password = "secret-pw"
+        "#;
+        let err = MonarrConfig::from_toml_str(enabled_queue_toml)
+            .expect_err("enabled [[usenet.queues]] must be refused when [modules].usenet is true");
+        let msg = err.to_string();
+        assert!(msg.contains("offline migration"));
+        assert!(msg.contains("[[usenet.servers]]"));
+        for secret in ["secret-pass", "secret-api-key", "secret-pw"] {
+            assert!(!msg.contains(secret), "error leaked secret: {secret}");
+        }
+
+        let mut patched = MonarrConfig::default();
+        let patch_err = patched
+            .apply_json_patch(&serde_json::json!({
+                "modules": { "usenet": true },
+                "usenet": {
+                    "queues": [{
+                        "id": "nzbget-main",
+                        "enabled": true,
+                        "driver": "nzbget",
+                        "url": "http://127.0.0.1:6789",
+                        "password": "secret-nzbget-pw"
+                    }]
+                }
+            }))
+            .expect_err("apply_json_patch must refuse enabled legacy queue when usenet enabled");
+        assert!(!patch_err.to_string().contains("secret-nzbget-pw"));
+
+        for bad_default in ["", "   ", "sabnzbd", "nzbget", "sab-main"] {
+            let mut cfg = UsenetConfig::default();
+            cfg.default_instance = Some(bad_default.to_string());
+            let err = cfg
+                .validate_native_only()
+                .expect_err("non-native or empty default_instance must be rejected");
+            let msg = err.to_string();
+            assert!(msg.contains("offline migration"));
+            assert!(msg.contains("[[usenet.servers]]"));
+
+            let toml_raw = format!(
+                r#"
+                [modules]
+                usenet = true
+
+                [usenet]
+                default_instance = {bad_default:?}
+                "#
+            );
+            assert!(
+                MonarrConfig::from_toml_str(&toml_raw).is_err(),
+                "from_toml_str must reject default_instance={bad_default:?}"
+            );
+
+            let mut base = MonarrConfig::default();
+            assert!(
+                base.apply_json_patch(&serde_json::json!({
+                    "modules": { "usenet": true },
+                    "usenet": { "default_instance": bad_default }
+                }))
+                .is_err(),
+                "apply_json_patch must reject default_instance={bad_default:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn transmission_config_defaults_and_path_mappings_round_trip() {
+        let minimal: TransmissionConfig = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:9091/transmission/rpc"
+        }))
+        .unwrap();
+        assert!(minimal.path_mappings.is_empty());
+        assert!(!minimal.read_only);
+
+        let mapped: TransmissionConfig = serde_json::from_value(serde_json::json!({
+            "url": "http://127.0.0.1:9091/transmission/rpc",
+            "path_mappings": [
+                {
+                    "remote_prefix": "/downloads/complete",
+                    "local_prefix": "/mnt/storage/complete"
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(mapped.path_mappings.len(), 1);
+        assert_eq!(
+            mapped
+                .translate_remote_to_local(Path::new("/downloads/complete/Show/ep01.mkv"))
+                .unwrap(),
+            PathBuf::from("/mnt/storage/complete/Show/ep01.mkv")
+        );
+        assert_eq!(
+            mapped
+                .translate_local_to_remote(Path::new("/mnt/storage/complete/Show/ep01.mkv"))
+                .unwrap(),
+            PathBuf::from("/downloads/complete/Show/ep01.mkv")
+        );
     }
 }

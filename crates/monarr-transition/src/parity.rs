@@ -1,3 +1,4 @@
+use crate::eligibility::instance_blockers;
 use crate::types::{
     AuthHarvestStatus, CutoverReadiness, DiscoveryReport, HardlinkStatus, MonarrLiveSnapshot,
     ParityBadge, ParityDimension, ParityScorecard, TopologyReport, UnresolvedSecretPrompt,
@@ -66,6 +67,27 @@ pub fn compute_parity_scorecard(
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
 
+    let mut eligible = 0;
+    for app in &discovery.apps {
+        let reasons = instance_blockers(discovery, app);
+        if reasons.is_empty() {
+            eligible += 1;
+        }
+        blockers.extend(reasons.into_iter().map(|r| format!("{} — {r}", app.id)));
+    }
+    if discovery.apps.is_empty() {
+        blockers.push("No discovered instances with inventory evidence".into());
+    }
+    dimensions.push(ParityDimension {
+        key: "instance_evidence".into(),
+        label: "Local cutover candidates".into(),
+        badge: if blockers.is_empty() { ParityBadge::Pass } else { ParityBadge::Fail },
+        score: (eligible * 100 / discovery.apps.len().max(1)) as u8,
+        upstream_count: discovery.apps.len(),
+        monarr_count: eligible,
+        detail: format!("{eligible} of {} instances have a supported domain and inventory. Retirement remains unverified.", discovery.apps.len()),
+    });
+
     // 1. Catalog parity (including live TV / Movie breakdown)
     let est_cat = discovery.ecosystem.estimated_catalog_items;
     let breakdown = format!("{} TV, {} movies", live.tv_items, live.movie_items);
@@ -93,7 +115,23 @@ pub fn compute_parity_scorecard(
             "Upstream Radarr has ~{up_movies} movie(s), but 0 movies are synced in Monarr yet"
         ));
     }
-    let (cat_badge, cat_score, cat_detail) = if est_cat == 0 {
+    let (cat_badge, cat_score, cat_detail) = if est_cat == 0
+        && discovery.apps.iter().any(|a| {
+            matches!(
+                a.kind,
+                UpstreamAppKind::Sonarr
+                    | UpstreamAppKind::Radarr
+                    | UpstreamAppKind::Lidarr
+                    | UpstreamAppKind::Readarr
+                    | UpstreamAppKind::Chaptarr
+            )
+        }) {
+        (
+            ParityBadge::Warn,
+            0,
+            "An empty or missing catalog estimate cannot demonstrate coverage".into(),
+        )
+    } else if est_cat == 0 {
         (
             ParityBadge::Pass,
             100,
@@ -279,6 +317,23 @@ pub fn compute_parity_scorecard(
     });
 
     // 5. Transfers, Client Reachability & Strict-Whitelist Safety
+    let preserved = &discovery.ecosystem.preserved_download_clients;
+    if !preserved.is_empty() {
+        let note = format!(
+            "{} client and job records remain disabled for read-only review. Retain original services and exports.",
+            preserved.len()
+        );
+        warnings.push(note.clone());
+        dimensions.push(ParityDimension {
+            key: "preserved_download_clients".into(),
+            label: "Unsupported and historical download clients".into(),
+            badge: ParityBadge::Warn,
+            score: 0,
+            upstream_count: preserved.len(),
+            monarr_count: 0,
+            detail: note,
+        });
+    }
     let has_qbit = discovery
         .apps
         .iter()
@@ -302,9 +357,7 @@ pub fn compute_parity_scorecard(
                 && live.tracker_routes.iter().any(|(pat, backend)| {
                     let pat_low = pat.trim().to_ascii_lowercase();
                     !pat_low.is_empty()
-                        && (dom_low == pat_low
-                            || dom_low.ends_with(&format!(".{pat_low}"))
-                            || dom_low.contains(&pat_low))
+                        && (dom_low == pat_low || dom_low.ends_with(&format!(".{pat_low}")))
                         && matches!(
                             backend,
                             TransferBackendKind::Qbittorrent | TransferBackendKind::Transmission
@@ -461,6 +514,22 @@ pub fn compute_parity_scorecard(
         });
     }
 
+    if !unresolved.is_empty() {
+        blockers.push("Resolve the missing credentials before activation".into());
+    }
+    if up_tv > live.tv_items || up_movies > live.movie_items {
+        blockers.push(
+            "The target catalog has fewer series or movies than the corresponding source".into(),
+        );
+    }
+    if !topology.path_issues.is_empty()
+        || topology
+            .hardlink_checks
+            .iter()
+            .any(|h| h.status == HardlinkStatus::PathUnreachable)
+    {
+        blockers.push("A required path is unreachable".into());
+    }
     let sum: usize = dimensions.iter().map(|d| usize::from(d.score)).sum();
     let overall_score = (sum / dimensions.len().max(1)) as u8;
     let readiness = if !blockers.is_empty() {

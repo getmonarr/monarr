@@ -150,22 +150,23 @@ pub(crate) async fn ws_events(
             "too many active websocket connections",
         );
     };
-    ws.on_upgrade(move |socket| handle_ws(socket, st.events, tel, permit))
+    ws.on_upgrade(move |socket| handle_ws(socket, st, tel, permit))
 }
 
 async fn handle_ws(
     socket: WebSocket,
-    events: EventBus,
+    st: WebAppState,
     tel: Arc<WebTelemetryState>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) {
     handle_ws_with_keepalive(
         socket,
-        events,
+        st.events,
         tel,
         permit,
         WS_PING_INTERVAL,
         WS_IDLE_TIMEOUT,
+        Some(st.control),
     )
     .await;
 }
@@ -177,6 +178,7 @@ pub(crate) async fn handle_ws_with_keepalive(
     permit: tokio::sync::OwnedSemaphorePermit,
     ping_every: Duration,
     idle_timeout: Duration,
+    control: Option<Arc<dyn monarr_kernel::ControlPlane>>,
 ) {
     let _ws_guard = WsActiveGuard::new(Arc::clone(&tel), WsKind::Events, permit);
     let mut rx = events.subscribe();
@@ -195,7 +197,10 @@ pub(crate) async fn handle_ws_with_keepalive(
                 }
             }
             ev_res = rx.recv() => match ev_res {
-                Ok(ev) => {
+                Ok(mut ev) => {
+                    if let (Some(control), MonarrEvent::TransferDelta{updated,..})=(&control,&mut ev) {
+                        control.annotate_transfer_rows(updated).await;
+                    }
                     if let Some(txt) = serialize_ws_event(&ev) {
                         if !send_ws_with_timeout(&mut socket, Message::Text(txt.into())).await {
                             break;

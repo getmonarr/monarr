@@ -6,15 +6,21 @@ use crate::store::{AutomationRuleRecord, GuardianRuleSet, GuardianStore, Protect
 use chrono::{DateTime, Utc};
 use monarr_clients::TransferRouter;
 use monarr_core::config::{GuardianConfig, MutationPolicy};
+use monarr_core::contains_ownership_tag;
 use monarr_core::{
-    DeletePolicy, EventBus, MonarrError, MonarrEvent, Result, TransferAction, TransferBackend,
+    DeletePolicy, EventBus, MonarrError, MonarrEvent, Result, SafetyEvidenceFacts, TransferBackend,
     TransferInfo, TransferState,
 };
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{info, warn};
+
+/// Predicate returning `true` when an active media reader / stream holds files associated with
+/// the given transfer, forcing Guardian removal paths to fail closed.
+pub type ActiveReaderCheck = Arc<dyn Fn(&TransferInfo) -> bool + Send + Sync>;
 
 const MANAGED_STATUS_TAGS: &[&str] = &[
     "unregistered",
@@ -72,7 +78,12 @@ pub fn is_transfer_linked(t: &TransferInfo, inode_ctx: &ProtectedInodeContext) -
 
     let mut inspected_any = false;
     for f in &t.files {
-        if inode_ctx.library_paths.contains(&f.path) || inode_ctx.crossseed_paths.contains(&f.path)
+        if inode_ctx.library_paths.contains(&f.path)
+            || inode_ctx.crossseed_paths.contains(&f.path)
+            || inode_ctx
+                .crossseed_paths
+                .iter()
+                .any(|cp| !cp.as_os_str().is_empty() && f.path.starts_with(cp))
         {
             return Some(true);
         }
@@ -190,7 +201,7 @@ pub fn plan_transfer_tags_and_category(
         .as_deref()
         .is_some_and(|s| s.eq_ignore_ascii_case("missingFiles"));
     let is_dead_tracker = t.tracker_status.as_deref().is_some_and(|s| {
-        if share_limits::is_dormant_tracker_status(s) {
+        if share_limits::is_transient_tracker_outage_status(s) {
             return false;
         }
         let low = s.to_ascii_lowercase();
@@ -353,7 +364,8 @@ pub fn plan_transfer_tags_and_category(
 
     let mut add_tags = Vec::new();
     for want in &desired_tags {
-        if !t.tags.iter().any(|cur| cur.eq_ignore_ascii_case(want)) {
+        if !contains_ownership_tag(want) && !t.tags.iter().any(|cur| cur.eq_ignore_ascii_case(want))
+        {
             add_tags.push(want.clone());
         }
     }
@@ -361,7 +373,7 @@ pub fn plan_transfer_tags_and_category(
     let mut remove_tags = Vec::new();
     for cur in &t.tags {
         let cur_low = cur.trim().to_ascii_lowercase();
-        if !managed_namespace.contains(&cur_low) {
+        if !managed_namespace.contains(&cur_low) || contains_ownership_tag(cur) {
             continue;
         }
         if managed_to_prune_if_unmatched.contains(&cur_low)
@@ -457,6 +469,8 @@ pub struct TransferAutomation {
     store: GuardianStore,
     transfers: TransferRouter,
     events: EventBus,
+    active_reader_check: Option<ActiveReaderCheck>,
+    scheduled_write_gate: Option<Arc<dyn monarr_core::ScheduledWriteGate>>,
 }
 
 impl TransferAutomation {
@@ -465,7 +479,22 @@ impl TransferAutomation {
             store,
             transfers,
             events,
+            active_reader_check: None,
+            scheduled_write_gate: None,
         }
+    }
+
+    pub fn with_active_reader_check(mut self, check: Option<ActiveReaderCheck>) -> Self {
+        self.active_reader_check = check;
+        self
+    }
+
+    pub fn with_scheduled_write_gate(
+        mut self,
+        gate: Option<Arc<dyn monarr_core::ScheduledWriteGate>>,
+    ) -> Self {
+        self.scheduled_write_gate = gate;
+        self
     }
 
     pub async fn run_pass(
@@ -475,17 +504,18 @@ impl TransferAutomation {
         mutation_policy: &MutationPolicy,
         dry_run_override: Option<bool>,
     ) -> Result<AutomationReport> {
-        if cfg.lock_dry_run && dry_run_override == Some(false) {
+        if cfg.general_cleanup_locked() && dry_run_override == Some(false) {
             return Err(MonarrError::Policy(
                 "guardian dry_run is locked in config; live automation refused".into(),
             ));
         }
-        let dry_run = cfg.lock_dry_run
+        let dry_run = cfg.general_cleanup_locked()
             || mutation_policy.lock_runtime_mutations
             || dry_run_override.unwrap_or(cfg.dry_run);
 
         let now = Utc::now();
-        let mut transfers = self.transfers.list_transfers().await?;
+        let mut transfers = self.transfers.list_transfers_for_prune(false).await?;
+        let ambiguous = crate::duplicate_hashes(transfers.iter().map(|t| t.info_hash.as_str()));
 
         // Hydration gate: hydrate whenever `noHL` or share-limit cleanup is enabled.
         let needs_nohl_hydration = cfg.tag_nohardlinks_enabled
@@ -572,11 +602,24 @@ impl TransferAutomation {
         let inode_ctx = self.store.load_protected_inode_context().await?;
 
         let mut disabled_default_share_limits = false;
+        let mut halted_by_fence = false;
         if cfg.disable_qbt_default_share_limits && !dry_run {
-            match self.transfers.disable_default_share_limits().await {
-                Ok(()) => disabled_default_share_limits = true,
+            let gate_res = monarr_core::ScheduledWritePermit::acquire(
+                self.scheduled_write_gate.as_deref(),
+                "guardian_automation_share_limits",
+                None,
+            )
+            .await;
+            match gate_res {
+                Ok(_permit) => match self.transfers.disable_default_share_limits().await {
+                    Ok(()) => disabled_default_share_limits = true,
+                    Err(e) => {
+                        warn!(error = %e, "disable_default_share_limits failed during automation pass");
+                    }
+                },
                 Err(e) => {
-                    warn!(error = %e, "disable_default_share_limits failed during automation pass");
+                    warn!(error = %e, "disable_default_share_limits held by writer fence during automation pass");
+                    halted_by_fence = true;
                 }
             }
         }
@@ -593,6 +636,13 @@ impl TransferAutomation {
         let mut audit_rows = Vec::new();
 
         for t in &transfers {
+            if halted_by_fence {
+                break;
+            }
+            if ambiguous.contains(&t.info_hash.trim().to_ascii_lowercase()) {
+                warn!(hash = %t.info_hash, "ambiguous transfer skipped during automation");
+                continue;
+            }
             let tag_plan = plan_transfer_tags_and_category(
                 t,
                 cfg,
@@ -624,13 +674,41 @@ impl TransferAutomation {
                 continue;
             }
 
+            if dry_run && self.store.verify_transfer(t).await.is_err() {
+                continue;
+            }
             if !dry_run && (has_tag_or_cat || has_sl_patch) {
+                let _permit = match monarr_core::ScheduledWritePermit::acquire(
+                    self.scheduled_write_gate.as_deref(),
+                    "guardian_automation_tune",
+                    None,
+                )
+                .await
+                {
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        warn!(hash = %t.info_hash, error = %err, "automation tune_transfer held by writer fence");
+                        diffs.push(AutomationTransferDiff {
+                            info_hash: t.info_hash.clone(),
+                            name: t.name.clone(),
+                            category_before: t.category.clone(),
+                            category_after: t.category.clone(),
+                            add_tags: Vec::new(),
+                            remove_tags: Vec::new(),
+                            share_limit_rule: sl_eval.matched_rule,
+                            share_limit_patched: false,
+                            cleanup_action: Some(format!("held_writer_fence ({err})")),
+                            skipped_hydration: tag_plan.skipped_hydration,
+                        });
+                        break;
+                    }
+                };
                 let mut combined = sl_eval.patch.clone().unwrap_or_default();
                 combined.category = tag_plan.new_category.clone();
                 combined.add_tags = tag_plan.add_tags.clone();
                 combined.remove_tags = tag_plan.remove_tags.clone();
 
-                if let Err(e) = self.transfers.tune_transfer(&t.info_hash, &combined).await {
+                if let Err(e) = tune_observed(&self.transfers, &self.store, t, &combined).await {
                     warn!(hash = %t.info_hash, error = %e, "automation tune_transfer failed");
                     continue;
                 }
@@ -647,36 +725,75 @@ impl TransferAutomation {
 
             let mut cleanup_action = None;
             if has_cleanup && !dry_run {
-                let del_policy = match sl_eval.cleanup_disposition {
-                    CleanupDisposition::DeleteTorrentOnly => DeletePolicy::TorrentOnly,
-                    CleanupDisposition::DeleteWithFiles => DeletePolicy::SafeHardlink,
-                    _ => DeletePolicy::SafeHardlink,
-                };
-                match remove_transfer_with_verified_cleanup(
-                    &self.transfers,
-                    self.store.database(),
-                    t,
-                    del_policy,
+                let _permit = match monarr_core::ScheduledWritePermit::acquire(
+                    self.scheduled_write_gate.as_deref(),
+                    "guardian_automation_cleanup",
+                    None,
                 )
                 .await
                 {
-                    Ok(removed_files) => {
-                        cleaned_up += 1;
-                        let act_label = format!(
-                            "{:?} (unlinked {removed_files} file(s))",
-                            sl_eval.cleanup_disposition
-                        );
-                        cleanup_action = Some(act_label.clone());
-                        audit_rows.push((
-                            t.info_hash.clone(),
-                            "ShareLimitCleanup".to_string(),
-                            "automation_cleanup".to_string(),
-                            false,
-                            sl_eval.cleanup_reason.clone().unwrap_or(act_label),
-                        ));
+                    Ok(permit) => permit,
+                    Err(err) => {
+                        warn!(hash = %t.info_hash, error = %err, "automation share-limit cleanup held by writer fence");
+                        diffs.push(AutomationTransferDiff {
+                            info_hash: t.info_hash.clone(),
+                            name: t.name.clone(),
+                            category_before: t.category.clone(),
+                            category_after: tag_plan
+                                .new_category
+                                .clone()
+                                .or_else(|| t.category.clone()),
+                            add_tags: tag_plan.add_tags,
+                            remove_tags: tag_plan.remove_tags,
+                            share_limit_rule: sl_eval.matched_rule,
+                            share_limit_patched: has_sl_patch,
+                            cleanup_action: Some(format!("held_writer_fence ({err})")),
+                            skipped_hydration: tag_plan.skipped_hydration,
+                        });
+                        break;
                     }
-                    Err(e) => {
-                        warn!(hash = %t.info_hash, error = %e, "share-limit cleanup removal failed");
+                };
+                if self.active_reader_check.as_ref().is_some_and(|f| f(t)) {
+                    cleanup_action = Some("deferred_active_reader".to_string());
+                } else {
+                    let del_policy = match sl_eval.cleanup_disposition {
+                        CleanupDisposition::DeleteTorrentOnly => DeletePolicy::TorrentOnly,
+                        CleanupDisposition::DeleteWithFiles => DeletePolicy::SafeHardlink,
+                        _ => DeletePolicy::SafeHardlink,
+                    };
+                    let mut ctx =
+                        share_limits::TransferSafetyContext::for_guardian(cfg, rules, now);
+                    ctx.delete_policy = Some(del_policy);
+                    let (decision, _, _) =
+                        share_limits::evaluate_transfer_decision_with_context(t, &ctx, now);
+                    match remove_transfer_with_guardian_evidence(
+                        &self.transfers,
+                        self.store.database(),
+                        t,
+                        del_policy,
+                        self.active_reader_check.clone(),
+                        Some(decision.facts),
+                    )
+                    .await
+                    {
+                        Ok(removed_files) => {
+                            cleaned_up += 1;
+                            let act_label = format!(
+                                "{:?} (unlinked {removed_files} file(s))",
+                                sl_eval.cleanup_disposition
+                            );
+                            cleanup_action = Some(act_label.clone());
+                            audit_rows.push((
+                                t.info_hash.clone(),
+                                "ShareLimitCleanup".to_string(),
+                                "automation_cleanup".to_string(),
+                                false,
+                                sl_eval.cleanup_reason.clone().unwrap_or(act_label),
+                            ));
+                        }
+                        Err(e) => {
+                            warn!(hash = %t.info_hash, error = %e, "share-limit cleanup removal failed");
+                        }
                     }
                 }
             } else if sl_eval.cleanup_disposition != CleanupDisposition::None {
@@ -744,156 +861,431 @@ impl TransferAutomation {
     }
 }
 
-/// Removes a transfer safely using `DeletePolicy`:
-/// - On `Qbittorrent` with `DeletePolicy::SafeHardlink`, removes the torrent with `TorrentOnly`
-///   (`deleteFiles=false`) and then explicitly deletes ONLY files verified `nlink == 1` via
-///   `StorageEngine::delete_with_policy`, preventing both shared-hardlink deletion AND qBit orphan leaks.
+pub(crate) fn same_observation(audited: &TransferInfo, current: &TransferInfo) -> Result<()> {
+    if current.backend != audited.backend
+        || !current
+            .instance_id
+            .eq_ignore_ascii_case(&audited.instance_id)
+        || !current.info_hash.eq_ignore_ascii_case(&audited.info_hash)
+        || current.id != audited.id
+        || current.added_at != audited.added_at
+        || audited.info_hash_v2.as_ref().is_some_and(|v2| {
+            !current
+                .info_hash_v2
+                .as_ref()
+                .is_some_and(|v| v.eq_ignore_ascii_case(v2))
+        })
+    {
+        return Err(MonarrError::Policy("audited transfer changed".into()));
+    }
+    Ok(())
+}
+
+pub(crate) async fn tune_observed(
+    transfers: &TransferRouter,
+    store: &GuardianStore,
+    audited: &TransferInfo,
+    patch: &monarr_core::TransferTuningPatch,
+) -> Result<()> {
+    if patch
+        .add_tags
+        .iter()
+        .chain(&patch.remove_tags)
+        .any(|tag| contains_ownership_tag(tag))
+    {
+        return Err(MonarrError::Policy(
+            "Guardian cannot change Monarr ownership tags".into(),
+        ));
+    }
+    if share_limits::is_unsafe_client_share_limit_action(patch.share_limit_action.as_deref()) {
+        return Err(MonarrError::Policy(
+            "Guardian refuses client-delegated share_limit_action Remove/RemoveWithContent; use Stop and verified cleanup".into(),
+        ));
+    }
+    let (owner, mut current) = transfers
+        .lookup_unique_transfer(&audited.info_hash)
+        .await?
+        .ok_or_else(|| MonarrError::Policy("audited transfer unavailable".into()))?;
+    current.instance_id = owner.instance_id().to_owned();
+    same_observation(audited, &current)?;
+    store.verify_transfer(&current).await?;
+    owner.tune_transfer(&current.info_hash, patch).await
+}
+
+/// Remove a public transfer on its audited instance. Private removals require
+/// the owning Guardian service's evaluated tracker policy.
 pub async fn remove_transfer_with_verified_cleanup(
     transfers: &TransferRouter,
     db: &monarr_db::Database,
     t: &TransferInfo,
     policy: DeletePolicy,
 ) -> Result<usize> {
-    if policy == DeletePolicy::TorrentOnly {
-        transfers
-            .control_transfer(
-                &t.info_hash,
-                TransferAction::Remove,
-                DeletePolicy::TorrentOnly,
-            )
-            .await?;
-        return Ok(0);
-    }
+    remove_transfer_with_verified_cleanup_checked(transfers, db, t, policy, None).await
+}
 
-    let mut file_paths: Vec<std::path::PathBuf> = t.files.iter().map(|f| f.path.clone()).collect();
-    if file_paths.is_empty() {
-        let mut single = vec![t.clone()];
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            transfers.hydrate_transfers(&mut single),
+pub async fn remove_transfer_with_verified_cleanup_checked(
+    transfers: &TransferRouter,
+    db: &monarr_db::Database,
+    t: &TransferInfo,
+    policy: DeletePolicy,
+    active_reader_check: Option<ActiveReaderCheck>,
+) -> Result<usize> {
+    remove_transfer_with_guardian_evidence(transfers, db, t, policy, active_reader_check, None)
+        .await
+}
+
+pub(crate) async fn remove_transfer_with_guardian_evidence(
+    transfers: &TransferRouter,
+    db: &monarr_db::Database,
+    t: &TransferInfo,
+    policy: DeletePolicy,
+    active_reader_check: Option<ActiveReaderCheck>,
+    evidence: Option<SafetyEvidenceFacts>,
+) -> Result<usize> {
+    let (deleted, attempt) = detach_verified_transfer_checked(
+        transfers,
+        db,
+        t,
+        policy,
+        false,
+        active_reader_check,
+        evidence,
+    )
+    .await?;
+    if let Some(owner) = attempt {
+        db.confirm_torrent_removal(&owner).await?;
+    }
+    Ok(deleted)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuardianAuthorityState {
+    attempt: Option<monarr_core::TransferAttemptRef>,
+    binding: Option<(String, String, bool)>,
+    crossseed_count: i64,
+    snapshot: Option<(String, String, String, String)>,
+    file_stamps: Vec<(u64, u64, u64)>,
+}
+
+async fn capture_guardian_authority(
+    store: &GuardianStore,
+    t: &TransferInfo,
+    policy: DeletePolicy,
+    require_pending: bool,
+) -> Result<GuardianAuthorityState> {
+    let attempt = if require_pending {
+        Some(
+            store
+                .cleanup_attempt(t)
+                .await?
+                .ok_or_else(|| MonarrError::Policy("missing Guardian acquisition target".into()))?,
         )
-        .await;
-        file_paths = single
-            .into_iter()
-            .flat_map(|item| item.files.into_iter().map(|f| f.path))
-            .collect();
+    } else {
+        store.verify_transfer(t).await?
+    };
+
+    let mut file_stamps = Vec::with_capacity(t.files.len());
+    let mut file_paths = Vec::with_capacity(t.files.len());
+    if policy == DeletePolicy::ForceDelete {
+        if t.files.is_empty() && t.total_bytes > 0 {
+            return Err(MonarrError::Policy(
+                "ForceDelete refused: unhydrated file manifest cannot verify hardlinks or library links".into(),
+            ));
+        }
+        for f in &t.files {
+            let sym = std::fs::symlink_metadata(&f.path).map_err(|_| {
+                MonarrError::Policy(
+                    "ForceDelete refused: transfer file missing or unstatable".into(),
+                )
+            })?;
+            if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+                return Err(MonarrError::Policy(
+                    "ForceDelete refused: transfer file is a symlink or non-regular file".into(),
+                ));
+            }
+            let id = StorageEngine::inspect_file(&f.path)?;
+            if id.nlink > 1 {
+                return Err(MonarrError::Policy(
+                    "ForceDelete refused: transfer file has shared hardlinks (nlink > 1)".into(),
+                ));
+            }
+            file_stamps.push((id.dev, id.ino, id.nlink));
+            file_paths.push(f.path.to_string_lossy().into_owned());
+        }
+    } else {
+        for f in &t.files {
+            if let Ok(id) = StorageEngine::inspect_file(&f.path) {
+                file_stamps.push((id.dev, id.ino, id.nlink));
+                file_paths.push(f.path.to_string_lossy().into_owned());
+            }
+        }
     }
 
-    // For SafeHardlink on qBittorrent (or any backend), translate remote->local paths, check
-    // cross-seed sibling references across all active instances, verify nlink == 1 per file
-    // via StorageEngine, remove the torrent with TorrentOnly, and unlink only verified unshared files.
-    if policy == DeletePolicy::SafeHardlink {
-        let inst = (!t.instance_id.is_empty()).then_some(t.instance_id.as_str());
-        let local_save_root = transfers
-            .translate_remote_to_local_for_instance(inst, &t.save_path)
-            .await
-            .unwrap_or_else(|_| t.save_path.clone());
-
-        let mut local_file_paths = Vec::with_capacity(file_paths.len());
-        for p in &file_paths {
-            let local_p = transfers
-                .translate_remote_to_local_for_instance(inst, p)
-                .await
-                .unwrap_or_else(|_| p.clone());
-            local_file_paths.push(local_p);
-        }
-
-        // Cross-seed sibling protection across ALL active transfer instances: even if a sibling
-        // torrent on another qBittorrent instance points directly to the same file path (nlink == 1
-        // without hardlink), never delete any path or inode referenced by another active transfer.
-        let mut sibling_paths: HashSet<std::path::PathBuf> = HashSet::new();
-        let mut sibling_inodes: HashSet<(u64, u64)> = HashSet::new();
-        if let Ok(all_transfers) = transfers.list_transfers().await {
-            for other in all_transfers {
-                if other.info_hash.eq_ignore_ascii_case(&t.info_hash) {
-                    continue;
-                }
-                let other_inst =
-                    (!other.instance_id.is_empty()).then_some(other.instance_id.as_str());
-                for f in &other.files {
-                    let other_local = transfers
-                        .translate_remote_to_local_for_instance(other_inst, &f.path)
-                        .await
-                        .unwrap_or_else(|_| f.path.clone());
-                    if let Ok(canon) = std::fs::canonicalize(&other_local) {
-                        sibling_paths.insert(canon);
-                    } else {
-                        sibling_paths.insert(other_local.clone());
+    let hash_low = t.info_hash.trim().to_ascii_lowercase();
+    let stamps_for_db = file_stamps.clone();
+    let paths_for_db = file_paths;
+    let is_force = policy == DeletePolicy::ForceDelete;
+    let (binding, crossseed_count, snapshot) = store
+        .database()
+        .with_conn(move |conn| {
+            use monarr_db::rusqlite::{params, OptionalExtension};
+            let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+            let binding = conn
+                .query_row(
+                    "SELECT id, state, blocklisted FROM transfer_bindings WHERE info_hash = ?1 COLLATE NOCASE",
+                    [&hash_low],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let crossseed_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM crossseed_records WHERE LOWER(source_info_hash) = ?1 OR LOWER(candidate_info_hash) = ?1",
+                    [&hash_low],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if is_force && crossseed_count > 0 {
+                return Err(MonarrError::Policy(
+                    "ForceDelete refused: transfer is referenced by cross-seed records".into(),
+                ));
+            }
+            for ((dev, ino, _), path_s) in stamps_for_db.iter().zip(paths_for_db.iter()) {
+                let dev_i = i64::try_from(*dev).unwrap_or(i64::MAX);
+                let ino_i = i64::try_from(*ino).unwrap_or(i64::MAX);
+                if is_force {
+                    let library_owned: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM media_files
+                                WHERE superseded = 0
+                                  AND (path = ?3 OR (?2 > 0 AND dev = ?1 AND ino = ?2))
+                            )",
+                            params![dev_i, ino_i, path_s],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_err)?;
+                    if library_owned {
+                        return Err(MonarrError::Policy(
+                            "ForceDelete refused: file belongs to active library media".into(),
+                        ));
                     }
-                    if let Ok(id) = StorageEngine::inspect_file(&other_local) {
-                        sibling_inodes.insert((id.dev, id.ino));
+                }
+                if *ino > 0 {
+                    let busy_media: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM media_files mf
+                                WHERE mf.superseded = 0 AND mf.dev = ?1 AND mf.ino = ?2
+                                  AND (
+                                    EXISTS(SELECT 1 FROM reader_deliveries rd WHERE rd.media_file_id = mf.id AND rd.state = 'claimed')
+                                    OR EXISTS(SELECT 1 FROM import_effects ie WHERE ie.media_file_id = mf.id AND ie.state IN ('held', 'reserved'))
+                                    OR EXISTS(SELECT 1 FROM postprocess_jobs pj WHERE pj.media_file_id = mf.id AND pj.status = 'running')
+                                    OR EXISTS(SELECT 1 FROM retention_queue rq WHERE rq.catalog_item_id = mf.catalog_item_id AND rq.status IN ('staging', 'restoring'))
+                                    OR EXISTS(SELECT 1 FROM kv_settings k WHERE k.key = 'publication.rename.v1.' || mf.id AND coalesce(json_extract(k.value_json, '$.committed'), 0) = 0)
+                                  )
+                            )",
+                            params![dev_i, ino_i],
+                            |r| r.get(0),
+                        )
+                        .map_err(db_err)?;
+                    if busy_media {
+                        return Err(MonarrError::Policy(
+                            "Guardian transfer file has active reader or media operation".into(),
+                        ));
                     }
                 }
             }
-        }
-
-        transfers
-            .control_transfer(
-                &t.info_hash,
-                TransferAction::Remove,
-                DeletePolicy::TorrentOnly,
-            )
-            .await?;
-
-        let storage = StorageEngine::new(db.clone());
-        let mut deleted = 0usize;
-        let mut parent_dirs: HashSet<std::path::PathBuf> = HashSet::new();
-        for p in &local_file_paths {
-            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            let shared_with_sibling = sibling_paths.contains(&canon)
-                || StorageEngine::inspect_file(p)
-                    .ok()
-                    .is_some_and(|id| sibling_inodes.contains(&(id.dev, id.ino)));
-            if shared_with_sibling {
-                continue;
-            }
-            match storage
-                .delete_with_policy(p, DeletePolicy::SafeHardlink, false)
-                .await
-            {
-                Ok(outcome) if outcome.deleted => {
-                    deleted += 1;
-                    if let Some(parent) = p.parent() {
-                        if parent != local_save_root {
-                            parent_dirs.insert(parent.to_path_buf());
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!(path = %p.display(), error = %e, "verified safe_hardlink file delete failed");
-                }
-            }
-        }
-        // Best-effort cleanup of empty torrent subdirectories (never removing save_path itself).
-        for dir in parent_dirs {
-            let save_root = local_save_root.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut cur = Some(dir);
-                while let Some(d) = cur {
-                    if d == save_root {
-                        break;
-                    }
-                    if std::fs::remove_dir(&d).is_err() {
-                        break;
-                    }
-                    cur = d.parent().map(Path::to_path_buf);
-                }
-            })
-            .await;
-        }
-        return Ok(deleted);
-    }
-
-    // ForceDelete
-    transfers
-        .control_transfer(
-            &t.info_hash,
-            TransferAction::Remove,
-            DeletePolicy::ForceDelete,
-        )
+            let snapshot = conn
+                .query_row(
+                    "SELECT backend, instance_id, remote_id, added_at FROM transfers WHERE info_hash = ?1 COLLATE NOCASE",
+                    [&hash_low],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(db_err)?;
+            Ok((binding, crossseed_count, snapshot))
+        })
         .await?;
-    Ok(file_paths.len())
+    if binding.as_ref().is_some_and(|(_, state, _)| {
+        matches!(
+            state.as_str(),
+            "ready_to_import" | "importing" | "pending_unpack"
+        )
+    }) {
+        return Err(MonarrError::Policy(
+            "Guardian transfer has active import state".into(),
+        ));
+    }
+    Ok(GuardianAuthorityState {
+        attempt,
+        binding,
+        crossseed_count,
+        snapshot,
+        file_stamps,
+    })
+}
+
+/// Cleanuperr must confirm the remote effect before it can blocklist the
+/// original binding. Keep that binding addressable until the caller commits.
+pub(crate) async fn detach_verified_transfer_checked(
+    transfers: &TransferRouter,
+    db: &monarr_db::Database,
+    t: &TransferInfo,
+    policy: DeletePolicy,
+    require_pending: bool,
+    active_reader_check: Option<ActiveReaderCheck>,
+    evidence: Option<SafetyEvidenceFacts>,
+) -> Result<(usize, Option<monarr_core::TransferAttemptRef>)> {
+    // Keep the router's nested removal futures off the scheduler's stack.
+    Box::pin(detach_with_final_check(
+        transfers,
+        db,
+        t,
+        policy,
+        require_pending,
+        active_reader_check,
+        evidence,
+        None,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn detach_with_final_check(
+    transfers: &TransferRouter,
+    db: &monarr_db::Database,
+    t: &TransferInfo,
+    policy: DeletePolicy,
+    require_pending: bool,
+    active_reader_check: Option<ActiveReaderCheck>,
+    evidence: Option<SafetyEvidenceFacts>,
+    withdrawal: Option<Arc<super::withdrawal::Guard>>,
+) -> Result<(usize, Option<monarr_core::TransferAttemptRef>)> {
+    if active_reader_check.as_ref().is_some_and(|f| f(t)) {
+        return Err(MonarrError::Policy(
+            "active media reader holds file; refusing transfer removal".into(),
+        ));
+    }
+    let store = GuardianStore::new(db.clone());
+    let initial = capture_guardian_authority(&store, t, policy, require_pending).await?;
+    let attempt = initial.attempt.clone();
+    let reader_check_late = active_reader_check.clone();
+    let validate = |current: &TransferInfo| {
+        same_observation(t, current)?;
+        if current.save_path != t.save_path
+            || current.category != t.category
+            || current.tags != t.tags
+            || current.is_private != t.is_private
+            || current.tracker_domain != t.tracker_domain
+            || current.seed_time_secs < t.seed_time_secs
+            || current.ratio < t.ratio
+            || current.state != t.state
+            || current.downloaded_bytes != t.downloaded_bytes
+            || current.progress != t.progress
+        {
+            return Err(MonarrError::Policy(
+                "transfer changed after Guardian approval".into(),
+            ));
+        }
+        Ok(())
+    };
+    let authority = move |current: TransferInfo| {
+        let store = store.clone();
+        let initial = initial.clone();
+        let reader_check_late = reader_check_late.clone();
+        let withdrawal = withdrawal.clone();
+        async move {
+            if let Some(guard) = withdrawal {
+                Box::pin(guard.before_detach(&current)).await?;
+            }
+            if reader_check_late.as_ref().is_some_and(|f| f(&current)) {
+                return Err(MonarrError::Policy(
+                    "active media reader opened before removal; failing closed".into(),
+                ));
+            }
+            let current_state =
+                capture_guardian_authority(&store, &current, policy, require_pending).await?;
+            if current_state != initial {
+                return Err(MonarrError::Policy(
+                    "Guardian transfer owner or protected state changed before removal".into(),
+                ));
+            }
+            Ok(())
+        }
+    };
+    // Hash approvals cannot distinguish a newly appeared sibling. Require
+    // exactly one fresh match across the fleet in both cases.
+    let storage = StorageEngine::new(db.clone());
+    let hashes = std::slice::from_ref(&t.info_hash);
+    let report = if let Some(mut facts) = evidence {
+        let generation = attempt
+            .as_ref()
+            .and_then(|a| i64::try_from(a.generation).ok());
+        let job = attempt.as_ref().map(|a| a.job_id.clone());
+        if (attempt.is_some() && generation.is_none())
+            || (facts.attempt_generation.is_some() && facts.attempt_generation != generation)
+            || (facts.writer_lease.owner_job_id.is_some() && facts.writer_lease.owner_job_id != job)
+            || facts.writer_lease.attempt_generation != facts.attempt_generation
+        {
+            return Err(MonarrError::Policy(
+                "Guardian safety evidence has a stale transfer owner".into(),
+            ));
+        }
+        facts.attempt_generation = generation;
+        facts.writer_lease.attempt_generation = generation;
+        facts.writer_lease.owner_job_id = job;
+        let evidence =
+            std::collections::HashMap::from([(t.info_hash.trim().to_ascii_lowercase(), facts)]);
+        transfers
+            .remove_transfers_reviewed(
+                &storage,
+                None,
+                hashes,
+                policy,
+                monarr_core::RemovalApplyAuth::AutomatedPolicy {
+                    scheduler_owner: "guardian".into(),
+                    policy_digest: None,
+                },
+                &evidence,
+                None,
+                true,
+                None,
+                validate,
+                authority,
+            )
+            .await?
+    } else {
+        transfers
+            .remove_transfers_with_authority(
+                &storage, None, hashes, policy, false, validate, authority,
+            )
+            .await?
+    };
+    if let Some(reference) = &attempt {
+        let owner = transfers
+            .backend_for_instance(&reference.instance_id)
+            .await
+            .ok_or_else(|| MonarrError::Policy("Guardian removal unconfirmed".into()))?;
+        if !owner.owns_attempt(reference)
+            || owner
+                .removal_inventory(false)
+                .await?
+                .iter()
+                .any(|row| row.info_hash.eq_ignore_ascii_case(&reference.info_hash))
+        {
+            return Err(MonarrError::Policy("Guardian removal unconfirmed".into()));
+        }
+    }
+    // Count only payloads staged after confirmed detach, including force requests.
+    Ok((report.deleted_files, attempt))
 }
 
 #[cfg(test)]
@@ -902,6 +1294,17 @@ mod tests {
     use chrono::Duration as ChronoDuration;
     use monarr_core::TransferBackendKind;
     use std::path::PathBuf;
+
+    fn guardian_evidence(t: &TransferInfo, policy: DeletePolicy) -> SafetyEvidenceFacts {
+        let now = Utc::now();
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+        let mut ctx = share_limits::TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx.delete_policy = Some(policy);
+        share_limits::evaluate_transfer_decision_with_context(t, &ctx, now)
+            .0
+            .facts
+    }
 
     fn sample_transfer(
         status: Option<&str>,
@@ -990,5 +1393,1025 @@ mod tests {
             .add_tags
             .iter()
             .any(|tag| tag.eq_ignore_ascii_case("issue")));
+    }
+
+    #[tokio::test]
+    async fn force_delete_detaches_without_remote_purge_and_stages_verified_files() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::{TransferAction, TransferBackend, TransferFile};
+        use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+
+        struct ForceBackend {
+            transfers: StdRwLock<Vec<TransferInfo>>,
+            commands: StdMutex<Vec<(TransferAction, DeletePolicy)>>,
+        }
+
+        #[async_trait]
+        impl TransferBackend for ForceBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "force-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.read().unwrap().clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: TransferAction,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                self.commands.lock().unwrap().push((action, delete_policy));
+                if action == TransferAction::Remove {
+                    self.transfers
+                        .write()
+                        .unwrap()
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = monarr_db::Database::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.mkv");
+        std::fs::write(&file_path, b"payload").unwrap();
+
+        let now = Utc::now();
+        let mut tr = sample_transfer(None, 10, now);
+        tr.id = "force1".into();
+        tr.info_hash = "force1".into();
+        tr.instance_id = "force-qbit".into();
+        tr.save_path = dir.path().to_path_buf();
+        tr.files = vec![TransferFile {
+            path: file_path.clone(),
+            size_bytes: 7,
+            progress: 1.0,
+            ..Default::default()
+        }];
+
+        let backend = Arc::new(ForceBackend {
+            transfers: StdRwLock::new(vec![tr.clone()]),
+            commands: StdMutex::new(Vec::new()),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let err =
+            remove_transfer_with_verified_cleanup(&router, &db, &tr, DeletePolicy::ForceDelete)
+                .await
+                .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("requires verified Guardian tracker duty evidence"),
+            "{err}"
+        );
+        assert!(backend.commands.lock().unwrap().is_empty());
+        assert!(file_path.exists());
+        let deleted = remove_transfer_with_guardian_evidence(
+            &router,
+            &db,
+            &tr,
+            DeletePolicy::ForceDelete,
+            None,
+            Some(guardian_evidence(&tr, DeletePolicy::ForceDelete)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(deleted, 1);
+        assert_eq!(
+            *backend.commands.lock().unwrap(),
+            vec![(TransferAction::Remove, DeletePolicy::TorrentOnly)]
+        );
+        assert!(!file_path.exists());
+        let receipts = dir.path().join(".RecycleBin/.monarr-receipts");
+        let receipt = std::fs::read_dir(receipts)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        TransferRouter::restore_staged_from_receipt(&receipt).unwrap();
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"payload");
+    }
+
+    #[tokio::test]
+    async fn detach_verified_transfer_authority_rejects_late_state_changes_with_zero_removals() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::{TransferAction, TransferBackendKind};
+        use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+
+        #[derive(Clone, Copy)]
+        enum InventoryMutation {
+            ChangedGeneration,
+            MirrorSnapshot,
+            LatePendingCrossseed,
+            SeedingBinding,
+            ActiveImportBinding,
+        }
+
+        struct AuthorityInventoryBackend {
+            transfers: StdRwLock<Vec<TransferInfo>>,
+            commands: StdMutex<Vec<(TransferAction, DeletePolicy)>>,
+            db: monarr_db::Database,
+            mutation: StdMutex<Option<InventoryMutation>>,
+        }
+
+        #[async_trait]
+        impl TransferBackend for AuthorityInventoryBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "auth-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                let next = self.mutation.lock().unwrap().take();
+                if let Some(kind) = next {
+                    let hash = self.transfers.read().unwrap()[0].info_hash.clone();
+                    self.db
+                        .with_conn(move |conn| {
+                            let db_err =
+                                |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                            match kind {
+                                InventoryMutation::ChangedGeneration => {
+                                    conn.execute(
+                                        "UPDATE torrent_attempts SET generation = 2 WHERE info_hash = ?1",
+                                        [&hash],
+                                    )
+                                    .map_err(db_err)?;
+                                }
+                                InventoryMutation::MirrorSnapshot => {
+                                    conn.execute(
+                                        "INSERT INTO transfers
+                                         SELECT info_hash, name, backend, state, is_private, tracker_domain,
+                                                tracker_status, category, save_path, total_bytes, downloaded_bytes,
+                                                uploaded_bytes, ratio, seed_time_secs, added_at, completed_at,
+                                                updated_at, 'mirror-qbit', remote_id, tags_json, info_hash_v2
+                                         FROM transfers WHERE info_hash = ?1",
+                                        [&hash],
+                                    )
+                                    .map_err(db_err)?;
+                                }
+                                InventoryMutation::LatePendingCrossseed => {
+                                    conn.execute(
+                                        "INSERT INTO kv_settings (key, value_json, updated_at)
+                                         VALUES (?1, '{\"stage\":\"submitting\"}', 'now')",
+                                        [format!("bt.crossseed.v1.{}", hash.to_ascii_lowercase())],
+                                    )
+                                    .map_err(db_err)?;
+                                }
+                                InventoryMutation::SeedingBinding => {
+                                    conn.execute(
+                                        "UPDATE transfer_bindings SET state = 'seeding'
+                                         WHERE info_hash = ?1 COLLATE NOCASE",
+                                        [&hash],
+                                    )
+                                    .map_err(db_err)?;
+                                }
+                                InventoryMutation::ActiveImportBinding => {
+                                    conn.execute(
+                                        "UPDATE transfer_bindings SET state = 'importing'
+                                         WHERE info_hash = ?1 COLLATE NOCASE",
+                                        [&hash],
+                                    )
+                                    .map_err(db_err)?;
+                                }
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                }
+                Ok(self.transfers.read().unwrap().clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: TransferAction,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                self.commands.lock().unwrap().push((action, delete_policy));
+                if action == TransferAction::Remove {
+                    self.transfers
+                        .write()
+                        .unwrap()
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let cases = [
+            (
+                "changed_generation",
+                InventoryMutation::ChangedGeneration,
+                false,
+            ),
+            ("mirror_snapshot", InventoryMutation::MirrorSnapshot, false),
+            (
+                "late_pending_crossseed",
+                InventoryMutation::LatePendingCrossseed,
+                false,
+            ),
+            ("seeding_binding", InventoryMutation::SeedingBinding, true),
+            (
+                "active_import_binding",
+                InventoryMutation::ActiveImportBinding,
+                false,
+            ),
+        ];
+
+        let now = Utc::now();
+        for (label, mutation, require_pending) in cases {
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let mut tr = sample_transfer(None, 10, now);
+            tr.id = "authhash1".into();
+            tr.info_hash = "authhash1".into();
+            tr.instance_id = "auth-qbit".into();
+            tr.tags = vec!["monarr-auth1".into()];
+
+            let binding_state = if require_pending {
+                "stalled"
+            } else {
+                "snatched"
+            };
+            db.with_conn(move |c| {
+                c.execute_batch(&format!(
+                    "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                        VALUES ('movie','movie','Movie','/media','now','now');
+                     INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation,ended_at)
+                        VALUES ('auth1','qbittorrent','auth-qbit','authhash1','{{}}','authhash1','now','now',1,NULL);
+                     INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,state,created_at,updated_at)
+                        VALUES ('auth1','authhash1','movie','auth1','Movie','{binding_state}','now','now');"
+                ))
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+            db.upsert_transfer(&tr).await.unwrap();
+
+            let backend = Arc::new(AuthorityInventoryBackend {
+                transfers: StdRwLock::new(vec![tr.clone()]),
+                commands: StdMutex::new(Vec::new()),
+                db: db.clone(),
+                mutation: StdMutex::new(Some(mutation)),
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let res = detach_verified_transfer_checked(
+                &router,
+                &db,
+                &tr,
+                DeletePolicy::TorrentOnly,
+                require_pending,
+                None,
+                Some(guardian_evidence(&tr, DeletePolicy::TorrentOnly)),
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "expected authority rejection for '{label}', got {res:?}"
+            );
+            assert!(
+                backend.commands.lock().unwrap().is_empty(),
+                "expected zero removals for '{label}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn tune_observed_refuses_remove_with_content_action() {
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::TransferTuningPatch;
+
+        let db = monarr_db::Database::open_in_memory().unwrap();
+        let store = GuardianStore::new(db);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let tr = sample_transfer(None, 5, Utc::now());
+
+        for unsafe_action in ["RemoveWithContent", "Remove", "remove_with_content"] {
+            let patch = TransferTuningPatch {
+                share_limit_action: Some(unsafe_action.into()),
+                ..Default::default()
+            };
+            let err = tune_observed(&router, &store, &tr, &patch)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Remove/RemoveWithContent"),
+                "expected RemoveWithContent refusal for {unsafe_action}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn force_delete_refuses_library_hardlink_active_reader_and_multi_binding() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::{TransferAction, TransferBackend, TransferFile};
+        use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+
+        struct GuardedBackend {
+            inst: String,
+            transfers: StdRwLock<Vec<TransferInfo>>,
+            commands: StdMutex<Vec<(TransferAction, DeletePolicy)>>,
+        }
+        #[async_trait]
+        impl TransferBackend for GuardedBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                &self.inst
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.read().unwrap().clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: TransferAction,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                self.commands.lock().unwrap().push((action, delete_policy));
+                if action == TransferAction::Remove {
+                    self.transfers
+                        .write()
+                        .unwrap()
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let now = Utc::now();
+
+        // 1. ForceDelete refuses shared hardlink (nlink > 1).
+        {
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let dl_path = dir.path().join("dl.mkv");
+            let lib_path = dir.path().join("lib.mkv");
+            std::fs::write(&dl_path, b"shared-seed").unwrap();
+            std::fs::hard_link(&dl_path, &lib_path).unwrap();
+
+            let mut tr = sample_transfer(None, 10, now);
+            tr.id = "fd-hl".into();
+            tr.info_hash = "fd-hl".into();
+            tr.instance_id = "qbit-fd".into();
+            tr.save_path = dir.path().to_path_buf();
+            tr.files = vec![TransferFile {
+                path: dl_path.clone(),
+                size_bytes: 11,
+                progress: 1.0,
+                ..Default::default()
+            }];
+            let backend = Arc::new(GuardedBackend {
+                inst: "qbit-fd".into(),
+                transfers: StdRwLock::new(vec![tr.clone()]),
+                commands: StdMutex::new(Vec::new()),
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let err =
+                remove_transfer_with_verified_cleanup(&router, &db, &tr, DeletePolicy::ForceDelete)
+                    .await
+                    .unwrap_err();
+            assert!(err.to_string().contains("shared hardlinks"), "err={err}");
+            assert!(backend.commands.lock().unwrap().is_empty());
+            assert!(dl_path.exists() && lib_path.exists());
+        }
+
+        // 2. ForceDelete refuses active library media_files inode even with nlink == 1.
+        {
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("lib-owned.mkv");
+            std::fs::write(&path, b"library-file").unwrap();
+            let id = StorageEngine::inspect_file(&path).unwrap();
+            let path_s = path.to_string_lossy().into_owned();
+            db.with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                     VALUES ('m1','movie','Movie','/lib','now','now')",
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                c.execute(
+                    "INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,imported_at)
+                     VALUES ('mf1','m1',?1,?2,?3,?4,'now')",
+                    monarr_db::rusqlite::params![
+                        path_s,
+                        id.size_bytes as i64,
+                        id.dev as i64,
+                        id.ino as i64
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let mut tr = sample_transfer(None, 10, now);
+            tr.id = "fd-lib".into();
+            tr.info_hash = "fd-lib".into();
+            tr.instance_id = "qbit-fd".into();
+            tr.save_path = dir.path().to_path_buf();
+            tr.files = vec![TransferFile {
+                path: path.clone(),
+                size_bytes: id.size_bytes,
+                progress: 1.0,
+                ..Default::default()
+            }];
+            let backend = Arc::new(GuardedBackend {
+                inst: "qbit-fd".into(),
+                transfers: StdRwLock::new(vec![tr.clone()]),
+                commands: StdMutex::new(Vec::new()),
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let err =
+                remove_transfer_with_verified_cleanup(&router, &db, &tr, DeletePolicy::ForceDelete)
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("active library media"),
+                "err={err}"
+            );
+            assert!(backend.commands.lock().unwrap().is_empty());
+        }
+
+        // 3. Multi-binding / mixed resolved + unresolved transfer_file_bindings blocks removal.
+        {
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pack.mkv");
+            std::fs::write(&path, b"pack-ep").unwrap();
+            db.with_conn(|c| {
+                c.execute_batch(
+                    "INSERT INTO transfer_file_bindings(info_hash,file_index,relative_path,size_bytes,catalog_item_id,match_source,confidence,imported_at,updated_at,binding_id)
+                     VALUES ('fd-multi',0,'ep1.mkv',7,'tv1','metainfo',1.0,'now','now','b1'),
+                            ('fd-multi',1,'ep2.mkv',7,'tv1','metainfo',1.0,NULL,'now','b1');",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+
+            let mut tr = sample_transfer(None, 10, now);
+            tr.id = "fd-multi".into();
+            tr.info_hash = "fd-multi".into();
+            tr.instance_id = "qbit-fd".into();
+            tr.save_path = dir.path().to_path_buf();
+            tr.files = vec![TransferFile {
+                path,
+                size_bytes: 7,
+                progress: 1.0,
+                ..Default::default()
+            }];
+            let backend = Arc::new(GuardedBackend {
+                inst: "qbit-fd".into(),
+                transfers: StdRwLock::new(vec![tr.clone()]),
+                commands: StdMutex::new(Vec::new()),
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let err =
+                remove_transfer_with_verified_cleanup(&router, &db, &tr, DeletePolicy::TorrentOnly)
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("Guardian transfer owner"),
+                "err={err}"
+            );
+            assert!(backend.commands.lock().unwrap().is_empty());
+        }
+
+        // 4. Active DB reader_deliveries claim ('claimed') blocks removal even under TorrentOnly.
+        {
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("book.epub");
+            std::fs::write(&path, b"book-bytes").unwrap();
+            let id = StorageEngine::inspect_file(&path).unwrap();
+            let path_s = path.to_string_lossy().into_owned();
+            db.with_conn(move |c| {
+                c.execute(
+                    "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                     VALUES ('b1','book','Book','/books','now','now')",
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                c.execute(
+                    "INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,source_info_hash,imported_at)
+                     VALUES ('mf-book','b1',?1,?2,?3,?4,'fd-reader','now')",
+                    monarr_db::rusqlite::params![
+                        path_s,
+                        id.size_bytes as i64,
+                        id.dev as i64,
+                        id.ino as i64
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rev = [0x11u8; 32];
+                let target = [0x22u8; 32];
+                c.execute(
+                    "INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state)
+                     VALUES ('mf-book','b1','book',?1,'now','done')",
+                    monarr_db::rusqlite::params![rev.as_slice()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                c.execute(
+                    "INSERT INTO reader_deliveries(media_file_id,target,revision,state)
+                     VALUES ('mf-book',?1,?2,'claimed')",
+                    monarr_db::rusqlite::params![target.as_slice(), rev.as_slice()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let mut tr = sample_transfer(None, 10, now);
+            tr.id = "fd-reader".into();
+            tr.info_hash = "fd-reader".into();
+            tr.instance_id = "qbit-fd".into();
+            tr.save_path = dir.path().to_path_buf();
+            tr.files = vec![TransferFile {
+                path,
+                size_bytes: id.size_bytes,
+                progress: 1.0,
+                ..Default::default()
+            }];
+            let backend = Arc::new(GuardedBackend {
+                inst: "qbit-fd".into(),
+                transfers: StdRwLock::new(vec![tr.clone()]),
+                commands: StdMutex::new(Vec::new()),
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let err =
+                remove_transfer_with_verified_cleanup(&router, &db, &tr, DeletePolicy::TorrentOnly)
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("Guardian transfer owner")
+                    || err.to_string().contains("active reader"),
+                "err={err}"
+            );
+            assert!(backend.commands.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn late_removal_race_fails_closed_on_active_reader_and_mirrored_sibling_hash() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::{TransferAction, TransferBackend, TransferFile};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+
+        struct RaceBackend {
+            inst: String,
+            transfers: StdRwLock<Vec<TransferInfo>>,
+            commands: StdMutex<Vec<(TransferAction, DeletePolicy)>>,
+            open_reader_on_list: Option<Arc<AtomicBool>>,
+        }
+        #[async_trait]
+        impl TransferBackend for RaceBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                &self.inst
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                if let Some(ref flag) = self.open_reader_on_list {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                Ok(self.transfers.read().unwrap().clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                Err(MonarrError::Internal("unused".into()))
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: TransferAction,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                self.commands.lock().unwrap().push((action, delete_policy));
+                if action == TransferAction::Remove {
+                    self.transfers
+                        .write()
+                        .unwrap()
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let now = Utc::now();
+
+        // Case 1: Active reader opens AFTER initial approval check and BEFORE client removal.
+        {
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("streamed.mkv");
+            std::fs::write(&path, b"video-stream").unwrap();
+
+            let mut tr = sample_transfer(None, 10, now);
+            tr.id = "race-reader".into();
+            tr.info_hash = "race-reader".into();
+            tr.instance_id = "qbit-a".into();
+            tr.save_path = dir.path().to_path_buf();
+            tr.files = vec![TransferFile {
+                path: path.clone(),
+                size_bytes: 12,
+                progress: 1.0,
+                ..Default::default()
+            }];
+
+            let reader_open = Arc::new(AtomicBool::new(false));
+            let reader_check: ActiveReaderCheck = {
+                let flag = Arc::clone(&reader_open);
+                Arc::new(move |_| flag.load(Ordering::SeqCst))
+            };
+            let backend = Arc::new(RaceBackend {
+                inst: "qbit-a".into(),
+                transfers: StdRwLock::new(vec![tr.clone()]),
+                commands: StdMutex::new(Vec::new()),
+                open_reader_on_list: Some(Arc::clone(&reader_open)),
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend.clone()).await;
+
+            let err = remove_transfer_with_guardian_evidence(
+                &router,
+                &db,
+                &tr,
+                DeletePolicy::SafeHardlink,
+                Some(reader_check),
+                Some(guardian_evidence(&tr, DeletePolicy::SafeHardlink)),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("active media reader"),
+                "expected active reader rejection, got: {err}"
+            );
+            assert!(backend.commands.lock().unwrap().is_empty());
+            assert!(path.exists());
+        }
+
+        // Case 2: Mirrored sibling hash on second client blocks removal with zero mutations on either client.
+        {
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mirrored.mkv");
+            std::fs::write(&path, b"mirrored-seed").unwrap();
+
+            let mut tr_a = sample_transfer(None, 10, now);
+            tr_a.id = "mirror-hash".into();
+            tr_a.info_hash = "mirror-hash".into();
+            tr_a.instance_id = "qbit-a".into();
+            tr_a.save_path = dir.path().to_path_buf();
+            tr_a.files = vec![TransferFile {
+                path: path.clone(),
+                size_bytes: 13,
+                progress: 1.0,
+                ..Default::default()
+            }];
+            let mut tr_b = tr_a.clone();
+            tr_b.instance_id = "qbit-b".into();
+
+            let backend_a = Arc::new(RaceBackend {
+                inst: "qbit-a".into(),
+                transfers: StdRwLock::new(vec![tr_a.clone()]),
+                commands: StdMutex::new(Vec::new()),
+                open_reader_on_list: None,
+            });
+            let backend_b = Arc::new(RaceBackend {
+                inst: "qbit-b".into(),
+                transfers: StdRwLock::new(vec![tr_b]),
+                commands: StdMutex::new(Vec::new()),
+                open_reader_on_list: None,
+            });
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router.register_backend(backend_a.clone()).await;
+            router.register_backend(backend_b.clone()).await;
+
+            let err = remove_transfer_with_verified_cleanup(
+                &router,
+                &db,
+                &tr_a,
+                DeletePolicy::SafeHardlink,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("ambiguous transfer"),
+                "expected mirrored sibling ambiguity rejection, got: {err}"
+            );
+            assert!(backend_a.commands.lock().unwrap().is_empty());
+            assert!(backend_b.commands.lock().unwrap().is_empty());
+            assert!(path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn w02_transfer_automation_enforces_scheduled_write_gate_before_tune_and_cleanup() {
+        use async_trait::async_trait;
+        use monarr_core::config::ExternalClientsConfig;
+        use monarr_core::{
+            MediaKind, ScheduledWriteGate, TransferAction, TransferBackend, TransferFile,
+            TransferTuningPatch,
+        };
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, RwLock as StdRwLock};
+
+        struct GatedBackend {
+            transfers: Vec<TransferInfo>,
+            disable_calls: AtomicUsize,
+            tune_calls: AtomicUsize,
+            remove_calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl TransferBackend for GatedBackend {
+            fn kind(&self) -> TransferBackendKind {
+                TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "qbit-auto-gate"
+            }
+            fn instance_id(&self) -> &str {
+                "qbit-auto-gate"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                Ok(self.transfers.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(
+                &self,
+                _req: monarr_core::AddTransferRequest,
+            ) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                _info_hash: &str,
+                action: TransferAction,
+                _delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == TransferAction::Remove {
+                    self.remove_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(())
+            }
+            async fn disable_default_share_limits(&self) -> Result<()> {
+                self.disable_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn tune_transfer(
+                &self,
+                _info_hash: &str,
+                _patch: &TransferTuningPatch,
+            ) -> Result<()> {
+                self.tune_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct ActionDenyGate {
+            denied_actions: StdRwLock<HashSet<String>>,
+        }
+        impl ScheduledWriteGate for ActionDenyGate {
+            fn check_write_authority<'a>(
+                &'a self,
+                action: &'a str,
+                _kind: Option<MediaKind>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>
+            {
+                let denied = self.denied_actions.read().unwrap().contains(action);
+                Box::pin(async move {
+                    if denied {
+                        Err(MonarrError::Policy(format!(
+                            "writer fence held action '{action}'"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+
+        let now = Utc::now();
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("auto-eligible.mkv");
+        std::fs::write(&file, b"auto-payload").unwrap();
+
+        let mut tr = sample_transfer(None, 240, now);
+        tr.id = "auto-gate-1".into();
+        tr.info_hash = "auto-gate-1".into();
+        tr.instance_id = "qbit-auto-gate".into();
+        tr.is_private = false;
+        tr.ratio = 2.0;
+        tr.save_path = root.clone();
+        tr.files = vec![TransferFile {
+            path: file.clone(),
+            size_bytes: 12,
+            progress: 1.0,
+            ..Default::default()
+        }];
+
+        let db = monarr_db::Database::open_in_memory().unwrap();
+        let backend = Arc::new(GatedBackend {
+            transfers: vec![tr],
+            disable_calls: AtomicUsize::new(0),
+            tune_calls: AtomicUsize::new(0),
+            remove_calls: AtomicUsize::new(0),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mut rules = GuardianRuleSet::default();
+        rules
+            .share_limit_rules
+            .push(crate::store::ShareLimitRuleRecord {
+                id: "sl-cleanup".into(),
+                name: "Cleanup Group".into(),
+                priority: 1,
+                enabled: true,
+                include_categories: vec![],
+                exclude_categories: vec![],
+                include_all_tags: vec![],
+                include_any_tags: vec![],
+                exclude_tags: vec![],
+                tracker_domains: vec![],
+                max_ratio: Some(1.0),
+                max_seeding_time_mins: Some(60),
+                max_inactive_time_mins: None,
+                min_seeding_time_mins: 0,
+                limit_upload_speed_kib: Some(512),
+                cleanup: true,
+                delete_hardlinked: false,
+                resume_torrent_after_change: false,
+                add_group_to_tag: false,
+                updated_at: now,
+            });
+
+        let cfg = GuardianConfig {
+            dry_run: false,
+            lock_dry_run: false,
+            disable_qbt_default_share_limits: true,
+            tag_nohardlinks_enabled: true,
+            nohardlinks_categories: vec!["radarr".into()],
+            ..Default::default()
+        };
+        let mut_policy = MutationPolicy {
+            lock_runtime_mutations: false,
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+        };
+
+        // 1. Deny share-limits step: 0 client mutations at all.
+        let gate = Arc::new(ActionDenyGate {
+            denied_actions: StdRwLock::new(HashSet::from([
+                "guardian_automation_share_limits".to_string()
+            ])),
+        });
+        let auto = TransferAutomation::new(GuardianStore::new(db), router, EventBus::default())
+            .with_scheduled_write_gate(Some(gate.clone()));
+        let rep1 = auto
+            .run_pass(&cfg, &rules, &mut_policy, Some(false))
+            .await
+            .unwrap();
+        assert!(!rep1.disabled_default_share_limits);
+        assert_eq!(backend.disable_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.tune_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.remove_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Allow share-limits, deny tune_transfer: 0 tunes and 0 removes.
+        *gate.denied_actions.write().unwrap() =
+            HashSet::from(["guardian_automation_tune".to_string()]);
+        let rep2 = auto
+            .run_pass(&cfg, &rules, &mut_policy, Some(false))
+            .await
+            .unwrap();
+        assert!(rep2.disabled_default_share_limits);
+        assert_eq!(backend.disable_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.tune_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.remove_calls.load(Ordering::SeqCst), 0);
+        assert!(rep2.diffs.iter().any(|d| d
+            .cleanup_action
+            .as_deref()
+            .is_some_and(|s| s.contains("held_writer_fence"))));
+
+        // 3. Allow tune_transfer, deny cleanup: 0 removes and file stays on disk.
+        *gate.denied_actions.write().unwrap() =
+            HashSet::from(["guardian_automation_cleanup".to_string()]);
+        let rep3 = auto
+            .run_pass(&cfg, &rules, &mut_policy, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(backend.tune_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.remove_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(rep3.cleaned_up, 0);
+        assert!(file.exists());
+        assert!(rep3.diffs.iter().any(|d| d
+            .cleanup_action
+            .as_deref()
+            .is_some_and(|s| s.contains("held_writer_fence"))));
     }
 }

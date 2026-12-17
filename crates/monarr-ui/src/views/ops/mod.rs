@@ -12,14 +12,50 @@ use guardian::guardian_workspace;
 use leptos::prelude::*;
 use plex::plex_workspace;
 
+fn tab_btn_kids(
+    selected: Box<dyn Fn() -> bool + Send + Sync>,
+    on_click: Box<dyn Fn()>,
+    kids: Vec<AnyView>,
+) -> AnyView {
+    let sel = std::sync::Arc::new(selected);
+    let s1 = sel.clone();
+    view! {
+        <button
+            class=move || if sel() { "seg-btn active if-c g-6" } else { "seg-btn if-c g-6" }
+            type="button"
+            role="tab"
+            aria-selected=move || if s1() { "true" } else { "false" }
+            on:click=move |_| on_click()
+        >{kids}</button>
+    }
+    .into_any()
+}
+
+fn btn_expanded_kids(
+    cls: Box<dyn Fn() -> &'static str + Send + Sync>,
+    expanded: Box<dyn Fn() -> bool + Send + Sync>,
+    on_click: Box<dyn Fn()>,
+    kids: Vec<AnyView>,
+) -> AnyView {
+    view! {
+        <button
+            class=cls
+            type="button"
+            aria-expanded=move || if expanded() { "true" } else { "false" }
+            on:click=move |_| on_click()
+        >{kids}</button>
+    }
+    .into_any()
+}
+
 #[component]
 pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
     let app = expect_context::<AppState>();
 
     let mut tab_btns: Vec<AnyView> = [
-        (OpsTab::Guardian, "HnR Guardian & BTN"),
-        (OpsTab::Automation, "Automation, IRC & Retention"),
-        (OpsTab::Plex, "Plex Server"),
+        (OpsTab::Guardian, "Guardian"),
+        (OpsTab::Automation, "Automation"),
+        (OpsTab::Plex, "Plex"),
     ]
     .into_iter()
     .map(|(t, lbl)| {

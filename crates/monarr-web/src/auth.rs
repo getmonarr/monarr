@@ -2,15 +2,15 @@
 //! requests, media issues, and notification channel REST handlers.
 
 use crate::{
-    check_auth, check_ws_query_token, has_proxy_forwarding_header, json_control_result, json_err,
-    monarr_err_response, parse_optional_json_body, EffectiveWebConfig, WebAppState,
-    INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
+    check_auth, check_ws_query_token, json_control_result, json_err, monarr_err_response,
+    parse_optional_json_body, EffectiveWebConfig, WebAppState, INTERNAL_LAN_BYPASS_HEADER,
+    LAN_BYPASS_NONCE,
 };
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, Extension, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -24,6 +24,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+
+mod suggestions;
 
 pub const SESSION_COOKIE_NAME: &str = "monarr_session";
 pub const INTERNAL_SESSION_AUTH_HEADER: &str = "x-monarr-internal-session-ok";
@@ -42,6 +44,119 @@ const AUTH_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(300);
 
 pub(crate) const WS_TICKET_TTL_SECS: u64 = 30;
 const MAX_WS_TICKETS: usize = 256;
+
+// Native <video> and <track> requests cannot send the dashboard's Bearer header.
+// Grant only reads of one file. Never upgrade a playback cookie to a principal.
+const PLAYBACK_TTL: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+pub(crate) struct PlaybackTickets(Mutex<HashMap<[u8; 32], Instant>>);
+
+fn video_path(path: &str) -> Option<(&str, &str)> {
+    let (file, resource) = path.strip_prefix("/media/Videos/")?.split_once('/')?;
+    if file.is_empty()
+        || file.len() > 128
+        || !file
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some((file, resource))
+}
+
+impl PlaybackTickets {
+    fn key(
+        token: &SecretString,
+        session_scope: Option<&str>,
+        file: &str,
+        ticket: &str,
+    ) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        // Bind to the active credential so rotating the token or logging out
+        // invalidates prior playback grants.
+        hash.update(Sha256::digest(token.expose_secret().as_bytes()));
+        match session_scope {
+            Some(scope) => {
+                hash.update([1]);
+                hash.update(Sha256::digest(scope.as_bytes()));
+            }
+            None => hash.update([0]),
+        }
+        hash.update(file.as_bytes());
+        hash.update([0]);
+        hash.update(ticket.as_bytes());
+        hash.finalize().into()
+    }
+
+    fn issue(
+        &self,
+        token: &SecretString,
+        session_scope: Option<&str>,
+        file: &str,
+        secure: bool,
+    ) -> Option<HeaderValue> {
+        let ticket = uuid::Uuid::new_v4().simple().to_string();
+        let now = Instant::now();
+        let mut tickets = self.0.lock().ok()?;
+        tickets.retain(|_, expiry| *expiry > now);
+        if tickets.len() >= 256 {
+            if let Some(oldest) = tickets
+                .iter()
+                .min_by_key(|(_, expiry)| **expiry)
+                .map(|(k, _)| *k)
+            {
+                tickets.remove(&oldest);
+            }
+        }
+        tickets.insert(
+            Self::key(token, session_scope, file, &ticket),
+            now + PLAYBACK_TTL,
+        );
+        HeaderValue::from_str(&format!(
+            "monarr_play={ticket}; HttpOnly; SameSite=Strict; Path=/media/Videos/{file}/; Max-Age={}{}",
+            PLAYBACK_TTL.as_secs(),
+            if secure { "; Secure" } else { "" }
+        )).ok()
+    }
+
+    fn allows(
+        &self,
+        token: &SecretString,
+        session_scope: Option<&str>,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> bool {
+        let Some((file, resource)) = video_path(path) else {
+            return false;
+        };
+        if resource != "stream"
+            && resource
+                .strip_prefix("subtitles/")
+                .is_none_or(|s| s.parse::<usize>().is_err())
+            && !resource
+                .strip_prefix("hls/")
+                .is_some_and(monarr_kernel::ffmpeg::is_valid_hls_segment_name)
+        {
+            return false;
+        }
+        let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let Some(ticket) = cookie
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("monarr_play="))
+        else {
+            return false;
+        };
+        let key = Self::key(token, session_scope, file, ticket);
+        self.0.lock().is_ok_and(|tickets| {
+            tickets
+                .get(&key)
+                .is_some_and(|expiry| *expiry > Instant::now())
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WsTicketScope {
@@ -171,6 +286,48 @@ impl AuthPrincipal {
             tv_quota_limit: None,
             raw_user: None,
         }
+    }
+
+    /// True when the principal is an admin or an active, enabled user session carrying an
+    /// explicit playback permission grant (`Permission::Playback` bit `256`, `allow_playback`,
+    /// or `media_playback`).
+    pub fn allows_media_playback(&self) -> bool {
+        if self.is_admin {
+            return true;
+        }
+        if self.kind != "session" {
+            return false;
+        }
+        if self
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        let Some(ref raw) = self.raw_user else {
+            return false;
+        };
+        if raw.get("enabled").and_then(Value::as_bool) == Some(false) {
+            return false;
+        }
+        let perm_bits = raw.get("permissions").and_then(Value::as_u64).unwrap_or(0);
+        let has_perm_bit = (perm_bits & ((1 << 8) | (1 << 7))) != 0;
+        let has_explicit_flag = raw.get("allow_playback").and_then(Value::as_bool) == Some(true)
+            || raw.get("media_playback").and_then(Value::as_bool) == Some(true)
+            || raw
+                .get("notify_prefs_json")
+                .and_then(|p| p.get("media_playback"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            || raw
+                .get("notify_prefs_json")
+                .and_then(|p| p.get("invite_scope"))
+                .and_then(|s| s.get("allow_playback"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        has_perm_bit || has_explicit_flag
     }
 
     pub fn lan_bypass() -> Self {
@@ -308,7 +465,7 @@ impl AuthIpLimiter {
 
 static AUTH_IP_LIMITER: LazyLock<AuthIpLimiter> = LazyLock::new(AuthIpLimiter::new);
 
-fn check_auth_ip_rate_limit(limiter: Option<&AuthIpLimiter>, ip: IpAddr) -> bool {
+pub(crate) fn check_auth_ip_rate_limit(limiter: Option<&AuthIpLimiter>, ip: IpAddr) -> bool {
     limiter.unwrap_or(&AUTH_IP_LIMITER).check(ip)
 }
 
@@ -358,14 +515,14 @@ pub(crate) fn is_request_secure_for_cfg(
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
 }
 
-fn build_session_cookie_header(token: &str, max_age_secs: u64, secure: bool) -> String {
+pub(crate) fn build_session_cookie_header(token: &str, max_age_secs: u64, secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
     format!(
         "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age_secs}{sec}"
     )
 }
 
-fn build_clear_session_cookie_header(secure: bool) -> String {
+pub(crate) fn build_clear_session_cookie_header(secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
     format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{sec}")
 }
@@ -378,16 +535,22 @@ fn parse_principal_from_validation(val: &Value) -> Option<AuthPrincipal> {
     let role = user
         .get("role")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("requester")
         .to_ascii_lowercase();
     let is_admin = role == "admin";
     let user_id = user
         .get("id")
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)?;
     let username = user
         .get("username")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("user")
         .to_string();
     let movie_quota_limit = user
@@ -400,7 +563,7 @@ fn parse_principal_from_validation(val: &Value) -> Option<AuthPrincipal> {
         .and_then(|n| u32::try_from(n).ok());
     Some(AuthPrincipal {
         kind: "session".to_string(),
-        user_id,
+        user_id: Some(user_id),
         username,
         role,
         is_admin,
@@ -438,7 +601,7 @@ pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
     if path == "/"
         || path == "/requests"
         || path.starts_with("/requests/")
-        || path == "/healthz"
+        || matches!(path, "/healthz" | "/livez" | "/readyz")
         || path == "/favicon.ico"
         || path == "/manifest.webmanifest"
         || path == "/api/v1/health"
@@ -464,10 +627,48 @@ pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
     if path == "/api/v1/requests" || path == "/api/v1/request" {
         return *method == Method::GET || *method == Method::POST;
     }
+    if path == "/api/v1/requests/mine"
+        || path == "/api/v1/requests/tracking"
+        || path == "/api/v1/requests/count"
+        || path == "/api/v1/requests/blocklist"
+    {
+        return *method == Method::GET;
+    }
+    if path == "/api/v1/requests/suggestions" {
+        return *method == Method::GET || *method == Method::PUT;
+    }
     if let Some(rest) = path
         .strip_prefix("/api/v1/requests/")
         .or_else(|| path.strip_prefix("/api/v1/request/"))
     {
+        let is_reserved = matches!(
+            rest,
+            "rules"
+                | "blocklist"
+                | "sync-availability"
+                | "count"
+                | "quota"
+                | "mine"
+                | "discover"
+                | "suggestions"
+                | "service-defaults"
+                | "media"
+        );
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && !is_reserved
+            && matches!(
+                *method,
+                Method::GET | Method::PATCH | Method::PUT | Method::DELETE
+            )
+        {
+            return true;
+        }
+    }
+    if path == "/api/v1/watchlist" {
+        return *method == Method::GET || *method == Method::POST;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/watchlist/") {
         if !rest.is_empty() && !rest.contains('/') && *method == Method::DELETE {
             return true;
         }
@@ -476,8 +677,43 @@ pub(crate) fn is_portal_allowed_route(method: &Method, path: &str) -> bool {
         return *method == Method::GET || *method == Method::POST;
     }
     if let Some(rest) = path.strip_prefix("/api/v1/issues/") {
+        if let Some(comment_id) = rest.strip_prefix("comments/") {
+            if !comment_id.is_empty()
+                && !comment_id.contains('/')
+                && matches!(
+                    *method,
+                    Method::GET | Method::PATCH | Method::PUT | Method::DELETE
+                )
+            {
+                return true;
+            }
+        }
         if rest.ends_with("/comments") && *method == Method::POST {
             return true;
+        }
+        if !rest.is_empty() && !rest.contains('/') && rest != "comments" && *method == Method::GET {
+            return true;
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/users/") {
+        let mut parts = rest.split('/');
+        if let (Some(uid), Some(sub)) = (parts.next(), parts.next()) {
+            if !uid.is_empty() && uid != "import-plex" {
+                match (sub, parts.next(), parts.next()) {
+                    ("quota" | "watchlist", None, None) if *method == Method::GET => {
+                        return true;
+                    }
+                    ("settings", Some(section), None)
+                        if matches!(
+                            section,
+                            "main" | "permissions" | "password" | "notifications"
+                        ) && matches!(*method, Method::GET | Method::PUT | Method::PATCH) =>
+                    {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     false
@@ -493,10 +729,40 @@ pub(crate) fn is_manager_allowed_route(method: &Method, path: &str) -> bool {
             if let Some(id) = rest
                 .strip_suffix("/approve")
                 .or_else(|| rest.strip_suffix("/decline"))
+                .or_else(|| rest.strip_suffix("/retry"))
             {
                 return !id.is_empty() && !id.contains('/');
             }
         }
+    }
+    if path == "/api/v1/requests/rules" {
+        return matches!(*method, Method::GET | Method::POST);
+    }
+    if let Some(rule_id) = path.strip_prefix("/api/v1/requests/rules/") {
+        if !rule_id.is_empty()
+            && !rule_id.contains('/')
+            && matches!(*method, Method::PUT | Method::PATCH | Method::DELETE)
+        {
+            return true;
+        }
+    }
+    if path == "/api/v1/requests/blocklist" && *method == Method::POST {
+        return true;
+    }
+    if let Some(tmdb_id) = path.strip_prefix("/api/v1/requests/blocklist/") {
+        if !tmdb_id.is_empty() && !tmdb_id.contains('/') && *method == Method::DELETE {
+            return true;
+        }
+    }
+    if let Some(rest) = path.strip_prefix("/api/v1/issues/") {
+        if !rest.is_empty()
+            && !rest.contains('/')
+            && rest != "comments"
+            && *method == Method::DELETE
+        {
+            return true;
+        }
+        // Status changes are administrator decisions, including reopen.
     }
     false
 }
@@ -504,7 +770,7 @@ pub(crate) fn is_manager_allowed_route(method: &Method, path: &str) -> bool {
 pub(crate) fn is_public_unauth_route(method: &Method, path: &str) -> bool {
     if *method == Method::GET
         && (is_spa_shell_route(path)
-            || path == "/healthz"
+            || matches!(path, "/healthz" | "/livez" | "/readyz")
             || path == "/favicon.ico"
             || path == "/manifest.webmanifest"
             || path == "/api/v1/health"
@@ -538,21 +804,67 @@ fn is_qbit_hook_route(method: &Method, path: &str) -> bool {
 fn is_compat_api_key_route(path: &str) -> bool {
     path.starts_with("/sonarr/")
         || path.starts_with("/radarr/")
+        || path.starts_with("/lidarr/")
         || path == "/seerr"
         || path.starts_with("/seerr/")
         || path.starts_with("/prowlarr/")
 }
 
+pub(crate) fn has_seerr_api_key_credential(headers: &HeaderMap, query: Option<&str>) -> bool {
+    if headers.contains_key("x-api-key") {
+        return true;
+    }
+    query.is_some_and(|q| {
+        url::form_urlencoded::parse(q.as_bytes()).any(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "apikey" | "api_key" | "x-api-key"
+            )
+        })
+    })
+}
+
+/// Narrow allowlist for validated user-session GETs on `/seerr/api/v1/auth/me`
+/// and `/seerr/api/v1/request*`.
+///
+/// `nested = false` requires the full `/seerr/...` prefix (outer `session_rbac_middleware`);
+/// `nested = true` accepts either `/seerr/...` or the stripped `/api/v1/...` path inside `.nest("/seerr", ...)`.
+pub(crate) fn seerr_session_read_route(method: &Method, path: &str, nested: bool) -> bool {
+    if *method != Method::GET {
+        return false;
+    }
+    let sub = if nested {
+        path.strip_prefix("/seerr").unwrap_or(path)
+    } else {
+        let Some(sub) = path.strip_prefix("/seerr") else {
+            return false;
+        };
+        sub
+    };
+    if sub == "/api/v1/auth/me" || sub == "/api/v1/request" || sub == "/api/v1/request/count" {
+        return true;
+    }
+    if let Some(id) = sub.strip_prefix("/api/v1/request/") {
+        return !id.is_empty() && !id.contains('/');
+    }
+    false
+}
+
 fn is_self_authed_external_route(cfg: &crate::WebConfig, method: &Method, path: &str) -> bool {
-    if (*method == Method::POST && path == "/mcp")
-        || (*method == Method::GET && path.starts_with("/api/v1/artwork/"))
-        || (*method == Method::GET && path == "/api/v1/youtube/oauth/callback")
+    if (*method == Method::GET
+        && (path.starts_with("/api/v1/artwork/") || path == "/api/v1/youtube/oauth/callback"))
+        || (matches!(*method, Method::GET | Method::HEAD)
+            && matches!(
+                path,
+                "/sonarr/ping" | "/radarr/ping" | "/lidarr/ping" | "/prowlarr/ping"
+            ))
         || path.starts_with("/torznab/")
         || path.starts_with("/hdhr/")
         || path.starts_with("/xc/")
         || path.starts_with("/livetv/")
         || path == "/api/v1/crossseed/webhook"
         || path == "/api/v1/crossseed/announce"
+        || (*method == Method::POST && matches!(path, "/sabnzbd/api" | "/nzbget/jsonrpc"))
         || is_qbit_hook_route(method, path)
     {
         return true;
@@ -568,6 +880,14 @@ fn is_self_authed_external_route(cfg: &crate::WebConfig, method: &Method, path: 
     if path.starts_with("/radarr/")
         && cfg
             .radarr_compat_api_key
+            .as_ref()
+            .is_some_and(|k| !k.is_empty())
+    {
+        return true;
+    }
+    if path.starts_with("/lidarr/")
+        && cfg
+            .lidarr_compat_api_key
             .as_ref()
             .is_some_and(|k| !k.is_empty())
     {
@@ -627,6 +947,294 @@ fn is_livetv_watch_ticket_request(method: &Method, path: &str, query: Option<&st
     extract_query_param(query, "wt").is_some_and(|wt| wt.starts_with("wt_") && wt.len() > 16)
 }
 
+fn validate_media_uid(raw: &str) -> std::result::Result<String, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid authenticated user id",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_mediabrowser_user_ids(header_val: &str) -> std::result::Result<Vec<String>, Response> {
+    let trimmed = header_val.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("mediabrowser ") && !lower.starts_with("emby ") {
+        return Ok(Vec::new());
+    }
+    let mut uids = Vec::new();
+    for part in trimmed.split(',') {
+        let kv = part.trim();
+        let Some((k, v)) = kv.split_once('=') else {
+            continue;
+        };
+        let key_clean = k.split_ascii_whitespace().last().unwrap_or("");
+        if key_clean.eq_ignore_ascii_case("userid") {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            uids.push(validate_media_uid(val)?);
+        }
+    }
+    Ok(uids)
+}
+
+fn is_single_media_segment(seg: &str) -> bool {
+    !seg.is_empty() && !seg.contains('/') && !seg.contains('\\') && seg != "." && seg != ".."
+}
+
+/// Strictly scopes non-admin playback-granted requester sessions to viewer playback,
+/// subtitle/HLS/stream, playback progress, reader page/progress, and the requester’s own
+/// resume routes; admin-only/unmatched paths (like `/media/test.mkv` or foreign users) stay denied.
+fn is_requester_playback_route(method: &Method, path: &str, principal_uid: Option<&str>) -> bool {
+    let Some(sub) = path.strip_prefix("/media") else {
+        return false;
+    };
+    if let Some(rest) = sub.strip_prefix("/Videos/") {
+        let Some((id, tail)) = rest.split_once('/') else {
+            return false;
+        };
+        if !is_single_media_segment(id) {
+            return false;
+        }
+        return match *method {
+            Method::GET | Method::HEAD => {
+                matches!(
+                    tail,
+                    "stream" | "subtitles" | "media-info" | "hls/master.m3u8"
+                ) || tail
+                    .strip_prefix("subtitles/")
+                    .is_some_and(is_single_media_segment)
+                    || tail
+                        .strip_prefix("hls/")
+                        .is_some_and(is_single_media_segment)
+            }
+            Method::POST => tail == "hls/start",
+            _ => false,
+        };
+    }
+    if let Some(id) = sub.strip_prefix("/stream/") {
+        return is_single_media_segment(id) && matches!(*method, Method::GET | Method::HEAD);
+    }
+    if sub == "/hls/sessions" {
+        return *method == Method::GET;
+    }
+    if let Some(rest) = sub.strip_prefix("/hls/sessions/") {
+        if is_single_media_segment(rest) {
+            return matches!(*method, Method::GET | Method::DELETE);
+        }
+        return *method == Method::POST
+            && rest
+                .strip_suffix("/seek")
+                .or_else(|| rest.strip_suffix("/stop"))
+                .is_some_and(is_single_media_segment);
+    }
+    if let Some(id) = sub.strip_prefix("/progress/") {
+        return is_single_media_segment(id) && matches!(*method, Method::GET | Method::POST);
+    }
+    if let Some(rest) = sub.strip_prefix("/reader/items/") {
+        let Some((id, tail)) = rest.split_once('/') else {
+            return false;
+        };
+        if !is_single_media_segment(id) {
+            return false;
+        }
+        return match *method {
+            Method::GET => {
+                tail == "manifest"
+                    || tail
+                        .strip_prefix("pages/")
+                        .is_some_and(is_single_media_segment)
+            }
+            Method::POST => tail == "progress",
+            _ => false,
+        };
+    }
+    if sub == "/System/Info/Public" || sub == "/Items" || sub == "/Items/Resume" {
+        return *method == Method::GET;
+    }
+    if let Some(rest) = sub.strip_prefix("/Users").and_then(|p| p.strip_prefix('/')) {
+        let Some((req_uid, tail)) = rest.split_once('/') else {
+            return false;
+        };
+        return *method == Method::GET
+            && is_single_media_segment(req_uid)
+            && principal_uid == Some(req_uid)
+            && tail == "Items/Resume";
+    }
+    if sub == "/Sessions" {
+        return *method == Method::GET;
+    }
+    if sub == "/Sessions/Playing/Progress" {
+        return *method == Method::POST;
+    }
+    if let Some(rest) = sub.strip_prefix("/Sessions/") {
+        if is_single_media_segment(rest) {
+            return matches!(*method, Method::GET | Method::DELETE);
+        }
+        return *method == Method::POST
+            && rest
+                .strip_suffix("/Playing/Seek")
+                .or_else(|| rest.strip_suffix("/Playing/Stopped"))
+                .is_some_and(is_single_media_segment);
+    }
+    false
+}
+
+fn enforce_media_user_binding(
+    headers: &HeaderMap,
+    expected_uid: &str,
+) -> std::result::Result<(), Response> {
+    for hname in ["x-monarr-user", "x-user-id", "x-emby-user-id"] {
+        let mut count = 0usize;
+        for val in headers.get_all(hname) {
+            count += 1;
+            if count > 1 {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "multiple user identity headers",
+                ));
+            }
+            let s = val
+                .to_str()
+                .map_err(|_| json_err(StatusCode::BAD_REQUEST, "invalid user header encoding"))?;
+            let uid = validate_media_uid(s)?;
+            if uid != expected_uid {
+                return Err(json_err(
+                    StatusCode::FORBIDDEN,
+                    "conflicting user identity headers",
+                ));
+            }
+        }
+    }
+
+    for hname in ["x-emby-authorization", "authorization"] {
+        let mut count = 0usize;
+        for val in headers.get_all(hname) {
+            count += 1;
+            if count > 1 {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "multiple authorization headers",
+                ));
+            }
+            let s = val.to_str().map_err(|_| {
+                json_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid authorization header encoding",
+                )
+            })?;
+            let uids = parse_mediabrowser_user_ids(s)?;
+            if uids.len() > 1 {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    "multiple user identity fields in authorization header",
+                ));
+            }
+            if let Some(uid) = uids.into_iter().next() {
+                if uid != expected_uid {
+                    return Err(json_err(
+                        StatusCode::FORBIDDEN,
+                        "conflicting user identity headers",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+const DASHBOARD_TOKEN_PREFIX: &str = "monarr_dash_";
+
+fn is_lower_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_valid_dashboard_token_literal(tok: &str) -> bool {
+    tok.strip_prefix(DASHBOARD_TOKEN_PREFIX)
+        .is_some_and(is_lower_hex_64)
+}
+
+fn sha256_lower_hex(input: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(input);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn has_reserved_dashboard_credential(headers: &HeaderMap) -> bool {
+    let auth_has_dash = headers.get_all(header::AUTHORIZATION).iter().any(|v| {
+        v.to_str().ok().is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
+                && trimmed[7..]
+                    .trim()
+                    .get(..DASHBOARD_TOKEN_PREFIX.len())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(DASHBOARD_TOKEN_PREFIX))
+        })
+    });
+    let api_key_has_dash = headers.get_all("x-api-key").iter().any(|v| {
+        v.to_str().ok().is_some_and(|raw| {
+            raw.trim()
+                .get(..DASHBOARD_TOKEN_PREFIX.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(DASHBOARD_TOKEN_PREFIX))
+        })
+    });
+    auth_has_dash || api_key_has_dash
+}
+
+fn validate_dashboard_bearer_token(cfg: &crate::WebConfig, headers: &HeaderMap) -> bool {
+    if cfg.auth_bypass_local_lan {
+        return false;
+    }
+    if cfg
+        .auth_token
+        .as_ref()
+        .is_none_or(|t| t.expose_secret().trim().is_empty())
+    {
+        return false;
+    }
+    let Some(expected_digest) = cfg
+        .dashboard_token_sha256
+        .as_deref()
+        .filter(|d| is_lower_hex_64(d))
+    else {
+        return false;
+    };
+    let mut auth_headers = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(first) = auth_headers.next() else {
+        return false;
+    };
+    if auth_headers.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let Some(tok) = raw.strip_prefix("Bearer ") else {
+        return false;
+    };
+    if !is_valid_dashboard_token_literal(tok) {
+        return false;
+    }
+    SecretString::new(sha256_lower_hex(tok.as_bytes()))
+        == SecretString::new(expected_digest.to_string())
+}
+
 /// Session + RBAC middleware layered inside `local_lan_auth_middleware`.
 ///
 /// - Strips any client-supplied internal session header.
@@ -643,6 +1251,8 @@ pub(crate) async fn session_rbac_middleware(
     next: Next,
 ) -> Response {
     req.headers_mut().remove(INTERNAL_SESSION_AUTH_HEADER);
+    req.extensions_mut()
+        .remove::<crate::dashboard::DashboardRead>();
 
     let eff_cfg_owned = req
         .extensions()
@@ -656,6 +1266,45 @@ pub(crate) async fn session_rbac_middleware(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ConnectInfo(sa)| sa.ip());
+
+    let is_dashboard_health_route = path == "/api/v1/dashboard/health";
+    let has_reserved_dash = has_reserved_dashboard_credential(req.headers());
+    if has_reserved_dash || is_dashboard_health_route {
+        if !validate_dashboard_bearer_token(eff_cfg, req.headers()) {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let is_allowed_dashboard_route = method == Method::GET
+            && (path == "/api/v1/dashboard/health" || path == "/api/v1/metrics");
+        if !is_allowed_dashboard_route {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: dashboard token not permitted on this route",
+            );
+        }
+        let has_upgrade_connection = req
+            .headers()
+            .get(header::CONNECTION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("upgrade"))
+            });
+        if req.uri().query().is_some()
+            || req.headers().contains_key(header::COOKIE)
+            || req.headers().contains_key(header::UPGRADE)
+            || has_upgrade_connection
+            || req.headers().contains_key("x-api-key")
+            || req.headers().contains_key("x-emby-authorization")
+            || req.headers().contains_key(header::PROXY_AUTHORIZATION)
+        {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: unsupported request attributes for dashboard token",
+            );
+        }
+        req.extensions_mut().insert(crate::dashboard::DashboardRead);
+        return next.run(req).await;
+    }
 
     let bearer = extract_bearer_token(req.headers());
     let cookie_tok = extract_session_cookie(req.headers());
@@ -688,10 +1337,18 @@ pub(crate) async fn session_rbac_middleware(
     }
 
     let is_public = is_public_unauth_route(&method, &path);
-    let is_self_authed = is_self_authed_external_route(eff_cfg, &method, &path);
+    let is_self_authed = is_self_authed_external_route(eff_cfg, &method, &path)
+        || (method == Method::POST && path == st.mcp.as_ref().map_or("/mcp", |m| m.http_path()));
     let is_compat_key = is_compat_api_key_route(&path);
+    let is_seerr_path = path == "/seerr" || path.starts_with("/seerr/");
+    let has_seerr_api_key = has_seerr_api_key_credential(req.headers(), req.uri().query());
     let is_media_path = path == "/media" || path.starts_with("/media/");
     let is_livetv_watch_ticket = is_livetv_watch_ticket_request(&method, &path, req.uri().query());
+
+    // A revoked/invalid session cookie on /seerr must never fall through to LAN bypass or API-key auth.
+    if is_seerr_path && eff_cfg.enable_seerr_compat && cookie_tok.is_some() && principal.is_none() {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
 
     if principal.is_none() && has_lan_bypass {
         principal = Some(AuthPrincipal::lan_bypass());
@@ -773,34 +1430,131 @@ pub(crate) async fn session_rbac_middleware(
     }
 
     if let Some(ref p) = principal {
-        let is_manager = p.role.eq_ignore_ascii_case("manager");
-        let allowed = p.is_admin
-            || is_portal_allowed_route(&method, &path)
-            || (is_manager && is_manager_allowed_route(&method, &path))
-            || is_self_authed;
+        if is_seerr_path && !eff_cfg.enable_seerr_compat {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let is_seerr_session = p.kind == "session" && is_seerr_path;
+        let allowed = if is_seerr_session {
+            eff_cfg.enable_requests_portal
+                && eff_cfg.enable_seerr_compat
+                && p.user_id.as_deref().is_some_and(|id| !id.trim().is_empty())
+                && !has_seerr_api_key
+                && seerr_session_read_route(&method, &path, false)
+        } else {
+            let is_manager = p.role.eq_ignore_ascii_case("manager");
+            let requester_media_allowed = is_media_path
+                && p.allows_media_playback()
+                && is_requester_playback_route(&method, &path, p.user_id.as_deref());
+            p.is_admin
+                || is_portal_allowed_route(&method, &path)
+                || (is_manager && is_manager_allowed_route(&method, &path))
+                || requester_media_allowed
+                || is_self_authed
+        };
         if !allowed {
             return json_err(
                 StatusCode::FORBIDDEN,
                 "forbidden: admin role required for this endpoint",
             );
         }
-        if p.is_admin {
+        if p.is_admin && !is_seerr_session {
             if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                 req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
             }
         }
     }
 
+    let mut playback_grant = None;
     if is_media_path {
-        let is_direct_loopback = peer_ip
-            .is_some_and(|ip| monarr_core::net::canonicalize_ip(ip).is_loopback())
-            && !has_proxy_forwarding_header(req.headers());
+        // A direct local client gets a principal above when LAN bypass is
+        // enabled. Media requests must respect the same opt-in as other routes.
         let has_admin_principal = principal.as_ref().is_some_and(|p| p.is_admin);
+        let has_requester_playback = !has_admin_principal
+            && principal.as_ref().is_some_and(|p| {
+                p.allows_media_playback()
+                    && is_requester_playback_route(&method, &path, p.user_id.as_deref())
+            });
+        let has_session_playback = principal.as_ref().is_some_and(|p| {
+            p.kind == "session"
+                && (p.is_admin
+                    || (p.allows_media_playback()
+                        && is_requester_playback_route(&method, &path, p.user_id.as_deref())))
+        });
+        let has_unprivileged_session = principal
+            .as_ref()
+            .is_some_and(|p| p.kind == "session" && !p.is_admin && !p.allows_media_playback());
         let has_valid_query_tok = has_configured_token
             && extract_query_param(req.uri().query(), "token")
                 .as_deref()
                 .is_some_and(|t| check_ws_query_token(eff_cfg, Some(t)));
-        if is_direct_loopback || has_admin_principal || has_valid_query_tok {
+        // A revoked or invalid session cookie on /media must fail closed rather
+        // than falling back to a standalone playback ticket.
+        if cookie_tok.is_some()
+            && principal.is_none()
+            && !matches_admin_token
+            && !has_valid_query_tok
+        {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let store = req.extensions().get::<Arc<PlaybackTickets>>();
+        let session_ticket_scope = if has_session_playback {
+            cookie_tok.clone().or_else(|| bearer.clone())
+        } else {
+            None
+        };
+        let has_playback_ticket = !has_unprivileged_session
+            && matches!(method, Method::GET | Method::HEAD)
+            && has_configured_token
+            && store
+                .zip(eff_cfg.auth_token.as_ref())
+                .is_some_and(|(tickets, token)| {
+                    tickets.allows(token, session_ticket_scope.as_deref(), &path, req.headers())
+                });
+        if method == Method::GET
+            && (matches_admin_token || has_session_playback)
+            && req
+                .headers()
+                .get("x-monarr-playback")
+                .is_some_and(|h| h == "1")
+        {
+            if let (Some(store), Some((file, "media-info"))) = (store, video_path(&path)) {
+                let secure = is_request_secure_for_cfg(req.headers(), eff_cfg, peer_ip);
+                playback_grant = Some((Arc::clone(store), session_ticket_scope, file, secure));
+            }
+        }
+        if has_admin_principal
+            || has_requester_playback
+            || has_valid_query_tok
+            || has_playback_ticket
+        {
+            let is_file_ticket_only = has_playback_ticket
+                && !has_admin_principal
+                && !has_requester_playback
+                && !has_valid_query_tok;
+            if let Some(ref p) = principal {
+                if p.kind == "session" {
+                    let Some(raw_uid) = p.user_id.as_deref() else {
+                        return json_err(StatusCode::UNAUTHORIZED, "missing authenticated user id");
+                    };
+                    let uid = match validate_media_uid(raw_uid) {
+                        Ok(uid) => uid,
+                        Err(resp) => return resp,
+                    };
+                    if let Err(resp) = enforce_media_user_binding(req.headers(), &uid) {
+                        return resp;
+                    }
+                    req.headers_mut().remove("x-monarr-user");
+                    let Ok(hv) = HeaderValue::from_str(&uid) else {
+                        return json_err(StatusCode::BAD_REQUEST, "invalid authenticated user id");
+                    };
+                    req.headers_mut().insert("x-monarr-user", hv);
+                }
+            } else if is_file_ticket_only {
+                if let Err(resp) = enforce_media_user_binding(req.headers(), "default") {
+                    return resp;
+                }
+                req.headers_mut().remove("x-monarr-user");
+            }
             if let Ok(hv) = HeaderValue::from_str(&SESSION_AUTH_NONCE) {
                 req.headers_mut().insert(INTERNAL_SESSION_AUTH_HEADER, hv);
             }
@@ -810,7 +1564,21 @@ pub(crate) async fn session_rbac_middleware(
     }
 
     req.extensions_mut().insert(principal);
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if response.status().is_success() {
+        if let (Some((store, session_scope, file, secure)), Some(token)) =
+            (playback_grant, &eff_cfg.auth_token)
+        {
+            if let Some(cookie) = store.issue(token, session_scope.as_deref(), file, secure) {
+                response.headers_mut().append(header::SET_COOKIE, cookie);
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store"),
+                );
+            }
+        }
+    }
+    response
 }
 
 pub(crate) fn require_admin_with_cfg(
@@ -917,6 +1685,14 @@ pub fn router() -> Router<WebAppState> {
                 .put(api_users_update)
                 .delete(api_users_delete),
         )
+        .route("/api/v1/users/{id}/quota", get(api_user_quota_by_id))
+        .route("/api/v1/users/{id}/watchlist", get(api_user_watchlist))
+        .route(
+            "/api/v1/users/{id}/settings/{section}",
+            get(api_user_settings_get)
+                .put(api_user_settings_update)
+                .patch(api_user_settings_update),
+        )
         .route(
             "/api/v1/auth/invites",
             get(api_auth_invites_list).post(api_auth_invites_create),
@@ -924,7 +1700,34 @@ pub fn router() -> Router<WebAppState> {
         .route("/api/v1/auth/invites/{id}", delete(api_auth_invites_delete))
         .route("/api/v1/auth/invite/redeem", post(api_auth_invite_redeem))
         .route("/api/v1/requests/quota", get(api_requests_quota))
+        .route("/api/v1/requests/count", get(api_seerr_requests_count))
+        .route("/api/v1/requests/mine", get(api_requests_mine))
+        .route("/api/v1/requests/tracking", get(tracking::list))
         .route("/api/v1/requests/discover", get(api_requests_discover))
+        .route(
+            "/api/v1/requests/rules",
+            get(api_seerr_rules_list).post(api_seerr_rules_create),
+        )
+        .route(
+            "/api/v1/requests/rules/{rule_id}",
+            put(api_seerr_rules_update)
+                .patch(api_seerr_rules_update)
+                .delete(api_seerr_rules_delete),
+        )
+        .route(
+            "/api/v1/requests/blocklist",
+            get(api_seerr_blocklist_list).post(api_seerr_blocklist_add),
+        )
+        .route(
+            "/api/v1/requests/blocklist/{tmdb_id}",
+            delete(api_seerr_blocklist_delete),
+        )
+        .route("/api/v1/requests/{id}/retry", post(api_seerr_request_retry))
+        .route(
+            "/api/v1/requests/suggestions",
+            get(suggestions::api_requests_suggestions_get)
+                .put(suggestions::api_requests_suggestions_put),
+        )
         .route(
             "/api/v1/requests/sync-availability",
             post(api_seerr_requests_sync_availability),
@@ -933,6 +1736,11 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/request/sync-availability",
             post(api_seerr_requests_sync_availability),
         )
+        .route(
+            "/api/v1/watchlist",
+            get(api_watchlist_list).post(api_watchlist_add),
+        )
+        .route("/api/v1/watchlist/{tmdb_id}", delete(api_watchlist_delete))
         .route("/api/v1/discover/genres", get(api_discover_genres))
         .route("/api/v1/discover/search", get(api_discover_search))
         .route("/api/v1/discover/{category}", get(api_discover_category))
@@ -941,7 +1749,14 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/request",
             get(api_seerr_requests_list).post(api_seerr_requests_submit),
         )
-        .route("/api/v1/request/{id}", delete(api_seerr_request_delete))
+        .route(
+            "/api/v1/request/{id}",
+            get(api_seerr_request_get)
+                .patch(api_seerr_request_edit)
+                .put(api_seerr_request_edit)
+                .delete(api_seerr_request_delete),
+        )
+        .route("/api/v1/request/{id}/retry", post(api_seerr_request_retry))
         .route(
             "/api/v1/request/{id}/approve",
             post(api_seerr_request_approve),
@@ -953,6 +1768,17 @@ pub fn router() -> Router<WebAppState> {
         .route(
             "/api/v1/issues",
             get(api_issues_list).post(api_issues_report),
+        )
+        .route(
+            "/api/v1/issues/comments/{comment_id}",
+            get(api_issue_comment_get)
+                .patch(api_issue_comment_update)
+                .put(api_issue_comment_update)
+                .delete(api_issue_comment_delete),
+        )
+        .route(
+            "/api/v1/issues/{id}",
+            get(api_issue_get).delete(api_issue_delete),
         )
         .route("/api/v1/issues/{id}/comments", post(api_issue_comment_add))
         .route("/api/v1/issues/{id}/resolve", post(api_issue_resolve))
@@ -1167,12 +1993,10 @@ async fn api_auth_logout(
     let raw_peer_ip = connect_info.map(|Extension(ConnectInfo(sa))| sa.ip());
     let token = extract_session_cookie(&headers).or_else(|| extract_bearer_token(&headers));
     let revoked = if let Some(tok) = token {
-        st.control
-            .seerr_logout_session(&tok)
-            .await
-            .ok()
-            .and_then(|v| v.get("revoked").and_then(Value::as_bool))
-            .unwrap_or(false)
+        match st.control.seerr_logout_session(&tok).await {
+            Ok(v) => v.get("revoked").and_then(Value::as_bool).unwrap_or(false),
+            Err(e) => return monarr_err_response(&e),
+        }
     } else {
         false
     };
@@ -1617,38 +2441,82 @@ fn extract_ext_ids(item: &Value) -> (Option<u64>, Option<u64>, Option<String>) {
     (tmdb, tvdb, imdb)
 }
 
+pub(crate) mod tracking;
+
+fn filter_sort(arr: &mut Vec<Value>, q: &DiscoverQuery) {
+    if let Some(genre) = q.genre.as_deref().filter(|s| !s.trim().is_empty()) {
+        arr.retain(|it| item_matches_genre(it, genre));
+    }
+    if let Some(year) = q.year {
+        arr.retain(|it| item_year(it) == Some(year));
+    }
+    if let Some(ref sort) = q.sort.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        match sort.as_str() {
+            "title" | "title_asc" => arr.sort_by(|a, b| {
+                let ta = a.get("title").and_then(Value::as_str).unwrap_or("");
+                let tb = b.get("title").and_then(Value::as_str).unwrap_or("");
+                ta.to_ascii_lowercase().cmp(&tb.to_ascii_lowercase())
+            }),
+            "year" | "release_date" | "newest" => arr.sort_by(|a, b| {
+                item_year(b).unwrap_or(0).cmp(&item_year(a).unwrap_or(0))
+            }),
+            "rating" | "vote_average" => arr.sort_by(|a, b| {
+                let ra = a.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
+                let rb = b.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
+                rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            _ => {}
+        }
+    }
+}
+
 async fn enrich_discover_value(
     st: &WebAppState,
     mut val: Value,
     q: &DiscoverQuery,
     apply_filter_sort_page: bool,
 ) -> Value {
-    let (lib_res, req_res, plex_res) = tokio::join!(
-        st.control.list_library(None),
-        st.control.list_requests(),
-        st.control.plex_library_enrichment(),
-    );
-    let lib_items = lib_res.unwrap_or_default();
-    let req_items: Vec<Value> = match req_res {
-        Ok(Value::Array(arr)) => arr,
-        Ok(v) => v
-            .get("requests")
-            .or_else(|| v.get("items"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
-    let plex_items: Vec<Value> = match plex_res {
-        Ok(v) => v
-            .get("items")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
-    };
+    let tracking = st.control.request_tracking().await;
+    // A native lookup has already done all local reads. Legacy adapters retain
+    // their existing behavior, including sort and pagination.
+    let (lib_items, req_items, plex_items) = if matches!(&tracking, Ok(None)) {
+        let (lib_res, req_res, plex_res) = tokio::join!(
+            st.control.list_library(None),
+            st.control.list_requests(),
+            st.control.plex_library_enrichment(),
+        );
+        let lib_items = lib_res.unwrap_or_default();
+        let req_items: Vec<Value> = match req_res {
+            Ok(Value::Array(arr)) => arr,
+            Ok(v) => v
+                .get("requests")
+                .or_else(|| v.get("items"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let plex_items: Vec<Value> = match plex_res {
+            Ok(v) => v
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
 
+        (lib_items, req_items, plex_items)
+    } else { (Vec::new(), Vec::new(), Vec::new()) };
+    let lookup = tracking.as_ref().ok().and_then(|v| v.as_ref()).map(tracking::Index::new);
     let enrich_one = |item: &mut Value| {
+        if let Some(index) = &lookup {
+            index.enrich(item, q.kind.as_deref().unwrap_or("movie"));
+            return;
+        }
+        if tracking.is_err() {
+            tracking::clear(item, "unknown");
+            return;
+        }
         let Some(obj) = item.as_object_mut() else {
             return;
         };
@@ -1762,7 +2630,9 @@ async fn enrich_discover_value(
         }
     };
 
-    let list_key = if val.get("results").and_then(Value::as_array).is_some() {
+    let list_key = if val.get("candidates").and_then(Value::as_array).is_some() {
+        Some("candidates")
+    } else if val.get("results").and_then(Value::as_array).is_some() {
         Some("results")
     } else if val.get("items").and_then(Value::as_array).is_some() {
         Some("items")
@@ -1779,30 +2649,7 @@ async fn enrich_discover_value(
     if let Some(key) = list_key {
         if let Some(mut arr) = val.get(key).and_then(Value::as_array).cloned() {
             if apply_filter_sort_page {
-                if let Some(genre) = q.genre.as_deref().filter(|s| !s.trim().is_empty()) {
-                    arr.retain(|it| item_matches_genre(it, genre));
-                }
-                if let Some(year) = q.year {
-                    arr.retain(|it| item_year(it) == Some(year));
-                }
-                if let Some(ref sort) = q.sort.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-                    match sort.as_str() {
-                        "title" | "title_asc" => arr.sort_by(|a, b| {
-                            let ta = a.get("title").and_then(Value::as_str).unwrap_or("");
-                            let tb = b.get("title").and_then(Value::as_str).unwrap_or("");
-                            ta.to_ascii_lowercase().cmp(&tb.to_ascii_lowercase())
-                        }),
-                        "year" | "release_date" | "newest" => arr.sort_by(|a, b| {
-                            item_year(b).unwrap_or(0).cmp(&item_year(a).unwrap_or(0))
-                        }),
-                        "rating" | "vote_average" => arr.sort_by(|a, b| {
-                            let ra = a.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
-                            let rb = b.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
-                            rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
-                        }),
-                        _ => {}
-                    }
-                }
+                filter_sort(&mut arr, q);
             }
             for item in &mut arr {
                 enrich_one(item);
@@ -1931,38 +2778,12 @@ async fn api_requests_discover(
             _ => "movie",
         };
         return match st.control.metadata_lookup(kind, query, q.year).await {
-            Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
+            Ok(v) => with_no_store_private(Json(enrich_discover_value(&st, v, &q, true).await).into_response()),
             Err(e) => monarr_err_response(&e),
         };
     }
-    if q.genre.is_some()
-        || q.year.is_some()
-        || q.page.is_some()
-        || q.sort.is_some()
-        || q.kind.is_some()
-    {
-        let payload = json!({
-            "mode": "discover",
-            "kind": q.kind.as_deref().unwrap_or("movie"),
-            "genre": q.genre,
-            "year": q.year,
-            "page": q.page.unwrap_or(1),
-            "sort": q.sort,
-        });
-        if let Some(v) = try_seerr_discover(&st, payload).await {
-            return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
-        }
-    }
-    match st.control.movie_discover_recommendations().await {
-        Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
-        Err(e) if e.is_module_unavailable() => {
-            match st.control.horizon_recent(json!({ "limit": 30 })).await {
-                Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
-                Err(e) => monarr_err_response(&e),
-            }
-        }
-        Err(e) => monarr_err_response(&e),
-    }
+    let category = if q.kind.is_none() { "trending" } else { "movies" };
+    browse_discover(&st, category, q).await
 }
 
 async fn api_discover_search(
@@ -1985,67 +2806,42 @@ async fn api_discover_category(
         return r;
     }
     let cat = category.trim().to_ascii_lowercase();
-    let has_filters = q.genre.is_some() || q.year.is_some() || q.sort.is_some();
-    let discover_payload = match cat.as_str() {
-        "trending" if !has_filters => Some(json!({
-            "mode": "trending_all",
-            "kind": q.kind.as_deref().unwrap_or("movie"),
-            "page": q.page.unwrap_or(1),
-        })),
-        "trending" | "popular" | "movies" => Some(json!({
-            "mode": "discover",
-            "kind": q.kind.as_deref().unwrap_or("movie"),
-            "genre": q.genre,
-            "year": q.year,
-            "page": q.page.unwrap_or(1),
-            "sort": q.sort,
-        })),
-        "tv" => Some(json!({
-            "mode": "discover",
-            "kind": "tv",
-            "genre": q.genre,
-            "year": q.year,
-            "page": q.page.unwrap_or(1),
-            "sort": q.sort,
-        })),
-        "upcoming" => Some(json!({
-            "mode": if q.kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("tv")) {
-                "upcoming_tv"
-            } else {
-                "upcoming_movies"
-            },
-            "kind": q.kind.as_deref().unwrap_or("movie"),
-            "page": q.page.unwrap_or(1),
-        })),
-        _ => None,
-    };
-    if let Some(payload) = discover_payload {
-        if let Some(v) = try_seerr_discover(&st, payload).await {
-            return Json(enrich_discover_value(&st, v, &q, false).await).into_response();
-        }
+    if !matches!(cat.as_str(), "trending" | "popular" | "movies" | "tv" | "upcoming") {
+        return api_requests_discover(State(st), Extension(principal), headers, Query(q)).await;
     }
-    let res = match cat.as_str() {
-        "trending" | "popular" | "movies" => {
-            match st.control.movie_discover_recommendations().await {
-                Ok(v) => Ok(v),
-                Err(e) if e.is_module_unavailable() => {
-                    st.control.horizon_recent(json!({ "limit": 30 })).await
-                }
-                Err(e) => Err(e),
-            }
-        }
-        "upcoming" => st.control.horizon_premieres(json!({ "limit": 30 })).await,
-        "tv" => {
-            st.control
-                .horizon_recent(json!({ "kind": "tv", "limit": 30 }))
-                .await
-        }
-        _ => {
-            return api_requests_discover(State(st), Extension(principal), headers, Query(q)).await
-        }
+    browse_discover(&st, &cat, q).await
+}
+
+async fn browse_discover(st: &WebAppState, category: &str, q: DiscoverQuery) -> Response {
+    let kind = if category == "tv" || q.kind.as_deref().and_then(MediaKind::parse) == Some(MediaKind::Tv) {
+        "tv"
+    } else {
+        "movie"
     };
-    match res {
-        Ok(v) => Json(enrich_discover_value(&st, v, &q, true).await).into_response(),
+    let filtered = q.genre.is_some() || q.year.is_some() || q.sort.is_some();
+    if category == "trending" && !filtered && kind == "movie" {
+        return tracking::trending(st, q.page).await;
+    }
+    let mode = match category {
+        "upcoming" if kind == "tv" => "upcoming_tv",
+        "upcoming" => "upcoming_movies",
+        "trending" if !filtered => "trending",
+        _ => "discover",
+    };
+    let payload = json!({
+        "mode":mode, "kind":kind, "genre":q.genre, "year":q.year,
+        "page":q.page.unwrap_or(1).max(1), "sort":q.sort,
+    });
+    if let Some(v) = try_seerr_discover(st, payload).await {
+        return tracking::browse(st, v, kind, &q, true).await;
+    }
+    let fallback = match category {
+        "upcoming" => st.control.horizon_premieres(json!({ "kind":kind })).await,
+        _ if kind == "tv" => st.control.horizon_recent(json!({ "kind":kind, "limit":30 })).await,
+        _ => tracking::movies_or_recent(st).await,
+    };
+    match fallback {
+        Ok(v) => tracking::browse(st, v, kind, &q, false).await,
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -2071,49 +2867,257 @@ async fn api_discover_detail(
         return json_err(StatusCode::BAD_REQUEST, "missing discover item id");
     }
     match st.control.discover_detail(&kind, trimmed_id).await {
-        Ok(v) => Json(enrich_discover_value(&st, v, &DiscoverQuery::default(), false).await)
-            .into_response(),
+        Ok(v) => {
+            let query = DiscoverQuery { kind: Some(kind), ..Default::default() };
+            with_no_store_private(Json(enrich_discover_value(&st, v, &query, false).await).into_response())
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
 
+/// Stable quota and ownership label for an authorized caller without a user account.
+/// It derives only from the server-assigned principal kind, never from the request body.
+fn service_request_label(principal: Option<&AuthPrincipal>) -> String {
+    format!(
+        "service:{}",
+        principal.map_or("api_token", |p| p.kind.as_str())
+    )
+}
+
+fn contains_reserved_internal_field(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.starts_with("__") || contains_reserved_internal_field(v)),
+        Value::Array(arr) => arr.iter().any(contains_reserved_internal_field),
+        _ => false,
+    }
+}
+
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
+pub(crate) const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
+
+fn validate_idempotency_key_str(raw: &str, label: &str) -> std::result::Result<String, Response> {
+    if raw.chars().any(char::is_control) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("{label} must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} printable bytes"),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("{label} must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} printable bytes"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn extract_idempotency_key_header(
+    headers: &HeaderMap,
+) -> std::result::Result<Option<String>, Response> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "duplicate Idempotency-Key header",
+        ));
+    }
+    let Ok(raw) = first.to_str() else {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "invalid Idempotency-Key header: must be 1 to {MAX_IDEMPOTENCY_KEY_BYTES} printable bytes"
+            ),
+        ));
+    };
+    validate_idempotency_key_str(raw, "Idempotency-Key header").map(Some)
+}
+
+/// Validate and normalize optional `Idempotency-Key` header and `idempotency_key` /
+/// `idempotencyKey` JSON body fields into canonical `idempotency_key` without revealing keys.
+pub(crate) fn normalize_idempotency_key(
+    headers: &HeaderMap,
+    body: &mut Value,
+) -> std::result::Result<Option<String>, Response> {
+    let header_key = extract_idempotency_key_header(headers)?;
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(header_key);
+    };
+    if obj.contains_key("idempotency_key") && obj.contains_key("idempotencyKey") {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "request body cannot specify both idempotency_key and idempotencyKey",
+        ));
+    }
+    let body_key = match obj
+        .get("idempotency_key")
+        .or_else(|| obj.get("idempotencyKey"))
+    {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(validate_idempotency_key_str(s, "idempotency key")?),
+        Some(_) => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "idempotency key must be a non-empty string of at most {MAX_IDEMPOTENCY_KEY_BYTES} printable bytes"
+                ),
+            ));
+        }
+    };
+    let resolved = match (header_key, body_key) {
+        (Some(hk), Some(bk)) if hk != bk => {
+            return Err(json_err(
+                StatusCode::BAD_REQUEST,
+                "Idempotency-Key header conflicts with request body idempotency key",
+            ));
+        }
+        (Some(hk), _) => Some(hk),
+        (None, Some(bk)) => Some(bk),
+        (None, None) => None,
+    };
+    obj.remove("idempotencyKey");
+    if let Some(ref key) = resolved {
+        obj.insert("idempotency_key".to_string(), json!(key));
+    } else {
+        obj.remove("idempotency_key");
+    }
+    Ok(resolved)
+}
+
+#[cfg(test)]
 pub(crate) async fn submit_request_normalized(
     st: &WebAppState,
     principal: Option<&AuthPrincipal>,
+    body: Value,
+) -> Response {
+    submit_request_normalized_with_headers(st, principal, &HeaderMap::new(), body).await
+}
+
+pub(crate) async fn submit_request_normalized_with_headers(
+    st: &WebAppState,
+    principal: Option<&AuthPrincipal>,
+    headers: &HeaderMap,
     mut body: Value,
 ) -> Response {
-    if let Some(obj) = body.as_object_mut() {
-        // The rich (per-user) request payload only knows `kind`; accept the
-        // `media_kind` / `media_type` spellings the anonymous path and the
-        // discover feed already use so both routes take the same body.
-        if !obj.contains_key("kind") {
-            if let Some(kind) = obj
-                .get("media_kind")
-                .or_else(|| obj.get("media_type"))
-                .cloned()
+    // Requester identity comes only from verified claims. A session must carry a
+    // verified account id and non-blank username. Only admin service principals
+    // (`admin_token` / `lan_bypass` with `is_admin`) or `None` (`api_token`) may
+    // use the labeled service path, so no caller can escalate or choose `user_id`.
+    let session_user = match principal {
+        Some(p) if p.kind == "session" => {
+            let uid = match p
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
-                obj.insert("kind".to_string(), kind);
+                Some(uid) => uid.to_string(),
+                None => {
+                    return json_err(
+                        StatusCode::UNAUTHORIZED,
+                        "unauthorized: session has no verified user id",
+                    )
+                }
+            };
+            let username = p.username.trim();
+            if username.is_empty() {
+                return json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized: session has no verified username",
+                );
             }
+            Some((uid, username.to_string()))
         }
-        if !obj.contains_key("season_numbers") {
-            if let Some(seasons) = obj.get("seasons").cloned() {
-                obj.insert("season_numbers".to_string(), seasons);
+        Some(p) => {
+            if !p.is_admin || !matches!(p.kind.as_str(), "admin_token" | "lan_bypass") {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    "forbidden: principal cannot use service request path",
+                );
             }
+            None
         }
-        if let Some(uid) = principal.and_then(|p| p.user_id.as_deref()) {
-            obj.insert("user_id".to_string(), json!(uid));
+        None => None,
+    };
+    if !body.is_object() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+        );
+    }
+    // `__action` and `__discover` steer the labeled control-plane entry point into
+    // discovery or moderation (decline, delete_as, sync_availability). Only the
+    // explicit moderation handlers build them server-side, so a submission body
+    // that carries any reserved `__` field (top-level or nested) is refused before any write.
+    if contains_reserved_internal_field(&body) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "request body contains a reserved internal field",
+        );
+    }
+    if let Err(resp) = normalize_idempotency_key(headers, &mut body) {
+        return resp;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+        );
+    };
+    for key in [
+        "requested_by_user_id",
+        "requester_id",
+        "owner_id",
+        "approved_by",
+        "declined_reason",
+        "status",
+        "media_status",
+        "role",
+        "is_admin",
+        "permissions",
+    ] {
+        obj.remove(key);
+    }
+    // The rich (per-user) request payload only knows `kind`; accept the
+    // `media_kind` / `media_type` spellings the anonymous path and the
+    // discover feed already use so both routes take the same body.
+    if !obj.contains_key("kind") {
+        if let Some(kind) = obj
+            .get("media_kind")
+            .or_else(|| obj.get("media_type"))
+            .cloned()
+        {
+            obj.insert("kind".to_string(), kind);
         }
     }
-    let has_user_id = body
-        .get("user_id")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_user_id {
-        match st.control.seerr_submit_rich_request(body.clone()).await {
-            Ok(v) => return (StatusCode::CREATED, Json(v)).into_response(),
-            Err(e) if e.is_module_unavailable() => {}
-            Err(e) => return monarr_err_response(&e),
+    if !obj.contains_key("season_numbers") {
+        if let Some(seasons) = obj.get("seasons").cloned() {
+            obj.insert("season_numbers".to_string(), seasons);
         }
+    }
+    if let Some((uid, username)) = &session_user {
+        obj.insert("user_id".to_string(), json!(uid));
+        obj.insert("requested_by".to_string(), json!(username));
+    } else {
+        obj.remove("user_id");
+        obj.insert(
+            "requested_by".to_string(),
+            json!(service_request_label(principal)),
+        );
+    }
+    if session_user.is_some() {
+        // A verified session is bound to the per-user route that enforces its
+        // permissions and quota. Any failure there, including an unavailable
+        // module, is returned as is and never downgraded to the labeled path.
+        return match st.control.seerr_submit_rich_request(body).await {
+            Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+            Err(e) => monarr_err_response(&e),
+        };
     }
     match st.control.submit_request(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
@@ -2124,11 +3128,42 @@ pub(crate) async fn submit_request_normalized(
 pub(crate) async fn approve_request_normalized(
     st: &WebAppState,
     id: &str,
-    opts: Value,
+    mut opts: Value,
+    principal: Option<&AuthPrincipal>,
 ) -> Response {
+    let Some(body) = opts.as_object_mut() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "approval options must be an object",
+        );
+    };
+    if body
+        .get("expected_revision")
+        .is_some_and(|v| !v.is_string())
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "expected_revision must be a timestamp",
+        );
+    }
+    // The role gate has already run. Never accept an actor supplied in JSON.
+    body.remove("moderator_user_id");
+    body.remove("approved_by");
+    let legacy = body.is_empty() && principal.is_none_or(|p| p.kind != "session");
+    let actor = match principal.filter(|p| p.kind == "session") {
+        Some(p) => {
+            let Some(uid) = p.user_id.as_deref().filter(|s| !s.is_empty()) else {
+                return json_err(StatusCode::FORBIDDEN, "missing moderator identity");
+            };
+            body.insert("moderator_user_id".into(), json!(uid));
+            uid
+        }
+        None => "admin",
+    };
+    body.insert("approved_by".into(), json!(actor));
     match st.control.seerr_approve_request_rich(id, opts).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) if e.is_module_unavailable() => {
+        Err(e) if legacy && e.is_module_unavailable() => {
             json_control_result(st.control.approve_request(id).await)
         }
         Err(e) => monarr_err_response(&e),
@@ -2152,6 +3187,8 @@ pub(crate) async fn decline_request_normalized(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if let Some(reason_str) = reason {
+        // Moderation command built server-side behind the admin or manager gate.
+        // Only the reason is taken from the caller body.
         match st
             .control
             .submit_request(json!({
@@ -2169,16 +3206,27 @@ pub(crate) async fn decline_request_normalized(
     json_control_result(st.control.decline_request(id).await)
 }
 
+/// Ownership requires a verified session whose stable account id equals the
+/// record's owner id. Display names and service labels in `requested_by` are
+/// not identities, so a session never owns a record by matching one of them.
 fn is_request_owned_by_principal(req_item: &Value, p: &AuthPrincipal) -> bool {
-    let owner_uid = req_item
-        .get("user_id")
-        .or_else(|| req_item.get("requested_by_user_id"))
-        .and_then(Value::as_str);
-    let owner_name = req_item.get("requested_by").and_then(Value::as_str);
-    match (owner_uid, p.user_id.as_deref()) {
-        (Some(ouid), Some(puid)) => ouid == puid,
-        _ => owner_name.is_some_and(|oname| oname == p.username),
+    if p.kind != "session" {
+        return false;
     }
+    let Some(puid) = p
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    ["user_id", "requested_by_user_id"]
+        .iter()
+        .filter_map(|k| req_item.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .is_some_and(|ouid| ouid == puid)
 }
 
 fn request_id_matches(req_item: &Value, target_id: &str) -> bool {
@@ -2314,6 +3362,181 @@ pub(crate) async fn delete_request_normalized(
     json_control_result(st.control.delete_request(id).await)
 }
 
+pub(crate) fn with_no_store_private(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    resp
+}
+
+fn require_session_identity(
+    headers: &HeaderMap,
+    principal: Option<&AuthPrincipal>,
+) -> std::result::Result<(String, String), Response> {
+    if headers.contains_key("x-api-key") || extract_bearer_token(headers).is_some() {
+        return Err(with_no_store_private(json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: session cookie authentication required",
+        )));
+    }
+    let Some(p) = principal else {
+        return Err(with_no_store_private(json_err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized: session authentication required",
+        )));
+    };
+    if p.kind != "session" {
+        return Err(with_no_store_private(json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: session authentication required",
+        )));
+    }
+    let Some(uid) = p
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    else {
+        return Err(with_no_store_private(json_err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized: session has no verified user id",
+        )));
+    };
+    let username = p.username.trim();
+    if username.is_empty() || username.chars().any(char::is_control) {
+        return Err(with_no_store_private(json_err(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized: session has no verified username",
+        )));
+    }
+    Ok((uid.to_string(), username.to_string()))
+}
+
+fn validate_personal_request_row(row: &Value, expected_uid: &str) -> Option<String> {
+    let obj = row.as_object()?;
+    let id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s == s.trim() && !s.chars().any(char::is_control))?;
+    let mut found_owner = false;
+    for key in [
+        "user_id",
+        "requested_by_user_id",
+        "requester_id",
+        "owner_id",
+    ] {
+        if let Some(val) = obj.get(key) {
+            if val.is_null() {
+                continue;
+            }
+            let s = val.as_str()?;
+            if s.is_empty() || s != expected_uid {
+                return None;
+            }
+            if matches!(key, "user_id" | "requested_by_user_id") {
+                found_owner = true;
+            }
+        }
+    }
+    if !found_owner {
+        return None;
+    }
+    Some(id.to_string())
+}
+
+const PERSONAL_REQUEST_PUBLIC_FIELDS: &[&str] = &[
+    "id",
+    "user_id",
+    "requested_by_user_id",
+    "title",
+    "kind",
+    "status",
+    "media_status",
+    "created_at",
+    "updated_at",
+    "requested_by",
+    "is_4k",
+];
+
+fn is_json_scalar_or_null(val: &Value) -> bool {
+    matches!(
+        val,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_)
+    )
+}
+
+fn project_personal_request_row(row: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = row.as_object() {
+        for &key in PERSONAL_REQUEST_PUBLIC_FIELDS {
+            if let Some(val) = obj.get(key) {
+                if is_json_scalar_or_null(val) {
+                    out.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+async fn api_requests_mine(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if uri.query().is_some() {
+        return with_no_store_private(json_err(
+            StatusCode::BAD_REQUEST,
+            "query parameters are not permitted",
+        ));
+    }
+    let (uid, _) = match require_session_identity(&headers, principal.as_ref()) {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let raw = match st.control.seerr_compat_user_request_snapshot(&uid).await {
+        Ok(v) => v,
+        Err(e) => return with_no_store_private(monarr_err_response(&e)),
+    };
+    let rows = match raw {
+        Value::Array(arr) => arr,
+        other => match other
+            .get("requests")
+            .or_else(|| other.get("results"))
+            .or_else(|| other.get("items"))
+            .and_then(Value::as_array)
+        {
+            Some(arr) => arr.clone(),
+            None => {
+                return with_no_store_private(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid personal request snapshot",
+                ));
+            }
+        },
+    };
+    let mut seen_ids = std::collections::HashSet::with_capacity(rows.len());
+    let mut projected = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let Some(id) = validate_personal_request_row(row, &uid) else {
+            return with_no_store_private(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid personal request snapshot",
+            ));
+        };
+        if !seen_ids.insert(id) {
+            return with_no_store_private(json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "invalid personal request snapshot",
+            ));
+        }
+        projected.push(project_personal_request_row(row));
+    }
+    with_no_store_private(Json(Value::Array(projected)).into_response())
+}
+
 async fn api_seerr_requests_list(
     State(st): State<WebAppState>,
     Extension(principal): Extension<Option<AuthPrincipal>>,
@@ -2340,7 +3563,7 @@ async fn api_seerr_requests_submit(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
-    submit_request_normalized(&st, principal.as_ref(), body).await
+    submit_request_normalized_with_headers(&st, principal.as_ref(), &headers, body).await
 }
 
 async fn api_seerr_request_approve(
@@ -2357,7 +3580,7 @@ async fn api_seerr_request_approve(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    approve_request_normalized(&st, &id, opts).await
+    approve_request_normalized(&st, &id, opts, principal.as_ref()).await
 }
 
 async fn api_seerr_request_decline(
@@ -2383,6 +3606,958 @@ async fn api_seerr_request_delete(
         return r;
     }
     delete_request_normalized(&st, principal.as_ref(), &id).await
+}
+
+fn map_native_seerr_policy_err(e: &MonarrError) -> Response {
+    if let MonarrError::Policy(msg) = e {
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("forbidden")
+            || lower.contains("belongs to another")
+            || lower.contains("only the comment author")
+            || lower.contains("only the request owner")
+            || lower.contains("4k requests are not enabled")
+            || lower.contains("requires manager")
+            || lower.contains("requires manage_users")
+        {
+            return json_err(StatusCode::FORBIDDEN, msg.clone());
+        }
+        if lower.contains("cannot be edited")
+            || lower.contains("cannot be retried")
+            || lower.contains("only failed requests")
+            || lower.contains("changed since review")
+            || lower.contains("fulfilled")
+        {
+            return json_err(StatusCode::CONFLICT, msg.clone());
+        }
+    }
+    monarr_err_response(e)
+}
+
+fn extract_request_rows(v: Value) -> Vec<Value> {
+    match v {
+        Value::Array(arr) => arr,
+        other => other
+            .get("requests")
+            .or_else(|| other.get("items"))
+            .or_else(|| other.get("results"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
+fn validate_native_id(raw: &str, field: &str) -> std::result::Result<String, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed.len() > 128
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\'))
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid {field}"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_positive_u64_param(raw: &str, field: &str) -> std::result::Result<u64, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('0')
+        || !trimmed.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid positive integer {field}"),
+        ));
+    }
+    trimmed
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| {
+            json_err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid positive integer {field}"),
+            )
+        })
+}
+
+pub(crate) async fn api_seerr_request_get(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let id = match validate_native_id(&id, "request id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let raw = match st.control.list_requests().await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let Some(found) = extract_request_rows(raw)
+        .into_iter()
+        .find(|r| request_id_matches(r, &id))
+    else {
+        return json_err(StatusCode::NOT_FOUND, "request not found");
+    };
+    let mut wrapped = Value::Array(vec![found]);
+    redact_requests_feed_for_principal(&mut wrapped, principal.as_ref());
+    let single = wrapped
+        .as_array_mut()
+        .and_then(|a| a.pop())
+        .unwrap_or(Value::Null);
+    Json(single).into_response()
+}
+
+pub(crate) async fn api_seerr_request_edit(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let id = match validate_native_id(&id, "request id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if !body.is_object() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+        );
+    }
+
+    let is_privileged = principal
+        .as_ref()
+        .is_none_or(|p| p.is_admin || p.role.eq_ignore_ascii_case("manager"));
+    let session_uid = if is_privileged {
+        principal.as_ref().and_then(|p| p.user_id.clone())
+    } else {
+        let (uid, _) = match require_session_identity(&headers, principal.as_ref()) {
+            Ok(id_pair) => id_pair,
+            Err(r) => return r,
+        };
+        if contains_reserved_internal_field(&body) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "request body contains a reserved internal field",
+            );
+        }
+        Some(uid)
+    };
+
+    let raw_list = match st.control.list_requests().await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let Some(existing) = extract_request_rows(raw_list)
+        .into_iter()
+        .find(|r| request_id_matches(r, &id))
+    else {
+        return json_err(StatusCode::NOT_FOUND, "request not found");
+    };
+
+    if !is_privileged {
+        let Some(p) = principal.as_ref() else {
+            return json_err(StatusCode::FORBIDDEN, "forbidden");
+        };
+        if !is_request_owned_by_principal(&existing, p) {
+            return json_err(
+                StatusCode::FORBIDDEN,
+                "forbidden: cannot edit another user's request",
+            );
+        }
+    }
+
+    let status = existing
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+        .to_ascii_lowercase();
+    let media_status = existing
+        .get("media_status")
+        .and_then(Value::as_str)
+        .unwrap_or("pending")
+        .to_ascii_lowercase();
+    if media_status == "available" || status != "pending" {
+        return json_err(
+            StatusCode::CONFLICT,
+            "cannot edit a fulfilled, approved, or declined request",
+        );
+    }
+
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("is_privileged_editor");
+        obj.remove("editor_user_id");
+        if !is_privileged {
+            for priv_key in [
+                "profileId",
+                "profile_id",
+                "qualityProfile",
+                "quality_profile",
+                "rootFolder",
+                "root_path",
+                "serverId",
+                "server_id",
+                "tags",
+            ] {
+                if obj.get(priv_key).is_some_and(|v| !v.is_null()) {
+                    return json_err(
+                        StatusCode::FORBIDDEN,
+                        format!("forbidden: '{priv_key}' requires manager or admin permission"),
+                    );
+                }
+            }
+            if obj
+                .get("is4k")
+                .or_else(|| obj.get("is_4k"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                let can_4k = principal.as_ref().is_some_and(|p| {
+                    p.raw_user.as_ref().is_some_and(|u| {
+                        u.get("allow_4k_requests")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            || (u.get("permissions").and_then(Value::as_u64).unwrap_or(0)
+                                & (1 << 1))
+                                != 0
+                    })
+                });
+                if !can_4k {
+                    return json_err(
+                        StatusCode::FORBIDDEN,
+                        "forbidden: 4K requests are not enabled for this account",
+                    );
+                }
+            }
+        }
+        obj.insert("is_privileged_editor".into(), json!(is_privileged));
+        if let Some(uid) = session_uid {
+            obj.insert("editor_user_id".into(), json!(uid));
+        }
+    }
+
+    match st.control.seerr_edit_request(&id, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_seerr_requests_count(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let raw = match st.control.list_requests().await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    let rows = extract_request_rows(raw);
+    let scoped: Vec<Value> = match principal.as_ref() {
+        Some(p) if !p.is_admin && !p.role.eq_ignore_ascii_case("manager") => rows
+            .into_iter()
+            .filter(|r| is_request_owned_by_principal(r, p))
+            .collect(),
+        _ => rows,
+    };
+    let mut movie = 0usize;
+    let mut tv = 0usize;
+    let mut pending = 0usize;
+    let mut approved = 0usize;
+    let mut declined = 0usize;
+    let mut processing = 0usize;
+    let mut available = 0usize;
+    let mut failed = 0usize;
+    for r in &scoped {
+        match r
+            .get("kind")
+            .or_else(|| r.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "movie" => movie += 1,
+            "tv" => tv += 1,
+            _ => {}
+        }
+        let st_s = r
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ms_s = r
+            .get("media_status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match st_s.as_str() {
+            "pending" => pending += 1,
+            "approved" | "processing" | "partially_available" | "available" => approved += 1,
+            "declined" => declined += 1,
+            "failed" => failed += 1,
+            _ => {}
+        }
+        if ms_s == "available" {
+            available += 1;
+        } else if st_s == "approved"
+            && matches!(
+                ms_s.as_str(),
+                "pending" | "processing" | "partially_available"
+            )
+        {
+            processing += 1;
+        }
+    }
+    Json(json!({
+        "total": scoped.len(),
+        "movie": movie,
+        "tv": tv,
+        "pending": pending,
+        "approved": approved,
+        "declined": declined,
+        "processing": processing,
+        "available": available,
+        "failed": failed,
+    }))
+    .into_response()
+}
+
+async fn api_seerr_request_retry(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let id = match validate_native_id(&id, "request id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let opts = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match st.control.seerr_retry_request(&id, opts).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_seerr_rules_list(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    json_control_result(st.control.seerr_override_rules_list().await)
+}
+
+async fn api_seerr_rules_create(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    match st.control.seerr_override_rule_create(body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_seerr_rules_update(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(rule_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let rule_id = match parse_positive_u64_param(&rule_id, "rule_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    match st.control.seerr_override_rule_update(rule_id, body).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_seerr_rules_delete(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(rule_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let rule_id = match parse_positive_u64_param(&rule_id, "rule_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    match st.control.seerr_override_rule_delete(rule_id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_err(StatusCode::NOT_FOUND, "override rule not found"),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_seerr_blocklist_list(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    json_control_result(st.control.seerr_blocklist_list().await)
+}
+
+async fn api_seerr_blocklist_add(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(uid) = principal.as_ref().and_then(|p| p.user_id.as_deref()) {
+            obj.insert("userId".into(), json!(uid));
+        }
+    }
+    match st.control.seerr_blocklist_add(body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ListTitleKind {
+    Movie,
+    Tv,
+}
+
+impl From<ListTitleKind> for MediaKind {
+    fn from(kind: ListTitleKind) -> Self {
+        match kind {
+            ListTitleKind::Movie => Self::Movie,
+            ListTitleKind::Tv => Self::Tv,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ListTitleQuery {
+    #[serde(rename = "mediaType", alias = "media_type", alias = "kind")]
+    pub(crate) kind: Option<ListTitleKind>,
+}
+
+async fn api_seerr_blocklist_delete(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(tmdb_id): AxumPath<String>,
+    Query(query): Query<ListTitleQuery>,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let tmdb_id = match parse_positive_u64_param(&tmdb_id, "tmdb_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    match st
+        .control
+        .seerr_blocklist_remove(tmdb_id, query.kind.map(Into::into))
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_err(StatusCode::NOT_FOUND, "blocklist entry not found"),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+fn resolve_native_watchlist_owner(
+    principal: Option<&AuthPrincipal>,
+) -> std::result::Result<String, Response> {
+    if let Some(p) = principal {
+        if p.kind == "session" {
+            let Some(uid) = p
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(json_err(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized: missing verified user id",
+                ));
+            };
+            return Ok(uid.to_string());
+        }
+        if p.is_admin {
+            return Ok("admin".to_string());
+        }
+        return Err(json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: verified user session or admin required",
+        ));
+    }
+    Ok("admin".to_string())
+}
+
+async fn api_watchlist_list(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let owner = match resolve_native_watchlist_owner(principal.as_ref()) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    json_control_result(st.control.seerr_watchlist_list(&owner).await)
+}
+
+async fn api_watchlist_add(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let owner = match resolve_native_watchlist_owner(principal.as_ref()) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    if let Some(obj) = body.as_object_mut() {
+        // Normalize auto_request / autoRequest so both spellings are forwarded consistently.
+        let auto_req = obj
+            .get("auto_request")
+            .or_else(|| obj.get("autoRequest"))
+            .and_then(Value::as_bool);
+        if let Some(ar) = auto_req {
+            obj.insert("auto_request".into(), json!(ar));
+            obj.insert("autoRequest".into(), json!(ar));
+        }
+    }
+    match st.control.seerr_watchlist_add(&owner, body).await {
+        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_watchlist_delete(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(tmdb_id): AxumPath<String>,
+    Query(query): Query<ListTitleQuery>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let owner = match resolve_native_watchlist_owner(principal.as_ref()) {
+        Ok(o) => o,
+        Err(r) => return r,
+    };
+    let tmdb_id = match parse_positive_u64_param(&tmdb_id, "tmdb_id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    match st
+        .control
+        .seerr_watchlist_remove(&owner, tmdb_id, query.kind.map(Into::into))
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_err(StatusCode::NOT_FOUND, "watchlist item not found"),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+fn require_self_or_admin_user_scope(
+    st: &WebAppState,
+    headers: &HeaderMap,
+    principal: Option<&AuthPrincipal>,
+    target_user_id: &str,
+) -> std::result::Result<bool, Response> {
+    require_authenticated(st, headers, principal)?;
+    let is_privileged = principal.is_none_or(|p| p.is_admin);
+    if is_privileged {
+        return Ok(true);
+    }
+    let Some(p) = principal else {
+        return Err(json_err(StatusCode::FORBIDDEN, "forbidden"));
+    };
+    let uid = p
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if p.kind == "session" && uid == Some(target_user_id) {
+        return Ok(false);
+    }
+    Err(json_err(
+        StatusCode::FORBIDDEN,
+        "forbidden: cannot access another user's resources",
+    ))
+}
+
+async fn api_user_watchlist(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+) -> Response {
+    let target = match validate_native_id(&user_id, "user id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_self_or_admin_user_scope(&st, &headers, principal.as_ref(), &target) {
+        return r;
+    }
+    json_control_result(st.control.seerr_watchlist_list(&target).await)
+}
+
+async fn api_user_quota_by_id(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<String>,
+) -> Response {
+    let target = match validate_native_id(&user_id, "user id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if let Err(r) = require_self_or_admin_user_scope(&st, &headers, principal.as_ref(), &target) {
+        return r;
+    }
+    json_control_result(st.control.seerr_user_quota(&target).await)
+}
+
+async fn api_user_settings_get(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath((user_id, section)): AxumPath<(String, String)>,
+) -> Response {
+    let target = match validate_native_id(&user_id, "user id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if !matches!(
+        section.as_str(),
+        "main" | "permissions" | "password" | "notifications"
+    ) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid settings section; expected main|permissions|password|notifications",
+        );
+    }
+    if let Err(r) = require_self_or_admin_user_scope(&st, &headers, principal.as_ref(), &target) {
+        return r;
+    }
+    match st.control.seerr_user_settings_get(&target, &section).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_user_settings_update(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath((user_id, section)): AxumPath<(String, String)>,
+    Json(body): Json<Value>,
+) -> Response {
+    let target = match validate_native_id(&user_id, "user id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    if !matches!(
+        section.as_str(),
+        "main" | "permissions" | "password" | "notifications"
+    ) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid settings section; expected main|permissions|password|notifications",
+        );
+    }
+    let is_privileged =
+        match require_self_or_admin_user_scope(&st, &headers, principal.as_ref(), &target) {
+            Ok(p) => p,
+            Err(r) => return r,
+        };
+    let Some(obj) = body.as_object() else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+        );
+    };
+    if section == "permissions" && !is_privileged {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "forbidden: admin permission required to modify permissions",
+        );
+    }
+    if section == "main" && !is_privileged {
+        for forbidden in [
+            "permissions",
+            "role",
+            "is_admin",
+            "isAdmin",
+            "enabled",
+            "movieQuotaLimit",
+            "movie_quota_limit",
+            "movieQuotaDays",
+            "movie_quota_days",
+            "tvQuotaLimit",
+            "tv_quota_limit",
+            "tvQuotaDays",
+            "tv_quota_days",
+            "autoApproveMovies",
+            "auto_approve_movies",
+            "autoApproveTv",
+            "auto_approve_tv",
+            "autoApprove4k",
+            "auto_approve_4k",
+            "allow4kRequests",
+            "allow_4k_requests",
+        ] {
+            if obj.contains_key(forbidden) {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    format!("forbidden: '{forbidden}' requires admin permission"),
+                );
+            }
+        }
+    }
+    if section == "notifications" {
+        for forbidden in ["permissions", "role", "is_admin", "isAdmin", "enabled"] {
+            if obj.contains_key(forbidden) {
+                return json_err(
+                    StatusCode::FORBIDDEN,
+                    format!("forbidden: '{forbidden}' cannot be modified via notifications"),
+                );
+            }
+        }
+    }
+    match st
+        .control
+        .seerr_user_settings_update(&target, &section, body, is_privileged)
+        .await
+    {
+        Ok(v) => {
+            if section == "password" {
+                with_no_store_private(StatusCode::NO_CONTENT.into_response())
+            } else {
+                Json(v).into_response()
+            }
+        }
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_issue_get(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let id = match validate_native_id(&id, "issue id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let owner = if is_privileged_issue_actor(principal.as_ref()) {
+        None
+    } else {
+        match require_session_identity(&headers, principal.as_ref()) {
+            Ok((uid, _)) => Some(uid),
+            Err(r) => return r,
+        }
+    };
+    let found = match st.control.seerr_get_issue(&id).await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    if found.get("id").and_then(Value::as_str) != Some(id.as_str())
+        || owner.is_some_and(|uid| !verify_issue_owned_by_user(&found, &uid))
+    {
+        return json_err(StatusCode::NOT_FOUND, "issue not found");
+    }
+    Json(found).into_response()
+}
+
+async fn api_issue_delete(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_admin_or_manager(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let id = match validate_native_id(&id, "issue id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    match st.control.seerr_delete_issue(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_err(StatusCode::NOT_FOUND, "issue not found"),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_issue_comment_get(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(comment_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let cid = match validate_native_id(&comment_id, "comment id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let privileged = is_privileged_issue_actor(principal.as_ref());
+    let actor_uid = if privileged {
+        None
+    } else {
+        match require_session_identity(&headers, principal.as_ref()) {
+            Ok((uid, _)) => Some(uid),
+            Err(r) => return r,
+        }
+    };
+    match st
+        .control
+        .seerr_get_issue_comment(&cid, actor_uid.as_deref(), privileged)
+        .await
+    {
+        Ok(Some(v)) => Json(v).into_response(),
+        Ok(None) => json_err(StatusCode::NOT_FOUND, "comment not found"),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_issue_comment_update(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(comment_id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let cid = match validate_native_id(&comment_id, "comment id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let new_msg = body
+        .get("body")
+        .or_else(|| body.get("message"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if new_msg.is_empty() || new_msg.len() > 4096 {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "comment body must be 1..=4096 characters",
+        );
+    }
+    let privileged = is_privileged_issue_actor(principal.as_ref());
+    let actor_uid = if privileged {
+        None
+    } else {
+        match require_session_identity(&headers, principal.as_ref()) {
+            Ok((uid, _)) => Some(uid),
+            Err(r) => return r,
+        }
+    };
+    match st
+        .control
+        .seerr_update_issue_comment(&cid, new_msg, actor_uid.as_deref(), privileged)
+        .await
+    {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
+}
+
+async fn api_issue_comment_delete(
+    State(st): State<WebAppState>,
+    Extension(principal): Extension<Option<AuthPrincipal>>,
+    headers: HeaderMap,
+    AxumPath(comment_id): AxumPath<String>,
+) -> Response {
+    if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let cid = match validate_native_id(&comment_id, "comment id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let privileged = is_privileged_issue_actor(principal.as_ref());
+    let actor_uid = if privileged {
+        None
+    } else {
+        match require_session_identity(&headers, principal.as_ref()) {
+            Ok((uid, _)) => Some(uid),
+            Err(r) => return r,
+        }
+    };
+    match st
+        .control
+        .seerr_delete_issue_comment(&cid, actor_uid.as_deref(), privileged)
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => json_err(StatusCode::NOT_FOUND, "comment not found"),
+        Err(e) => map_native_seerr_policy_err(&e),
+    }
 }
 
 async fn api_seerr_requests_sync_availability(
@@ -2419,6 +4594,53 @@ struct IssuesFilterQuery {
     status: Option<String>,
     issue_type: Option<String>,
     limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn is_privileged_issue_actor(principal: Option<&AuthPrincipal>) -> bool {
+    principal.is_none_or(|p| p.is_admin || p.role.eq_ignore_ascii_case("manager"))
+}
+
+fn verify_issue_owned_by_user(item: &Value, expected_uid: &str) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    let mut found_owner = false;
+    for key in ["reported_by_user_id", "user_id", "reporter_id"] {
+        if let Some(val) = obj.get(key) {
+            if val.is_null() {
+                continue;
+            }
+            let Some(s) = val.as_str() else {
+                return false;
+            };
+            if s.is_empty() || s != expected_uid {
+                return false;
+            }
+            if matches!(key, "reported_by_user_id" | "user_id") {
+                found_owner = true;
+            }
+        }
+    }
+    found_owner
+}
+
+fn verify_issues_response_owned_by_user(val: &Value, expected_uid: &str) -> bool {
+    let arr = match val {
+        Value::Array(arr) => arr,
+        Value::Object(map) => match map
+            .get("issues")
+            .or_else(|| map.get("items"))
+            .or_else(|| map.get("results"))
+            .and_then(Value::as_array)
+        {
+            Some(arr) => arr,
+            None => return false,
+        },
+        _ => return false,
+    };
+    arr.iter()
+        .all(|item| verify_issue_owned_by_user(item, expected_uid))
 }
 
 async fn api_issues_list(
@@ -2430,12 +4652,38 @@ async fn api_issues_list(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
+    if is_privileged_issue_actor(principal.as_ref()) {
+        let filter = json!({
+            "status": q.status,
+            "issue_type": q.issue_type,
+            "limit": q.limit.unwrap_or(100),
+            "cursor": q.cursor,
+        });
+        return json_control_result(st.control.seerr_list_issues(filter).await);
+    }
+    let (uid, _) = match require_session_identity(&headers, principal.as_ref()) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
     let filter = json!({
         "status": q.status,
         "issue_type": q.issue_type,
         "limit": q.limit.unwrap_or(100),
+            "cursor": q.cursor,
+        "reported_by_user_id": uid,
     });
-    json_control_result(st.control.seerr_list_issues(filter).await)
+    match st.control.seerr_list_issues(filter).await {
+        Ok(val) => {
+            if !verify_issues_response_owned_by_user(&val, &uid) {
+                return json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invalid issue list scope",
+                );
+            }
+            Json(val).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 async fn api_issues_report(
@@ -2447,7 +4695,47 @@ async fn api_issues_report(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
+    let session_identity = if is_privileged_issue_actor(principal.as_ref()) {
+        None
+    } else {
+        let id = match require_session_identity(&headers, principal.as_ref()) {
+            Ok(id) => id,
+            Err(r) => return r,
+        };
+        if !body.is_object() {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "request body must be a JSON object",
+            );
+        }
+        if contains_reserved_internal_field(&body) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "request body contains a reserved internal field",
+            );
+        }
+        Some(id)
+    };
     if let Some(obj) = body.as_object_mut() {
+        if session_identity.is_some() {
+            for key in [
+                "reported_by_user_id",
+                "reported_by_name",
+                "reported_by",
+                "reporter_id",
+                "user_id",
+                "requester_id",
+                "owner_id",
+                "author_name",
+                "author_id",
+                "resolved_by",
+                "role",
+                "is_admin",
+                "permissions",
+            ] {
+                obj.remove(key);
+            }
+        }
         if !obj.contains_key("issue_type") {
             // Overseerr-style clients send `issueType`/`type`; some send the
             // issue category in `kind`. The portal form sends none of them.
@@ -2499,16 +4787,21 @@ async fn api_issues_report(
                 .unwrap_or_else(|| json!("Media Issue"));
             obj.insert("title".to_string(), title);
         }
-        if !obj.contains_key("reported_by_name") {
-            let name = principal
-                .as_ref()
-                .map(|p| p.username.clone())
-                .unwrap_or_else(|| "admin".to_string());
-            obj.insert("reported_by_name".to_string(), json!(name));
-        }
-        if !obj.contains_key("reported_by_user_id") {
-            if let Some(uid) = principal.as_ref().and_then(|p| p.user_id.clone()) {
-                obj.insert("reported_by_user_id".to_string(), json!(uid));
+        if let Some((uid, username)) = session_identity {
+            obj.insert("reported_by_name".to_string(), json!(username));
+            obj.insert("reported_by_user_id".to_string(), json!(uid));
+        } else {
+            if !obj.contains_key("reported_by_name") {
+                let name = principal
+                    .as_ref()
+                    .map(|p| p.username.clone())
+                    .unwrap_or_else(|| "admin".to_string());
+                obj.insert("reported_by_name".to_string(), json!(name));
+            }
+            if !obj.contains_key("reported_by_user_id") {
+                if let Some(uid) = principal.as_ref().and_then(|p| p.user_id.clone()) {
+                    obj.insert("reported_by_user_id".to_string(), json!(uid));
+                }
             }
         }
     }
@@ -2528,24 +4821,75 @@ async fn api_issue_comment_add(
     if let Err(r) = require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
+    let session_identity = if is_privileged_issue_actor(principal.as_ref()) {
+        None
+    } else {
+        let identity = match require_session_identity(&headers, principal.as_ref()) {
+            Ok(id) => id,
+            Err(r) => return r,
+        };
+        if !body.is_object() {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "request body must be a JSON object",
+            );
+        }
+        if contains_reserved_internal_field(&body) {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "request body contains a reserved internal field",
+            );
+        }
+        Some(identity)
+    };
+    let mut scoped_uid = None;
     if let Some(obj) = body.as_object_mut() {
+        if session_identity.is_some() {
+            for key in [
+                "author_name",
+                "author_id",
+                "user_id",
+                "reported_by_user_id",
+                "reported_by_name",
+                "reporter_id",
+                "owner_id",
+                "role",
+                "is_admin",
+                "permissions",
+            ] {
+                obj.remove(key);
+            }
+        }
         if !obj.contains_key("body") {
             if let Some(msg) = obj.get("message").or_else(|| obj.get("text")).cloned() {
                 obj.insert("body".to_string(), msg);
             }
         }
-        if !obj.contains_key("author_name") {
-            let author = principal
-                .as_ref()
-                .map(|p| p.username.clone())
-                .unwrap_or_else(|| "user".to_string());
-            obj.insert("author_name".to_string(), json!(author));
-        }
-        if !obj.contains_key("user_id") {
-            if let Some(uid) = principal.as_ref().and_then(|p| p.user_id.clone()) {
-                obj.insert("user_id".to_string(), json!(uid));
+        if let Some((uid, username)) = session_identity {
+            obj.insert("author_name".to_string(), json!(username));
+            obj.insert("user_id".to_string(), json!(uid));
+            scoped_uid = Some(uid);
+        } else {
+            if !obj.contains_key("author_name") {
+                let author = principal
+                    .as_ref()
+                    .map(|p| p.username.clone())
+                    .unwrap_or_else(|| "user".to_string());
+                obj.insert("author_name".to_string(), json!(author));
+            }
+            if !obj.contains_key("user_id") {
+                if let Some(uid) = principal.as_ref().and_then(|p| p.user_id.clone()) {
+                    obj.insert("user_id".to_string(), json!(uid));
+                }
             }
         }
+    }
+    if let Some(uid) = scoped_uid {
+        return json_control_result(
+            st.control
+                .seerr_add_own_issue_comment(&id, &uid, body)
+                .await,
+        );
     }
     json_control_result(st.control.seerr_add_issue_comment(&id, body).await)
 }
@@ -2560,17 +4904,15 @@ async fn api_issue_resolve(
     if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
         return r;
     }
-    let payload = match parse_optional_json_body(&body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
+    let id = match validate_native_id(&id, "issue id") {
+        Ok(id) => id,
+        Err(r) => return r,
     };
-    let resolved_by = payload
-        .get("resolved_by")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .or_else(|| principal.map(|p| p.username))
-        .unwrap_or_else(|| "admin".to_string());
-    json_control_result(st.control.seerr_resolve_issue(&id, &resolved_by).await)
+    if let Err(r) = parse_optional_json_body(&body) {
+        return r;
+    }
+    let actor = principal.as_ref().map_or("admin", |p| p.username.as_str());
+    json_control_result(st.control.seerr_resolve_issue(&id, actor).await)
 }
 
 async fn api_issue_status_patch(
@@ -2580,7 +4922,25 @@ async fn api_issue_status_patch(
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    api_issue_resolve(State(st), Extension(principal), headers, AxumPath(id), body).await
+    if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+        return r;
+    }
+    let id = match validate_native_id(&id, "issue id") {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match payload.get("status").and_then(Value::as_str) {
+        Some("open") => json_control_result(st.control.seerr_reopen_issue(&id).await),
+        Some("resolved") => {
+            let actor = principal.as_ref().map_or("admin", |p| p.username.as_str());
+            json_control_result(st.control.seerr_resolve_issue(&id, actor).await)
+        }
+        _ => json_err(StatusCode::BAD_REQUEST, "status must be open or resolved"),
+    }
 }
 
 fn normalize_notification_channel_payload(body: &mut Value, id_override: Option<&str>) {
@@ -2687,4 +5047,2769 @@ async fn api_notif_deliveries_list(
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     json_control_result(st.control.notification_list_deliveries(limit).await)
+}
+
+#[cfg(test)]
+mod p08a_request_identity_tests {
+    use super::{submit_request_normalized, AuthPrincipal};
+    use crate::{WebAppState, WebConfig};
+    use async_trait::async_trait;
+    use axum::http::StatusCode;
+    use monarr_core::{EventBus, ModuleDescriptor, ModuleId, ModuleState, Result};
+    use monarr_kernel::ControlPlane;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct CaptureControl {
+        calls: Mutex<Vec<(&'static str, Value)>>,
+    }
+
+    impl CaptureControl {
+        fn take(&self) -> Vec<(&'static str, Value)> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for CaptureControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn seerr_submit_rich_request(&self, req: Value) -> Result<Value> {
+            self.calls.lock().unwrap().push(("rich", req));
+            Ok(json!({ "id": "req-rich" }))
+        }
+        async fn submit_request(&self, req: Value) -> Result<Value> {
+            self.calls.lock().unwrap().push(("labeled", req));
+            Ok(json!({ "id": "req-labeled" }))
+        }
+    }
+
+    fn session(user_id: Option<&str>, username: &str) -> AuthPrincipal {
+        AuthPrincipal {
+            kind: "session".to_string(),
+            user_id: user_id.map(ToOwned::to_owned),
+            username: username.to_string(),
+            role: "requester".to_string(),
+            is_admin: false,
+            movie_quota_limit: None,
+            tv_quota_limit: None,
+            raw_user: None,
+        }
+    }
+
+    fn spoofed_body() -> Value {
+        json!({
+            "kind": "movie",
+            "title": "Dune",
+            "tmdb_id": 438631,
+            "user_id": "u-victim",
+            "requested_by": "victim",
+        })
+    }
+
+    #[tokio::test]
+    async fn p08a_submit_binds_requester_to_verified_claims() {
+        let ctrl = Arc::new(CaptureControl::default());
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+
+        for field in ["__action", "__discover"] {
+            let mut input = spoofed_body();
+            input[field] = json!("delete_as");
+            let resp = submit_request_normalized(&st, None, input).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert!(ctrl.take().is_empty());
+        }
+        let alice = session(Some("alice-id"), "alice");
+        assert!(!super::is_request_owned_by_principal(
+            &json!({"requested_by":"alice"}),
+            &alice
+        ));
+        assert!(super::is_request_owned_by_principal(
+            &json!({"requested_by":"former-name", "user_id":"alice-id"}),
+            &alice
+        ));
+
+        // Equal display names on different accounts stay separate, and the body
+        // cannot redirect the request to another account or label.
+        for uid in ["u-alice-a", "u-alice-b"] {
+            let p = session(Some(uid), "alice");
+            let resp = submit_request_normalized(&st, Some(&p), spoofed_body()).await;
+            assert_eq!(resp.status(), StatusCode::CREATED);
+            let calls = ctrl.take();
+            assert_eq!(calls.len(), 1, "{uid}");
+            assert_eq!(calls[0].0, "rich", "{uid}");
+            assert_eq!(calls[0].1["user_id"], uid);
+            assert_eq!(calls[0].1["requested_by"], "alice");
+        }
+
+        // A session without a verified account id is refused before any write.
+        let unverified = session(None, "victim");
+        let resp = submit_request_normalized(&st, Some(&unverified), spoofed_body()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(ctrl.take().is_empty());
+
+        // Other authorized principals get a fixed service label and never reach
+        // the per-user path with a caller-chosen account.
+        for (p, label) in [
+            (Some(AuthPrincipal::admin_token()), "service:admin_token"),
+            (Some(AuthPrincipal::lan_bypass()), "service:lan_bypass"),
+            (None, "service:api_token"),
+        ] {
+            let resp = submit_request_normalized(&st, p.as_ref(), spoofed_body()).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "{label}");
+            let calls = ctrl.take();
+            assert_eq!(calls.len(), 1, "{label}");
+            assert_eq!(calls[0].0, "labeled", "{label}");
+            assert!(calls[0].1.get("user_id").is_none(), "{label}");
+            assert_eq!(calls[0].1["requested_by"], label);
+        }
+    }
+
+    #[tokio::test]
+    async fn p08a_submit_blocks_nested_internal_fields_blank_user_and_role_escalation() {
+        let ctrl = Arc::new(CaptureControl::default());
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+
+        // Nested reserved internal fields in objects or arrays must be rejected.
+        for nested in [
+            json!({
+                "kind": "movie",
+                "title": "Dune",
+                "extra": { "__action": "decline_request" }
+            }),
+            json!({
+                "kind": "movie",
+                "title": "Dune",
+                "items": [{ "__discover": { "mode": "trending" } }]
+            }),
+        ] {
+            let resp = submit_request_normalized(&st, None, nested).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert!(ctrl.take().is_empty());
+        }
+
+        // Session with blank user_id or blank username is rejected.
+        for bad_session in [
+            session(Some("   "), "alice"),
+            session(Some("u-alice"), "   "),
+            session(Some("u-alice"), ""),
+        ] {
+            let resp = submit_request_normalized(&st, Some(&bad_session), spoofed_body()).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert!(ctrl.take().is_empty());
+        }
+
+        // Validation parser must reject sessions missing a stable user id, even if role=admin.
+        assert!(super::parse_principal_from_validation(&json!({
+            "valid": true,
+            "user": { "role": "admin", "username": "alice" }
+        }))
+        .is_none());
+        assert!(super::parse_principal_from_validation(&json!({
+            "valid": true,
+            "user": { "id": "   ", "role": "admin", "username": "alice" }
+        }))
+        .is_none());
+
+        // Non-session principals without admin privilege or with unknown kind cannot
+        // escalate into the labeled service path.
+        for bad_principal in [
+            AuthPrincipal {
+                kind: "requester".to_string(),
+                user_id: None,
+                username: "bob".to_string(),
+                role: "requester".to_string(),
+                is_admin: false,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                raw_user: None,
+            },
+            AuthPrincipal {
+                kind: "admin_token".to_string(),
+                user_id: None,
+                username: "fake".to_string(),
+                role: "requester".to_string(),
+                is_admin: false,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                raw_user: None,
+            },
+            AuthPrincipal {
+                kind: "".to_string(),
+                user_id: None,
+                username: "blank".to_string(),
+                role: "admin".to_string(),
+                is_admin: true,
+                movie_quota_limit: None,
+                tv_quota_limit: None,
+                raw_user: None,
+            },
+        ] {
+            let resp = submit_request_normalized(&st, Some(&bad_principal), spoofed_body()).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert!(ctrl.take().is_empty());
+        }
+
+        // Caller-supplied role/moderation/owner fields are stripped before dispatch.
+        let alice = session(Some("u-alice"), "alice");
+        let mut escalated = spoofed_body();
+        escalated["role"] = json!("admin");
+        escalated["is_admin"] = json!(true);
+        escalated["status"] = json!("approved");
+        escalated["approved_by"] = json!("admin");
+        escalated["requested_by_user_id"] = json!("u-victim");
+        let resp = submit_request_normalized(&st, Some(&alice), escalated).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let calls = ctrl.take();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "rich");
+        assert_eq!(calls[0].1["user_id"], "u-alice");
+        assert_eq!(calls[0].1["requested_by"], "alice");
+        for stripped in [
+            "role",
+            "is_admin",
+            "status",
+            "approved_by",
+            "requested_by_user_id",
+        ] {
+            assert!(calls[0].1.get(stripped).is_none(), "{stripped}");
+        }
+    }
+
+    #[tokio::test]
+    async fn p08d_submit_carries_idempotency_key_preserving_verified_identity() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        let ctrl = Arc::new(CaptureControl::default());
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let alice = session(Some("u-alice"), "alice");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            super::IDEMPOTENCY_KEY_HEADER,
+            HeaderValue::from_static("  idem-session-1  "),
+        );
+        let mut body = spoofed_body();
+        body["id"] = json!("req-client-id-untouched");
+        let resp =
+            super::submit_request_normalized_with_headers(&st, Some(&alice), &headers, body).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let calls = ctrl.take();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "rich");
+        assert_eq!(calls[0].1["user_id"], "u-alice");
+        assert_eq!(calls[0].1["requested_by"], "alice");
+        assert_eq!(calls[0].1["idempotency_key"], "idem-session-1");
+        assert_eq!(calls[0].1["id"], "req-client-id-untouched");
+    }
+
+    #[tokio::test]
+    async fn p08e_submit_rich_and_shared_paths_handle_key_no_key_and_redact_errors() {
+        use axum::body::to_bytes;
+        use axum::http::{HeaderMap, HeaderValue};
+
+        let ctrl = Arc::new(CaptureControl::default());
+        let st = WebAppState {
+            cfg: WebConfig::default(),
+            control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
+            mcp: None,
+            events: EventBus::default(),
+        };
+
+        // Native rich (session) path with no idempotency key (and null stripped).
+        let alice = session(Some("u-alice"), "alice");
+        let mut no_key_body = spoofed_body();
+        no_key_body["idempotency_key"] = Value::Null;
+        let resp = super::submit_request_normalized_with_headers(
+            &st,
+            Some(&alice),
+            &HeaderMap::new(),
+            no_key_body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let calls = ctrl.take();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "rich");
+        assert_eq!(calls[0].1["user_id"], "u-alice");
+        assert_eq!(calls[0].1["requested_by"], "alice");
+        assert!(calls[0].1.get("idempotency_key").is_none());
+
+        // Shared/labeled path with Idempotency-Key header.
+        let admin = AuthPrincipal::admin_token();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            super::IDEMPOTENCY_KEY_HEADER,
+            HeaderValue::from_static("  idem-shared-1  "),
+        );
+        let resp = super::submit_request_normalized_with_headers(
+            &st,
+            Some(&admin),
+            &headers,
+            spoofed_body(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let calls = ctrl.take();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "labeled");
+        assert!(calls[0].1.get("user_id").is_none());
+        assert_eq!(calls[0].1["requested_by"], "service:admin_token");
+        assert_eq!(calls[0].1["idempotency_key"], "idem-shared-1");
+
+        // Shared/labeled path with camelCase body key and no header.
+        let mut camel_body = spoofed_body();
+        camel_body["idempotencyKey"] = json!("  idem-shared-camel  ");
+        let resp =
+            super::submit_request_normalized_with_headers(&st, None, &HeaderMap::new(), camel_body)
+                .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let calls = ctrl.take();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "labeled");
+        assert!(calls[0].1.get("user_id").is_none());
+        assert_eq!(calls[0].1["requested_by"], "service:api_token");
+        assert_eq!(calls[0].1["idempotency_key"], "idem-shared-camel");
+        assert!(calls[0].1.get("idempotencyKey").is_none());
+
+        // Shared/labeled path with no key.
+        let resp = super::submit_request_normalized_with_headers(
+            &st,
+            None,
+            &HeaderMap::new(),
+            spoofed_body(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let calls = ctrl.take();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "labeled");
+        assert_eq!(calls[0].1["requested_by"], "service:api_token");
+        assert!(calls[0].1.get("idempotency_key").is_none());
+
+        // Conflicting header and body keys must fail without echoing caller keys.
+        let mut conflict_headers = HeaderMap::new();
+        conflict_headers.insert(
+            super::IDEMPOTENCY_KEY_HEADER,
+            HeaderValue::from_static("secret-header-key-123"),
+        );
+        let mut conflict_body = spoofed_body();
+        conflict_body["idempotency_key"] = json!("secret-body-key-456");
+        let resp = super::submit_request_normalized_with_headers(
+            &st,
+            Some(&alice),
+            &conflict_headers,
+            conflict_body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(ctrl.take().is_empty());
+        let err_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        assert!(!err_text.contains("secret-header-key-123"));
+        assert!(!err_text.contains("secret-body-key-456"));
+
+        // Control characters in key must fail without echoing caller key.
+        let mut ctrl_body = spoofed_body();
+        ctrl_body["idempotency_key"] = json!("secret-ctrl-\n-key");
+        let resp =
+            super::submit_request_normalized_with_headers(&st, None, &HeaderMap::new(), ctrl_body)
+                .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(ctrl.take().is_empty());
+        let err_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        assert!(!err_text.contains("secret-ctrl"));
+    }
+
+    #[test]
+    fn lidarr_compat_outer_auth_allowlist_only_matches_lidarr_prefix_with_key() {
+        use super::{Method, SecretString};
+
+        assert!(super::is_compat_api_key_route(
+            "/lidarr/api/v1/system/status"
+        ));
+        assert!(!super::is_compat_api_key_route("/lidarr"));
+        assert!(!super::is_compat_api_key_route(
+            "/lidarr2/api/v1/system/status"
+        ));
+
+        let mut cfg = crate::WebConfig::default();
+        assert!(!super::is_self_authed_external_route(
+            &cfg,
+            &Method::GET,
+            "/lidarr/api/v1/system/status"
+        ));
+
+        cfg.lidarr_compat_api_key = Some(SecretString::new("lidarr-test-key"));
+        assert!(super::is_self_authed_external_route(
+            &cfg,
+            &Method::GET,
+            "/lidarr/api/v1/system/status"
+        ));
+        assert!(!super::is_self_authed_external_route(
+            &cfg,
+            &Method::GET,
+            "/api/v1/library"
+        ));
+    }
+
+    #[test]
+    fn sabnzbd_self_authed_external_route_enforces_strict_post_only() {
+        use super::Method;
+
+        let cfg = crate::WebConfig::default();
+
+        // Existing POST routes remain self-authed.
+        assert!(super::is_self_authed_external_route(
+            &cfg,
+            &Method::POST,
+            "/sabnzbd/api"
+        ));
+        assert!(super::is_self_authed_external_route(
+            &cfg,
+            &Method::POST,
+            "/nzbget/jsonrpc"
+        ));
+
+        // GET, HEAD, trailing slashes, and other HTTP methods are unconditionally denied.
+        for (method, path) in [
+            (Method::GET, "/sabnzbd/api"),
+            (Method::HEAD, "/sabnzbd/api"),
+            (Method::GET, "/sabnzbd/api/"),
+            (Method::POST, "/sabnzbd/api/"),
+            (Method::GET, "/nzbget/jsonrpc"),
+            (Method::HEAD, "/nzbget/jsonrpc"),
+            (Method::GET, "/nzbget/jsonrpc/"),
+            (Method::PUT, "/sabnzbd/api"),
+            (Method::DELETE, "/sabnzbd/api"),
+        ] {
+            assert!(
+                !super::is_self_authed_external_route(&cfg, &method, path),
+                "{method} {path}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod p08e_seerr_session_read_tests {
+    use super::{
+        seerr_session_read_route, session_rbac_middleware, sha256_lower_hex, AuthPrincipal,
+        INTERNAL_LAN_BYPASS_HEADER, INTERNAL_SESSION_AUTH_HEADER, LAN_BYPASS_NONCE,
+    };
+    use crate::{WebAppState, WebConfig};
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::routing::get;
+    use axum::Router;
+    use monarr_core::{EventBus, ModuleDescriptor, ModuleId, ModuleState, Result, SecretString};
+    use monarr_kernel::ControlPlane;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct SessionTestControl;
+
+    #[async_trait]
+    impl ControlPlane for SessionTestControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn seerr_auth_check(&self) -> Result<Value> {
+            Ok(json!({ "users_total": 1, "setup_required": false }))
+        }
+        async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+            match token {
+                "valid-user" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-alice", "username": "alice", "role": "requester" }
+                })),
+                "valid-admin" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-admin", "username": "root", "role": "admin" }
+                })),
+                _ => Ok(json!({ "valid": false })),
+            }
+        }
+    }
+
+    fn rbac_test_app(enable_requests_portal: bool, enable_seerr_compat: bool) -> Router {
+        let cfg = WebConfig {
+            enable_requests_portal,
+            enable_seerr_compat,
+            seerr_compat_api_key: Some(SecretString::new("seerr-secret")),
+            ..Default::default()
+        };
+        let st = WebAppState {
+            cfg,
+            control: Arc::new(SessionTestControl),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        Router::new()
+            .route(
+                "/seerr/api/v1/request",
+                get(|req: axum::extract::Request| async move {
+                    if req.headers().contains_key(INTERNAL_SESSION_AUTH_HEADER) {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::OK
+                    }
+                })
+                .post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/seerr/api/v1/request/count",
+                get(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/seerr/api/v1/request/{id}",
+                get(|| async { StatusCode::OK }),
+            )
+            .route("/seerr/api/v1/status", get(|| async { StatusCode::OK }))
+            .route("/seerr/api/v1/requests", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                st,
+                session_rbac_middleware,
+            ))
+    }
+
+    #[test]
+    fn seerr_session_read_route_matches_only_exact_get_routes() {
+        for (method, path, nested, expected) in [
+            (Method::GET, "/seerr/api/v1/request", false, true),
+            (Method::GET, "/seerr/api/v1/request/count", false, true),
+            (Method::GET, "/seerr/api/v1/request/req-1", false, true),
+            (Method::GET, "/api/v1/request", false, false),
+            (Method::GET, "/api/v1/request/count", false, false),
+            (Method::GET, "/api/v1/request", true, true),
+            (Method::GET, "/api/v1/request/count", true, true),
+            (Method::GET, "/api/v1/request/req-1", true, true),
+            (Method::POST, "/seerr/api/v1/request", false, false),
+            (Method::HEAD, "/seerr/api/v1/request", false, false),
+            (Method::DELETE, "/seerr/api/v1/request/req-1", false, false),
+            (Method::GET, "/seerr/api/v1/request/", false, false),
+            (Method::GET, "/seerr/api/v1/request/req-1/", false, false),
+            (
+                Method::GET,
+                "/seerr/api/v1/request/req-1/approve",
+                false,
+                false,
+            ),
+            (Method::GET, "/seerr/api/v1/requests", false, false),
+            (Method::GET, "/seerr/api/v1/status", false, false),
+            (Method::GET, "/seerr2/api/v1/request", false, false),
+        ] {
+            assert_eq!(
+                seerr_session_read_route(&method, path, nested),
+                expected,
+                "{method} {path} nested={nested}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_rbac_middleware_narrows_seerr_sessions_and_blocks_mixed_or_revoked() {
+        let app = rbac_test_app(true, true);
+
+        for tok in ["valid-user", "valid-admin"] {
+            for uri in [
+                "/seerr/api/v1/request",
+                "/seerr/api/v1/request/count",
+                "/seerr/api/v1/request/req-1",
+            ] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::COOKIE, format!("monarr_session={tok}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{tok} {uri}");
+            }
+
+            // Session (even admin) cannot access compat writes or non-readback endpoints.
+            for (method, uri) in [
+                (Method::POST, "/seerr/api/v1/request"),
+                (Method::GET, "/seerr/api/v1/status"),
+                (Method::GET, "/seerr/api/v1/requests"),
+            ] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header(header::COOKIE, format!("monarr_session={tok}"))
+                            .header("x-api-key", "seerr-secret")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{tok} {uri}");
+            }
+
+            // Mixed session + API key on readback route must be denied.
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/seerr/api/v1/request?apikey=seerr-secret")
+                        .header(header::COOKIE, format!("monarr_session={tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{tok} mixed query");
+        }
+
+        // Revoked session cookie with valid API key must fail closed with 401.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/seerr/api/v1/request")
+                    .header(header::COOKIE, "monarr_session=revoked")
+                    .header("x-api-key", "seerr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Static API key client without session passes through unchanged.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/seerr/api/v1/request")
+                    .header("x-api-key", "seerr-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Flag-off denies sessions: 404 when Seerr service (compat) is disabled,
+        // 403 only when portal is disabled with compat enabled.
+        for (portal, compat, expected) in [
+            (false, true, StatusCode::FORBIDDEN),
+            (true, false, StatusCode::NOT_FOUND),
+            (false, false, StatusCode::NOT_FOUND),
+        ] {
+            let disabled = rbac_test_app(portal, compat);
+            let resp = disabled
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/seerr/api/v1/request")
+                        .header(header::COOKIE, "monarr_session=valid-user")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "portal={portal} compat={compat}");
+        }
+    }
+
+    fn dashboard_test_app(
+        auth_token: Option<&str>,
+        auth_bypass_local_lan: bool,
+        dashboard_token_sha256: Option<&str>,
+    ) -> Router {
+        let cfg = WebConfig {
+            auth_token: auth_token.map(|t| SecretString::new(t.to_string())),
+            auth_bypass_local_lan,
+            dashboard_token_sha256: dashboard_token_sha256.map(ToOwned::to_owned),
+            ..Default::default()
+        };
+        let st = WebAppState {
+            cfg,
+            control: Arc::new(SessionTestControl),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let ok_handler = |req: axum::extract::Request| async move {
+            let has_dash = req
+                .extensions()
+                .get::<crate::dashboard::DashboardRead>()
+                .is_some();
+            let has_principal = req
+                .extensions()
+                .get::<Option<AuthPrincipal>>()
+                .is_some_and(|p| p.is_some());
+            let has_nonce = req.headers().contains_key(INTERNAL_SESSION_AUTH_HEADER);
+            if has_dash && (has_principal || has_nonce) {
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+            StatusCode::OK
+        };
+        Router::new()
+            .route("/api/v1/dashboard/health", get(ok_handler))
+            .route("/api/v1/metrics", get(ok_handler))
+            .route("/api/v1/status", get(ok_handler))
+            .route("/api/v1/requests", get(ok_handler))
+            .route("/sonarr/api/v3/system/status", get(ok_handler))
+            .layer(axum::middleware::from_fn_with_state(
+                st,
+                session_rbac_middleware,
+            ))
+    }
+
+    #[tokio::test]
+    async fn dashboard_token_auth_contract_allows_only_narrow_reads_and_denies_other_routes() {
+        let valid_tok = format!("monarr_dash_{}", "a".repeat(64));
+        let valid_digest = sha256_lower_hex(valid_tok.as_bytes());
+        let stale_tok = format!("monarr_dash_{}", "b".repeat(64));
+        let app = dashboard_test_app(Some("admin-secret"), false, Some(&valid_digest));
+
+        for uri in ["/api/v1/dashboard/health", "/api/v1/metrics"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "allowed {uri}");
+        }
+
+        // Reject query, cookies, upgrades, conflicting headers, and mutations.
+        for req in [
+            Request::builder()
+                .uri("/api/v1/dashboard/health?x=1")
+                .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/v1/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                .header(header::COOKIE, "monarr_session=valid-admin")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/v1/dashboard/health")
+                .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                .header(header::UPGRADE, "websocket")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/v1/dashboard/health")
+                .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                .header("x-api-key", "other")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/v1/dashboard/health")
+                .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(
+                matches!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ),
+                "unexpected status {}",
+                resp.status()
+            );
+        }
+
+        // Deny reserved dashboard header on all other routes even with valid session cookie.
+        for uri in [
+            "/api/v1/status",
+            "/api/v1/requests",
+            "/sonarr/api/v3/system/status",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                        .header(header::COOKIE, "monarr_session=valid-admin")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "denied {uri}");
+        }
+
+        // Reject stale/invalid token, admin token on dashboard health, and disabled configs.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/dashboard/health")
+                    .header(header::AUTHORIZATION, format!("Bearer {stale_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/dashboard/health")
+                    .header(header::AUTHORIZATION, "Bearer admin-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        for disabled_app in [
+            dashboard_test_app(None, false, Some(&valid_digest)),
+            dashboard_test_app(Some("admin-secret"), true, Some(&valid_digest)),
+            dashboard_test_app(Some("admin-secret"), false, None),
+            dashboard_test_app(
+                Some("admin-secret"),
+                false,
+                Some(&valid_digest.to_ascii_uppercase()),
+            ),
+        ] {
+            let resp = disabled_app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/dashboard/health")
+                        .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn dashboard_reserved_bearer_rejected_on_non_dashboard_routes_with_cookies_and_lan_bypass(
+    ) {
+        let valid_tok = format!("monarr_dash_{}", "a".repeat(64));
+        let valid_digest = sha256_lower_hex(valid_tok.as_bytes());
+        let stale_tok = format!("monarr_dash_{}", "b".repeat(64));
+
+        let non_lan_app = dashboard_test_app(Some("admin-secret"), false, Some(&valid_digest));
+        for uri in [
+            "/api/v1/status",
+            "/api/v1/requests",
+            "/sonarr/api/v3/system/status",
+        ] {
+            let resp = non_lan_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {valid_tok}"))
+                        .header(header::COOKIE, "arbitrary=cookie")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "non-lan {uri}");
+        }
+
+        let lan_app = dashboard_test_app(Some("admin-secret"), true, Some(&valid_digest));
+        for uri in [
+            "/api/v1/status",
+            "/api/v1/requests",
+            "/sonarr/api/v3/system/status",
+        ] {
+            for (tok, cookie) in [
+                (valid_tok.as_str(), "arbitrary=cookie"),
+                (stale_tok.as_str(), "monarr_session=valid-admin"),
+            ] {
+                let resp = lan_app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(uri)
+                            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                            .header(header::COOKIE, cookie)
+                            .header(INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE.as_str())
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "lan bypass {uri} cookie={cookie}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod p08_personal_requests_and_issues_tests {
+    use super::{
+        is_portal_allowed_route, router, session_rbac_middleware, AuthPrincipal, PlaybackTickets,
+        INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
+    };
+    use crate::{WebAppState, WebConfig};
+    use async_trait::async_trait;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request, StatusCode};
+    use axum::Router;
+    use monarr_core::{
+        EventBus, ModuleDescriptor, ModuleId, ModuleState, MonarrError, Result, SecretString,
+    };
+    use monarr_kernel::ControlPlane;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct MockPersonalControl {
+        snapshot_calls: Mutex<Vec<String>>,
+        snapshot_response: Mutex<Option<Value>>,
+        issue_list_calls: Mutex<Vec<Value>>,
+        issue_list_response: Mutex<Option<Value>>,
+        issue_report_calls: Mutex<Vec<Value>>,
+        issue_owners: Mutex<HashMap<String, String>>,
+        issue_comment_calls: Mutex<Vec<(String, Value)>>,
+        own_issue_comment_calls: Mutex<Vec<(String, String, Value)>>,
+        session_overrides: Mutex<HashMap<String, Value>>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for MockPersonalControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: id.as_str().into(),
+                description: String::new(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn seerr_auth_check(&self) -> Result<Value> {
+            Ok(json!({ "users_total": 1, "setup_required": false }))
+        }
+        async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+            if let Some(ov) = self.session_overrides.lock().unwrap().get(token).cloned() {
+                return Ok(ov);
+            }
+            match token {
+                "valid-requester" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-alice", "username": "alice", "role": "requester" }
+                })),
+                "valid-manager" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-mgr", "username": "mgr", "role": "manager" }
+                })),
+                "valid-admin" => Ok(json!({
+                    "valid": true,
+                    "user": { "id": "u-admin", "username": "root", "role": "admin" }
+                })),
+                _ => Ok(json!({ "valid": false })),
+            }
+        }
+        async fn seerr_compat_user_request_snapshot(&self, user_id: &str) -> Result<Value> {
+            self.snapshot_calls
+                .lock()
+                .unwrap()
+                .push(user_id.to_string());
+            Ok(self
+                .snapshot_response
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!([])))
+        }
+        async fn seerr_list_issues(&self, filter: Value) -> Result<Value> {
+            self.issue_list_calls.lock().unwrap().push(filter);
+            Ok(self
+                .issue_list_response
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!([])))
+        }
+        async fn seerr_report_issue(&self, req: Value) -> Result<Value> {
+            self.issue_report_calls.lock().unwrap().push(req);
+            Ok(json!({ "id": "iss-1" }))
+        }
+        async fn seerr_add_issue_comment(&self, issue_id: &str, req: Value) -> Result<Value> {
+            self.issue_comment_calls
+                .lock()
+                .unwrap()
+                .push((issue_id.to_string(), req));
+            Ok(json!({ "id": "cmt-1" }))
+        }
+        async fn seerr_add_own_issue_comment(
+            &self,
+            issue_id: &str,
+            authenticated_user_id: &str,
+            req: Value,
+        ) -> Result<Value> {
+            self.own_issue_comment_calls.lock().unwrap().push((
+                issue_id.to_string(),
+                authenticated_user_id.to_string(),
+                req,
+            ));
+            let owner = self.issue_owners.lock().unwrap().get(issue_id).cloned();
+            match owner {
+                Some(ref uid) if uid == authenticated_user_id => Ok(json!({ "id": "cmt-1" })),
+                Some(_) => Err(MonarrError::Policy(
+                    "forbidden: cannot comment on another user's issue".into(),
+                )),
+                None => Err(MonarrError::NotFound(format!("issue {issue_id} not found"))),
+            }
+        }
+    }
+
+    fn test_app(ctrl: Arc<MockPersonalControl>, auth_bypass_local_lan: bool) -> Router {
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("admin-secret".to_string())),
+            auth_bypass_local_lan,
+            ..Default::default()
+        };
+        let st = WebAppState {
+            cfg,
+            control: ctrl,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        router()
+            .with_state(st.clone())
+            .layer(axum::middleware::from_fn_with_state(
+                st,
+                session_rbac_middleware,
+            ))
+    }
+
+    #[tokio::test]
+    async fn p08_requests_mine_enforces_session_only_no_store_query_and_fail_closed_ownership() {
+        assert!(is_portal_allowed_route(
+            &Method::GET,
+            "/api/v1/requests/mine"
+        ));
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::HEAD,
+        ] {
+            assert!(!is_portal_allowed_route(&method, "/api/v1/requests/mine"));
+        }
+
+        let ctrl = Arc::new(MockPersonalControl::default());
+        let app = test_app(Arc::clone(&ctrl), true);
+
+        // Unauthenticated / anonymous rejected.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/requests/mine")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+
+        // Bearer admin token, bearer session token, API key, and LAN bypass rejected.
+        for req in [
+            Request::builder()
+                .uri("/api/v1/requests/mine")
+                .header(header::AUTHORIZATION, "Bearer admin-secret")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/v1/requests/mine")
+                .header(header::AUTHORIZATION, "Bearer valid-requester")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/v1/requests/mine")
+                .header("x-api-key", "some-key")
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/v1/requests/mine")
+                .header(INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+        }
+        assert!(ctrl.snapshot_calls.lock().unwrap().is_empty());
+
+        // Any query parameter is rejected.
+        for uri in ["/api/v1/requests/mine?take=5", "/api/v1/requests/mine?"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::COOKIE, "monarr_session=valid-requester")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+        }
+        assert!(ctrl.snapshot_calls.lock().unwrap().is_empty());
+
+        // Valid session returns native JSON array with original string IDs and private, no-store.
+        *ctrl.snapshot_response.lock().unwrap() = Some(json!([
+            {
+                "id": "req-uuid-1",
+                "user_id": "u-alice",
+                "title": "Dune",
+                "status": "pending"
+            }
+        ]));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/requests/mine")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let body_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+        let arr = body_json.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["id"], "req-uuid-1");
+        assert_eq!(
+            *ctrl.snapshot_calls.lock().unwrap(),
+            vec!["u-alice".to_string()]
+        );
+
+        // Fail closed on foreign, missing, conflicting owner, or malformed entries.
+        for bad_snapshot in [
+            json!([{ "id": "req-1", "user_id": "u-bob" }]),
+            json!([{ "id": "req-1", "title": "No owner" }]),
+            json!([{ "id": "req-1", "user_id": "u-alice", "requested_by_user_id": "u-bob" }]),
+            json!([{ "id": 123, "user_id": "u-alice" }]),
+            json!([{ "id": "", "user_id": "u-alice" }]),
+            json!([
+                { "id": "req-dup", "user_id": "u-alice" },
+                { "id": "req-dup", "user_id": "u-alice" }
+            ]),
+            json!("not-an-array"),
+        ] {
+            *ctrl.snapshot_response.lock().unwrap() = Some(bad_snapshot);
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/requests/mine")
+                        .header(header::COOKIE, "monarr_session=valid-requester")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+            let err_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let err_text = String::from_utf8_lossy(&err_bytes);
+            assert!(!err_text.contains("u-alice"));
+            assert!(!err_text.contains("u-bob"));
+        }
+    }
+
+    #[tokio::test]
+    async fn p08_requests_mine_projects_only_public_personal_fields_and_strips_secrets() {
+        let ctrl = Arc::new(MockPersonalControl::default());
+        let app = test_app(Arc::clone(&ctrl), false);
+
+        *ctrl.snapshot_response.lock().unwrap() = Some(json!([
+            {
+                "id": "req-pub-1",
+                "user_id": "u-alice",
+                "title": "Dune",
+                "kind": "movie",
+                "status": "approved",
+                "media_status": null,
+                "created_at": "2026-01-01T00:00:00Z",
+                "updated_at": "2026-01-02T00:00:00Z",
+                "requested_by": "alice",
+                "is_4k": true,
+                "root": "/mnt/nas/movies",
+                "root_folder": "/mnt/nas/movies",
+                "note": "internal admin note",
+                "declined_reason": "internal reason",
+                "plex_key": "/library/metadata/999",
+                "plex_token": "secret-plex-tok",
+                "catalog_id": "cat-123",
+                "catalog_item_id": 456,
+                "tmdb_id": 438631,
+                "external_id": "438631",
+                "metadata": { "secret": "blob" },
+                "extra_metadata": [1, 2, 3],
+                "requester_id": "u-alice",
+                "owner_id": "u-alice",
+                "approved_by": "root"
+            },
+            {
+                "id": "req-pub-2",
+                "requested_by_user_id": "u-alice",
+                "title": { "nested": "malicious" },
+                "kind": ["tv"],
+                "status": "pending",
+                "media_status": { "leak": true },
+                "created_at": "2026-01-03T00:00:00Z",
+                "requested_by": { "email": "alice@example.com" },
+                "is_4k": { "override": true },
+                "root": "/secret/path",
+                "note": "secret",
+                "plex_key": "plex-secret",
+                "catalog_id": "cat-999",
+                "metadata": { "nested": { "deep": "x" } }
+            }
+        ]));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/requests/mine")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+
+        let body_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body_text = String::from_utf8_lossy(&body_bytes);
+        for forbidden in [
+            "root",
+            "root_folder",
+            "note",
+            "declined_reason",
+            "plex_key",
+            "plex_token",
+            "catalog_id",
+            "catalog_item_id",
+            "tmdb_id",
+            "external_id",
+            "metadata",
+            "extra_metadata",
+            "requester_id",
+            "owner_id",
+            "approved_by",
+            "malicious",
+            "alice@example.com",
+            "/mnt/nas/movies",
+            "secret-plex-tok",
+        ] {
+            assert!(!body_text.contains(forbidden), "leaked {forbidden}");
+        }
+
+        let body_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+        let arr = body_json.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+
+        let r1 = arr[0].as_object().unwrap();
+        assert_eq!(r1.len(), 10);
+        assert_eq!(r1["id"], "req-pub-1");
+        assert_eq!(r1["user_id"], "u-alice");
+        assert!(!r1.contains_key("requested_by_user_id"));
+        assert_eq!(r1["title"], "Dune");
+        assert_eq!(r1["kind"], "movie");
+        assert_eq!(r1["status"], "approved");
+        assert_eq!(r1["media_status"], Value::Null);
+        assert_eq!(r1["created_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(r1["updated_at"], "2026-01-02T00:00:00Z");
+        assert_eq!(r1["requested_by"], "alice");
+        assert_eq!(r1["is_4k"], true);
+
+        let r2 = arr[1].as_object().unwrap();
+        assert_eq!(r2.len(), 4);
+        assert_eq!(r2["id"], "req-pub-2");
+        assert_eq!(r2["requested_by_user_id"], "u-alice");
+        assert!(!r2.contains_key("user_id"));
+        assert_eq!(r2["status"], "pending");
+        assert_eq!(r2["created_at"], "2026-01-03T00:00:00Z");
+        assert!(!r2.contains_key("title"));
+        assert!(!r2.contains_key("kind"));
+        assert!(!r2.contains_key("media_status"));
+        assert!(!r2.contains_key("updated_at"));
+        assert!(!r2.contains_key("requested_by"));
+        assert!(!r2.contains_key("is_4k"));
+
+        // Malformed rows still fail closed.
+        for bad in [
+            json!([null]),
+            json!([123]),
+            json!([["nested"]]),
+            json!([{ "id": "req-1\n", "user_id": "u-alice" }]),
+        ] {
+            *ctrl.snapshot_response.lock().unwrap() = Some(bad);
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/requests/mine")
+                        .header(header::COOKIE, "monarr_session=valid-requester")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn p08_issues_scope_and_identity_enforcement() {
+        let ctrl = Arc::new(MockPersonalControl::default());
+        let app = test_app(Arc::clone(&ctrl), false);
+
+        // Ordinary requester GET /api/v1/issues scopes by reported_by_user_id before limit.
+        *ctrl.issue_list_response.lock().unwrap() = Some(json!([
+            { "id": "iss-1", "reported_by_user_id": "u-alice", "title": "Audio sync" }
+        ]));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/issues?status=open&limit=25")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let calls = std::mem::take(&mut *ctrl.issue_list_calls.lock().unwrap());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["reported_by_user_id"], "u-alice");
+        assert_eq!(calls[0]["limit"], 25);
+        assert_eq!(calls[0]["status"], "open");
+
+        // Fail closed if backend returns foreign issue to ordinary requester.
+        *ctrl.issue_list_response.lock().unwrap() = Some(json!([
+            { "id": "iss-2", "reported_by_user_id": "u-bob", "title": "Foreign" }
+        ]));
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/issues")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        ctrl.issue_list_calls.lock().unwrap().clear();
+
+        // Manager/admin GET /api/v1/issues preserves unscoped behavior.
+        for tok in ["valid-manager", "valid-admin"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/issues?limit=50")
+                        .header(header::COOKIE, format!("monarr_session={tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{tok}");
+            let calls = std::mem::take(&mut *ctrl.issue_list_calls.lock().unwrap());
+            assert_eq!(calls.len(), 1, "{tok}");
+            assert!(calls[0].get("reported_by_user_id").is_none(), "{tok}");
+        }
+
+        // Ordinary requester cannot forge identity in issue report or comment.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/issues")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "title": "Bad audio",
+                            "message": "Out of sync",
+                            "reported_by_user_id": "u-victim",
+                            "reported_by_name": "victim",
+                            "user_id": "u-victim",
+                            "role": "admin",
+                            "is_admin": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let report_calls = std::mem::take(&mut *ctrl.issue_report_calls.lock().unwrap());
+        assert_eq!(report_calls.len(), 1);
+        assert_eq!(report_calls[0]["reported_by_user_id"], "u-alice");
+        assert_eq!(report_calls[0]["reported_by_name"], "alice");
+        assert!(report_calls[0].get("user_id").is_none());
+        assert!(report_calls[0].get("role").is_none());
+        assert!(report_calls[0].get("is_admin").is_none());
+
+        {
+            let mut owners = ctrl.issue_owners.lock().unwrap();
+            owners.insert("iss-1".to_string(), "u-alice".to_string());
+            owners.insert("iss-2".to_string(), "u-bob".to_string());
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/issues/iss-1/comments")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "body": "Still broken",
+                            "user_id": "u-victim",
+                            "author_name": "victim",
+                            "role": "admin",
+                            "is_admin": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(ctrl.issue_comment_calls.lock().unwrap().is_empty());
+        let own_calls = std::mem::take(&mut *ctrl.own_issue_comment_calls.lock().unwrap());
+        assert_eq!(own_calls.len(), 1);
+        assert_eq!(own_calls[0].0, "iss-1");
+        assert_eq!(own_calls[0].1, "u-alice");
+        assert_eq!(own_calls[0].2["user_id"], "u-alice");
+        assert_eq!(own_calls[0].2["author_name"], "alice");
+        assert!(own_calls[0].2.get("role").is_none());
+        assert!(own_calls[0].2.get("is_admin").is_none());
+
+        // Ordinary requester cannot comment on another user's issue via scoped path.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/issues/iss-2/comments")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "body": "Cross-user" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(ctrl.issue_comment_calls.lock().unwrap().is_empty());
+        let own_calls = std::mem::take(&mut *ctrl.own_issue_comment_calls.lock().unwrap());
+        assert_eq!(own_calls.len(), 1);
+        assert_eq!(own_calls[0].0, "iss-2");
+        assert_eq!(own_calls[0].1, "u-alice");
+
+        // Manager/admin comment submissions preserve unscoped privileged path.
+        for tok in ["valid-manager", "valid-admin"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/issues/iss-2/comments")
+                        .header(header::COOKIE, format!("monarr_session={tok}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(json!({ "body": "Mod note" }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{tok}");
+            assert!(ctrl.own_issue_comment_calls.lock().unwrap().is_empty());
+            let comment_calls = std::mem::take(&mut *ctrl.issue_comment_calls.lock().unwrap());
+            assert_eq!(comment_calls.len(), 1, "{tok}");
+            assert_eq!(comment_calls[0].0, "iss-2");
+        }
+    }
+
+    #[tokio::test]
+    async fn p08_auth_principal_helper_sanity() {
+        let p = AuthPrincipal::admin_token();
+        assert!(p.is_admin);
+    }
+
+    #[tokio::test]
+    async fn p15a_admin_session_mints_renews_and_revokes_scoped_playback_ticket() {
+        let ctrl = Arc::new(MockPersonalControl::default());
+        let tickets = Arc::new(PlaybackTickets::default());
+        let st = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("admin-secret".to_string())),
+                ..Default::default()
+            },
+            control: ctrl,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = Router::new()
+            .route(
+                "/media/Videos/{id}/media-info",
+                axum::routing::get(|| async { (StatusCode::OK, "info") }),
+            )
+            .route(
+                "/media/Videos/{id}/stream",
+                axum::routing::get(|| async { (StatusCode::OK, "stream") }),
+            )
+            .route(
+                "/media/Videos/{id}/subtitles/{idx}",
+                axum::routing::get(|| async { (StatusCode::OK, "vtt") }),
+            )
+            .route(
+                "/media/Videos/{id}/hls/{seg}",
+                axum::routing::get(|| async { (StatusCode::OK, "hls") }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                st,
+                session_rbac_middleware,
+            ))
+            .layer(axum::Extension(tickets));
+
+        // Non-admin session cannot mint a playback cookie.
+        let non_admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:1/media-info")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .header("x-monarr-playback", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_admin.status(), StatusCode::FORBIDDEN);
+        assert!(non_admin.headers().get(header::SET_COOKIE).is_none());
+
+        // Admin session mints a scoped monarr_play cookie on media-info renewal.
+        let grant = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:1/media-info")
+                    .header(header::COOKIE, "monarr_session=valid-admin")
+                    .header("x-monarr-playback", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grant.status(), StatusCode::OK);
+        let play_cookie = grant
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // Active admin session + scoped monarr_play permits stream, subtitle, and fMP4 init.m4s reads.
+        for path in [
+            "/media/Videos/mov:1/stream?mode=transcode&start=10",
+            "/media/Videos/mov:1/subtitles/0?rev=abc",
+            "/media/Videos/mov:1/hls/init.m4s?rev=abc",
+        ] {
+            let ok = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header(
+                            header::COOKIE,
+                            format!("monarr_session=valid-admin; {play_cookie}"),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status(), StatusCode::OK, "{path}");
+        }
+
+        // Revoked session cookie OR standalone replay of session-scoped monarr_play fails closed.
+        for cookie_hdr in [
+            format!("monarr_session=revoked-admin; {play_cookie}"),
+            play_cookie,
+        ] {
+            let denied = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/media/Videos/mov:1/stream")
+                        .header(header::COOKIE, cookie_hdr)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn p15a_playback_granted_requester_plays_scoped_routes_and_fails_closed_on_revocation_or_spoof(
+    ) {
+        let resume_uri = |user: &str| ["/media/Users", user, "Items/Resume"].join("/");
+        let ctrl = Arc::new(MockPersonalControl::default());
+        ctrl.session_overrides.lock().unwrap().insert(
+            "granted-playback".to_string(),
+            json!({
+                "valid": true,
+                "user": {
+                    "id": "uid-pb-alice",
+                    "username": "pb-alice",
+                    "role": "requester",
+                    "permissions": 1 << 8,
+                    "enabled": true
+                }
+            }),
+        );
+        let tickets = Arc::new(PlaybackTickets::default());
+        let st = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("admin-secret".to_string())),
+                ..Default::default()
+            },
+            control: ctrl.clone(),
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = Router::new()
+            .route(
+                "/media/Videos/{id}/media-info",
+                axum::routing::get(|| async { (StatusCode::OK, "info") }),
+            )
+            .route(
+                "/media/Videos/{id}/stream",
+                axum::routing::get(|headers: axum::http::HeaderMap| async move {
+                    let uid = headers
+                        .get("x-monarr-user")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    (StatusCode::OK, uid)
+                }),
+            )
+            .route(
+                &resume_uri("{uid}"),
+                axum::routing::get(|| async { (StatusCode::OK, "resume") }),
+            )
+            .route(
+                "/media/test.mkv",
+                axum::routing::get(|| async { (StatusCode::OK, "raw") }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                st,
+                session_rbac_middleware,
+            ))
+            .layer(axum::Extension(tickets));
+
+        // 1) Baseline ungranted requester (`valid-requester`) remains 403 FORBIDDEN on `/media/*`.
+        let deny_ungranted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:1/stream")
+                    .header(header::COOKIE, "monarr_session=valid-requester")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deny_ungranted.status(), StatusCode::FORBIDDEN);
+
+        // 2) Playback-granted requester succeeds on viewer playback + own resume routes,
+        //    mints a scoped monarr_play cookie, and receives canonical `x-monarr-user = uid-pb-alice`.
+        let grant_info = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:9/media-info")
+                    .header(header::COOKIE, "monarr_session=granted-playback")
+                    .header("x-monarr-playback", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(grant_info.status(), StatusCode::OK);
+        let play_cookie = grant_info
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|s| s.starts_with("monarr_play="))
+            .map(|s| s.split(';').next().unwrap().to_string())
+            .expect("playback-granted requester mints monarr_play cookie");
+
+        let play_stream = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:9/stream")
+                    .header(
+                        header::COOKIE,
+                        format!("monarr_session=granted-playback; {play_cookie}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(play_stream.status(), StatusCode::OK);
+        let body_bytes = to_bytes(play_stream.into_body(), 1024).await.unwrap();
+        assert_eq!(&body_bytes[..], b"uid-pb-alice");
+
+        let own_resume = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(resume_uri("uid-pb-alice"))
+                    .header(header::COOKIE, "monarr_session=granted-playback")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own_resume.status(), StatusCode::OK);
+
+        // 3) Rejects non-playback `/media/test.mkv`, foreign resume routes,
+        //    and spoofed `x-monarr-user` header.
+        for bad_uri in ["/media/test.mkv", &resume_uri("uid-other")] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(bad_uri)
+                        .header(header::COOKIE, "monarr_session=granted-playback")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "{bad_uri} must deny requester"
+            );
+        }
+        let spoof = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:9/stream")
+                    .header(header::COOKIE, "monarr_session=granted-playback")
+                    .header("x-monarr-user", "uid-victim")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoof.status(), StatusCode::FORBIDDEN);
+
+        // 4) Removing playback permission fails closed immediately EVEN WITH valid session + monarr_play.
+        ctrl.session_overrides.lock().unwrap().insert(
+            "granted-playback".to_string(),
+            json!({
+                "valid": true,
+                "user": {
+                    "id": "uid-pb-alice",
+                    "username": "pb-alice",
+                    "role": "requester",
+                    "permissions": 16,
+                    "enabled": true
+                }
+            }),
+        );
+        let stripped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:9/stream")
+                    .header(
+                        header::COOKIE,
+                        format!("monarr_session=granted-playback; {play_cookie}"),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stripped.status(), StatusCode::FORBIDDEN);
+
+        // 5) Revoking the session fails closed immediately on both session and scoped playback ticket.
+        ctrl.session_overrides
+            .lock()
+            .unwrap()
+            .insert("granted-playback".to_string(), json!({ "valid": false }));
+        let revoked_ticket = app
+            .oneshot(
+                Request::builder()
+                    .uri("/media/Videos/mov:9/stream")
+                    .header(header::COOKIE, &play_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked_ticket.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, WebAppState};
+    use async_trait::async_trait;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Method, Request, StatusCode};
+    use monarr_core::config::WebConfig;
+    use monarr_core::{
+        EventBus, MediaKind, ModuleDescriptor, ModuleId, ModuleState, MonarrError, Result,
+        SecretString,
+    };
+    use monarr_kernel::ControlPlane;
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    struct NativeRequestsMockControl {
+        requests: Mutex<Vec<Value>>,
+        rules: Mutex<(u64, Vec<Value>)>,
+        blocklist: Mutex<(u64, Vec<Value>)>,
+        watchlists: Mutex<HashMap<String, Vec<Value>>>,
+        watchlist_adds: Mutex<Vec<(String, Value)>>,
+        issues: Mutex<Vec<Value>>,
+        comments: Mutex<HashMap<String, Value>>,
+        settings_updates: Mutex<Vec<(String, String, Value, bool)>>,
+    }
+
+    impl NativeRequestsMockControl {
+        fn new() -> Self {
+            let mut comments = HashMap::new();
+            comments.insert(
+                "cmt-alice".to_string(),
+                json!({
+                    "id": "cmt-alice",
+                    "issue_id": "iss-alice",
+                    "user_id": "u-alice",
+                    "author_name": "alice",
+                    "body": "Initial comment",
+                    "created_at": "2026-12-13T00:00:00Z"
+                }),
+            );
+            Self {
+                requests: Mutex::new(vec![
+                    json!({
+                        "id": "req-alice",
+                        "kind": "tv",
+                        "title": "Severance",
+                        "tmdb_id": 95396,
+                        "user_id": "u-alice",
+                        "requested_by": "alice",
+                        "email": "alice@example.test",
+                        "status": "pending",
+                        "media_status": "pending",
+                        "season_numbers": [1],
+                        "is_4k": false
+                    }),
+                    json!({
+                        "id": "req-bob",
+                        "kind": "movie",
+                        "title": "Dune",
+                        "tmdb_id": 438631,
+                        "user_id": "u-bob",
+                        "requested_by": "bob",
+                        "email": "bob@example.test",
+                        "status": "pending",
+                        "media_status": "pending",
+                        "is_4k": false
+                    }),
+                    json!({
+                        "id": "req-fulfilled",
+                        "kind": "movie",
+                        "title": "Fight Club",
+                        "tmdb_id": 550,
+                        "user_id": "u-alice",
+                        "requested_by": "alice",
+                        "status": "approved",
+                        "media_status": "available",
+                        "is_4k": false
+                    }),
+                    json!({
+                        "id": "req-failed",
+                        "kind": "movie",
+                        "title": "Arrival",
+                        "tmdb_id": 329865,
+                        "user_id": "u-alice",
+                        "requested_by": "alice",
+                        "status": "failed",
+                        "media_status": "failed",
+                        "is_4k": false
+                    }),
+                ]),
+                rules: Mutex::new((0, Vec::new())),
+                blocklist: Mutex::new((0, Vec::new())),
+                watchlists: Mutex::new(HashMap::new()),
+                watchlist_adds: Mutex::new(Vec::new()),
+                issues: Mutex::new(vec![
+                    json!({
+                        "id": "iss-alice",
+                        "reported_by_user_id": "u-alice",
+                        "kind": "movie",
+                        "title": "Fight Club",
+                        "status": "open",
+                        "message": "audio sync"
+                    }),
+                    json!({
+                        "id": "iss-bob",
+                        "reported_by_user_id": "u-bob",
+                        "kind": "tv",
+                        "title": "Severance",
+                        "status": "open",
+                        "message": "subtitles missing"
+                    }),
+                ]),
+                comments: Mutex::new(comments),
+                settings_updates: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for NativeRequestsMockControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![ModuleDescriptor {
+                id: ModuleId::Requests,
+                display_name: "Requests".into(),
+                description: "Requests".into(),
+                compiled: true,
+                enabled: true,
+                state: ModuleState::Running,
+                last_error: None,
+            }]
+        }
+        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
+            Ok(ModuleDescriptor {
+                id,
+                display_name: "Requests".into(),
+                description: "Requests".into(),
+                compiled: true,
+                enabled,
+                state: ModuleState::Running,
+                last_error: None,
+            })
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, patch: Value) -> Result<Value> {
+            Ok(patch)
+        }
+        async fn seerr_validate_session(&self, token: &str) -> Result<Value> {
+            match token {
+                "valid-alice" => Ok(json!({
+                    "valid": true,
+                    "user": {
+                        "id": "u-alice",
+                        "username": "alice",
+                        "role": "requester",
+                        "permissions": 1,
+                        "allow_4k_requests": false
+                    }
+                })),
+                "valid-bob" => Ok(json!({
+                    "valid": true,
+                    "user": {
+                        "id": "u-bob",
+                        "username": "bob",
+                        "role": "requester",
+                        "permissions": 1,
+                        "allow_4k_requests": false
+                    }
+                })),
+                "valid-manager" => Ok(json!({
+                    "valid": true,
+                    "user": {
+                        "id": "u-mgr",
+                        "username": "mgr",
+                        "role": "manager",
+                        "permissions": 49
+                    }
+                })),
+                _ => Ok(json!({ "valid": false })),
+            }
+        }
+        async fn list_requests(&self) -> Result<Value> {
+            Ok(Value::Array(self.requests.lock().unwrap().clone()))
+        }
+        async fn seerr_edit_request(&self, request_id: &str, patch: Value) -> Result<Value> {
+            let mut guard = self.requests.lock().unwrap();
+            let Some(row) = guard
+                .iter_mut()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(request_id))
+            else {
+                return Err(MonarrError::NotFound("request not found".into()));
+            };
+            if let Some(seasons) = patch.get("seasons") {
+                row["season_numbers"] = seasons.clone();
+            }
+            Ok(row.clone())
+        }
+        async fn seerr_retry_request(&self, request_id: &str, _opts: Value) -> Result<Value> {
+            let mut guard = self.requests.lock().unwrap();
+            let Some(row) = guard
+                .iter_mut()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(request_id))
+            else {
+                return Err(MonarrError::NotFound("request not found".into()));
+            };
+            if row["status"].as_str() != Some("failed") {
+                return Err(MonarrError::Policy(
+                    "only failed requests can be retried".into(),
+                ));
+            }
+            row["status"] = json!("approved");
+            row["media_status"] = json!("processing");
+            Ok(row.clone())
+        }
+        async fn seerr_override_rules_list(&self) -> Result<Value> {
+            Ok(Value::Array(self.rules.lock().unwrap().1.clone()))
+        }
+        async fn seerr_override_rule_create(&self, mut rule: Value) -> Result<Value> {
+            let mut g = self.rules.lock().unwrap();
+            g.0 += 1;
+            rule["id"] = json!(g.0);
+            g.1.push(rule.clone());
+            Ok(rule)
+        }
+        async fn seerr_override_rule_update(&self, rule_id: u64, mut rule: Value) -> Result<Value> {
+            let mut g = self.rules.lock().unwrap();
+            let Some(slot) = g.1.iter_mut().find(|r| r["id"].as_u64() == Some(rule_id)) else {
+                return Err(MonarrError::NotFound("rule not found".into()));
+            };
+            rule["id"] = json!(rule_id);
+            *slot = rule.clone();
+            Ok(rule)
+        }
+        async fn seerr_override_rule_delete(&self, rule_id: u64) -> Result<bool> {
+            let mut g = self.rules.lock().unwrap();
+            let before = g.1.len();
+            g.1.retain(|r| r["id"].as_u64() != Some(rule_id));
+            Ok(g.1.len() < before)
+        }
+        async fn seerr_blocklist_list(&self) -> Result<Value> {
+            Ok(Value::Array(self.blocklist.lock().unwrap().1.clone()))
+        }
+        async fn seerr_blocklist_add(&self, mut entry: Value) -> Result<Value> {
+            let mut g = self.blocklist.lock().unwrap();
+            g.0 += 1;
+            entry["id"] = json!(g.0);
+            g.1.push(entry.clone());
+            Ok(entry)
+        }
+        async fn seerr_blocklist_remove(
+            &self,
+            tmdb_id: u64,
+            _kind: Option<MediaKind>,
+        ) -> Result<bool> {
+            let mut g = self.blocklist.lock().unwrap();
+            let before = g.1.len();
+            g.1.retain(|e| e["tmdbId"].as_u64() != Some(tmdb_id));
+            Ok(g.1.len() < before)
+        }
+        async fn seerr_watchlist_list(&self, user_id: &str) -> Result<Value> {
+            Ok(Value::Array(
+                self.watchlists
+                    .lock()
+                    .unwrap()
+                    .get(user_id)
+                    .cloned()
+                    .unwrap_or_default(),
+            ))
+        }
+        async fn seerr_watchlist_add(&self, user_id: &str, item: Value) -> Result<Value> {
+            self.watchlist_adds
+                .lock()
+                .unwrap()
+                .push((user_id.to_string(), item.clone()));
+            self.watchlists
+                .lock()
+                .unwrap()
+                .entry(user_id.to_string())
+                .or_default()
+                .push(item.clone());
+            Ok(item)
+        }
+        async fn seerr_watchlist_remove(
+            &self,
+            user_id: &str,
+            tmdb_id: u64,
+            kind: Option<MediaKind>,
+        ) -> Result<bool> {
+            let mut g = self.watchlists.lock().unwrap();
+            let Some(list) = g.get_mut(user_id) else {
+                return Ok(false);
+            };
+            let before = list.len();
+            list.retain(|i| {
+                i["tmdbId"].as_u64() != Some(tmdb_id)
+                    || kind.is_some_and(|k| i["mediaType"] != k.as_str())
+            });
+            Ok(list.len() < before)
+        }
+        async fn seerr_list_issues(&self, filter: Value) -> Result<Value> {
+            let uid_filter = filter.get("reported_by_user_id").and_then(Value::as_str);
+            let rows: Vec<Value> = self
+                .issues
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|i| {
+                    uid_filter.is_none_or(|u| {
+                        i.get("reported_by_user_id").and_then(Value::as_str) == Some(u)
+                    })
+                })
+                .cloned()
+                .collect();
+            Ok(Value::Array(rows))
+        }
+        async fn seerr_get_issue(&self, issue_id: &str) -> Result<Value> {
+            self.issues
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"].as_str() == Some(issue_id))
+                .cloned()
+                .ok_or_else(|| MonarrError::NotFound("issue not found".into()))
+        }
+        async fn seerr_delete_issue(&self, issue_id: &str) -> Result<bool> {
+            let mut g = self.issues.lock().unwrap();
+            let before = g.len();
+            g.retain(|i| i["id"].as_str() != Some(issue_id));
+            Ok(g.len() < before)
+        }
+        async fn seerr_get_issue_comment(
+            &self,
+            comment_id: &str,
+            actor_user_id: Option<&str>,
+            is_privileged: bool,
+        ) -> Result<Option<Value>> {
+            let g = self.comments.lock().unwrap();
+            let Some(c) = g.get(comment_id).cloned() else {
+                return Ok(None);
+            };
+            if !is_privileged && c.get("user_id").and_then(Value::as_str) != actor_user_id {
+                return Err(MonarrError::Policy(
+                    "forbidden: comment belongs to another user".into(),
+                ));
+            }
+            Ok(Some(c))
+        }
+        async fn seerr_update_issue_comment(
+            &self,
+            comment_id: &str,
+            body: &str,
+            actor_user_id: Option<&str>,
+            is_privileged: bool,
+        ) -> Result<Value> {
+            let mut g = self.comments.lock().unwrap();
+            let Some(c) = g.get_mut(comment_id) else {
+                return Err(MonarrError::NotFound("comment not found".into()));
+            };
+            if !is_privileged && c.get("user_id").and_then(Value::as_str) != actor_user_id {
+                return Err(MonarrError::Policy(
+                    "forbidden: only the comment author or an admin may edit this comment".into(),
+                ));
+            }
+            c["body"] = json!(body);
+            Ok(c.clone())
+        }
+        async fn seerr_delete_issue_comment(
+            &self,
+            comment_id: &str,
+            actor_user_id: Option<&str>,
+            is_privileged: bool,
+        ) -> Result<bool> {
+            let mut g = self.comments.lock().unwrap();
+            let Some(c) = g.get(comment_id) else {
+                return Ok(false);
+            };
+            if !is_privileged && c.get("user_id").and_then(Value::as_str) != actor_user_id {
+                return Err(MonarrError::Policy(
+                    "forbidden: only the comment author or an admin may delete this comment".into(),
+                ));
+            }
+            Ok(g.remove(comment_id).is_some())
+        }
+        async fn seerr_user_quota(&self, user_id: &str) -> Result<Value> {
+            Ok(json!({ "user_id": user_id, "movie_remaining": 4, "tv_remaining": 3 }))
+        }
+        async fn seerr_user_settings_get(&self, user_id: &str, section: &str) -> Result<Value> {
+            Ok(json!({ "user_id": user_id, "section": section, "locale": "en" }))
+        }
+        async fn seerr_user_settings_update(
+            &self,
+            user_id: &str,
+            section: &str,
+            patch: Value,
+            is_privileged: bool,
+        ) -> Result<Value> {
+            self.settings_updates.lock().unwrap().push((
+                user_id.to_string(),
+                section.to_string(),
+                patch.clone(),
+                is_privileged,
+            ));
+            Ok(json!({ "user_id": user_id, "section": section, "updated": true, "patch": patch }))
+        }
+    }
+
+    async fn send_json(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        auth_hdr: Option<(&str, &str)>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some((k, v)) = auth_hdr {
+            builder = builder.header(k, v);
+        }
+        let req = if let Some(b) = body {
+            builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    #[tokio::test]
+    async fn native_requests_workflows_work_with_seerr_compat_disabled() {
+        let ctrl = Arc::new(NativeRequestsMockControl::new());
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("admin-tok")),
+            enable_seerr_compat: false,
+            enable_requests_portal: true,
+            ..Default::default()
+        };
+        let app = build_router(
+            WebAppState {
+                cfg,
+                control: ctrl.clone(),
+                mcp: None,
+                events: EventBus::new(8),
+            },
+            None,
+        );
+
+        let admin = Some((header::AUTHORIZATION.as_str(), "Bearer admin-tok"));
+        let alice = Some((header::COOKIE.as_str(), "monarr_session=valid-alice"));
+        let bob = Some((header::COOKIE.as_str(), "monarr_session=valid-bob"));
+        let mgr = Some((header::COOKIE.as_str(), "monarr_session=valid-manager"));
+
+        // 1. Optional Seerr compat shim stays completely disabled (404).
+        let (s, _) = send_json(&app, Method::GET, "/seerr/api/v1/request", admin, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        // 2. Native single GET redacts foreign PII; PATCH/PUT enforces ownership, 4K, and 409 fulfilled.
+        let (s, bob_req) =
+            send_json(&app, Method::GET, "/api/v1/requests/req-bob", alice, None).await;
+        assert_eq!(s, StatusCode::OK, "{bob_req}");
+        assert!(bob_req.get("email").is_none());
+        assert!(bob_req.get("user_id").is_none());
+
+        let (s, _) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v1/requests/req-bob",
+            alice,
+            Some(json!({ "seasons": [1] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/requests/req-alice",
+            alice,
+            Some(json!({ "is4k": true })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/requests/req-alice",
+            alice,
+            Some(json!({ "rootFolder": "/media/tv" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, edited) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v1/requests/req-alice",
+            alice,
+            Some(json!({ "seasons": [1, 2] })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{edited}");
+        assert_eq!(edited["season_numbers"], json!([1, 2]));
+
+        let (s, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/request/req-fulfilled",
+            admin,
+            Some(json!({ "profileId": 5 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT);
+
+        // 3. Request count & retry.
+        let (s, counts) = send_json(&app, Method::GET, "/api/v1/requests/count", alice, None).await;
+        assert_eq!(s, StatusCode::OK, "{counts}");
+        assert_eq!(counts["total"], json!(3));
+        assert_eq!(counts["failed"], json!(1));
+
+        let (s, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/requests/req-failed/retry",
+            alice,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, retried) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/requests/req-failed/retry",
+            mgr,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{retried}");
+        assert_eq!(retried["status"], json!("approved"));
+
+        // 4. Rules CRUD (manager/admin only).
+        let (s, _) = send_json(&app, Method::GET, "/api/v1/requests/rules", alice, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, created_rule) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/requests/rules",
+            mgr,
+            Some(json!({ "profileId": 7, "rootFolder": "/media/movies" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{created_rule}");
+        let rule_id = created_rule["id"].as_u64().unwrap();
+
+        let (s, updated_rule) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/v1/requests/rules/{rule_id}"),
+            mgr,
+            Some(json!({ "profileId": 9 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{updated_rule}");
+        assert_eq!(updated_rule["profileId"], json!(9));
+
+        let (s, _) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/v1/requests/rules/{rule_id}"),
+            mgr,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // 5. Blocklist CRUD (GET authenticated, POST/DELETE manager/admin).
+        let (s, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/requests/blocklist",
+            alice,
+            Some(json!({ "tmdbId": 550, "mediaType": "movie" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, bl_added) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/requests/blocklist",
+            mgr,
+            Some(json!({ "tmdbId": 550, "mediaType": "movie" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{bl_added}");
+
+        let (s, bl_list) =
+            send_json(&app, Method::GET, "/api/v1/requests/blocklist", alice, None).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(bl_list.as_array().unwrap().len(), 1);
+
+        let (s, _) = send_json(
+            &app,
+            Method::DELETE,
+            "/api/v1/requests/blocklist/550",
+            mgr,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // 6. Watchlist CRUD + auto_request forwarding + cross-user denial.
+        let (s, wl_add) = send_json(
+            &app,
+            Method::POST,
+            "/api/v1/watchlist",
+            alice,
+            Some(json!({
+                "tmdbId": 603,
+                "mediaType": "movie",
+                "title": "The Matrix",
+                "auto_request": true
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{wl_add}");
+        {
+            let adds = ctrl.watchlist_adds.lock().unwrap();
+            assert_eq!(adds.len(), 1);
+            assert_eq!(adds[0].0, "u-alice");
+            assert_eq!(adds[0].1["auto_request"], json!(true));
+            assert_eq!(adds[0].1["autoRequest"], json!(true));
+        }
+
+        let (s, own_wl) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/users/u-alice/watchlist",
+            alice,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(own_wl.as_array().unwrap().len(), 1);
+
+        let (s, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/users/u-bob/watchlist",
+            alice,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, _) = send_json(&app, Method::DELETE, "/api/v1/watchlist/603", alice, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // 7. Issues & issue comments CRUD + ownership checks.
+        let (s, iss_own) =
+            send_json(&app, Method::GET, "/api/v1/issues/iss-alice", alice, None).await;
+        assert_eq!(s, StatusCode::OK, "{iss_own}");
+
+        let (s, _) = send_json(&app, Method::GET, "/api/v1/issues/iss-bob", alice, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+
+        let (s, _) = send_json(
+            &app,
+            Method::DELETE,
+            "/api/v1/issues/iss-alice",
+            alice,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, cmt_own) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v1/issues/comments/cmt-alice",
+            alice,
+            Some(json!({ "body": "Updated by author" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{cmt_own}");
+        assert_eq!(cmt_own["body"], json!("Updated by author"));
+
+        let (s, _) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v1/issues/comments/cmt-alice",
+            bob,
+            Some(json!({ "body": "Hijack" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, _) = send_json(
+            &app,
+            Method::DELETE,
+            "/api/v1/issues/comments/cmt-alice",
+            mgr,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        let (s, _) = send_json(&app, Method::DELETE, "/api/v1/issues/iss-alice", mgr, None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+
+        // 8. User quota & settings RBAC (self vs admin; GET /api/v1/users stays admin-only).
+        let (s, _) = send_json(&app, Method::GET, "/api/v1/users", alice, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, own_q) = send_json(
+            &app,
+            Method::GET,
+            "/api/v1/users/u-alice/quota",
+            alice,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(own_q["movie_remaining"], json!(4));
+
+        let (s, _) = send_json(&app, Method::GET, "/api/v1/users/u-bob/quota", alice, None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, _) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/users/u-alice/settings/permissions",
+            alice,
+            Some(json!({ "permissions": 255 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, _) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v1/users/u-alice/settings/main",
+            alice,
+            Some(json!({ "movieQuotaLimit": 999 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+
+        let (s, own_main) = send_json(
+            &app,
+            Method::PATCH,
+            "/api/v1/users/u-alice/settings/main",
+            alice,
+            Some(json!({ "locale": "fr" })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{own_main}");
+
+        let (s, admin_perm) = send_json(
+            &app,
+            Method::PUT,
+            "/api/v1/users/u-alice/settings/permissions",
+            admin,
+            Some(json!({ "permissions": 3 })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{admin_perm}");
+        {
+            let upds = ctrl.settings_updates.lock().unwrap();
+            assert_eq!(upds.len(), 2);
+            assert!(!upds[0].3); // alice non-privileged
+            assert!(upds[1].3); // admin bearer token privileged
+        }
+    }
 }

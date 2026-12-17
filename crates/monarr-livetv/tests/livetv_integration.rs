@@ -3080,11 +3080,11 @@ async fn web_player_auth_fail_closed_watch_tickets_and_vod_download() {
                     axum::Json(json!({
                         "info": { "name": "Space Show" },
                         "seasons": [],
-                        "episodes": {
-                            "1": [
-                                { "id": "901", "episode_num": 1, "title": "Launch Day", "container_extension": "mp4" }
-                            ]
-                        }
+                        "episodes": [
+                            { "id": 901, "episode_num": "1", "title": "Launch Day", "container_extension": "mp4" },
+                            { "id": "902", "season_number": "2", "episode_number": 3 },
+                            [{ "id": 903, "season": 3, "episode_num": 5 }]
+                        ]
                     }))
                 }),
             )
@@ -3306,6 +3306,9 @@ async fn web_player_auth_fail_closed_watch_tickets_and_vod_download() {
     // 5. Lazy series episodes lookup + download
     let sinfo = engine.livetv_vod_series_info("vod-s-1").await.unwrap();
     assert_eq!(sinfo["episodes"]["1"][0]["id"], "901");
+    assert_eq!(sinfo["episodes"]["1"][0]["episode_num"], 1);
+    assert_eq!(sinfo["episodes"]["2"][0]["episode_num"], 3);
+    assert_eq!(sinfo["episodes"]["3"][0]["id"], "903");
 
     let r_ep = router
         .oneshot(
@@ -3326,22 +3329,74 @@ async fn web_player_auth_fail_closed_watch_tickets_and_vod_download() {
 
 #[tokio::test]
 async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete_guard() {
+    dvr_capture_and_recovery(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "needs FFmpeg with libx264, AAC and ffprobe on PATH"]
+async fn real_ffmpeg_dvr_capture_remux_and_recovery() {
+    let ts = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x180:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-t",
+            "4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-bf",
+            "0",
+            "-g",
+            "24",
+            "-c:a",
+            "aac",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ts.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ts.stderr)
+    );
+    assert!(ts.stdout.len() > TS_PACKET_SIZE && ts.stdout.len() % TS_PACKET_SIZE == 0);
+    dvr_capture_and_recovery(Some(ts.stdout)).await;
+}
+
+async fn dvr_capture_and_recovery(fixture: Option<Vec<u8>>) {
+    let real = fixture.is_some();
+    let required_bytes = fixture.as_ref().map_or(1, |ts| ts.len() as u64);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let srv = tokio::spawn(async move {
-        let mut pat = make_pat_packet(0x0100);
-        pat[0] = TS_SYNC_BYTE;
-        let data_pkt = make_ts_packet(0x0101, 0x33);
-        let mut block = Vec::with_capacity(TS_PACKET_SIZE * 4);
-        block.extend_from_slice(&pat);
-        for _ in 0..3 {
-            block.extend_from_slice(&data_pkt);
-        }
+        let block = fixture.unwrap_or_else(|| {
+            let mut pat = make_pat_packet(0x0100);
+            pat[0] = TS_SYNC_BYTE;
+            let data_pkt = make_ts_packet(0x0101, 0x33);
+            let mut block = Vec::with_capacity(TS_PACKET_SIZE * 4);
+            block.extend_from_slice(&pat);
+            for _ in 0..3 {
+                block.extend_from_slice(&data_pkt);
+            }
+            block
+        });
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
-            let payload = block.clone();
+            let mut payload = block.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 512];
                 let _ = sock.read(&mut buf).await;
@@ -3354,6 +3409,11 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
                     if sock.write_all(&payload).await.is_err() {
                         break;
                     }
+                    if real && payload.len() as u64 == required_bytes {
+                        // Keep the transport active and flush the last media packets
+                        // through the framer without repeating any timestamps.
+                        payload = make_ts_packet(0x1fff, 0xff).repeat(4);
+                    }
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
             });
@@ -3361,20 +3421,24 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
     });
 
     let dir = tempdir().unwrap();
-    let fake_ffmpeg = dir.path().join("fake-remux-ffmpeg.sh");
+    let remux_tool = dir.path().join("remux-ffmpeg.sh");
     std::fs::write(
-        &fake_ffmpeg,
-        "#!/bin/sh\nin=\"\"\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then in=\"$a\"; fi\n  prev=\"$a\"\n  out=\"$a\"\ndone\ncp \"$in\" \"$out\"\n",
+        &remux_tool,
+        if real {
+            "#!/bin/sh\nexec ffmpeg \"$@\"\n"
+        } else {
+        "#!/bin/sh\nin=\"\"\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"-i\" ]; then in=\"$a\"; fi\n  prev=\"$a\"\n  out=\"$a\"\ndone\ncp \"$in\" \"$out\"\n"
+        },
     )
     .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake_ffmpeg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&remux_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     let cfg = LiveTvModuleConfig {
-        ffmpeg_bin: fake_ffmpeg.to_string_lossy().to_string(),
+        ffmpeg_bin: remux_tool.to_string_lossy().to_string(),
         drain_grace_secs: 5,
         dvr_preempt_live_viewers: true,
         ..Default::default()
@@ -3461,7 +3525,7 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
         url_display_hint: None,
         codec_hint_json: None,
         catchup_meta_json: None,
-        last_seen_at: now,
+        last_seen_at: now.clone(),
         stale: false,
         consecutive_failures: 0,
         cooldown_until: None,
@@ -3491,7 +3555,78 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
         .await
         .unwrap();
 
-    // Viewer takes the only provider slot on dvr-src (priority 0).
+    let ch_live = LiveTvChannelRow {
+        id: "ch-live".into(),
+        xc_stream_id: None,
+        channel_number: Some(6.0),
+        name: "Live Competing".into(),
+        slug: "ch-live".into(),
+        group_id: None,
+        logo_url_hint: None,
+        logo_cache_key: None,
+        epg_channel_id: None,
+        epg_match_mode: "none".into(),
+        dummy_epg_block_mins: 60,
+        timeshift_mins: 0,
+        stream_profile_id: Some("direct".into()),
+        is_hd: true,
+        is_favorite: false,
+        catchup_mode: None,
+        catchup_days: 0,
+        catchup_source_template: None,
+        enabled: true,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    engine.db().upsert_livetv_channel(&ch_live).await.unwrap();
+    let stream_live = LiveTvStreamRow {
+        id: "st-live".into(),
+        source_id: "dvr-src".into(),
+        external_id: "6".into(),
+        stream_kind: "live".into(),
+        name: "Live Competing TS".into(),
+        group_title: None,
+        tvg_id: None,
+        tvg_name: None,
+        tvg_logo_hint: None,
+        tvg_chno: Some(6.0),
+        container_ext: Some("ts".into()),
+        url_ciphertext: None,
+        url_nonce: None,
+        url_display_hint: None,
+        codec_hint_json: None,
+        catchup_meta_json: None,
+        last_seen_at: now,
+        stale: false,
+        consecutive_failures: 0,
+        cooldown_until: None,
+        last_error: None,
+    };
+    engine
+        .db()
+        .upsert_livetv_stream_encrypted(
+            engine.vault(),
+            &stream_live,
+            &format!("http://{addr}/viewer.ts"),
+        )
+        .await
+        .unwrap();
+    engine
+        .db()
+        .set_livetv_channel_streams(
+            &ch_live.id,
+            &[LiveTvChannelStreamRow {
+                channel_id: ch_live.id.clone(),
+                stream_id: "st-live".into(),
+                priority: 0,
+                enabled: true,
+                profile_override_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+
+    // Viewer holds the only provider slot on dvr-src (priority 0) via another channel.
     let prof = engine
         .db()
         .get_livetv_stream_profile("direct")
@@ -3501,7 +3636,7 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
     let SubscribeOutcome::Stream(mut viewer) = engine
         .hub()
         .subscribe_channel(
-            &ch,
+            &ch_live,
             &prof,
             ClientConnectMeta {
                 token_id: None,
@@ -3544,8 +3679,15 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
     assert!(kicked, "DVR must preempt priority-0 viewer immediately");
     drop(viewer);
 
-    // Wait briefly for DVR capture bytes, then stop recording -> triggers remux & final move.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait for actual captured bytes before stopping, including on a busy host.
+    let capture = dir.path().join(format!("staging/dvr/{rec_id}.ts"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !capture.metadata().is_ok_and(|m| m.len() >= required_bytes) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("DVR did not capture the fixture");
     engine.livetv_dvr_stop_recording(&rec_id).await.unwrap();
 
     let completed_path = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3570,6 +3712,55 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
     assert!(out_pb.starts_with(tv_root.join("DVR")));
     assert!(out_pb.exists() && std::fs::metadata(&out_pb).unwrap().len() > 0);
 
+    if real {
+        let probe = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name:format=duration,format_name",
+                "-of",
+                "json",
+            ])
+            .arg(&out_pb)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let report: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        eprintln!("DVR remux result {report}");
+        assert_eq!(report["streams"][0]["codec_name"], "h264");
+        assert_eq!(report["streams"][1]["codec_name"], "aac");
+        assert!(!report["format"]["format_name"]
+            .as_str()
+            .unwrap()
+            .contains("mpegts"));
+        let duration: f64 = report["format"]["duration"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((duration - 4.0).abs() < 0.5);
+        assert!(std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(&out_pb)
+            .args(["-f", "null", "-"])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let files = engine.db().list_media_files(None).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, out_pb);
+    let done = engine
+        .db()
+        .get_livetv_dvr_recording(&rec_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(done.temp_ts_path.is_none());
+    assert!(!dir.path().join(format!("staging/dvr/{rec_id}.ts")).exists());
+
     // Fail-closed canonical delete check: tampered output_path outside configured roots must fail.
     let outside_file = dir.path().join("outside-secret.txt");
     std::fs::write(&outside_file, b"keep").unwrap();
@@ -3588,6 +3779,110 @@ async fn dvr_scheduling_preempts_non_dvr_viewer_remuxes_and_enforces_root_delete
     let del_err = engine.livetv_dvr_delete_recording(&rec_id, true).await;
     assert!(del_err.is_err());
     assert!(outside_file.exists(), "outside file must never be deleted");
+    engine
+        .db()
+        .upsert_livetv_dvr_recording(&done)
+        .await
+        .unwrap();
+    // A path inside an allowed library is still unsafe if its inode changed.
+    let retained = out_pb.with_extension("retained");
+    std::fs::rename(&out_pb, &retained).unwrap();
+    let replacement = vec![b'X'; files[0].size_bytes as usize];
+    std::fs::write(&out_pb, &replacement).unwrap();
+    assert!(engine
+        .livetv_dvr_delete_recording(&rec_id, true)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&out_pb).unwrap(), replacement);
+    assert!(engine
+        .db()
+        .get_livetv_dvr_recording(&rec_id)
+        .await
+        .unwrap()
+        .is_some());
+    std::fs::remove_file(&out_pb).unwrap();
+    std::fs::rename(&retained, &out_pb).unwrap();
+    engine
+        .livetv_dvr_delete_recording(&rec_id, true)
+        .await
+        .unwrap();
+    assert!(!out_pb.exists());
+    assert!(engine.db().list_media_files(None).await.unwrap().is_empty());
+
+    // A failed remux must leave the original TS and its recovery path intact.
+    std::fs::remove_file(&remux_tool).unwrap();
+    let scheduled = engine
+        .livetv_dvr_schedule_recording(json!({
+            "channel_id": "ch-dvr",
+            "title": "Unremuxed",
+            "record_now": true,
+            "duration_mins": 5
+        }))
+        .await
+        .unwrap();
+    let failed_id = scheduled["id"].as_str().unwrap();
+    let capture = dir.path().join(format!("staging/dvr/{failed_id}.ts"));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !std::fs::metadata(&capture).is_ok_and(|meta| meta.len() > 0) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("second recording captured TS bytes");
+    engine.livetv_dvr_stop_recording(failed_id).await.unwrap();
+    let mut failed = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let row = engine
+                .db()
+                .get_livetv_dvr_recording(failed_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.status == "failed" {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("missing ffmpeg should fail the recording");
+    assert_eq!(failed.temp_ts_path.as_deref(), capture.to_str());
+    assert!(failed.bytes_written > 0);
+    let bytes = std::fs::read(&capture).unwrap();
+    assert_eq!(failed.bytes_written as usize, bytes.len());
+
+    // Simulate a crash mid-remux, then a restart with shutdown already requested.
+    failed.status = "remuxing".into();
+    engine
+        .db()
+        .upsert_livetv_dvr_recording(&failed)
+        .await
+        .unwrap();
+    let unrelated = capture.with_file_name("unrelated.mp4");
+    std::fs::write(&unrelated, b"keep").unwrap();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    shutdown.cancel();
+    monarr_core::Module::run(&engine, shutdown).await.unwrap();
+    let recovered = engine
+        .db()
+        .get_livetv_dvr_recording(failed_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.status, "failed");
+    assert_eq!(recovered.temp_ts_path, failed.temp_ts_path);
+    assert_eq!(std::fs::read(&capture).unwrap(), bytes);
+    assert!(unrelated.exists());
+    assert!(engine
+        .livetv_dvr_delete_recording(failed_id, true)
+        .await
+        .is_err());
+    assert_eq!(std::fs::read(&capture).unwrap(), bytes);
+    engine
+        .livetv_dvr_delete_recording(failed_id, false)
+        .await
+        .unwrap();
+    assert!(capture.exists());
 
     engine.hub().shutdown_all().await;
     srv.abort();
@@ -3757,6 +4052,660 @@ async fn vod_filtered_catalog_and_sequential_queue_download() {
     let dest = std::path::PathBuf::from(&dl_out);
     assert!(dest.starts_with(&movie_root));
     assert_eq!(std::fs::read(&dest).unwrap(), b"MOVIEBYTES!");
+    let files = engine.db().list_media_files(None).await.unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, dest);
+    assert_eq!(files[0].size_bytes, 11);
+    engine
+        .livetv_vod_delete_download(&dl_id, true)
+        .await
+        .unwrap();
+    assert!(!dest.exists());
+    assert!(engine.db().list_media_files(None).await.unwrap().is_empty());
+
+    // A blocked destination leaves the complete download and its occupant intact.
+    let parent = dest.parent().unwrap();
+    std::fs::remove_dir(parent).unwrap();
+    std::fs::write(parent, b"other").unwrap();
+    let failed = engine
+        .livetv_vod_queue_download(json!({ "vod_id": "vod-q-1" }))
+        .await
+        .unwrap();
+    let failed_id = failed["id"].as_str().unwrap();
+    let row = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row = engine
+                .db()
+                .get_livetv_vod_download(failed_id)
+                .await
+                .unwrap()
+                .unwrap();
+            if row.status == "failed" {
+                break row;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("blocked VOD publication did not fail");
+    let part = dir.path().join(format!("staging/vod/{failed_id}.part"));
+    assert!(row.error_msg.unwrap().contains("publication failed"));
+    assert_eq!(std::fs::read(&part).unwrap(), b"MOVIEBYTES!");
+    assert!(engine
+        .livetv_vod_delete_download(failed_id, true)
+        .await
+        .is_err());
+    assert!(engine
+        .db()
+        .get_livetv_vod_download(failed_id)
+        .await
+        .unwrap()
+        .is_some());
+    engine
+        .livetv_vod_delete_download(failed_id, false)
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), b"MOVIEBYTES!");
+    assert_eq!(std::fs::read(parent).unwrap(), b"other");
 
     srv.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn p15e_playout_guide_stream_parity_across_protocols_restart_dst_source_loss_and_real_ffmpeg()
+{
+    use monarr_core::{CatalogItem, MediaKind};
+    use monarr_db::MediaFileEntry;
+    use monarr_livetv::playout::{
+        PlayoutPublishRequest, PlayoutSlotOrder, PlayoutSourceItem, PlayoutTimezone,
+        TimezoneTransition,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let primary_path = media_dir.join("secret_primary_show.mkv");
+    let filler_path = media_dir.join("approved_filler.mkv");
+
+    let has_real_ffmpeg = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+        && std::process::Command::new("ffprobe")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+
+    let ffmpeg_bin = if has_real_ffmpeg {
+        let gen = |out: &std::path::Path, freq: u32, secs: u32| {
+            let st = std::process::Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("testsrc=size=160x90:rate=25:duration={secs}"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={freq}:sample_rate=44100:duration={secs}"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-f",
+                    "matroska",
+                ])
+                .arg(out)
+                .status()
+                .unwrap();
+            assert!(st.success(), "ffmpeg synthetic fixture failed");
+        };
+        gen(&primary_path, 220, 6);
+        gen(&filler_path, 440, 4);
+        "ffmpeg".to_string()
+    } else {
+        // Fallback deterministic TS test double verifying `-i /dev/fd/0`.
+        let mut ts_primary = vec![0u8; 188 * 2];
+        ts_primary[0] = TS_SYNC_BYTE;
+        ts_primary[188] = TS_SYNC_BYTE;
+        ts_primary[4..11].copy_from_slice(b"PRIMARY");
+        std::fs::write(&primary_path, &ts_primary).unwrap();
+
+        let mut ts_filler = vec![0u8; 188 * 2];
+        ts_filler[0] = TS_SYNC_BYTE;
+        ts_filler[188] = TS_SYNC_BYTE;
+        ts_filler[4..10].copy_from_slice(b"FILLER");
+        std::fs::write(&filler_path, &ts_filler).unwrap();
+
+        let script = dir.path().join("fake-ffmpeg.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nin=''\nprev=''\nfor a in \"$@\"; do\n  if [ \"$prev\" = '-i' ]; then in=\"$a\"; fi\n  prev=\"$a\"\ndone\n[ \"$in\" = '/dev/fd/0' ] || exit 4\ncat \"$in\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script.to_string_lossy().to_string()
+    };
+
+    let cfg = LiveTvModuleConfig {
+        ffmpeg_bin,
+        allowed_local_roots: vec![media_dir.clone()],
+        ..Default::default()
+    };
+    let engine = build_test_engine(cfg.clone(), dir.path()).with_media_roots(
+        media_dir.clone(),
+        media_dir.clone(),
+        dir.path().join("staging"),
+    );
+
+    let now_ts = Utc::now().timestamp();
+    let now_rfc = Utc::now().to_rfc3339();
+    engine
+        .db()
+        .upsert_livetv_source(&LiveTvSourceRow {
+            id: "src-virt-p15e".into(),
+            name: "Monarr Playout".into(),
+            kind: "monarr_virtual".into(),
+            enabled: true,
+            priority: 1,
+            host_hint: None,
+            vault_secret_key: None,
+            user_agent: None,
+            max_connections: 4,
+            allow_private_ip: false,
+            refresh_interval_secs: 3600,
+            filter_groups_json: "[]".into(),
+            max_streams_cap: 100,
+            account_status: None,
+            account_expires_at: None,
+            upstream_max_conns: None,
+            last_sync_at: None,
+            last_sync_streams: 0,
+            last_error: None,
+            sync_vod: false,
+            sync_series: false,
+            filter_vod_categories_json: "[]".into(),
+            filter_series_categories_json: "[]".into(),
+            dvr_preempt_live: false,
+            default_stream_format: "ts".into(),
+            created_at: now_rfc.clone(),
+            updated_at: now_rfc.clone(),
+        })
+        .await
+        .unwrap();
+
+    engine
+        .livetv_upsert_channel(json!({
+            "id": "ch-p15e",
+            "channel_number": 55,
+            "name": "Playout Cinema 55",
+            "epg_match_mode": "none",
+        }))
+        .await
+        .unwrap();
+    let ch_row = engine
+        .db()
+        .get_livetv_channel("ch-p15e")
+        .await
+        .unwrap()
+        .unwrap();
+    let xc_stream_id = ch_row
+        .xc_stream_id
+        .expect("channel should get xc_stream_id");
+
+    let register = |id: &str, title: &str, p: &std::path::Path| {
+        let item = CatalogItem {
+            id: format!("cat-{id}"),
+            kind: MediaKind::Movie,
+            title: title.into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: media_dir.clone(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let mut mf =
+            MediaFileEntry::discovered(&item.id, p.to_path_buf(), &std::fs::metadata(p).unwrap());
+        mf.id = id.into();
+        (item, mf)
+    };
+    let (c_prim, f_prim) = register("mf-p15e-prim", "P15E Feature Broadcast", &primary_path);
+    let (c_fill, f_fill) = register("mf-p15e-fill", "Public Approved Filler", &filler_path);
+    engine
+        .db()
+        .register_discovered_media(&[c_prim, c_fill], vec![f_prim.clone(), f_fill.clone()])
+        .await
+        .unwrap();
+
+    // Include an explicit DST transition just before now so DST offset formatting is active cleanly.
+    let anchor_utc = now_ts - 2;
+    let dst_tz = PlayoutTimezone {
+        name: "America/New_York".into(),
+        standard_offset_secs: -18_000,
+        dst_offset_secs: Some(-14_400),
+        transitions: vec![TimezoneTransition {
+            at_utc: anchor_utc - 60,
+            offset_secs: -14_400,
+        }],
+    };
+    let pub_v1 = engine
+        .publish_playout_revision(PlayoutPublishRequest {
+            channel_id: "ch-p15e".into(),
+            source_id: "src-virt-p15e".into(),
+            expected_revision: Some(0),
+            anchor_utc,
+            published_at_utc: anchor_utc,
+            timezone: dst_tz,
+            order: PlayoutSlotOrder::Ordered,
+            items: vec![PlayoutSourceItem {
+                media_file_id: f_prim.id.clone(),
+                duration_secs: 120,
+                is_filler: false,
+            }],
+            approved_filler_ids: vec![f_fill.id.clone()],
+            loop_schedule: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(pub_v1.active.revision, 1);
+
+    // Stale expected_revision MUST be rejected fail-closed.
+    assert!(engine
+        .publish_playout_revision(PlayoutPublishRequest {
+            channel_id: "ch-p15e".into(),
+            source_id: "src-virt-p15e".into(),
+            expected_revision: Some(0),
+            anchor_utc: anchor_utc + 1000,
+            published_at_utc: anchor_utc + 1,
+            timezone: PlayoutTimezone::utc(),
+            order: PlayoutSlotOrder::Ordered,
+            items: vec![PlayoutSourceItem {
+                media_file_id: f_prim.id.clone(),
+                duration_secs: 60,
+                is_filler: false,
+            }],
+            approved_filler_ids: vec![],
+            loop_schedule: true,
+        })
+        .await
+        .is_err());
+
+    let cli = engine
+        .livetv_upsert_client(json!({
+            "name": "Playout Parity Client",
+            "xc_username": "p15euser",
+            "allowed_cidrs": ["127.0.0.1/32"],
+            "allow_adult_groups": false,
+            "max_concurrent_streams": 4,
+        }))
+        .await
+        .unwrap();
+    let tok = cli["token_once"].as_str().unwrap().to_string();
+    let xc_pass = cli["xc_password_once"].as_str().unwrap().to_string();
+
+    // Restart engine from disk and verify guide + ALL protocol endpoints share revision 1.
+    drop(engine);
+    let reopened = build_test_engine(cfg.clone(), dir.path()).with_media_roots(
+        media_dir.clone(),
+        media_dir.clone(),
+        dir.path().join("staging"),
+    );
+    let local_peer = SocketAddr::from(([127, 0, 0, 1], 55555));
+
+    let epg_guide = reopened
+        .livetv_epg_guide(json!({
+            "start_utc": anchor_utc,
+            "end_utc": anchor_utc + 120,
+            "channel_ids": ["ch-p15e"],
+        }))
+        .await
+        .unwrap();
+    assert_eq!(epg_guide["playout_revisions"]["ch-p15e"], 1);
+    assert_eq!(
+        epg_guide["programmes"]["ch-p15e"][0]["title"],
+        "P15E Feature Broadcast"
+    );
+
+    let epg_now = reopened
+        .livetv_epg_now(json!({ "at_utc": now_ts }))
+        .await
+        .unwrap();
+    assert_eq!(epg_now["playout_revisions"]["ch-p15e"], 1);
+    assert_eq!(
+        epg_now["items"][0]["now"]["title"],
+        "P15E Feature Broadcast"
+    );
+
+    let app = reopened.protocol_router();
+    let jf = reopened.jellyfin_livetv_router();
+    let web = reopened.admin_stream_router("x-monarr-sess", "nonce-p15e");
+
+    // XMLTV + Jellyfin Programs + Xtream short EPG all carry the same published playout title & DST tag.
+    let mut xml_req = Request::builder()
+        .uri(format!("/livetv/epg/{tok}.xml"))
+        .body(Body::empty())
+        .unwrap();
+    xml_req.extensions_mut().insert(ConnectInfo(local_peer));
+    let xml_resp = app.clone().oneshot(xml_req).await.unwrap();
+    assert_eq!(xml_resp.status(), StatusCode::OK);
+    let xml_str = String::from_utf8(
+        axum::body::to_bytes(xml_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(xml_str.contains("P15E Feature Broadcast"));
+    assert!(xml_str.contains("-04:00"));
+
+    let mut jf_prog_req = Request::builder()
+        .uri("/LiveTv/Programs")
+        .header("x-emby-token", tok.as_str())
+        .body(Body::empty())
+        .unwrap();
+    jf_prog_req.extensions_mut().insert(ConnectInfo(local_peer));
+    let jf_prog_resp = jf.clone().oneshot(jf_prog_req).await.unwrap();
+    assert_eq!(jf_prog_resp.status(), StatusCode::OK);
+    let jf_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(jf_prog_resp.into_body(), 128 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(jf_json["Items"][0]["Name"], "P15E Feature Broadcast");
+
+    let mut xc_epg_req = Request::builder()
+        .uri(format!(
+            "/xc/player_api.php?username=p15euser&password={xc_pass}&action=get_short_epg&stream_id={xc_stream_id}"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    xc_epg_req.extensions_mut().insert(ConnectInfo(local_peer));
+    let xc_epg_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(
+            app.clone().oneshot(xc_epg_req).await.unwrap().into_body(),
+            64 * 1024,
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    let xc_title = String::from_utf8(
+        BASE64_STD
+            .decode(xc_epg_json["epg_listings"][0]["title"].as_str().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(xc_title, "P15E Feature Broadcast");
+
+    // HEAD checks on M3U, HDHR, XC, and WebPlayer all expose identical playout revision 1.
+    for uri in [
+        format!("/livetv/stream/{tok}/ch-p15e.ts"),
+        format!("/hdhr/{tok}/auto/55"),
+        format!("/xc/live/p15euser/{xc_pass}/{xc_stream_id}.ts"),
+    ] {
+        let mut head_req = Request::builder()
+            .method(Method::HEAD)
+            .uri(&uri)
+            .body(Body::empty())
+            .unwrap();
+        head_req.extensions_mut().insert(ConnectInfo(local_peer));
+        let head_resp = app.clone().oneshot(head_req).await.unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("x-monarr-playout-revision")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "{uri}"
+        );
+    }
+
+    let web_head = web
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/api/v1/livetv/channels/ch-p15e/watch?mode=remux")
+                .header("x-monarr-sess", "nonce-p15e")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(web_head.status(), StatusCode::OK);
+    assert_eq!(
+        web_head
+            .headers()
+            .get("x-monarr-playout-revision")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+
+    // Live GET /livetv/stream/... delivers valid MPEG-TS packets from verified FD at offset >= 0.
+    let mut live_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/livetv/stream/{tok}/ch-p15e.ts"))
+        .body(Body::empty())
+        .unwrap();
+    live_req.extensions_mut().insert(ConnectInfo(local_peer));
+    let live_resp = app.clone().oneshot(live_req).await.unwrap();
+    assert_eq!(live_resp.status(), StatusCode::OK);
+    assert_eq!(
+        live_resp
+            .headers()
+            .get("x-monarr-playout-revision")
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    let mut body = live_resp.into_body();
+    let mut collected = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    use axum::body::HttpBody;
+    while collected.len() < 4096 && tokio::time::Instant::now() < deadline {
+        let next = tokio::time::timeout(
+            Duration::from_secs(4),
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)),
+        )
+        .await;
+        match next {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    collected.extend_from_slice(&data);
+                    if !has_real_ffmpeg && collected.len() >= 188 {
+                        break;
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+    drop(body);
+    assert!(
+        !collected.is_empty() && collected[0] == TS_SYNC_BYTE,
+        "expected valid MPEG-TS stream beginning with 0x47 sync byte, got {} bytes",
+        collected.len()
+    );
+    if has_real_ffmpeg {
+        let probe_ts = dir.path().join("playout_probe.ts");
+        std::fs::write(&probe_ts, &collected).unwrap();
+        let probe_out = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "json",
+            ])
+            .arg(&probe_ts)
+            .output()
+            .unwrap();
+        assert!(
+            probe_out.status.success(),
+            "ffprobe failed on streamed playout TS: {}",
+            String::from_utf8_lossy(&probe_out.stderr)
+        );
+    }
+
+    // Source loss #1 (remove primary): falls back to ApprovedFiller ("Station Intermission"), conceals primary title.
+    std::fs::remove_file(&primary_path).unwrap();
+    let filler_now = reopened
+        .livetv_epg_now(json!({ "at_utc": Utc::now().timestamp() }))
+        .await
+        .unwrap();
+    assert_eq!(
+        filler_now["items"][0]["now"]["title"],
+        "Station Intermission"
+    );
+    let mut filler_head = Request::builder()
+        .method(Method::HEAD)
+        .uri(format!("/livetv/stream/{tok}/ch-p15e.ts"))
+        .body(Body::empty())
+        .unwrap();
+    filler_head.extensions_mut().insert(ConnectInfo(local_peer));
+    assert_eq!(
+        app.clone().oneshot(filler_head).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // Source loss #2 (also remove filler): Held state conceals metadata ("Off Air") and fails closed (503).
+    std::fs::remove_file(&filler_path).unwrap();
+    let held_now = reopened
+        .livetv_epg_now(json!({ "at_utc": Utc::now().timestamp() }))
+        .await
+        .unwrap();
+    let held_title = held_now["items"][0]["now"]["title"].as_str().unwrap();
+    assert_eq!(held_title, "Off Air");
+    assert!(!serde_json::to_string(&held_now)
+        .unwrap()
+        .contains("secret_primary_show"));
+
+    for uri in [
+        format!("/livetv/stream/{tok}/ch-p15e.ts"),
+        format!("/hdhr/{tok}/auto/55"),
+        format!("/xc/live/p15euser/{xc_pass}/{xc_stream_id}.ts"),
+    ] {
+        let mut held_req = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .body(Body::empty())
+            .unwrap();
+        held_req.extensions_mut().insert(ConnectInfo(local_peer));
+        let held_resp = app.clone().oneshot(held_req).await.unwrap();
+        assert_eq!(held_resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        let body_txt = String::from_utf8(
+            axum::body::to_bytes(held_resp.into_body(), 4096)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!body_txt.contains("P15E Feature Broadcast"));
+        assert!(!body_txt.contains("secret_primary_show"));
+    }
+    let held_web = web
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/livetv/channels/ch-p15e/watch?mode=remux")
+                .header("x-monarr-sess", "nonce-p15e")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(held_web.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn studio_create_retries_conflicts_and_client_validation() {
+    let dir = tempdir().unwrap();
+    let engine = build_test_engine(LiveTvModuleConfig::default(), dir.path());
+    let channel = json!({"id":"ch-retry","name":"Local TV","channel_number":81});
+    let rule = json!({"id":"dvrr-retry","name":"News","title_regex":"local.*news"});
+    let (a, b, c, d) = tokio::join!(
+        engine.upsert_live_channel(channel.clone()),
+        engine.upsert_live_channel(channel),
+        engine.livetv_dvr_upsert_rule(rule.clone()),
+        engine.livetv_dvr_upsert_rule(rule)
+    );
+    assert_eq!(
+        a.unwrap()["channel"]["xc_stream_id"],
+        b.unwrap()["channel"]["xc_stream_id"]
+    );
+    assert_eq!(c.unwrap()["id"], d.unwrap()["id"]);
+    assert_eq!(
+        engine.livetv_dvr_list_rules().await.unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for (kind, title) in [("group", "Sports"), ("profile", "Home")] {
+        for (idx, val) in [title.to_owned(), title.to_lowercase()]
+            .into_iter()
+            .enumerate()
+        {
+            let req = json!({"name":val});
+            let res = if kind == "group" {
+                engine.livetv_upsert_group(req).await
+            } else {
+                engine.livetv_upsert_channel_profile(req).await
+            };
+            if idx == 0 {
+                res.unwrap();
+            } else {
+                let msg = res.unwrap_err().to_string();
+                assert!(
+                    msg.contains("already exists") && !msg.contains("UNIQUE"),
+                    "{msg}"
+                );
+            }
+        }
+    }
+    for bad in [
+        json!(["bad"]),
+        json!(["::1", "127.0.0.1/33"]),
+        json!(["::/129"]),
+        json!([""]),
+        json!(false),
+    ] {
+        assert!(engine
+            .livetv_upsert_client(json!({"name":"Test","allowed_cidrs":bad}))
+            .await
+            .is_err());
+    }
+    assert!(engine
+        .livetv_upsert_client(json!({"name":"Test","allowed_cidrs_json":"garbage"}))
+        .await
+        .is_err());
+    assert_eq!(
+        engine.livetv_list_clients().await.unwrap()["clients"],
+        json!([])
+    );
+    for good in [
+        json!([]),
+        json!(["127.0.0.1", "10.0.0.0/8", "::1", "2001:db8::/32"]),
+    ] {
+        engine
+            .livetv_upsert_client(json!({"name":"Test","allowed_cidrs":good}))
+            .await
+            .unwrap();
+    }
 }

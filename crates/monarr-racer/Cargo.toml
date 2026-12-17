@@ -15,6 +15,7 @@ chrono.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
+monarr-metainfo.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
 reqwest.workspace = true

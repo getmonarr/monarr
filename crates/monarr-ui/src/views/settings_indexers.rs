@@ -4,7 +4,7 @@ use crate::api::{
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Map, Value};
-use crate::state::AppState;
+use crate::state::{AppState, ModuleStatus, Route, SettingsTab};
 use leptos::prelude::*;
 use std::collections::BTreeSet;
 
@@ -53,8 +53,7 @@ const SAMPLE_RELEASES: &[(&str, &str)] = &[
 const FALLBACK_PROFILES: &[(&str, &str)] = &[
     ("default", "Preset: default"),
     ("uhd-remux", "Preset: uhd-remux"),
-    ("hd-web", "Preset: hd-web"),
-    ("lossless-flac", "Preset: lossless-flac"),
+    ("hd-bluray-web", "Preset: hd-bluray-web"),
 ];
 
 #[derive(Clone)]
@@ -946,17 +945,19 @@ fn render_indexer_card(
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
-    let (status_tone, status_label) = if !circuit_open_until.is_empty() {
+    let (status_tone, status_label) = if !enabled {
+        ("info", "Disabled".to_string())
+    } else if !circuit_open_until.is_empty() {
         ("danger", "Circuit Open".to_string())
     } else if consecutive_failures > 0 {
         (
             "warn",
             crate::api::fmt_wrap("Degraded (", &(consecutive_failures), ")"),
         )
-    } else if enabled {
-        ("ok", "Enabled".to_string())
+    } else if idx.get("searchable").and_then(Value::as_bool) == Some(false) {
+        ("warn", "Search unavailable".to_string())
     } else {
-        ("info", "Disabled".to_string())
+        ("info", "Enabled".to_string())
     };
 
     let idx_for_edit = idx.clone();
@@ -1028,14 +1029,18 @@ fn render_indexer_card(
         d::el("flex wrap g-6", badges),
         d::div_t(
             "field-hint mono",
-            crate::api::sbuf!(
-                queries,
-                " queries · avg ",
-                avg_ms,
-                " ms · ",
-                failed,
-                " failed"
-            ),
+            if stats.is_none_or(Value::is_null) {
+                "No query statistics reported".to_string()
+            } else {
+                crate::api::sbuf!(
+                    queries,
+                    " queries · avg ",
+                    avg_ms,
+                    " ms · ",
+                    failed,
+                    " failed"
+                )
+            },
         ),
     ];
 
@@ -1099,16 +1104,26 @@ fn render_indexer_card(
         let mut deg_kids = vec![d::div_t(
             "fw-600",
             crate::api::sbuf!(
-                "Degraded (",
+                if enabled {
+                    "Consecutive failures · "
+                } else {
+                    "Previous failures · "
+                },
                 consecutive_failures,
-                " consecutive failure(s))",
                 until_txt
             ),
         )];
         if !last_error.is_empty() {
             deg_kids.push(d::div_t("sensitive-text brk-word", last_error));
         }
-        card_kids.push(d::el("banner warn p-8-10 fs-xs col-start g-4", deg_kids));
+        card_kids.push(d::el(
+            if enabled {
+                "banner warn p-8-10 col-start g-4"
+            } else {
+                "field-hint"
+            },
+            deg_kids,
+        ));
     }
 
     card_kids.push(d::dyn_v_boxed(Box::new(move || {
@@ -1165,8 +1180,8 @@ fn render_indexer_card(
             }),
         ),
         d::btn_busy_lbl(
-            "btn xs primary",
-            "Test",
+            "btn xs",
+            "Test connection",
             "Testing...",
             Box::new(move || testing_id.get().as_deref() == Some(id_tst_busy.as_str())),
             Box::new(move || {
@@ -2018,17 +2033,18 @@ fn render_indexer_modal(
 }
 
 fn evaluate_scorer_lab(
-    app: AppState,
-    title: String,
-    kind: String,
-    profile: String,
-    size_gb: String,
+    (title,kind,profile,size_gb): (String,String,String,String),
     busy: RwSignal<bool>,
     out: RwSignal<Value>,
+    revision: RwSignal<u64>,
 ) {
+    revision.update(|n|*n+=1);
+    let epoch = revision.get_untracked();
+    busy.set(false);
+    out.set(Value::Null);
     let trimmed = title.trim().to_string();
     if trimmed.is_empty() {
-        app.toast("warn", "Enter a release title to evaluate");
+        out.set(json!({"error":"Paste a release name or try an example."}));
         return;
     }
     let mut url = crate::api::sbuf!(
@@ -2040,11 +2056,13 @@ fn evaluate_scorer_lab(
     if kind == "tv" || kind == "movie" {
         url.push_str(&crate::api::fmt_pre("&kind=", &(kind)));
     }
-    if let Ok(gb) = size_gb.trim().parse::<f64>() {
-        if gb.is_finite() && gb > 0.0 {
-            let bytes = (gb * 1_073_741_824.0).round() as u64;
-            url.push_str(&crate::api::fmt_pre("&size_bytes=", &(bytes)));
+    if !size_gb.trim().is_empty() {
+        let bytes = (size_gb.trim().parse::<f64>().unwrap_or(0.)*1_073_741_824.).round();
+        if !(1.0..u64::MAX as f64).contains(&bytes) {
+            out.set(json!({"error":"Enter a positive size in GiB or leave the field blank."}));
+            return;
         }
+        url.push_str(&crate::api::fmt_pre("&size_bytes=", &(bytes as u64)));
     }
     busy.set(true);
     spawn_req_res(
@@ -2052,22 +2070,14 @@ fn evaluate_scorer_lab(
         url,
         None,
         Box::new(move |res| {
+            if revision.try_get_untracked()!=Some(epoch) {return;}
             let _ = busy.try_set(false);
-            match res {
-                Ok(v) => {
-                    let _ = out.try_set(v);
-                }
-                Err(e) => {
-                    let _ = out.try_set(json!({ "error": e.to_string() }));
-                    app.toast("danger", e.to_string());
-                }
-            }
+            let _ = out.try_set(res.unwrap_or_else(|e|json!({"error":e.to_string()})));
         }),
     );
 }
 
 fn render_scorer_lab(
-    app: AppState,
     tv_profiles: RwSignal<Vec<Value>>,
     movie_profiles: RwSignal<Vec<Value>>,
 ) -> AnyView {
@@ -2078,16 +2088,13 @@ fn render_scorer_lab(
     let lab_busy = d::sig_bool(false);
     let lab_out = d::sig_null();
 
+    let revision = RwSignal::new(0u64);
+    let submitted = RwSignal::new(None);
+    let inputs = move || (lab_title.get(), lab_kind.get(), lab_profile.get(), lab_size_gb.get());
     let run_eval = move || {
-        evaluate_scorer_lab(
-            app,
-            lab_title.get_untracked(),
-            lab_kind.get_untracked(),
-            lab_profile.get_untracked(),
-            lab_size_gb.get_untracked(),
-            lab_busy,
-            lab_out,
-        );
+        let data = untrack(inputs);
+        submitted.set(Some(data.clone()));
+        evaluate_scorer_lab(data,lab_busy,lab_out,revision);
     };
 
     let mut sample_chips = vec![d::span_t("field-hint", "Samples:".to_string())];
@@ -2098,15 +2105,7 @@ fn render_scorer_lab(
             false,
             Box::new(move || {
                 lab_title.set(title.to_string());
-                evaluate_scorer_lab(
-                    app,
-                    title.to_string(),
-                    lab_kind.get_untracked(),
-                    lab_profile.get_untracked(),
-                    lab_size_gb.get_untracked(),
-                    lab_busy,
-                    lab_out,
-                );
+                run_eval();
             }),
         ));
     }
@@ -2115,8 +2114,8 @@ fn render_scorer_lab(
         "card",
         vec![
             d::card_head(
-                "Release Scorer & Parser Lab",
-                "Dry-run release title parser and Custom Format scorer against your Quality Profiles without grabbing anything.",
+                "Release simulation",
+                "See how a quality profile scores a release title without searching or downloading.",
                 vec![d::el_role(
                     "segmented",
                     "group",
@@ -2181,7 +2180,7 @@ fn render_scorer_lab(
                         min: "0",
                         step: "0.1",
                         ty: Box::new(|| "number"),
-                        placeholder: Box::new(|| "Size (GB)".to_string()),
+                        placeholder: Box::new(|| "Size (GiB)".to_string()),
                         value: Box::new(move || lab_size_gb.get()),
                         on_input: Box::new(move |v| lab_size_gb.set(v)),
                         on_enter: None,
@@ -2196,14 +2195,17 @@ fn render_scorer_lab(
                 ],
             ),
             d::el("chip-bar", sample_chips),
-            d::dyn_v_boxed(Box::new(move || d::score_breakdown(lab_out.get()))),
+            d::dyn_v_boxed(Box::new(move || if submitted.get()==Some(inputs()) {d::score_breakdown(lab_out.get())} else {d::empty()})),
         ],
     )
 }
 
 pub fn indexers_workspace() -> AnyView {
     let app = expect_context::<AppState>();
-    let indexers = d::sig_vals();
+    let active = Memo::new(move |_| app.module_active("indexers"));
+    let indexers = RwSignal::new(None::<Vec<Value>>);
+    let failed = d::sig_bool(false);
+    let generation = RwSignal::new(0u64);
     let presets = d::sig_vals();
     let preset_groups = d::sig_vals();
     let secrets = d::sig_vals();
@@ -2220,22 +2222,38 @@ pub fn indexers_workspace() -> AnyView {
     };
     let form = IndexerForm::new();
 
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _esc = app.escape_tick.get();
         form.open.set(false);
         actions.confirm_delete_id.set(None);
-    });
+    }));
 
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        let request = generation.get_untracked().wrapping_add(1);
+        generation.set(request);
+        if !active.get() {
+            form.open.set(false);
+            indexers.set(None);
+            failed.set(false);
+            return;
+        }
         spawn_req_res(
             "GET",
             "/api/v1/indexers".to_string(),
             None,
             Box::new(move |res| {
-                if let Ok(v) = res {
-                    let _ = indexers.try_set(arr_field(&v, &["indexers", "items"]).to_vec());
+                if generation.try_get_untracked() != Some(request) {
+                    return;
                 }
+                let list = res.ok().and_then(|v| {
+                    v.as_array()
+                        .or_else(|| v.get("indexers")?.as_array())
+                        .or_else(|| v.get("items")?.as_array())
+                        .cloned()
+                });
+                failed.set(list.is_none());
+                indexers.set(list);
             }),
         );
         spawn_req_res(
@@ -2259,6 +2277,11 @@ pub fn indexers_workspace() -> AnyView {
                 }
             }),
         );
+    }));
+
+    // The scorer still works when indexer search is disabled.
+    crate::components::modals::ui_kit::effect(Box::new(move || {
+        let _tick = app.refresh_tick.get();
         spawn_req_res(
             "GET",
             "/api/v1/profiles/quality?kind=tv".to_string(),
@@ -2279,23 +2302,23 @@ pub fn indexers_workspace() -> AnyView {
                 }
             }),
         );
-    });
+    }));
 
-    let toolbar = d::el(
-        "toolbar",
-        vec![
+    let toolbar = d::show_if_boxed(
+        Box::new(move || active.get()),
+        Box::new(move || {
             d::el(
-                "toolbar-group",
+                "flex wrap",
                 vec![
                     d::btn_boxed(
-                        "btn sm primary",
-                        "+ Add Indexer".to_string(),
+                        "btn primary",
+                        "Add indexer".to_string(),
                         false,
                         Box::new(move || form.open_add()),
                     ),
                     d::btn_busy_lbl(
-                        "btn sm",
-                        "Sync *arr",
+                        "btn",
+                        "Sync from *arr",
                         "Syncing...",
                         Box::new(move || syncing_arr.get()),
                         Box::new(move || {
@@ -2318,7 +2341,7 @@ pub fn indexers_workspace() -> AnyView {
                         }),
                     ),
                     d::btn_boxed(
-                        "btn sm",
+                        "btn",
                         "Copy Torznab URL".to_string(),
                         false,
                         Box::new(move || {
@@ -2331,57 +2354,140 @@ pub fn indexers_workspace() -> AnyView {
                         }),
                     ),
                 ],
-            ),
-            d::el(
-                "flex wrap",
-                vec![d::dyn_v_boxed(Box::new(move || {
-                    let list = indexers.get();
-                    let total = list.len();
-                    let degraded = list
-                        .iter()
-                        .filter(|i| {
-                            i_field(i, &["consecutive_failures"]) > 0
-                                || !s_field(i, &["circuit_open_until"]).is_empty()
-                        })
-                        .count();
-                    let mut badges = vec![d::span_t(
-                        "badge mono",
-                        crate::api::fmt_suf(&(total), " indexer(s)"),
-                    )];
-                    if degraded > 0 {
-                        badges.push(d::status_badge(
-                            "warn",
-                            crate::api::fmt_suf(&(degraded), " degraded"),
-                        ));
-                    }
-                    badges.into_any()
-                }))],
-            ),
-        ],
+            )
+        }),
     );
 
-    let grid = d::dyn_v_boxed(Box::new(move || {
-        let list = indexers.get();
-        if list.is_empty() {
-            return d::empty_state(
-                "No indexers configured yet",
-                "Click '+ Add Indexer' to configure one of 32 native presets or Torznab/Newznab feeds.",
+    let grid = d::dyn_v(move || {
+        if !active.get() {
+            let (title, detail) = if app.modules.get().is_empty() {
+                ("Checking indexer status", "Waiting for module information.")
+            } else {
+                match app.module_status("indexers") {
+                    ModuleStatus::Disabled => (
+                        "Indexer searches are disabled",
+                        "Enable the Indexers module to connect or manage search sources.",
+                    ),
+                    ModuleStatus::NotCompiled => (
+                        "Indexers unavailable",
+                        "This installation does not report a compiled Indexers module.",
+                    ),
+                    _ => (
+                        "Indexer service offline",
+                        "Check the module and its dependencies before managing sources.",
+                    ),
+                }
+            };
+            return d::section(
+                "card",
+                vec![
+                    d::h3_t("card-title", title.into()),
+                    d::p_t("workspace-description", detail.into()),
+                    d::el(
+                        "flex wrap",
+                        vec![
+                            d::btn("btn primary", "Open module settings", move || {
+                                app.navigate(Route::Settings(SettingsTab::Setup))
+                            }),
+                            d::btn("btn", "Refresh", move || app.trigger_refresh()),
+                        ],
+                    ),
+                ],
             );
         }
+        let Some(list) = indexers.get() else {
+            if failed.get() {
+                return d::el_role(
+                    "banner warn",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        d::strong_t("Couldn’t load configured indexers.".into()),
+                        d::btn("btn", "Retry", move || app.trigger_refresh()),
+                    ],
+                );
+            }
+            return d::p_t("workspace-description", "Loading your indexers…".into());
+        };
+        if list.is_empty() {
+            return d::section("card",vec![
+                d::h3_t("card-title","Connect your first indexer".into()),
+                d::p_t("workspace-description","Choose Add indexer for a preset or a custom Torznab or Newznab feed. To reuse an existing setup, sync from a connected *arr app.".into()),
+                d::p_t("workspace-description","Testing a connection contacts the provider and updates its status.".into()),
+            ]);
+        }
+        // Keep source ordering within each group without sorting large records.
+        let mut issues = Vec::new();
+        let mut enabled = Vec::new();
+        let mut disabled = Vec::new();
+        for idx in list {
+            let cards = if !b_field(&idx, &["enabled"]) {
+                &mut disabled
+            } else if i_field(&idx, &["consecutive_failures"]) > 0
+                || !s_field(&idx, &["circuit_open_until"]).is_empty()
+                || idx.get("searchable").and_then(Value::as_bool) == Some(false)
+            {
+                &mut issues
+            } else {
+                &mut enabled
+            };
+            cards.push(render_indexer_card(app, idx, form, actions));
+        }
+        let counts = crate::api::sbuf!(
+            enabled.len() + issues.len(),
+            " enabled · ",
+            disabled.len(),
+            " disabled · ",
+            issues.len(),
+            " need attention"
+        );
+        let mut cards = issues;
+        cards.append(&mut enabled);
+        cards.append(&mut disabled);
         d::el(
-            "auto-grid",
-            list.into_iter()
-                .map(|idx| render_indexer_card(app, idx, form, actions))
-                .collect(),
+            "stack",
+            vec![
+                d::el(
+                    "flex wrap",
+                    vec![
+                        d::strong_t(counts),
+                        d::btn_icon("btn sm", IconKind::Refresh, 14, "Refresh", move || {
+                            app.trigger_refresh()
+                        }),
+                    ],
+                ),
+                d::el("auto-grid indexer-list", cards),
+            ],
         )
-    }));
+    });
 
+    let advanced = d::details_box(
+        "work-disclosure",
+        "",
+        d::text("Advanced settings · Check a release name"),
+        vec![render_scorer_lab(tv_profiles, movie_profiles)],
+    );
     d::el(
-        "page-wrap",
+        "page-wrap indexer-page",
         vec![
-            toolbar,
-            grid,
-            render_scorer_lab(app, tv_profiles, movie_profiles),
+            d::el(
+                "workspace-heading",
+                vec![
+                    d::el(
+                        "",
+                        vec![
+                            d::h2_cls("workspace-title", vec![d::text("Search sources")]),
+                            d::p_t(
+                                "workspace-description",
+                                "Manage where Monarr looks for releases.".into(),
+                            ),
+                        ],
+                    ),
+                    toolbar,
+                ],
+            ),
+            d::el("stack", vec![grid, advanced]),
             render_indexer_modal(app, form, presets, preset_groups, secrets),
         ],
     )

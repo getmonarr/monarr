@@ -135,3 +135,179 @@ condition = "AND"
 paths = ['''^crates/monarr-web/src/parity_tests\.rs$''']
 regexTarget = "match"
 regexes = ['''dGhlIHNhbXBsZSBub25jZQ==''']
+
+# Exact fixture values, setting names and archived digests. Other values in
+# each file are still checked by the generic API key rule.
+
+[[rules.allowlists]]
+description = "Synthetic test data in main.rs"
+condition = "AND"
+paths = ['''^bin/monarr/src/main\.rs$''']
+regexes = ['''^btn-detached-secret-key-9876543210$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in control_media.rs"
+condition = "AND"
+paths = ['''^bin/monarr/src/runtime/control_media\.rs$''']
+regexes = ['''^plex-direct-tok-1$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in incidents.rs"
+condition = "AND"
+paths = ['''^bin/monarr/src/runtime/incidents\.rs$''']
+regexes = ['''^hidden_secret_123$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in transition.rs"
+condition = "AND"
+paths = ['''^bin/monarr/src/transition\.rs$''']
+regexes = ['''^WRONG-KEY-SENTINEL-9911$''']
+
+[[rules.allowlists]]
+description = "Notification channel test storage key"
+condition = "AND"
+paths = ['''^crates/monarr-arr/src/ops/notifiarr\.rs$''']
+regexes = ['''^notif\.ch-s1\.secret$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in lib.rs"
+condition = "AND"
+paths = ['''^crates/monarr-clients/src/lib\.rs$''']
+regexes = [
+  '''^qbt_InitialKey123456789012345678$''',
+  '''^qbt_RotatedKey123456789012345678$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic test data in migrate.rs"
+condition = "AND"
+paths = ['''^crates/monarr-clients/src/migrate\.rs$''']
+regexes = ['''^handoff_pk_secret_9911$''']
+
+[[rules.allowlists]]
+description = "Retained custody SQLite setting name"
+condition = "AND"
+paths = ['''^crates/monarr-db/src/reviewed_episodes\.rs$''']
+regexes = ['''^bt\.retained\.custody\.v1$''']
+
+[[rules.allowlists]]
+description = "SHA-256 of the synthetic observer capability"
+condition = "AND"
+paths = ['''^crates/monarr-mcp/src/agent\.rs$''']
+regexes = ['''^0cf103c3fca031af44163511be4e3585f0659e229471c1290f0096d0fe7369fe$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in import_arr.rs"
+condition = "AND"
+paths = ['''^crates/monarr-media/src/import_arr\.rs$''']
+regexes = [
+  '''^secret-prowlarr-key-11$''',
+  '''^secret-prowlarr-key-12$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic test data in admission_tests.rs"
+condition = "AND"
+paths = ['''^crates/monarr-racer/src/admission_tests\.rs$''']
+regexes = ['''^0123456789abcdef0123456789abcdef$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in harvesters.rs"
+condition = "AND"
+paths = ['''^crates/monarr-transition/src/harvesters\.rs$''']
+regexes = ['''^sab-raw-api-key-123$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in system_ops.rs"
+condition = "AND"
+paths = ['''^crates/monarr-web/src/lidarr_compat/system_ops\.rs$''']
+regexes = [
+  '''^secret1234567890$''',
+  '''^tok987654321$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic test data in sonarr_compat.rs"
+condition = "AND"
+paths = ['''^crates/monarr-web/src/sonarr_compat\.rs$''']
+regexes = [
+  '''^abcdef1234567890$''',
+  '''^topsecret123456$''',
+]
+
+[[rules.allowlists]]
+description = "Frozen API matrix and auth.rs SHA-256 digests from December 12"
+condition = "AND"
+paths = [
+  '''^docs/arr-rebuild/evidence/approval-and-policy-2026-12-12\.json$''',
+  '''^docs/arr-rebuild/evidence/consolidation-2026-12-12\.json$''',
+  '''^docs/arr-rebuild/evidence/delivery-2026-12-12\.json$''',
+  '''^docs/arr-rebuild/evidence/first-library-2026-12-12\.json$''',
+  '''^docs/arr-rebuild/evidence/neon-2026-12-12\.json$''',
+  '''^docs/arr-rebuild/evidence/official-library-2026-12-12\.json$''',
+]
+regexes = [
+  '''^50001f48306d7b4a50d6f315c4e6fbfda8c98cd815cc1e07d28af39107472aea$''',
+  '''^b1a1056d61949e7e06f750e7088e84455b9b123e1eeb8ad82ff3b972a3956ee1$''',
+  '''^dde8d9cdc05e8d3b9128a60014401c72d905cbdcedbbf59339240a54c1c31d8c$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic test data and keyword arguments in verify_emby_server.py"
+condition = "AND"
+paths = ['''^scripts/verify_emby_server\.py$''']
+regexes = [
+  '''^parent_id=None$''',
+  '''^qual-secret-123$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic test data in verify_external_library.py"
+condition = "AND"
+paths = ['''^scripts/verify_external_library\.py$''']
+regexes = ['''^pilot-torznab-key-0123456789$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in verify_installation_rehearsal.py"
+condition = "AND"
+paths = ['''^scripts/verify_installation_rehearsal\.py$''']
+regexes = ['''^monarr-p17b-raw-secret-9876$''']
+
+[[rules.allowlists]]
+description = "Description of the search validation test"
+condition = "AND"
+paths = ['''^scripts/verify_reader_acquisition\.py$''']
+regexes = ['''^ambiguous/invalid$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in verify_reference_hydra.py"
+condition = "AND"
+paths = ['''^scripts/verify_reference_hydra\.py$''']
+regexes = ['''^synthetic-key-1234$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data in verify_restricted_clients.py"
+condition = "AND"
+paths = ['''^scripts/verify_restricted_clients\.py$''']
+regexes = ['''^canary-rst-item-9991$''']
+
+[[rules.allowlists]]
+description = "Synthetic test data and keyword arguments in verify_restricted_visibility.py"
+condition = "AND"
+paths = ['''^scripts/verify_restricted_visibility\.py$''']
+regexes = [
+  '''^canary-rst-item-9991$''',
+  '''^canary-rst-plex-9991$''',
+  '''^stage_prefix=$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic test data in verify_tv_check.py"
+condition = "AND"
+paths = ['''^scripts/verify_tv_check\.py$''']
+regexes = [
+  '''^0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$''',
+  '''^fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210$''',
+  '''^pilot-secret-pass-9876$''',
+  '''^pilot-torznab-key-0123456789$''',
+]

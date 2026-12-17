@@ -669,6 +669,12 @@ pub struct QbitSafePreferences {
     pub max_active_torrents: Option<i64>,
     pub max_active_checking_torrents: Option<i64>,
     pub dont_count_slow_torrents: Option<bool>,
+    pub slow_torrent_dl_rate_threshold: Option<i64>,
+    pub slow_torrent_ul_rate_threshold: Option<i64>,
+    pub slow_torrent_inactive_timer: Option<i64>,
+    pub save_resume_data_interval: Option<i64>,
+    pub recheck_completed_torrents: Option<bool>,
+    pub enable_upload_suggestions: Option<bool>,
     pub save_path: Option<String>,
     pub temp_path_enabled: Option<bool>,
     pub temp_path: Option<String>,
@@ -762,6 +768,12 @@ pub const QBIT_SAFE_PREF_ALLOWLIST: &[&str] = &[
     "max_active_torrents",
     "max_active_checking_torrents",
     "dont_count_slow_torrents",
+    "slow_torrent_dl_rate_threshold",
+    "slow_torrent_ul_rate_threshold",
+    "slow_torrent_inactive_timer",
+    "save_resume_data_interval",
+    "recheck_completed_torrents",
+    "enable_upload_suggestions",
     "save_path",
     "temp_path_enabled",
     "temp_path",
@@ -870,6 +882,18 @@ pub struct QbitSafePreferencesPatch {
     pub max_active_checking_torrents: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dont_count_slow_torrents: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow_torrent_dl_rate_threshold: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow_torrent_ul_rate_threshold: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slow_torrent_inactive_timer: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_resume_data_interval: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recheck_completed_torrents: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_upload_suggestions: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1059,6 +1083,13 @@ pub fn validate_safe_qbit_preferences_json(
                 "refusing non-allowlisted qBittorrent preference key '{k}'"
             )));
         }
+        // Optional fields in the wire patch skip nulls. Reject an ambiguous or
+        // silently dropped edit before presenting an operator with a preview.
+        if v.is_null() || normalized.contains_key(canonical_key) {
+            return Err(MonarrError::Parse(format!(
+                "qBittorrent preference '{canonical_key}' requires one non-null value"
+            )));
+        }
         normalized.insert(canonical_key.to_string(), v.clone());
     }
 
@@ -1066,6 +1097,54 @@ pub fn validate_safe_qbit_preferences_json(
         serde_json::from_value(serde_json::Value::Object(normalized)).map_err(|e| {
             MonarrError::Parse(format!("invalid qBittorrent preferences patch value: {e}"))
         })?;
+
+    if patch.ssrf_mitigation == Some(false)
+        || patch.validate_https_tracker_certificate == Some(false)
+    {
+        return Err(MonarrError::Policy(
+            "qBittorrent SSRF mitigation and HTTPS tracker certificate checks can only be enabled"
+                .into(),
+        ));
+    }
+    if patch.max_ratio_act.is_some_and(|action| action != 0) {
+        return Err(MonarrError::Policy(
+            "only the stop action (max_ratio_act=0) is allowed for qBittorrent share limits".into(),
+        ));
+    }
+    // The Web API reports KiB/s. Keep conversion to signed bytes/s in range.
+    let max_rate = i64::from(i32::MAX) / 1024;
+    for (name, value, min, max) in [
+        (
+            "slow_torrent_dl_rate_threshold",
+            patch.slow_torrent_dl_rate_threshold,
+            0,
+            max_rate,
+        ),
+        (
+            "slow_torrent_ul_rate_threshold",
+            patch.slow_torrent_ul_rate_threshold,
+            0,
+            max_rate,
+        ),
+        (
+            "slow_torrent_inactive_timer",
+            patch.slow_torrent_inactive_timer,
+            1,
+            86_400,
+        ),
+        (
+            "save_resume_data_interval",
+            patch.save_resume_data_interval,
+            1,
+            1440,
+        ),
+    ] {
+        if value.is_some_and(|v| !(min..=max).contains(&v)) {
+            return Err(MonarrError::Parse(format!(
+                "qBittorrent preference '{name}' must be between {min} and {max}"
+            )));
+        }
+    }
 
     if let Some(ref sp) = patch.save_path {
         let _ = validate_path_str_clean(sp, "save_path")?;
@@ -1417,7 +1496,31 @@ mod tests {
         assert_eq!(ok.current_network_interface.as_deref(), Some("wg0"));
         assert_eq!(ok.banned_ips.as_deref(), Some("1.2.3.4"));
 
+        for ambiguous in [
+            json!({"dht": null, "pex": true}),
+            json!({"slow_torrent_dl_rate_threshold":-1}),
+            json!({"slow_torrent_ul_rate_threshold":2097152}),
+            json!({"slow_torrent_inactive_timer":0}),
+            json!({"slow_torrent_inactive_timer":86401}),
+            json!({"save_resume_data_interval":0}),
+            json!({"save_resume_data_interval":1441}),
+            json!({"recheck_completed_torrents":1}),
+            json!({"enable_upload_suggestions":"false"}),
+            json!({"banned_ips": "1.2.3.4", "banned_IPs": ""}),
+            json!({"enable_coalesce_read_write": true, "coalesce_reads_writes": false}),
+        ] {
+            assert!(matches!(
+                validate_safe_qbit_preferences_json(&ambiguous),
+                Err(MonarrError::Parse(_))
+            ));
+        }
+
         for forbidden in [
+            json!({ "ssrf_mitigation": false }),
+            json!({ "validate_https_tracker_certificate": false }),
+            json!({ "max_ratio_act": 1 }),
+            json!({ "max_ratio_act": 2 }),
+            json!({ "max_ratio_act": -1 }),
             json!({ "autorun_program": "sh -c id" }),
             json!({ "autorun_enabled": true }),
             json!({ "web_ui_password": "hacked" }),

@@ -1,13 +1,145 @@
 use crate::{collect_rows, Database, ProtectedInodeRaw};
-use monarr_core::{InodeStats, MonarrError, Result};
+use monarr_core::{ByteVerificationAdmission, ByteVerifyPermit, InodeStats, MonarrError, Result};
 use rusqlite::{params, Connection};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::time::Duration;
 use uuid::Uuid;
+
+const DEFAULT_BYTE_VERIFY_CONCURRENCY: usize = 4;
+const DEFAULT_BYTE_VERIFY_MAX_WAITERS: usize = 32;
+const DEFAULT_BYTE_VERIFY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) struct StandaloneByteVerifyGate {
+    permits: Arc<tokio::sync::Semaphore>,
+    waiting: Arc<AtomicUsize>,
+    max_waiters: usize,
+    wait_timeout: Duration,
+}
+
+impl StandaloneByteVerifyGate {
+    pub(crate) fn new(concurrency: usize, max_waiters: usize, wait_timeout: Duration) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(concurrency.max(1))),
+            waiting: Arc::new(AtomicUsize::new(0)),
+            max_waiters,
+            wait_timeout,
+        }
+    }
+}
+
+impl Default for StandaloneByteVerifyGate {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_BYTE_VERIFY_CONCURRENCY,
+            DEFAULT_BYTE_VERIFY_MAX_WAITERS,
+            DEFAULT_BYTE_VERIFY_WAIT_TIMEOUT,
+        )
+    }
+}
+
+struct WaiterDropGuard<'a>(&'a AtomicUsize);
+
+impl Drop for WaiterDropGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ByteVerificationAdmission for StandaloneByteVerifyGate {
+    fn acquire_byte_verify<'life0, 'async_trait>(
+        &'life0 self,
+        _interactive: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<ByteVerifyPermit>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            if let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() {
+                return Ok(Box::new(permit) as ByteVerifyPermit);
+            }
+            loop {
+                let current = self.waiting.load(Ordering::Acquire);
+                if current >= self.max_waiters {
+                    return Err(MonarrError::Policy(
+                        "byte verification capacity exhausted".into(),
+                    ));
+                }
+                if self
+                    .waiting
+                    .compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+            let _waiter_guard = WaiterDropGuard(&self.waiting);
+            let permit =
+                tokio::time::timeout(self.wait_timeout, Arc::clone(&self.permits).acquire_owned())
+                    .await
+                    .map_err(|_| {
+                        MonarrError::Policy("byte verification capacity exhausted".into())
+                    })?
+                    .map_err(|_| {
+                        MonarrError::Policy("byte verification capacity exhausted".into())
+                    })?;
+            Ok(Box::new(permit) as ByteVerifyPermit)
+        })
+    }
+}
+
+static STANDALONE_CAPTURE_BYTE_VERIFY_GATE: OnceLock<Arc<dyn ByteVerificationAdmission>> =
+    OnceLock::new();
+static RUNTIME_BYTE_VERIFY_ADMISSIONS: OnceLock<RwLock<Vec<Weak<dyn ByteVerificationAdmission>>>> =
+    OnceLock::new();
+
+pub(crate) fn standalone_capture_byte_verify_gate() -> &'static Arc<dyn ByteVerificationAdmission> {
+    STANDALONE_CAPTURE_BYTE_VERIFY_GATE
+        .get_or_init(|| Arc::new(StandaloneByteVerifyGate::default()))
+}
+
+fn runtime_byte_verify_registry() -> &'static RwLock<Vec<Weak<dyn ByteVerificationAdmission>>> {
+    RUNTIME_BYTE_VERIFY_ADMISSIONS.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+pub(crate) fn resolve_capture_byte_verify_gate() -> Arc<dyn ByteVerificationAdmission> {
+    {
+        let guard = runtime_byte_verify_registry()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = guard.iter().rev().find_map(Weak::upgrade) {
+            return active;
+        }
+    }
+    let mut guard = runtime_byte_verify_registry()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.retain(|weak| weak.strong_count() > 0);
+    if let Some(active) = guard.iter().rev().find_map(Weak::upgrade) {
+        return active;
+    }
+    Arc::clone(standalone_capture_byte_verify_gate())
+}
 
 pub(crate) const DB_ACTOR_HIGH_CAPACITY: usize = 128;
 pub(crate) const DB_ACTOR_NORMAL_CAPACITY: usize = 256;
 const DB_ACTOR_STACK_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedInodeStats {
+    pub(crate) gen: i64,
+    pub(crate) data_version: i64,
+    pub(crate) stats: InodeStats,
+}
 
 pub(crate) struct ManagedConn {
     pub(crate) conn: Connection,
@@ -15,7 +147,7 @@ pub(crate) struct ManagedConn {
     pub(crate) read_only: bool,
     pub(crate) last_hold_ms: u128,
     pub(crate) last_caller: Option<&'static std::panic::Location<'static>>,
-    pub(crate) cached_inode_stats: Option<InodeStats>,
+    pub(crate) cached_inode_stats: Option<CachedInodeStats>,
 }
 
 impl Drop for ManagedConn {
@@ -38,6 +170,8 @@ pub(crate) struct DbActor {
     pub(crate) high_tx: Option<tokio::sync::mpsc::Sender<DbJob>>,
     pub(crate) normal_tx: Option<tokio::sync::mpsc::Sender<DbJob>>,
     join: Option<std::thread::JoinHandle<()>>,
+    pub(crate) recent_revisions: Arc<crate::catalog::Recent>,
+    pub(crate) byte_verify_admission: RwLock<Arc<dyn ByteVerificationAdmission>>,
 }
 
 impl Drop for DbActor {
@@ -179,6 +313,8 @@ impl DbActor {
             high_tx: Some(high_tx),
             normal_tx: Some(normal_tx),
             join: Some(join),
+            recent_revisions: Arc::default(),
+            byte_verify_admission: RwLock::new(Arc::new(StandaloneByteVerifyGate::default())),
         })
     }
 }
@@ -208,12 +344,130 @@ pub(crate) fn setup_inode_stats_cache_triggers(conn: &Connection) -> Result<()> 
          WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
          BEGIN
              UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_catalog_items_ins
+         AFTER INSERT ON catalog_items
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_catalog_items_upd
+         AFTER UPDATE OF kind, root_path, id ON catalog_items
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_catalog_items_del
+         AFTER DELETE ON catalog_items
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_media_files_ins
+         AFTER INSERT ON media_files
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_media_files_upd
+         AFTER UPDATE OF path, catalog_item_id, dev, ino ON media_files
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
+         END;
+         CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_media_files_del
+         AFTER DELETE ON media_files
+         WHEN (SELECT dirty FROM _monarr_inode_stats_state LIMIT 1) = 0
+         BEGIN
+             UPDATE _monarr_inode_stats_state SET gen = gen + 1, dirty = 1;
          END;",
     )
     .map_err(|e| MonarrError::Database(format!("inode_stats temp trigger setup failed: {e}")))
 }
 
 impl Database {
+    /// Wire a bounded runtime admission gate (e.g. `SharedAdmissionController`) for
+    /// descriptor byte-verification I/O on this database and all existing/future clones,
+    /// and register a weak reference so static `capture_media_revision` resolves active
+    /// runtime controllers while falling back cleanly once released.
+    pub fn set_byte_verification_admission(&self, gate: Arc<dyn ByteVerificationAdmission>) {
+        {
+            let mut runtime_guard = runtime_byte_verify_registry()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            runtime_guard.retain(|weak| {
+                weak.strong_count() > 0
+                    && !weak
+                        .upgrade()
+                        .is_some_and(|existing| Arc::ptr_eq(&existing, &gate))
+            });
+            runtime_guard.push(Arc::downgrade(&gate));
+        }
+        let mut guard = self
+            .actor
+            .byte_verify_admission
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = gate;
+    }
+
+    pub(crate) fn byte_verify_admission_arc(&self) -> Arc<dyn ByteVerificationAdmission> {
+        let guard = self
+            .actor
+            .byte_verify_admission
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&*guard)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn acquire_byte_verify_permit(
+        &self,
+        interactive: bool,
+    ) -> Result<ByteVerifyPermit> {
+        self.byte_verify_admission_arc()
+            .acquire_byte_verify(interactive)
+            .await
+    }
+
+    /// Limit a recovery worker and any clones it makes to one live claim.
+    /// The owner still renews and releases it through the original handle.
+    pub fn for_recovery(&self, work: &crate::RecoveryWork) -> Self {
+        Self {
+            actor: self.actor.clone(),
+            recovery_claim: Some(Arc::new(work.clone())),
+            request_scope: None,
+            provision_session: self.provision_session,
+        }
+    }
+
+    /// The exact claim this handle carries into its own transactions.
+    pub fn scoped_claim(&self) -> Option<crate::RecoveryWork> {
+        self.recovery_claim.as_deref().cloned()
+    }
+
+    /// Recheck before entering a non-database operation such as file installation.
+    pub async fn check_recovery_claim(&self) -> Result<()> {
+        if self.recovery_claim.is_some() {
+            self.with_conn(|_| Ok(())).await?;
+        }
+        Ok(())
+    }
+
+    /// Recheck before installing a file for `binding_id`. Another worker's
+    /// live claim stops an ordinary handle as well as a sibling's claim.
+    pub async fn check_publication_claim(&self, binding_id: Option<&str>) -> Result<()> {
+        let Some(id) = binding_id else {
+            return self.check_recovery_claim().await;
+        };
+        if self.binding_claimed_elsewhere(id).await? {
+            return Err(MonarrError::Policy(
+                "transfer binding is claimed by another worker".into(),
+            ));
+        }
+        Ok(())
+    }
+
     #[track_caller]
     fn dispatch_lane<F, T>(
         &self,
@@ -226,6 +480,7 @@ impl Database {
     {
         let caller = std::panic::Location::caller();
         let actor = Arc::clone(&self.actor);
+        let claim = self.recovery_claim.clone();
         async move {
             let tx = if high_priority {
                 actor.high_tx.as_ref().cloned()
@@ -238,7 +493,12 @@ impl Database {
                 caller,
                 queued_at: std::time::Instant::now(),
                 op: Box::new(move |managed: &mut ManagedConn| {
-                    let res = f(managed);
+                    // Check when the single writer takes the job. A queued
+                    // operation can outlive its worker or the binding's hold.
+                    let res = match claim {
+                        Some(work) => work.verify_claim(&managed.conn).and_then(|_| f(managed)),
+                        None => f(managed),
+                    };
                     let _ = reply_tx.send(res);
                 }),
             };
@@ -308,6 +568,78 @@ impl Database {
             let raw = fut.await?;
             post_op(raw)
         }
+    }
+
+    // A receipt can reserve a whole tree before a crossseed_records row exists.
+    // Apply the same exclusion to orphan discovery and Guardian's single snapshot.
+    fn append_crossseed_receipts(conn: &Connection, raw: &mut ProtectedInodeRaw) -> Result<()> {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT json_extract(value_json, '$.hash'), json_extract(value_json, '$.root')
+                 FROM kv_settings
+                 WHERE key LIKE 'bt.crossseed.v1.%'
+                   AND json_extract(value_json, '$.stage') IS NOT 'rejected' COLLATE NOCASE",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let receipts = collect_rows(&mut stmt, [], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for (hash, root) in receipts {
+            if hash.trim().is_empty() || root.trim().is_empty() {
+                return Err(MonarrError::Database(
+                    "invalid cross-seed protection receipt".into(),
+                ));
+            }
+            raw.crossseed_rows.push((String::new(), hash, root, None));
+        }
+        Ok(())
+    }
+
+    /// Guardian needs one consistent view of all protection sources. Read
+    /// tuples under a single actor turn, leaving path hashing to the caller.
+    pub async fn load_protected_inode_snapshot(&self) -> Result<ProtectedInodeRaw> {
+        self.with_conn(|conn| {
+            let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            let mut raw = ProtectedInodeRaw {
+                media_files: collect_rows(
+                    &mut tx
+                        .prepare_cached(
+                            "SELECT path, dev, ino FROM media_files WHERE superseded = 0",
+                        )
+                        .map_err(db_err)?,
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?,
+                crossseed_rows: collect_rows(
+                    &mut tx
+                        .prepare_cached(
+                            "SELECT source_info_hash, candidate_info_hash, link_path, source_path
+                         FROM crossseed_records",
+                        )
+                        .map_err(db_err)?,
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?,
+                inode_count: tx
+                    .query_row("SELECT count(*) FROM inode_index", [], |r| r.get(0))
+                    .map_err(db_err)?,
+                shared_inodes: collect_rows(
+                    &mut tx
+                        .prepare_cached(
+                            "SELECT dev, ino FROM inode_index
+                         GROUP BY dev, ino HAVING count(*) > 1 OR max(nlink) > 1",
+                        )
+                        .map_err(db_err)?,
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?,
+            };
+            Self::append_crossseed_receipts(&tx, &mut raw)?;
+            tx.commit().map_err(db_err)?;
+            Ok(raw)
+        })
+        .await
     }
 
     /// Fetch raw protected-inode tuples in bounded keyset chunks using covering indexes so each
@@ -474,7 +806,11 @@ impl Database {
             }
         }
 
-        Ok(raw)
+        self.with_conn(move |conn| {
+            Self::append_crossseed_receipts(conn, &mut raw)?;
+            Ok(raw)
+        })
+        .await
     }
 
     pub async fn journal_mode(&self) -> Result<String> {
@@ -665,5 +1001,133 @@ impl Database {
             let _ = tokio::fs::remove_dir_all(p).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db_err(err: rusqlite::Error) -> MonarrError {
+        MonarrError::Database(err.to_string())
+    }
+
+    fn cache_state(conn: &Connection) -> Result<(i64, i64)> {
+        conn.query_row(
+            "SELECT gen, dirty FROM _monarr_inode_stats_state LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(db_err)
+    }
+
+    fn clear_dirty(conn: &Connection) -> Result<i64> {
+        conn.execute("UPDATE _monarr_inode_stats_state SET dirty = 0", [])
+            .map_err(db_err)?;
+        let (gen, dirty) = cache_state(conn)?;
+        assert_eq!(dirty, 0);
+        Ok(gen)
+    }
+
+    #[tokio::test]
+    async fn inode_stats_cache_triggers_invalidate_on_catalog_items_and_media_files_mutations() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let g0 = clear_dirty(conn)?;
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('ci-1', 'movie', 'Movie A', '/media/movies/a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g0 + 1, 1));
+
+            let g1 = clear_dirty(conn)?;
+            conn.execute("UPDATE catalog_items SET title = 'Movie A2' WHERE id = 'ci-1'", [])
+                .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g1, 0));
+
+            conn.execute("UPDATE catalog_items SET kind = 'tv' WHERE id = 'ci-1'", [])
+                .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g1 + 1, 1));
+
+            let g2 = clear_dirty(conn)?;
+            conn.execute(
+                "UPDATE catalog_items SET root_path = '/media/tv/a' WHERE id = 'ci-1'",
+                [],
+            )
+            .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g2 + 1, 1));
+
+            let g3 = clear_dirty(conn)?;
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('ci-2', 'movie', 'Movie B', '/media/movies/b', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g3 + 1, 1));
+
+            let g4 = clear_dirty(conn)?;
+            conn.execute("UPDATE catalog_items SET id = 'ci-2b' WHERE id = 'ci-2'", [])
+                .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g4 + 1, 1));
+
+            let g5 = clear_dirty(conn)?;
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, imported_at)
+                 VALUES ('mf-1', 'ci-1', '/media/tv/a/ep1.mkv', 100, 1, 10, '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g5 + 1, 1));
+
+            let g6 = clear_dirty(conn)?;
+            conn.execute(
+                "UPDATE media_files SET quality_label = '1080p' WHERE id = 'mf-1'",
+                [],
+            )
+            .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g6, 0));
+
+            conn.execute(
+                "UPDATE media_files SET path = '/media/tv/a/ep1-v2.mkv' WHERE id = 'mf-1'",
+                [],
+            )
+            .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g6 + 1, 1));
+
+            let g7 = clear_dirty(conn)?;
+            conn.execute(
+                "UPDATE media_files SET catalog_item_id = 'ci-2b' WHERE id = 'mf-1'",
+                [],
+            )
+            .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g7 + 1, 1));
+
+            let g8 = clear_dirty(conn)?;
+            conn.execute("UPDATE media_files SET dev = 2 WHERE id = 'mf-1'", [])
+                .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g8 + 1, 1));
+
+            let g9 = clear_dirty(conn)?;
+            conn.execute("UPDATE media_files SET ino = 20 WHERE id = 'mf-1'", [])
+                .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g9 + 1, 1));
+
+            let g10 = clear_dirty(conn)?;
+            conn.execute("DELETE FROM media_files WHERE id = 'mf-1'", [])
+                .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g10 + 1, 1));
+
+            let g11 = clear_dirty(conn)?;
+            conn.execute("DELETE FROM catalog_items WHERE id = 'ci-2b'", [])
+                .map_err(db_err)?;
+            assert_eq!(cache_state(conn)?, (g11 + 1, 1));
+
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

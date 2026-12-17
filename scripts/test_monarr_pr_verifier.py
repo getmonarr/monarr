@@ -2,6 +2,7 @@
 """Unit tests for scripts/monarr_pr_verifier.py."""
 
 import gzip
+import json
 import os
 import subprocess
 import sys
@@ -98,6 +99,22 @@ class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
             with open(globe_path, "wb") as fh:
                 fh.write(globe_payload)
         return dist_dir, globe_path
+
+    def test_workspace_uses_served_sizes_and_enforces_the_requested_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = {name: b"stub" for name in verifier.WASM_DIST_ASSET_NAMES}
+            dist, _ = self._write_assets(tmp, assets, globe_payload=b"globe")
+            source = os.path.join(tmp, verifier._WASM_BUNDLE_SRC)
+            os.makedirs(os.path.dirname(source))
+            with open(source, "w", encoding="utf-8"):
+                pass
+            sizes = dict.fromkeys(assets, 10)
+            sizes[verifier.WASM_GLOBE_ASSET_NAME] = 5
+            report = json.dumps({"gzip_bytes": sizes})
+            with mock.patch.object(subprocess, "check_output", return_value=report):
+                self.assertEqual(verifier.check_wasm_dist_gzip_cap(dist, 45), (45, sizes))
+                with self.assertRaisesRegex(RuntimeError, "exceeds 44"):
+                    verifier.check_wasm_dist_gzip_cap(dist, 44)
 
     def test_includes_globe_js_and_rejects_when_combined_exceeds_limit(self):
         # Deterministic incompressible-ish pseudo-random bytes so gzip size is predictable.

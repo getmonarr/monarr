@@ -1,0 +1,356 @@
+{
+  "date": "2026-12-12",
+  "scope": "Local macOS arm64 trials, default features. Only the final batch ran all selectors on the stated source. Staged prior runs include failures on anonymous playback, the raw queue inventory, standard season coverage after a 4K upgrade and same-size file substitution. No installation overlay or release acceptance.",
+  "previous": "neon-2026-12-12.json",
+  "task_counts": {
+    "scoped_pass": 3,
+    "partial": 51,
+    "no_new_evidence": 38
+  },
+  "phases_fully_accepted": 0,
+  "checkpoint": {
+    "api": 1015,
+    "baseline_path_candidates": 196,
+    "candidate": {
+      "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+      "declared_features": {
+        "arr-ecosystem": [
+          "arr-ecosystem",
+          "collections",
+          "integrity",
+          "live-tv",
+          "media-feeds",
+          "notifications",
+          "policy-sync",
+          "requests",
+          "retention",
+          "transcode"
+        ],
+        "default": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "default",
+          "full",
+          "guardian",
+          "horizon",
+          "indexers",
+          "integrity",
+          "live-tv",
+          "maker",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "mediaserver",
+          "notifications",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "transcode",
+          "usenet",
+          "web"
+        ],
+        "nas-mediacenter": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "guardian",
+          "horizon",
+          "indexers",
+          "live-tv",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "nas-mediacenter",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "web"
+        ],
+        "web": [
+          "web"
+        ]
+      },
+      "dirty": true,
+      "lock_sha256": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+      "rustc": [
+        "rustc 1.88.0 (6b00bc388 2025-06-23)",
+        "binary: rustc",
+        "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+        "commit-date: 2025-06-23",
+        "host: aarch64-apple-darwin",
+        "release: 1.88.0",
+        "LLVM version: 20.1.5"
+      ],
+      "source_sha256": "32ce2b67e086acacdc2e4dd7cb514e7cd94393c496beee3841559c908953b737"
+    },
+    "case_sensitive": 207,
+    "discovered": 25,
+    "path_candidates": 207,
+    "unmatched": 808,
+    "workflows": 95,
+    "workflows_with_tests": 52
+  },
+  "previous_source_sha256": "117c3beb6df9ef9ba104a94514d0e57ca7238b82175793d13191704f3a3a7edd",
+  "input_sha256": {
+    "docs/arr-rebuild/evidence/fixtures.csv": "92c2a8e11a6484c3475f2b89bcc029e80baf25f8c082841e13913756d488696f",
+    "docs/arr-rebuild/evidence/workflows.csv": "d9ef392107906d06ce92cca2d11275766f8b65a4aa7f19dffe99e4297e70f0d5",
+    "docs/arr-rebuild/evidence/API-matrix.csv": "dde8d9cdc05e8d3b9128a60014401c72d905cbdcedbbf59339240a54c1c31d8c",
+    "docs/arr-rebuild/evidence/specs.json": "798a2e446c877c4fc7891c13cd7742efb7d5ab42caba421859a913e7d9634f58",
+    "docs/arr-rebuild/delivery.csv": "1bced0959980a6d927d693878cf545c5f976ef5cd6cfd299c5af1d619b9f9c4b",
+    "scripts/arr_coverage.py": "73de08d469bb8f215f9affff99351ca0ce2a38c41d804647de8f14024ad4757d",
+    "Cargo.lock": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+    "crates/monarr-arr/src/ops/seerr.rs": "4fd0e04783bc587effe50c832af6e331fc85960762319435d418c678a8b0bf5e",
+    "bin/monarr/src/runtime/tests/verified_pack.rs": "a9c9af2339137f7f624a047f07de2b6c9dc0aee5af91726cda011377d3b36207",
+    "bin/monarr/src/runtime/tests/verified_pack/first_library.rs": "4b210ea4ffe9faad393dc6948f2e56f456a2b30454c271f009cd63267615d3d8",
+    "crates/monarr-web/src/auth.rs": "b1a1056d61949e7e06f750e7088e84455b9b123e1eeb8ad82ff3b972a3956ee1",
+    "crates/monarr-web/src/lib.rs": "b15efce008ebf9554393da8824ad0f49ee8dd42b0978f8aca98458e85684ad99",
+    "crates/monarr-web/src/tests.rs": "87fcdbbbf71831bebdb8dc0a93b93240259d295c8b097ec775b563732d42e2bf",
+    "crates/monarr-usenet/src/processing.rs": "4bab43dfa078834278cbc5725e3bcd1b008eac6f8bc1959fd16cc25d2c91dad7",
+    "crates/monarr-usenet/src/real_tools_test.rs": "044b89e94f5236cb2681ab35ee4d9b15b77f4799a8c8478b89139f9b64c12ae1"
+  },
+  "fixture_links": 409,
+  "workflow_keys_with_fixtures": 52,
+  "added_links": 18,
+  "evaluator": "Rust and Python candidate JSON agreed in full.",
+  "test_scope": "Default monarr with local loopback Newznab, NNTP, web and webhook endpoints. The damaged archive case used bsdtar. The separate native PAR2 and archive workers used the pinned earlier debug executable.",
+  "helper_sha256": {
+    "ffmpeg": "a2ad6f0fc42a3c8f5183ef1d53e906d6bb35478d14a6b67175c30ce6c17e9214",
+    "ffprobe": "c846d5db9d3b5bc33f987725e21f3ea14953931221c191575918e907ad6c18ff",
+    "par2": "57c94c076cd6caf2f2e2271ed5a485c7937f955191d177aecf0ce282479acaa7",
+    "/usr/bin/bsdtar": "7bc98aa985b586ee3e95ef3a99fc06eb646acb248c62adabd2b50ba9b977d343",
+    "/usr/bin/zip": "601a2ea4ef26e6f1245b1f3bb60b38a1f7de8c184acac3d8b2c9929fd6d5c18d",
+    "target/debug/monarr": "00656976310e0e4ae04395a8c9073787f7595039227a2712c446759cf44692ef"
+  },
+  "final_test_binary_sha256": {
+    "target/debug/deps/monarr-c5c2fac22224ebb3": "a1cf64a420af0044ba3e18716d3bc956f8595ca0f47785e04214cb046d113b70",
+    "target/debug/deps/monarr_arr-f6e9e2ceedc83fd3": "bd9a408ac2fd7691a5220aab5aec755ae69791e34bc8563ebf67ae4004b01a46",
+    "target/debug/deps/monarr_usenet-c4008bcaaacbf3a8": "490352dfadcd066dad0ec6c022ad3bc5b5cd6072c741cc996f53a4b1f14fe80b",
+    "target/debug/deps/monarr_web-c0a8500525328356": "98c7aca22c99831f078d38c7ae57006f24938df7a4829df3f91234b7ea6b152a"
+  },
+  "unique_passing_selectors": 33,
+  "selectors_new_to_delivery_registers": 8,
+  "distinct_passing_across_registers": 316,
+  "batches": [
+    {
+      "id": "trialRun1",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" cargo test --offline --locked --no-fail-fast -p monarr --bin monarr -- --ignored --test-threads=1 first_library:: --nocapture",
+      "exit_code": 101,
+      "passed_count": 0,
+      "failed_count": 1,
+      "test_seconds": 2.96,
+      "passed": [],
+      "failed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts"
+      ],
+      "targets": [
+        "target/debug/deps/monarr-d2641a0c22d71a79"
+      ]
+    },
+    {
+      "id": "trialRun2",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" cargo test --offline --locked --no-fail-fast -p monarr-web -p monarr --lib --bin monarr -- --include-ignored --test-threads=2 verified_pack:: wave2_web_security_enforces_mcp_token f012_ws_cswsh_ w2b_strict_origin_csrf_media_cookie w2b_fail_closed_db_auth local_lan_auth_bypass_allows_",
+      "exit_code": 0,
+      "passed_count": 9,
+      "failed_count": 0,
+      "test_seconds": 9.21,
+      "passed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::native_nntp_two_movie_tiers_recover_and_import_in_process",
+        "runtime::tests::verified_pack::native_nntp_verified_pack_recovers_and_imports_in_process",
+        "runtime::tests::verified_pack::native_queue_verified_pack_recovers_with_peer_offline",
+        "tests::f012_ws_cswsh_origin_and_media_missing_peer_ip_hardening",
+        "tests::local_lan_auth_bypass_allows_direct_lan_and_blocks_external_or_proxied",
+        "tests::w2b_fail_closed_db_auth_and_delete_request",
+        "tests::w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer",
+        "tests::wave2_web_security_enforces_mcp_token_csrf_media_auth_bind_and_search_redaction"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr-d2641a0c22d71a79",
+        "target/debug/deps/monarr_web-c0a8500525328356"
+      ]
+    },
+    {
+      "id": "trialRun3",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" cargo test --offline --locked --no-fail-fast -p monarr-web -p monarr --lib --bin monarr -- --include-ignored --test-threads=2 verified_pack:: wave2_web_security_enforces_mcp_token f012_ws_cswsh_ w2b_strict_origin_csrf_media_cookie w2b_fail_closed_db_auth local_lan_auth_bypass_allows_",
+      "exit_code": 0,
+      "passed_count": 9,
+      "failed_count": 0,
+      "test_seconds": 9.26,
+      "passed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::native_nntp_two_movie_tiers_recover_and_import_in_process",
+        "runtime::tests::verified_pack::native_nntp_verified_pack_recovers_and_imports_in_process",
+        "runtime::tests::verified_pack::native_queue_verified_pack_recovers_with_peer_offline",
+        "tests::f012_ws_cswsh_origin_and_media_missing_peer_ip_hardening",
+        "tests::local_lan_auth_bypass_allows_direct_lan_and_blocks_external_or_proxied",
+        "tests::w2b_fail_closed_db_auth_and_delete_request",
+        "tests::w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer",
+        "tests::wave2_web_security_enforces_mcp_token_csrf_media_auth_bind_and_search_redaction"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr-d2641a0c22d71a79",
+        "target/debug/deps/monarr_web-c0a8500525328356"
+      ]
+    },
+    {
+      "id": "trialRun4",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" cargo test --offline --locked --no-fail-fast -p monarr --bin monarr -- --ignored --test-threads=2 first_library::",
+      "exit_code": 101,
+      "passed_count": 1,
+      "failed_count": 1,
+      "test_seconds": 4.54,
+      "passed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts"
+      ],
+      "failed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member"
+      ],
+      "targets": [
+        "target/debug/deps/monarr-d2641a0c22d71a79"
+      ]
+    },
+    {
+      "id": "trialRun5",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" cargo test --offline --locked --no-fail-fast -p monarr --bin monarr -- --ignored --test-threads=2 first_library::",
+      "exit_code": 0,
+      "passed_count": 2,
+      "failed_count": 0,
+      "test_seconds": 3.58,
+      "passed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr-d2641a0c22d71a79"
+      ]
+    },
+    {
+      "id": "trialRun6",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr-usenet --lib -- --ignored --test-threads=2 native_par2_late_parity_ native_hidden_parity_ real_par2_late_parity_recovers_zip_from_hidden_",
+      "exit_code": 0,
+      "passed_count": 3,
+      "failed_count": 0,
+      "test_seconds": 1.92,
+      "passed": [
+        "tests::real_tools_test::native_hidden_parity_interrupt_before_recheck_resumes_without_refetch",
+        "tests::real_tools_test::native_par2_late_parity_recovers_zip_and_commits_exact_outputs",
+        "tests::real_tools_test::real_par2_late_parity_recovers_zip_from_hidden_recovery_volumes"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_usenet-9be6f64a217857d8"
+      ]
+    },
+    {
+      "id": "trialRun7",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr-usenet -p monarr-web -p monarr --lib --bin monarr -- --include-ignored --test-threads=2 verified_pack:: wave2_web_security_enforces_mcp_token f012_ws_cswsh_ w2b_strict_origin_csrf_media_cookie w2b_fail_closed_db_auth local_lan_auth_bypass_allows_ native_par2_late_parity_ native_hidden_parity_ real_par2_late_parity_recovers_zip_from_hidden_",
+      "exit_code": 101,
+      "passed_count": 11,
+      "failed_count": 2,
+      "test_seconds": 14.32,
+      "passed": [
+        "runtime::tests::verified_pack::native_nntp_two_movie_tiers_recover_and_import_in_process",
+        "runtime::tests::verified_pack::native_nntp_verified_pack_recovers_and_imports_in_process",
+        "runtime::tests::verified_pack::native_queue_verified_pack_recovers_with_peer_offline",
+        "tests::f012_ws_cswsh_origin_and_media_missing_peer_ip_hardening",
+        "tests::local_lan_auth_bypass_allows_direct_lan_and_blocks_external_or_proxied",
+        "tests::real_tools_test::native_hidden_parity_interrupt_before_recheck_resumes_without_refetch",
+        "tests::real_tools_test::native_par2_late_parity_recovers_zip_and_commits_exact_outputs",
+        "tests::real_tools_test::real_par2_late_parity_recovers_zip_from_hidden_recovery_volumes",
+        "tests::w2b_fail_closed_db_auth_and_delete_request",
+        "tests::w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer",
+        "tests::wave2_web_security_enforces_mcp_token_csrf_media_auth_bind_and_search_redaction"
+      ],
+      "failed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member"
+      ],
+      "targets": [
+        "target/debug/deps/monarr-d2641a0c22d71a79",
+        "target/debug/deps/monarr_usenet-c4008bcaaacbf3a8",
+        "target/debug/deps/monarr_web-c0a8500525328356"
+      ]
+    },
+    {
+      "id": "trialRun8",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" cargo test --offline --locked --no-fail-fast -p monarr-arr -p monarr --lib --bin monarr -- --include-ignored --test-threads=2 first_library:: import_reconciliation_respects_moderation_and_live_variants_after_restart",
+      "exit_code": 101,
+      "passed_count": 2,
+      "failed_count": 1,
+      "test_seconds": 5.33,
+      "passed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member"
+      ],
+      "failed": [
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants_after_restart"
+      ],
+      "targets": [
+        "target/debug/deps/monarr-c5c2fac22224ebb3",
+        "target/debug/deps/monarr_arr-f6e9e2ceedc83fd3"
+      ]
+    },
+    {
+      "id": "trialRun9",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr-arr -p monarr-usenet -p monarr-web -p monarr --lib --bin monarr -- --include-ignored --test-threads=2 verified_pack:: wave2_web_security_enforces_mcp_token f012_ws_cswsh_ w2b_strict_origin_csrf_media_cookie w2b_fail_closed_db_auth local_lan_auth_bypass_allows_ native_par2_late_parity_ native_hidden_parity_ real_par2_late_parity_recovers_zip_from_hidden_ ops::seerr::",
+      "exit_code": 0,
+      "passed_count": 33,
+      "failed_count": 0,
+      "test_seconds": 26.93,
+      "passed": [
+        "ops::seerr::auth::tests::argon2id_hasher_hashes_and_verifies_argon2id_and_legacy_pbkdf2",
+        "ops::seerr::reservation_tests::ambiguous_provision_failure_prevents_second_grab_after_reopen",
+        "ops::seerr::reservation_tests::concurrent_approve_and_decline_has_one_winner_and_no_stale_overwrite",
+        "ops::seerr::reservation_tests::concurrent_manual_approval_has_one_winner_and_stays_locked_after_reopen",
+        "ops::seerr::reservation_tests::decline_rejects_approved_provisioning_fulfilled_and_removed_rows",
+        "ops::seerr::reservation_tests::final_quota_slot_race_admits_one_winner_and_replays_its_id",
+        "ops::seerr::reservation_tests::manual_approve_preserves_synthetic_record_ownership",
+        "ops::seerr::reservation_tests::mark_request_failed_guards_pending_ambiguous_dispatch_decline_fulfilled_and_races",
+        "ops::seerr::reservation_tests::provisioner_sees_saved_row_on_auto_approve",
+        "ops::seerr::reservation_tests::same_key_replays_same_id_after_reopen",
+        "ops::seerr::reservation_tests::same_key_with_different_input_conflicts_without_reserving",
+        "ops::seerr::reservation_tests::settlement_linked_rejects_stale_revision_concurrent_decline_and_fulfilled_other_item",
+        "ops::seerr::reservation_tests::user_and_identical_label_hold_independent_keys_and_quotas",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants",
+        "ops::seerr::tests::import_reconciliation_respects_moderation_and_live_variants_after_restart",
+        "ops::seerr::tests::linked_tv_requests_are_provisioned_on_manual_and_auto_approval",
+        "ops::seerr::tests::password_hashing_and_session_validation_and_revocation",
+        "ops::seerr::tests::plex_oauth_linking_vault_and_concurrent_invite_redemption",
+        "ops::seerr::tests::quotas_4k_slots_additive_seasons_availability_and_issues",
+        "ops::seerr::tests::request_filters_precede_paging_and_legacy_restricted_rows_stay_private",
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member",
+        "runtime::tests::verified_pack::native_nntp_two_movie_tiers_recover_and_import_in_process",
+        "runtime::tests::verified_pack::native_nntp_verified_pack_recovers_and_imports_in_process",
+        "runtime::tests::verified_pack::native_queue_verified_pack_recovers_with_peer_offline",
+        "tests::f012_ws_cswsh_origin_and_media_missing_peer_ip_hardening",
+        "tests::local_lan_auth_bypass_allows_direct_lan_and_blocks_external_or_proxied",
+        "tests::real_tools_test::native_hidden_parity_interrupt_before_recheck_resumes_without_refetch",
+        "tests::real_tools_test::native_par2_late_parity_recovers_zip_and_commits_exact_outputs",
+        "tests::real_tools_test::real_par2_late_parity_recovers_zip_from_hidden_recovery_volumes",
+        "tests::w2b_fail_closed_db_auth_and_delete_request",
+        "tests::w2b_strict_origin_csrf_media_cookie_live_cfg_and_assistant_bearer",
+        "tests::wave2_web_security_enforces_mcp_token_csrf_media_auth_bind_and_search_redaction"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr-c5c2fac22224ebb3",
+        "target/debug/deps/monarr_arr-f6e9e2ceedc83fd3",
+        "target/debug/deps/monarr_usenet-c4008bcaaacbf3a8",
+        "target/debug/deps/monarr_web-c0a8500525328356"
+      ]
+    }
+  ]
+}

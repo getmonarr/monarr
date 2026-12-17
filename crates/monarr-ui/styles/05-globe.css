@@ -452,3 +452,12 @@
   white-space: pre-line;
   box-shadow: var(--shadow-md);
 }
+
+/* The centered dock must use the full space between the camera controls. */
+@media (min-width:901px) {
+  .globe-dock { width:max-content; max-width:calc(100% - 136px); }
+  .globe-legend { bottom:76px; max-width:calc(100% - 88px); }
+}
+@media (min-width:901px) and (max-width:1260px) {
+  .globe-legend { bottom:112px; }
+}

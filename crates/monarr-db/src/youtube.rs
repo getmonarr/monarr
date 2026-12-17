@@ -973,7 +973,93 @@ const RSS_ITEM_SELECT_COLS: &str = "
     i.downloaded_at, i.created_at, i.updated_at
 ";
 
+#[derive(Debug, Clone, Copy)]
+pub enum PollInventory {
+    Rss,
+    YouTube,
+}
+
 impl Database {
+    /// Background polls use immutable IDs. Display ordering, counts and
+    /// titles can all change as earlier pages finish.
+    pub async fn enabled_poll_ids(
+        &self,
+        inventory: PollInventory,
+        after: &str,
+        through: Option<&str>,
+        limit: usize,
+    ) -> Result<(String, Vec<String>)> {
+        self.inventory_id_page(inventory, true, after, through, limit)
+            .await
+    }
+
+    /// Retention previews page every source, enabled or not. Disabling a
+    /// feed or channel stops new downloads but never releases files that
+    /// are already on disk. Pass the returned high-water mark back unchanged
+    /// on later pages. Sources added mid-scan wait for the next preview.
+    pub async fn retention_ids(
+        &self,
+        inventory: PollInventory,
+        after: &str,
+        through: Option<&str>,
+        limit: usize,
+    ) -> Result<(String, Vec<String>)> {
+        self.inventory_id_page(inventory, false, after, through, limit)
+            .await
+    }
+
+    /// Keyset page over immutable IDs. The high-water mark is read only when
+    /// the caller has none, so one scan never chases rows inserted behind
+    /// it. Identifiers come from the fixed match below and every caller
+    /// value is a bound parameter.
+    async fn inventory_id_page(
+        &self,
+        inventory: PollInventory,
+        enabled_only: bool,
+        after: &str,
+        through: Option<&str>,
+        limit: usize,
+    ) -> Result<(String, Vec<String>)> {
+        let (table, id, enabled) = match inventory {
+            PollInventory::Rss => ("rss_feeds", "id", "enabled"),
+            PollInventory::YouTube => ("youtube_channels", "channel_id", "download_enabled"),
+        };
+        let (high_water_sql, page_sql) = if enabled_only {
+            (
+                format!("SELECT COALESCE(MAX({id}), '') FROM {table} WHERE {enabled}=1"),
+                format!(
+                    "SELECT {id} FROM {table} WHERE {enabled}=1 AND {id}>?1 AND {id}<=?2
+                     ORDER BY {id} LIMIT ?3"
+                ),
+            )
+        } else {
+            (
+                format!("SELECT COALESCE(MAX({id}), '') FROM {table}"),
+                format!(
+                    "SELECT {id} FROM {table} WHERE {id}>?1 AND {id}<=?2
+                     ORDER BY {id} LIMIT ?3"
+                ),
+            )
+        };
+        let after = after.to_owned();
+        let through = through.map(str::to_owned);
+        let limit = limit.clamp(1, 500) as i64;
+        self.with_conn(move |conn| {
+            let through = match through {
+                Some(bound) => bound,
+                None => conn
+                    .query_row(&high_water_sql, [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?,
+            };
+            let mut stmt = conn
+                .prepare_cached(&page_sql)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let ids = crate::collect_rows(&mut stmt, params![after, through, limit], |r| r.get(0))?;
+            Ok((through, ids))
+        })
+        .await
+    }
+
     // ---- YouTube OAuth Accounts ----
 
     pub async fn upsert_youtube_oauth_account(&self, row: &YouTubeOAuthAccountRow) -> Result<()> {
@@ -1197,6 +1283,28 @@ impl Database {
         subs: &[OAuthSubscriptionInput],
         default_download_enabled: bool,
     ) -> Result<OAuthSyncDbSummary> {
+        self.apply_oauth_youtube_channels(account_id, subs, default_download_enabled, true)
+            .await
+    }
+
+    /// TV browse and guide results are never proof that a channel was removed.
+    pub async fn merge_oauth_youtube_channels(
+        &self,
+        account_id: &str,
+        subs: &[OAuthSubscriptionInput],
+        default_download_enabled: bool,
+    ) -> Result<OAuthSyncDbSummary> {
+        self.apply_oauth_youtube_channels(account_id, subs, default_download_enabled, false)
+            .await
+    }
+
+    async fn apply_oauth_youtube_channels(
+        &self,
+        account_id: &str,
+        subs: &[OAuthSubscriptionInput],
+        default_download_enabled: bool,
+        authoritative: bool,
+    ) -> Result<OAuthSyncDbSummary> {
         let account_id = account_id.to_string();
         let subs = subs.to_vec();
         self.with_conn(move |conn| {
@@ -1296,7 +1404,7 @@ impl Database {
 
             let mut marked_unsubscribed = 0usize;
             for cid in existing_oauth_ids {
-                if !active_ids.contains(&cid) {
+                if authoritative && !active_ids.contains(&cid) {
                     tx.execute(
                         "UPDATE youtube_channels SET still_subscribed = 0, updated_at = ?2 WHERE channel_id = ?1",
                         params![cid, now],
@@ -1471,6 +1579,46 @@ impl Database {
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             let sql = format!("SELECT {CHANNEL_SELECT_COLS} FROM youtube_channels c WHERE c.channel_id = ?1");
+            conn.query_row(&sql, params![channel_id], map_channel_row)
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    /// A one-time grab needs a channel for file placement, but must not subscribe
+    /// the user to future uploads or change an existing channel's settings.
+    pub async fn ensure_youtube_grab_channel(
+        &self,
+        channel_id: &str,
+        title: &str,
+        bucket_id: Option<&str>,
+        thumbnail_url: Option<&str>,
+    ) -> Result<YouTubeChannelRow> {
+        let channel_id = channel_id.to_string();
+        let title = title.to_string();
+        let bucket_id = bucket_id.map(str::to_string);
+        let thumbnail_url = thumbnail_url.map(str::to_string);
+        self.with_conn(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO youtube_channels (
+                    channel_id, source, title, channel_url, download_enabled,
+                    bucket_id, created_at, updated_at, thumbnail_url
+                 ) VALUES (?1, 'manual', ?2, ?3, 0, ?4, ?5, ?5, ?6)
+                 ON CONFLICT(channel_id) DO NOTHING",
+                params![
+                    channel_id,
+                    title,
+                    format!("https://www.youtube.com/channel/{channel_id}"),
+                    bucket_id,
+                    now,
+                    thumbnail_url,
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let sql = format!(
+                "SELECT {CHANNEL_SELECT_COLS} FROM youtube_channels c WHERE c.channel_id = ?1"
+            );
             conn.query_row(&sql, params![channel_id], map_channel_row)
                 .map_err(|e| MonarrError::Database(e.to_string()))
         })
@@ -1980,6 +2128,77 @@ impl Database {
         .await
     }
 
+    /// Queue eligible uploads from a channel grab. Video IDs are global, so
+    /// only promote unclaimed discoveries and automatic skips of this channel.
+    pub async fn queue_youtube_channel_uploads(
+        &self,
+        channel_id: &str,
+        videos: Vec<NewYouTubeVideoInput>,
+    ) -> Result<usize> {
+        if videos.is_empty() {
+            return Ok(0);
+        }
+        let channel_id = channel_id.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let now = Utc::now().to_rfc3339();
+            let mut queued = 0;
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO youtube_videos (
+                        video_id, channel_id, extractor, title, webpage_url, description,
+                        thumbnail_url, published_at, duration_secs, is_short, is_live,
+                        status, quality_label, playlist_index, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+                               'queued', ?12, ?13, ?14, ?14)
+                     ON CONFLICT(video_id) DO UPDATE SET
+                        extractor = excluded.extractor,
+                        status = 'queued', skip_reason = NULL, error_message = NULL,
+                        quality_label = COALESCE(youtube_videos.quality_label, excluded.quality_label),
+                        updated_at = excluded.updated_at
+                     WHERE youtube_videos.channel_id = excluded.channel_id
+                       AND youtube_videos.media_file_id IS NULL AND youtube_videos.file_path IS NULL
+                       AND youtube_videos.file_size_bytes IS NULL AND youtube_videos.downloaded_at IS NULL
+                       AND (youtube_videos.status = 'discovered' OR
+                            (youtube_videos.status = 'skipped' AND youtube_videos.skip_reason IN
+                             ('before_cutoff', 'include_regex_mismatch', 'exclude_regex_matched', 'short_filtered')))",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            for video in videos {
+                if video.channel_id.as_ref().is_some_and(|id| id != &channel_id) {
+                    return Err(MonarrError::Policy(
+                        "YouTube upload belongs to a different channel".into(),
+                    ));
+                }
+                queued += stmt
+                    .execute(params![
+                        video.video_id,
+                        channel_id,
+                        video.extractor,
+                        video.title,
+                        video.webpage_url,
+                        video.description,
+                        video.thumbnail_url,
+                        video.published_at.map(|d| d.to_rfc3339()),
+                        video.duration_secs,
+                        video.is_short,
+                        video.is_live,
+                        video.quality_label,
+                        video.playlist_index,
+                        now,
+                    ])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            drop(stmt);
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(queued)
+        })
+        .await
+    }
+
     pub async fn upsert_youtube_video_queued(&self, input: &NewYouTubeVideoInput) -> Result<()> {
         let input = input.clone();
         self.with_conn(move |conn| {
@@ -2345,16 +2564,7 @@ impl Database {
     }
 
     pub async fn delete_media_file_by_id(&self, media_file_id: &str) -> Result<()> {
-        let media_file_id = media_file_id.to_string();
-        self.with_conn(move |conn| {
-            conn.execute(
-                "DELETE FROM media_files WHERE id = ?1",
-                params![media_file_id],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
+        self.delete_media_file(media_file_id).await.map(|_| ())
     }
 
     pub async fn youtube_stats(&self) -> Result<YouTubeStatsRow> {
@@ -2409,6 +2619,157 @@ impl Database {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn execute_mark_youtube_video_downloaded_detailed(
+        conn: &rusqlite::Connection,
+        video_id: &str,
+        title: Option<&str>,
+        duration_secs: Option<u32>,
+        media_file_id: Option<&str>,
+        file_path: &str,
+        file_size_bytes: u64,
+        quality_label: &str,
+        season_number: Option<i32>,
+        episode_number: Option<i32>,
+        video_codec: Option<&str>,
+        audio_codec: Option<&str>,
+        guard_foreign_media_file_id: bool,
+    ) -> Result<usize> {
+        let now = Utc::now().to_rfc3339();
+        let guard_clause = if guard_foreign_media_file_id {
+            " AND (media_file_id IS NULL OR (?4 IS NOT NULL AND media_file_id = ?4))"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "UPDATE youtube_videos
+             SET status = 'downloaded',
+                 title = COALESCE(?2, title),
+                 duration_secs = COALESCE(?3, duration_secs),
+                 media_file_id = ?4,
+                 file_path = ?5,
+                 file_size_bytes = ?6,
+                 quality_label = ?7,
+                 season_number = COALESCE(?8, season_number),
+                 episode_number = COALESCE(?9, episode_number),
+                 video_codec = COALESCE(?10, video_codec),
+                 audio_codec = COALESCE(?11, audio_codec),
+                 skip_reason = NULL,
+                 error_message = NULL,
+                 downloaded_at = ?12,
+                 updated_at = ?12
+             WHERE video_id = ?1{guard_clause}"
+        );
+        conn.execute(
+            &sql,
+            params![
+                video_id,
+                title,
+                duration_secs.map(i64::from),
+                media_file_id,
+                file_path,
+                file_size_bytes as i64,
+                quality_label,
+                season_number.map(i64::from),
+                episode_number.map(i64::from),
+                video_codec,
+                audio_codec,
+                now,
+            ],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_youtube_video_downloaded_detailed_tx(
+        conn: &rusqlite::Connection,
+        video_id: &str,
+        title: Option<&str>,
+        duration_secs: Option<u32>,
+        media_file_id: Option<&str>,
+        file_path: &str,
+        file_size_bytes: u64,
+        quality_label: &str,
+        season_number: Option<i32>,
+        episode_number: Option<i32>,
+        video_codec: Option<&str>,
+        audio_codec: Option<&str>,
+    ) -> Result<()> {
+        if video_id.trim().is_empty() {
+            return Err(MonarrError::Config("video_id cannot be empty".into()));
+        }
+        if file_path.trim().is_empty() || file_path.contains('\0') {
+            return Err(MonarrError::Config("file_path cannot be empty".into()));
+        }
+        if let Some(mf_id) = media_file_id {
+            if mf_id.trim().is_empty() {
+                return Err(MonarrError::Config("media_file_id cannot be empty".into()));
+            }
+            let mf_path: Option<String> = conn
+                .query_row(
+                    "SELECT path FROM media_files WHERE id = ?1",
+                    params![mf_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let Some(mf_path) = mf_path else {
+                return Err(MonarrError::NotFound(format!(
+                    "media_file '{mf_id}' not found"
+                )));
+            };
+            if mf_path != file_path {
+                return Err(MonarrError::Policy(format!(
+                    "media_file '{mf_id}' path '{mf_path}' does not match '{file_path}'"
+                )));
+            }
+        }
+
+        let changed = Self::execute_mark_youtube_video_downloaded_detailed(
+            conn,
+            video_id,
+            title,
+            duration_secs,
+            media_file_id,
+            file_path,
+            file_size_bytes,
+            quality_label,
+            season_number,
+            episode_number,
+            video_codec,
+            audio_codec,
+            true,
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        if changed > 1 {
+            return Err(MonarrError::Database(format!(
+                "expected 1 youtube_videos row for '{video_id}', updated {changed}"
+            )));
+        }
+
+        let existing_media_file_id: Option<Option<String>> = conn
+            .query_row(
+                "SELECT media_file_id FROM youtube_videos WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        match existing_media_file_id {
+            None => Err(MonarrError::NotFound(format!(
+                "youtube video '{video_id}' not found"
+            ))),
+            Some(Some(existing_id)) => Err(MonarrError::Policy(format!(
+                "youtube video '{video_id}' already bound to foreign media_file_id '{existing_id}'"
+            ))),
+            Some(None) => Err(MonarrError::Database(format!(
+                "expected 1 youtube_videos row for '{video_id}', updated 0"
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn mark_youtube_video_downloaded_detailed(
         &self,
         video_id: &str,
@@ -2431,41 +2792,21 @@ impl Database {
         let video_codec = video_codec.map(str::to_string);
         let audio_codec = audio_codec.map(str::to_string);
         self.with_conn(move |conn| {
-            let now = Utc::now().to_rfc3339();
-            conn.execute(
-                "UPDATE youtube_videos
-                 SET status = 'downloaded',
-                     title = COALESCE(?2, title),
-                     duration_secs = COALESCE(?3, duration_secs),
-                     media_file_id = ?4,
-                     file_path = ?5,
-                     file_size_bytes = ?6,
-                     quality_label = ?7,
-                     season_number = COALESCE(?8, season_number),
-                     episode_number = COALESCE(?9, episode_number),
-                     video_codec = COALESCE(?10, video_codec),
-                     audio_codec = COALESCE(?11, audio_codec),
-                     skip_reason = NULL,
-                     error_message = NULL,
-                     downloaded_at = ?12,
-                     updated_at = ?12
-                 WHERE video_id = ?1",
-                params![
-                    video_id,
-                    title,
-                    duration_secs.map(i64::from),
-                    media_file_id,
-                    file_path,
-                    file_size_bytes as i64,
-                    quality_label,
-                    season_number.map(i64::from),
-                    episode_number.map(i64::from),
-                    video_codec,
-                    audio_codec,
-                    now,
-                ],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Self::execute_mark_youtube_video_downloaded_detailed(
+                conn,
+                &video_id,
+                title.as_deref(),
+                duration_secs,
+                media_file_id.as_deref(),
+                &file_path,
+                file_size_bytes,
+                &quality_label,
+                season_number,
+                episode_number,
+                video_codec.as_deref(),
+                audio_codec.as_deref(),
+                false,
+            )?;
             Ok(())
         })
         .await
@@ -2648,28 +2989,8 @@ impl Database {
         summary: &MediaInfoSummary,
         fingerprint: &str,
     ) -> Result<()> {
-        let media_file_id = media_file_id.to_string();
-        let summary_json = serde_json::to_string(summary)
-            .map_err(|e| MonarrError::Internal(format!("mediainfo serialize failed: {e}")))?;
-        let fingerprint = fingerprint.to_string();
-        self.with_conn(move |conn| {
-            let now = Utc::now().to_rfc3339();
-            conn.execute(
-                "INSERT INTO media_file_details (
-                    media_file_id, node_ids_json, quality_json, custom_formats_json,
-                    languages_json, updated_at, mediainfo_json, mediainfo_probed_at, mediainfo_fingerprint
-                 ) VALUES (?1, '[]', '{}', '[]', '[]', ?2, ?3, ?2, ?4)
-                 ON CONFLICT(media_file_id) DO UPDATE SET
-                    mediainfo_json = excluded.mediainfo_json,
-                    mediainfo_probed_at = excluded.mediainfo_probed_at,
-                    mediainfo_fingerprint = excluded.mediainfo_fingerprint,
-                    updated_at = excluded.updated_at",
-                params![media_file_id, now, summary_json, fingerprint],
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-            Ok(())
-        })
-        .await
+        self.save_verified_mediainfo(media_file_id, summary, fingerprint)
+            .await
     }
 
     // ---- YouTube Presets (`0026_ytdl_sub_parity`) ----
@@ -3185,43 +3506,79 @@ impl Database {
         let input = input.clone();
         self.with_conn(move |conn| {
             let now = Utc::now().to_rfc3339();
-            let existing: Option<String> = conn
+            let input_status = if input.status.trim().is_empty() {
+                "discovered"
+            } else {
+                input.status.trim()
+            };
+            let existing: Option<(String, String)> = conn
                 .query_row(
-                    "SELECT status FROM rss_feed_items WHERE feed_id = ?1 AND item_guid = ?2",
+                    "SELECT status, media_url FROM rss_feed_items WHERE feed_id = ?1 AND item_guid = ?2",
                     params![input.feed_id, input.item_guid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            if existing.is_some() {
-                conn.execute(
-                    "UPDATE rss_feed_items
-                     SET title = ?3,
-                         media_url = ?4,
-                         mime_type = COALESCE(?5, mime_type),
-                         expected_bytes = COALESCE(?6, expected_bytes),
-                         published_at = COALESCE(?7, published_at),
-                         updated_at = ?8
-                     WHERE feed_id = ?1 AND item_guid = ?2",
-                    params![
-                        input.feed_id,
-                        input.item_guid,
-                        input.title,
-                        input.media_url,
-                        input.mime_type,
-                        input.expected_bytes.map(|v| v as i64),
-                        input.published_at.map(|d| d.to_rfc3339()),
-                        now,
-                    ],
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if let Some((existing_status, existing_media_url)) = existing {
+                if existing_status == "downloading" && existing_media_url != input.media_url {
+                    // Changed enclosure URL supersedes the in-flight download; requeue if eligible
+                    // while preserving any previously committed file_path/media_file_id.
+                    let next_skip_reason = if input_status == "queued" {
+                        None
+                    } else {
+                        input.skip_reason.as_deref()
+                    };
+                    conn.execute(
+                        "UPDATE rss_feed_items
+                         SET title = ?3,
+                             media_url = ?4,
+                             mime_type = COALESCE(?5, mime_type),
+                             expected_bytes = COALESCE(?6, expected_bytes),
+                             published_at = COALESCE(?7, published_at),
+                             status = ?8,
+                             skip_reason = ?9,
+                             error_message = NULL,
+                             updated_at = ?10
+                         WHERE feed_id = ?1 AND item_guid = ?2 AND status = 'downloading'",
+                        params![
+                            input.feed_id,
+                            input.item_guid,
+                            input.title,
+                            input.media_url,
+                            input.mime_type,
+                            input.expected_bytes.map(|v| v as i64),
+                            input.published_at.map(|d| d.to_rfc3339()),
+                            input_status,
+                            next_skip_reason,
+                            now,
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                } else {
+                    conn.execute(
+                        "UPDATE rss_feed_items
+                         SET title = ?3,
+                             media_url = ?4,
+                             mime_type = COALESCE(?5, mime_type),
+                             expected_bytes = COALESCE(?6, expected_bytes),
+                             published_at = COALESCE(?7, published_at),
+                             updated_at = ?8
+                         WHERE feed_id = ?1 AND item_guid = ?2",
+                        params![
+                            input.feed_id,
+                            input.item_guid,
+                            input.title,
+                            input.media_url,
+                            input.mime_type,
+                            input.expected_bytes.map(|v| v as i64),
+                            input.published_at.map(|d| d.to_rfc3339()),
+                            now,
+                        ],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
                 Ok(false)
             } else {
-                let status = if input.status.trim().is_empty() {
-                    "discovered"
-                } else {
-                    input.status.trim()
-                };
                 conn.execute(
                     "INSERT INTO rss_feed_items (
                         id, feed_id, item_guid, title, media_url, mime_type,
@@ -3236,7 +3593,7 @@ impl Database {
                         input.mime_type,
                         input.expected_bytes.map(|v| v as i64),
                         input.published_at.map(|d| d.to_rfc3339()),
-                        status,
+                        input_status,
                         input.skip_reason,
                         now,
                     ],
@@ -3352,6 +3709,35 @@ impl Database {
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())
+        })
+        .await
+    }
+
+    pub async fn mark_rss_download_failed(
+        &self,
+        item_id: &str,
+        expected_url: &str,
+        error_message: &str,
+    ) -> Result<bool> {
+        let item_id = item_id.to_string();
+        let expected_url = expected_url.to_string();
+        let error_message = error_message.to_string();
+        self.with_conn(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            let changed = conn
+                .execute(
+                    "UPDATE rss_feed_items
+                     SET status = 'failed',
+                         error_message = ?3,
+                         retry_count = retry_count + 1,
+                         updated_at = ?4
+                     WHERE id = ?1
+                       AND media_url = ?2
+                       AND status = 'downloading'",
+                    params![item_id, expected_url, error_message, now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(changed > 0)
         })
         .await
     }
@@ -3495,6 +3881,135 @@ impl Database {
         )
         .await
     }
+
+    pub async fn enqueue_rss_if_claimed(
+        &self,
+        item_id: &str,
+        job_id: &str,
+        lease_owner: &str,
+        cancelled: impl Fn() -> bool + Send + 'static,
+    ) -> Result<String> {
+        if item_id.trim().is_empty() || job_id.trim().is_empty() || lease_owner.trim().is_empty() {
+            return Err(MonarrError::Config(
+                "item_id, job_id, and lease_owner cannot be empty".into(),
+            ));
+        }
+        let item_id = item_id.to_string();
+        let job_id = job_id.to_string();
+        let lease_owner = lease_owner.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let detail_raw: Option<String> = tx
+                .query_row(
+                    "SELECT detail_json
+                     FROM postprocess_jobs
+                     WHERE id = ?1
+                       AND status = 'running'
+                       AND lease_owner = ?2
+                       AND dry_run = 0
+                       AND job_kind = 'rss_enclosure_download'
+                       AND julianday(lease_expires_at) > julianday('now')",
+                    params![job_id, lease_owner],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let Some(detail_raw) = detail_raw else {
+                return Err(MonarrError::Policy("postprocess job lost its claim".into()));
+            };
+            let detail: serde_json::Value = serde_json::from_str(&detail_raw).map_err(|e| {
+                MonarrError::Database(format!("invalid postprocess job detail_json: {e}"))
+            })?;
+            if detail.get("item_id").and_then(|v| v.as_str()) != Some(item_id.as_str()) {
+                return Err(MonarrError::Policy(
+                    "postprocess job detail_json.item_id does not match item_id".into(),
+                ));
+            }
+
+            let row: Option<(
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+            )> = tx
+                .query_row(
+                    "SELECT i.status, i.media_file_id, i.file_path, i.downloaded_at, f.enabled
+                     FROM rss_feed_items i
+                     LEFT JOIN rss_feeds f ON f.id = i.feed_id
+                     WHERE i.id = ?1",
+                    params![item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let Some((status, media_file_id, file_path, downloaded_at, feed_enabled)) = row else {
+                return Err(MonarrError::NotFound(format!(
+                    "rss feed item '{item_id}' not found"
+                )));
+            };
+            if feed_enabled != Some(1) {
+                return Err(MonarrError::Policy("rss feed is disabled".into()));
+            }
+
+            match status.as_str() {
+                "queued" | "downloading" | "downloaded" => {
+                    if cancelled() {
+                        return Err(MonarrError::Policy("postprocess job cancelled".into()));
+                    }
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(status)
+                }
+                "discovered" | "failed" => {
+                    let has_bound_output = media_file_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || file_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || downloaded_at.is_some();
+                    if has_bound_output {
+                        return Err(MonarrError::Policy(format!(
+                            "rss feed item '{item_id}' has bound output in status '{status}'"
+                        )));
+                    }
+                    if cancelled() {
+                        return Err(MonarrError::Policy("postprocess job cancelled".into()));
+                    }
+                    let now = Utc::now().to_rfc3339();
+                    let changed = tx
+                        .execute(
+                            "UPDATE rss_feed_items
+                             SET status = 'queued',
+                                 skip_reason = NULL,
+                                 error_message = NULL,
+                                 updated_at = ?2
+                             WHERE id = ?1
+                               AND status IN ('discovered', 'failed')
+                               AND (media_file_id IS NULL OR TRIM(media_file_id) = '')
+                               AND (file_path IS NULL OR TRIM(file_path) = '')
+                               AND downloaded_at IS NULL",
+                            params![item_id, now],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if changed != 1 {
+                        return Err(MonarrError::Policy(format!(
+                            "rss feed item '{item_id}' could not be transitioned to queued"
+                        )));
+                    }
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok("queued".to_string())
+                }
+                _ => Err(MonarrError::Policy(format!(
+                    "rss feed item '{item_id}' in status '{status}' cannot be queued"
+                ))),
+            }
+        })
+        .await
+    }
 }
 
 pub mod rss_feeds {
@@ -3506,6 +4021,8 @@ pub mod rss_feeds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MediaFileEntry;
+    use monarr_core::{CatalogItem, MediaKind};
 
     #[tokio::test]
     async fn oauth_sync_preserves_selection_and_marks_unsubscribed() {
@@ -3577,6 +4094,19 @@ mod tests {
         // Channel B stays unselected
         let ch_b = db.get_youtube_channel("UC_B").await.unwrap().unwrap();
         assert!(!ch_b.download_enabled);
+
+        let partial = db
+            .merge_oauth_youtube_channels("acct-1", &subs_v1[..1], false)
+            .await
+            .unwrap();
+        assert_eq!(partial.marked_unsubscribed, 0);
+        assert!(
+            db.get_youtube_channel("UC_B")
+                .await
+                .unwrap()
+                .unwrap()
+                .still_subscribed
+        );
 
         // Re-sync where UC_A is renamed and UC_B was unsubscribed on YouTube
         let subs_v2 = vec![OAuthSubscriptionInput {
@@ -3719,6 +4249,128 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(after.download_enabled);
+    }
+
+    #[tokio::test]
+    async fn youtube_channel_grab_creates_paused_and_preserves_existing_settings() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let channel = db
+            .ensure_youtube_grab_channel("UC_A", "Channel A", Some("kids-shows"), None)
+            .await?;
+        assert_eq!(channel.source, "manual");
+        assert_eq!(channel.channel_url, "https://www.youtube.com/channel/UC_A");
+        assert_eq!(channel.bucket_id.as_deref(), Some("kids-shows"));
+        assert!(!channel.download_enabled);
+        assert!(channel.download_after.is_none());
+
+        let configured = db
+            .update_youtube_channel(
+                "UC_A",
+                YouTubeChannelPatch {
+                    download_enabled: Some(true),
+                    quality_override: Some(Some("720p".into())),
+                    ..Default::default()
+                },
+            )
+            .await?
+            .unwrap();
+        let existing = db
+            .ensure_youtube_grab_channel(
+                "UC_A",
+                "Replacement",
+                Some("other"),
+                Some("https://i.ytimg.com/cover.jpg"),
+            )
+            .await?;
+        assert_eq!(serde_json::json!(existing), serde_json::json!(configured));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn youtube_channel_grab_only_queues_new_and_eligible_uploads_once() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.ensure_youtube_grab_channel("UC_A", "Channel A", None, None)
+            .await?;
+        db.ensure_youtube_grab_channel("UC_B", "Channel B", None, None)
+            .await?;
+        let upload = |id: &str| NewYouTubeVideoInput {
+            video_id: id.into(),
+            channel_id: Some("UC_A".into()),
+            extractor: "youtube:uploads".into(),
+            title: format!("New title for {id}"),
+            webpage_url: format!("https://www.youtube.com/watch?v={id}"),
+            quality_label: Some("1080p".into()),
+            ..Default::default()
+        };
+        let mut uploads = vec![upload("new"), upload("new")];
+        let mut protected = Vec::new();
+        for (id, status, reason, promote) in [
+            ("found", "discovered", None, true),
+            ("old", "skipped", Some("before_cutoff"), true),
+            ("include", "skipped", Some("include_regex_mismatch"), true),
+            ("exclude", "skipped", Some("exclude_regex_matched"), true),
+            ("short", "skipped", Some("short_filtered"), true),
+            ("manual", "skipped", Some("manual_skip"), false),
+            ("other", "skipped", Some("filtered_by_rules"), false),
+            ("file", "discovered", None, false),
+            ("foreign", "discovered", None, false),
+            ("adhoc", "discovered", None, false),
+            ("queued", "queued", None, false),
+            ("active", "downloading", None, false),
+            ("done", "downloaded", None, false),
+            ("failed", "failed", None, false),
+            ("deleted", "deleted", None, false),
+        ] {
+            db.seed_existing_downloaded_video(&SeedDownloadedVideoInput {
+                video_id: id.into(),
+                channel_id: match id {
+                    "foreign" => Some("UC_B".into()),
+                    "adhoc" => None,
+                    _ => Some("UC_A".into()),
+                },
+                title: "Original title".into(),
+                quality_label: Some("720p".into()),
+                status: status.into(),
+                skip_reason: reason.map(str::to_string),
+                file_path: (id == "file").then(|| "/media/owned.mp4".into()),
+                ..Default::default()
+            })
+            .await?;
+            if !promote {
+                protected.push(db.get_youtube_video(id).await?.unwrap());
+            }
+            uploads.push(upload(id));
+        }
+        assert_eq!(
+            db.queue_youtube_channel_uploads("UC_A", uploads.clone())
+                .await?,
+            6
+        );
+        assert_eq!(db.queue_youtube_channel_uploads("UC_A", uploads).await?, 0);
+        for before in protected {
+            let after = db.get_youtube_video(&before.video_id).await?.unwrap();
+            assert_eq!(serde_json::json!(after), serde_json::json!(before));
+        }
+        let old = db.get_youtube_video("old").await?.unwrap();
+        assert_eq!(old.status, "queued");
+        assert_eq!(old.extractor, "youtube:uploads");
+        assert!(old.skip_reason.is_none());
+        assert_eq!(old.title, "Original title");
+        assert_eq!(old.quality_label.as_deref(), Some("720p"));
+        let new = db.get_youtube_video("new").await?.unwrap();
+        assert_eq!(new.status, "queued");
+        assert_eq!(new.extractor, "youtube:uploads");
+        assert_eq!(new.channel_id.as_deref(), Some("UC_A"));
+        assert_eq!(new.quality_label.as_deref(), Some("1080p"));
+
+        let mut wrong = upload("wrong");
+        wrong.channel_id = Some("UC_B".into());
+        assert!(db
+            .queue_youtube_channel_uploads("UC_A", vec![upload("first"), wrong])
+            .await
+            .is_err());
+        assert!(!db.has_youtube_video("first").await?);
+        Ok(())
     }
 
     #[tokio::test]
@@ -3985,5 +4637,1091 @@ mod tests {
         assert_eq!(polled.downloaded_count, 1);
 
         assert!(db.delete_rss_feed("feed-1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rss_stale_download_fence_prevents_clobbering_newer_url_and_skip() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_rss_feed(&NewRssFeedInput {
+            id: "feed-fence".into(),
+            title: "Fence Podcast".into(),
+            feed_url: "https://example.invalid/fence.rss".into(),
+            feed_kind: "podcast".into(),
+            enabled: true,
+            poll_interval_secs: 1800,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let url_v1 = "https://cdn.example.org/ep1-v1.mp3";
+        let url_v2 = "https://cdn.example.org/ep1-v2.mp3";
+        let url_v3 = "https://cdn.example.org/ep1-v3.mp3";
+
+        let inserted = db
+            .upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
+                id: "item-fence".into(),
+                feed_id: "feed-fence".into(),
+                item_guid: "guid-fence".into(),
+                title: "Episode 1".into(),
+                media_url: url_v1.into(),
+                status: "queued".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(inserted);
+
+        let claimed_v1 = db.claim_next_queued_rss_item().await.unwrap().unwrap();
+        assert_eq!(claimed_v1.status, "downloading");
+        assert_eq!(claimed_v1.media_url, url_v1);
+
+        // Changed enclosure URL while downloading requeues if eligible and fences the old worker.
+        let updated = db
+            .upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
+                id: "item-fence-ignored".into(),
+                feed_id: "feed-fence".into(),
+                item_guid: "guid-fence".into(),
+                title: "Episode 1 Revised".into(),
+                media_url: url_v2.into(),
+                status: "queued".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!updated);
+
+        let after_requeue = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+        assert_eq!(after_requeue.status, "queued");
+        assert_eq!(after_requeue.media_url, url_v2);
+
+        // Previous worker failure against old URL must not clobber newly queued item.
+        assert!(!db
+            .mark_rss_download_failed("item-fence", url_v1, "stale 404")
+            .await
+            .unwrap());
+        let still_queued = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+        assert_eq!(still_queued.status, "queued");
+        assert_eq!(still_queued.retry_count, 0);
+        assert!(still_queued.error_message.is_none());
+
+        // Claim newer URL; stale worker still cannot fail it, active worker can.
+        let claimed_v2 = db.claim_next_queued_rss_item().await.unwrap().unwrap();
+        assert_eq!(claimed_v2.status, "downloading");
+        assert_eq!(claimed_v2.media_url, url_v2);
+
+        assert!(!db
+            .mark_rss_download_failed("item-fence", url_v1, "stale 404")
+            .await
+            .unwrap());
+        assert!(db
+            .mark_rss_download_failed("item-fence", url_v2, "current 500")
+            .await
+            .unwrap());
+        let after_v2_fail = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+        assert_eq!(after_v2_fail.status, "failed");
+        assert_eq!(after_v2_fail.retry_count, 1);
+        assert_eq!(after_v2_fail.error_message.as_deref(), Some("current 500"));
+
+        // User skip must be preserved across changed enclosure URLs and failed worker writes.
+        assert!(db
+            .set_rss_item_status("item-fence", "skipped", Some("user_skipped"))
+            .await
+            .unwrap());
+        db.upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
+            id: "item-fence-ignored".into(),
+            feed_id: "feed-fence".into(),
+            item_guid: "guid-fence".into(),
+            title: "Episode 1 Revised Again".into(),
+            media_url: url_v3.into(),
+            status: "queued".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!db
+            .mark_rss_download_failed("item-fence", url_v3, "should not clobber skip")
+            .await
+            .unwrap());
+        let skipped = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+        assert_eq!(skipped.status, "skipped");
+        assert_eq!(skipped.skip_reason.as_deref(), Some("user_skipped"));
+        assert_eq!(skipped.media_url, url_v3);
+        assert_eq!(skipped.retry_count, 1);
+
+        // Other valid non-downloading item states are likewise never clobbered.
+        for status in ["discovered", "queued", "failed", "deleted"] {
+            assert!(db
+                .set_rss_item_status("item-fence", status, None)
+                .await
+                .unwrap());
+            assert!(!db
+                .mark_rss_download_failed("item-fence", url_v3, "should not clobber")
+                .await
+                .unwrap());
+            let row = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+            assert_eq!(row.status, status);
+            assert_eq!(row.media_url, url_v3);
+            assert_eq!(row.retry_count, 1);
+            assert!(row.error_message.is_none());
+        }
+
+        // Paused is per-feed config (`enabled = false`); stale worker still cannot clobber.
+        let paused_feed = db
+            .update_rss_feed(
+                "feed-fence",
+                RssFeedPatch {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!paused_feed.enabled);
+        assert!(!db
+            .mark_rss_download_failed("item-fence", url_v3, "should not clobber paused feed")
+            .await
+            .unwrap());
+        let after_pause = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+        assert_eq!(after_pause.status, "deleted");
+        assert_eq!(after_pause.media_url, url_v3);
+        assert_eq!(after_pause.retry_count, 1);
+
+        let resumed_feed = db
+            .update_rss_feed(
+                "feed-fence",
+                RssFeedPatch {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(resumed_feed.enabled);
+        assert!(db
+            .set_rss_item_status("item-fence", "downloading", None)
+            .await
+            .unwrap());
+        let downloading = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+        assert_eq!(downloading.status, "downloading");
+
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "cat-fence".into(),
+            kind: MediaKind::Movie,
+            title: "Fence Podcast".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: std::path::PathBuf::from("/tmp"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        let seeded_mf_id = db
+            .insert_media_file(&MediaFileEntry {
+                id: "mf-1".into(),
+                catalog_item_id: "cat-fence".into(),
+                path: std::path::PathBuf::from("/tmp/ep1-v3.mp3"),
+                size_bytes: 4096,
+                dev: 0,
+                ino: 0,
+                quality_label: String::new(),
+                score: 0,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+        assert_eq!(seeded_mf_id, "mf-1");
+
+        db.mark_rss_item_downloaded("item-fence", Some("mf-1"), "/tmp/ep1-v3.mp3", 4096)
+            .await
+            .unwrap();
+        assert!(!db
+            .mark_rss_download_failed("item-fence", url_v3, "should not clobber downloaded")
+            .await
+            .unwrap());
+        let downloaded = db.get_rss_feed_item("item-fence").await.unwrap().unwrap();
+        assert_eq!(downloaded.status, "downloaded");
+        assert_eq!(downloaded.media_file_id.as_deref(), Some("mf-1"));
+        assert_eq!(downloaded.file_path.as_deref(), Some("/tmp/ep1-v3.mp3"));
+        assert_eq!(downloaded.media_url, url_v3);
+        assert_eq!(downloaded.retry_count, 1);
+    }
+
+    #[tokio::test]
+    async fn rss_mark_downloaded_enforces_media_file_fk_and_update_rows() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_rss_feed(&NewRssFeedInput {
+            id: "feed-fk".into(),
+            title: "FK Podcast".into(),
+            feed_url: "https://example.invalid/fk.rss".into(),
+            feed_kind: "podcast".into(),
+            enabled: true,
+            poll_interval_secs: 1800,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let url = "https://cdn.example.org/fk-ep1.mp3";
+        assert!(db
+            .upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
+                id: "item-fk".into(),
+                feed_id: "feed-fk".into(),
+                item_guid: "guid-fk".into(),
+                title: "FK Episode".into(),
+                media_url: url.into(),
+                status: "queued".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap());
+
+        assert!(!db
+            .set_rss_item_status("item-missing", "downloading", None)
+            .await
+            .unwrap());
+        assert!(!db
+            .mark_rss_download_failed("item-fk", url, "not downloading yet")
+            .await
+            .unwrap());
+
+        let claimed = db.claim_next_queued_rss_item().await.unwrap().unwrap();
+        assert_eq!(claimed.id, "item-fk");
+        assert_eq!(claimed.status, "downloading");
+
+        // Missing media_files row must be rejected by foreign key enforcement.
+        assert!(db
+            .mark_rss_item_downloaded("item-fk", Some("mf-missing"), "/tmp/fk-ep1.mp3", 2048)
+            .await
+            .is_err());
+        let still_downloading = db.get_rss_feed_item("item-fk").await.unwrap().unwrap();
+        assert_eq!(still_downloading.status, "downloading");
+        assert!(still_downloading.media_file_id.is_none());
+    }
+
+    /// Raw inserts keep the large fixtures fast. Only NOT NULL columns
+    /// without defaults are supplied.
+    async fn seed_inventory(db: &Database, inventory: PollInventory, rows: Vec<(String, bool)>) {
+        let sql = match inventory {
+            PollInventory::Rss => {
+                "INSERT INTO rss_feeds (id, title, feed_url, enabled, created_at, updated_at)
+                 VALUES (?1, ?1, 'https://feeds.invalid/' || ?1, ?2, ?3, ?3)"
+            }
+            PollInventory::YouTube => {
+                "INSERT INTO youtube_channels
+                    (channel_id, title, channel_url, download_enabled, created_at, updated_at)
+                 VALUES (?1, ?1, 'https://www.youtube.com/channel/' || ?1, ?2, ?3, ?3)"
+            }
+        };
+        db.with_conn(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            for (id, enabled) in rows {
+                tx.execute(sql, params![id, enabled, "2026-01-01T00:00:00Z"])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Follows the cursor until an empty page. Every page after the first
+    /// must echo the original high-water mark.
+    async fn drain_inventory(
+        db: &Database,
+        inventory: PollInventory,
+        retention: bool,
+        mut after: String,
+        mut through: Option<String>,
+    ) -> (String, Vec<String>) {
+        let mut seen = Vec::new();
+        loop {
+            let page = if retention {
+                db.retention_ids(inventory, &after, through.as_deref(), 500)
+                    .await
+            } else {
+                db.enabled_poll_ids(inventory, &after, through.as_deref(), 500)
+                    .await
+            };
+            let (bound, ids) = page.unwrap();
+            if let Some(prior) = &through {
+                assert_eq!(&bound, prior, "high-water mark moved mid-scan");
+            }
+            through = Some(bound);
+            let Some(last) = ids.last() else { break };
+            after = last.clone();
+            seen.extend(ids);
+        }
+        (through.unwrap(), seen)
+    }
+
+    fn numbered(prefix: &str, ns: impl IntoIterator<Item = u32>) -> Vec<String> {
+        ns.into_iter().map(|n| format!("{prefix}-{n:04}")).collect()
+    }
+
+    #[tokio::test]
+    async fn retention_ids_include_late_disabled_feed_past_enabled_high_water() {
+        let db = Database::open_in_memory().unwrap();
+        let rows = (1..=501)
+            .map(|n| (format!("feed-{n:04}"), n != 250 && n != 501))
+            .collect();
+        seed_inventory(&db, PollInventory::Rss, rows).await;
+
+        // Polling stays enabled-only, so feed 501 sits above its mark.
+        let (poll_mark, polled) =
+            drain_inventory(&db, PollInventory::Rss, false, String::new(), None).await;
+        assert_eq!(poll_mark, "feed-0500");
+        assert_eq!(polled, numbered("feed", (1..=500).filter(|n| *n != 250)));
+
+        // Retention crosses the 500 row page boundary and sees every row once.
+        let (mark, previewed) =
+            drain_inventory(&db, PollInventory::Rss, true, String::new(), None).await;
+        assert_eq!(mark, "feed-0501");
+        assert_eq!(previewed, numbered("feed", 1..=501));
+    }
+
+    #[tokio::test]
+    async fn retention_ids_page_every_channel_once_under_churn() {
+        let db = Database::open_in_memory().unwrap();
+        let rows = (1..=1001)
+            .map(|n| (format!("UC-{n:04}"), n != 1001))
+            .collect();
+        seed_inventory(&db, PollInventory::YouTube, rows).await;
+
+        let (poll_mark, polled) =
+            drain_inventory(&db, PollInventory::YouTube, false, String::new(), None).await;
+        assert_eq!(poll_mark, "UC-1000");
+        assert_eq!(polled, numbered("UC", 1..=1000));
+
+        let (mark, first) = db
+            .retention_ids(PollInventory::YouTube, "", None, 500)
+            .await
+            .unwrap();
+        assert_eq!(mark, "UC-1001");
+        assert_eq!(first, numbered("UC", 1..=500));
+
+        // Disable an unvisited channel, delete another and add rows behind
+        // the cursor and past the mark.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "UPDATE youtube_channels SET download_enabled=0 WHERE channel_id='UC-0700';
+                 DELETE FROM youtube_channels WHERE channel_id='UC-0800';",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        seed_inventory(
+            &db,
+            PollInventory::YouTube,
+            vec![("UC-0000".into(), true), ("UC-1002".into(), true)],
+        )
+        .await;
+
+        let cursor = first.last().unwrap().clone();
+        let (rest_mark, rest) =
+            drain_inventory(&db, PollInventory::YouTube, true, cursor, Some(mark)).await;
+        assert_eq!(rest_mark, "UC-1001");
+        let mut previewed = first;
+        previewed.extend(rest);
+        assert_eq!(previewed, numbered("UC", (1..=1001).filter(|n| *n != 800)));
+
+        // The next full preview adopts both inserts and keeps disabled rows.
+        let (next_mark, next) =
+            drain_inventory(&db, PollInventory::YouTube, true, String::new(), None).await;
+        assert_eq!(next_mark, "UC-1002");
+        assert_eq!(next, numbered("UC", (0..=1002).filter(|n| *n != 800)));
+    }
+
+    async fn seed_rss_enclosure_job(
+        db: &Database,
+        job_id: &str,
+        lease_owner: &str,
+        job_kind: &str,
+        dry_run: bool,
+        lease_expires_at: DateTime<Utc>,
+        detail_json: serde_json::Value,
+    ) {
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expires = lease_expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let detail_str = detail_json.to_string();
+        let job_id = job_id.to_string();
+        let lease_owner = lease_owner.to_string();
+        let job_kind = job_kind.to_string();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO postprocess_jobs (
+                    id, module_id, job_kind, status, lease_owner, lease_expires_at,
+                    dry_run, detail_json, created_at, updated_at
+                 ) VALUES (?1, 'media-feeds', ?2, 'running', ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(id) DO UPDATE SET
+                    job_kind = excluded.job_kind,
+                    status = 'running',
+                    lease_owner = excluded.lease_owner,
+                    lease_expires_at = excluded.lease_expires_at,
+                    dry_run = excluded.dry_run,
+                    detail_json = excluded.detail_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    job_id,
+                    job_kind,
+                    lease_owner,
+                    expires,
+                    i64::from(dry_run),
+                    detail_str,
+                    now
+                ],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn enqueue_rss_if_claimed_enforces_lease_feed_and_item_state() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_rss_feed(&NewRssFeedInput {
+            id: "feed-claim".into(),
+            title: "Claim Podcast".into(),
+            feed_url: "https://example.invalid/claim.rss".into(),
+            feed_kind: "podcast".into(),
+            enabled: true,
+            poll_interval_secs: 1800,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        for (id, guid, status) in [
+            ("item-disc", "guid-disc", "discovered"),
+            ("item-other", "guid-other", "discovered"),
+            ("item-skip", "guid-skip", "skipped"),
+            ("item-del", "guid-del", "deleted"),
+            ("item-bound", "guid-bound", "discovered"),
+        ] {
+            db.upsert_rss_feed_item_discovered(&NewRssFeedItemInput {
+                id: id.into(),
+                feed_id: "feed-claim".into(),
+                item_guid: guid.into(),
+                title: format!("Title {id}"),
+                media_url: format!("https://cdn.example.org/{id}.mp3"),
+                status: status.into(),
+                skip_reason: (status == "skipped").then(|| "user_skipped".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Bind output to item-bound while leaving status='discovered' (ambiguous/bound).
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE rss_feed_items SET file_path = '/tmp/bound.mp3' WHERE id = 'item-bound'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let future = Utc::now() + chrono::Duration::minutes(5);
+        let past = Utc::now() - chrono::Duration::minutes(5);
+        let owner = "boot-1#claim-1";
+
+        // Input validation
+        assert!(matches!(
+            db.enqueue_rss_if_claimed("", "job-1", owner, || false)
+                .await,
+            Err(MonarrError::Config(_))
+        ));
+        assert!(matches!(
+            db.enqueue_rss_if_claimed("item-disc", "", owner, || false)
+                .await,
+            Err(MonarrError::Config(_))
+        ));
+        assert!(matches!(
+            db.enqueue_rss_if_claimed("item-disc", "job-1", " ", || false)
+                .await,
+            Err(MonarrError::Config(_))
+        ));
+
+        // Wrong item in detail_json
+        seed_rss_enclosure_job(
+            &db,
+            "job-claim",
+            owner,
+            "rss_enclosure_download",
+            false,
+            future,
+            serde_json::json!({"item_id": "item-other"}),
+        )
+        .await;
+        assert!(db
+            .enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_rss_feed_item("item-disc")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "discovered"
+        );
+
+        // Lease reassigned to another owner
+        seed_rss_enclosure_job(
+            &db,
+            "job-claim",
+            "boot-1#claim-2",
+            "rss_enclosure_download",
+            false,
+            future,
+            serde_json::json!({"item_id": "item-disc"}),
+        )
+        .await;
+        assert!(db
+            .enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_rss_feed_item("item-disc")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "discovered"
+        );
+
+        // Dry-run job rejected
+        seed_rss_enclosure_job(
+            &db,
+            "job-claim",
+            owner,
+            "rss_enclosure_download",
+            true,
+            future,
+            serde_json::json!({"item_id": "item-disc"}),
+        )
+        .await;
+        assert!(db
+            .enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_rss_feed_item("item-disc")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "discovered"
+        );
+
+        // Expired lease rejected
+        seed_rss_enclosure_job(
+            &db,
+            "job-claim",
+            owner,
+            "rss_enclosure_download",
+            false,
+            past,
+            serde_json::json!({"item_id": "item-disc"}),
+        )
+        .await;
+        assert!(db
+            .enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_rss_feed_item("item-disc")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "discovered"
+        );
+
+        // Wrong job kind rejected
+        seed_rss_enclosure_job(
+            &db,
+            "job-claim",
+            owner,
+            "feed_artwork_fetch",
+            false,
+            future,
+            serde_json::json!({"item_id": "item-disc"}),
+        )
+        .await;
+        assert!(db
+            .enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+            .await
+            .is_err());
+
+        // Valid active claim, but cancelled closure returns true -> no mutation
+        seed_rss_enclosure_job(
+            &db,
+            "job-claim",
+            owner,
+            "rss_enclosure_download",
+            false,
+            future,
+            serde_json::json!({"item_id": "item-disc"}),
+        )
+        .await;
+        assert!(db
+            .enqueue_rss_if_claimed("item-disc", "job-claim", owner, || true)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_rss_feed_item("item-disc")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "discovered"
+        );
+
+        // Disabled feed -> no mutation
+        db.update_rss_feed(
+            "feed-claim",
+            RssFeedPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(db
+            .enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_rss_feed_item("item-disc")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "discovered"
+        );
+        db.update_rss_feed(
+            "feed-claim",
+            RssFeedPatch {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Skipped, deleted, and ambiguous/bound items rejected with no changes
+        for (bad_id, expected_status) in [
+            ("item-skip", "skipped"),
+            ("item-del", "deleted"),
+            ("item-bound", "discovered"),
+        ] {
+            seed_rss_enclosure_job(
+                &db,
+                "job-claim",
+                owner,
+                "rss_enclosure_download",
+                false,
+                future,
+                serde_json::json!({"item_id": bad_id}),
+            )
+            .await;
+            assert!(db
+                .enqueue_rss_if_claimed(bad_id, "job-claim", owner, || false)
+                .await
+                .is_err());
+            assert_eq!(
+                db.get_rss_feed_item(bad_id).await.unwrap().unwrap().status,
+                expected_status
+            );
+        }
+        assert_eq!(
+            db.get_rss_feed_item("item-skip")
+                .await
+                .unwrap()
+                .unwrap()
+                .skip_reason
+                .as_deref(),
+            Some("user_skipped")
+        );
+
+        // Happy path: discovered -> queued, and unrelated item-other stays discovered (no draining)
+        seed_rss_enclosure_job(
+            &db,
+            "job-claim",
+            owner,
+            "rss_enclosure_download",
+            false,
+            future,
+            serde_json::json!({"item_id": "item-disc"}),
+        )
+        .await;
+        assert_eq!(
+            db.enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+                .await
+                .unwrap(),
+            "queued"
+        );
+        assert_eq!(
+            db.get_rss_feed_item("item-disc")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "queued"
+        );
+        assert_eq!(
+            db.get_rss_feed_item("item-other")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "discovered"
+        );
+
+        // Idempotent queued replay retains existing fields
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE rss_feed_items SET error_message = 'prev-err' WHERE id = 'item-disc'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            db.enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+                .await
+                .unwrap(),
+            "queued"
+        );
+        let replayed = db.get_rss_feed_item("item-disc").await.unwrap().unwrap();
+        assert_eq!(replayed.status, "queued");
+        assert_eq!(replayed.error_message.as_deref(), Some("prev-err"));
+
+        // Failed item without bound output transitions to queued
+        db.mark_rss_item_failed("item-disc", "transient 503")
+            .await
+            .unwrap();
+        assert_eq!(
+            db.enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+                .await
+                .unwrap(),
+            "queued"
+        );
+        let requeued = db.get_rss_feed_item("item-disc").await.unwrap().unwrap();
+        assert_eq!(requeued.status, "queued");
+        assert_eq!(requeued.retry_count, 1);
+        assert!(requeued.error_message.is_none());
+
+        // Downloading and downloaded (completed) return idempotently without resetting files/IDs
+        let claimed = db.claim_next_queued_rss_item().await.unwrap().unwrap();
+        assert_eq!(claimed.id, "item-disc");
+        assert_eq!(
+            db.enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+                .await
+                .unwrap(),
+            "downloading"
+        );
+
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "cat-claim".into(),
+            kind: MediaKind::Movie,
+            title: "Claim Podcast".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: std::path::PathBuf::from("/tmp"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-claim".into(),
+            catalog_item_id: "cat-claim".into(),
+            path: std::path::PathBuf::from("/tmp/claim.mp3"),
+            size_bytes: 2048,
+            dev: 0,
+            ino: 0,
+            quality_label: String::new(),
+            score: 0,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        db.mark_rss_item_downloaded("item-disc", Some("mf-claim"), "/tmp/claim.mp3", 2048)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.enqueue_rss_if_claimed("item-disc", "job-claim", owner, || false)
+                .await
+                .unwrap(),
+            "downloaded"
+        );
+        let completed = db.get_rss_feed_item("item-disc").await.unwrap().unwrap();
+        assert_eq!(completed.status, "downloaded");
+        assert_eq!(completed.media_file_id.as_deref(), Some("mf-claim"));
+        assert_eq!(completed.file_path.as_deref(), Some("/tmp/claim.mp3"));
+        assert!(completed.downloaded_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn mark_youtube_video_downloaded_detailed_tx_validates_and_guards_foreign_media_file_id()
+    {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "cat-yt-tx".into(),
+            kind: MediaKind::ChannelFeed,
+            title: "YT Channel".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: std::path::PathBuf::from("/tmp"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        for (mf_id, path) in [("mf-yt-1", "/tmp/yt-1.mkv"), ("mf-yt-2", "/tmp/yt-2.mkv")] {
+            db.insert_media_file(&MediaFileEntry {
+                id: mf_id.into(),
+                catalog_item_id: "cat-yt-tx".into(),
+                path: std::path::PathBuf::from(path),
+                size_bytes: 4096,
+                dev: 0,
+                ino: 0,
+                quality_label: "1080p".into(),
+                score: 0,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        db.upsert_youtube_video_discovered(&NewYouTubeVideoInput {
+            video_id: "vid-tx-1".into(),
+            channel_id: None,
+            extractor: "youtube".into(),
+            title: "TX Video".into(),
+            webpage_url: "https://www.youtube.com/watch?v=vid-tx-1".into(),
+            status: "downloading".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        db.with_conn(|conn| {
+            // Input validation
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    " ",
+                    None,
+                    None,
+                    Some("mf-yt-1"),
+                    "/tmp/yt-1.mkv",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::Config(_))
+            ));
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    "vid-tx-1",
+                    None,
+                    None,
+                    Some("mf-yt-1"),
+                    " ",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::Config(_))
+            ));
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    "vid-tx-1",
+                    None,
+                    None,
+                    Some(" "),
+                    "/tmp/yt-1.mkv",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::Config(_))
+            ));
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    "vid-tx-1",
+                    None,
+                    None,
+                    Some("mf-missing"),
+                    "/tmp/yt-1.mkv",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::NotFound(_))
+            ));
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    "vid-tx-1",
+                    None,
+                    None,
+                    Some("mf-yt-1"),
+                    "/tmp/wrong.mkv",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::Policy(_))
+            ));
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    "vid-missing",
+                    None,
+                    None,
+                    Some("mf-yt-1"),
+                    "/tmp/yt-1.mkv",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::NotFound(_))
+            ));
+
+            // Happy path
+            Database::mark_youtube_video_downloaded_detailed_tx(
+                conn,
+                "vid-tx-1",
+                Some("TX Video Final"),
+                Some(120),
+                Some("mf-yt-1"),
+                "/tmp/yt-1.mkv",
+                4096,
+                "1080p",
+                Some(2026),
+                Some(1),
+                Some("h264"),
+                Some("aac"),
+            )?;
+
+            // Idempotent replay for same media_file_id
+            Database::mark_youtube_video_downloaded_detailed_tx(
+                conn,
+                "vid-tx-1",
+                None,
+                None,
+                Some("mf-yt-1"),
+                "/tmp/yt-1.mkv",
+                4096,
+                "1080p",
+                None,
+                None,
+                None,
+                None,
+            )?;
+
+            // Foreign media_file_id or clearing existing media_file_id rejected
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    "vid-tx-1",
+                    None,
+                    None,
+                    Some("mf-yt-2"),
+                    "/tmp/yt-2.mkv",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::Policy(_))
+            ));
+            assert!(matches!(
+                Database::mark_youtube_video_downloaded_detailed_tx(
+                    conn,
+                    "vid-tx-1",
+                    None,
+                    None,
+                    None,
+                    "/tmp/yt-1.mkv",
+                    4096,
+                    "1080p",
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Err(MonarrError::Policy(_))
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let video = db.get_youtube_video("vid-tx-1").await.unwrap().unwrap();
+        assert_eq!(video.status, "downloaded");
+        assert_eq!(video.media_file_id.as_deref(), Some("mf-yt-1"));
+        assert_eq!(video.file_path.as_deref(), Some("/tmp/yt-1.mkv"));
+        assert_eq!(video.season_number, Some(2026));
+        assert_eq!(video.episode_number, Some(1));
     }
 }

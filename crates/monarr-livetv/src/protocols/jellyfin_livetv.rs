@@ -1,4 +1,4 @@
-use crate::epg::resolve_programmes_for_channels;
+use crate::playout::resolve_epg_programmes_with_playout;
 use crate::protocols::auth::{
     authenticate_client_token, ct_eq_bytes, extract_peer_ip, format_channel_number,
     load_authorized_channel_for_token, load_scoped_channels, normalize_base_url,
@@ -357,8 +357,8 @@ async fn render_jf_programs(
         .collect();
 
     let now_utc = Utc::now().timestamp();
-    let progs_map = match resolve_programmes_for_channels(
-        engine.db(),
+    let (progs_map, _) = match resolve_epg_programmes_with_playout(
+        engine,
         &filtered,
         now_utc.saturating_sub(3600),
         now_utc.saturating_add(48 * 3600),

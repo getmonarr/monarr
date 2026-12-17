@@ -4,18 +4,19 @@
 //! enforce body limits, normalize UI/REST payloads, invalidate `WebReadCache` on writes,
 //! and delegate directly to `st.control` (`ControlPlane`).
 
+use crate::middleware::catalog_json_control_result;
 use crate::{
     check_auth, err_status, json_control_result, json_err, monarr_err_response,
     parse_optional_json_body, WebAppState, WebReadCache,
 };
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
-use monarr_core::{MediaKind, MonarrError, SecretString};
+use monarr_core::{IpScopePolicy, MediaKind, MonarrError, SecretString};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -34,14 +35,81 @@ pub fn router() -> Router<WebAppState> {
         )
         .route("/api/v1/library/bulk-delete", post(api_library_bulk_delete))
         .route(
+            "/api/v1/library/bulk-delete/preview",
+            post(api_library_bulk_delete_preview),
+        )
+        .route(
+            "/api/v1/library/files",
+            patch(api_native_library_files_bulk_edit).put(api_native_library_files_bulk_edit),
+        )
+        .route(
+            "/api/v1/library/parse",
+            get(api_native_library_parse_get).post(api_native_library_parse_post),
+        )
+        .route(
+            "/api/v1/library/{id}/files",
+            get(api_native_library_item_files_list),
+        )
+        .route(
             "/api/v1/library/{id}/files/{file_id}",
-            delete(api_library_file_delete),
+            get(api_native_library_item_file_get)
+                .patch(api_native_library_item_file_edit)
+                .put(api_native_library_item_file_edit)
+                .delete(api_library_file_delete),
         )
         .route(
             "/api/v1/library/{id}/files/{file_id}/probe",
             post(api_library_file_probe),
         )
+        .route(
+            "/api/v1/library/{id}/files/{file_id}/verify-audio",
+            post(api_native_library_file_verify_audio),
+        )
+        // Wave 1.8 Native Saved Filters, Music, Offline Books/Comics Migration & Variant Evaluator
+        .route(
+            "/api/v1/filters",
+            get(api_native_filters_list).post(api_native_filters_create),
+        )
+        .route(
+            "/api/v1/filters/{id}",
+            put(api_native_filters_update)
+                .patch(api_native_filters_update)
+                .delete(api_native_filters_delete),
+        )
+        .route("/api/v1/music/artists", get(api_native_music_artists_list))
+        .route(
+            "/api/v1/music/artists/{id}",
+            get(api_native_music_artist_get),
+        )
+        .route("/api/v1/music/albums", get(api_native_music_albums_list))
+        .route(
+            "/api/v1/music/albums/monitor",
+            post(api_native_music_albums_monitor).patch(api_native_music_albums_monitor),
+        )
+        .route(
+            "/api/v1/music/retag-preview",
+            get(api_native_music_retag_preview),
+        )
+        .route("/api/v1/music/history", get(api_native_music_history))
+        .route("/api/v1/music/rss-sync", post(api_native_music_rss_sync))
+        .route(
+            "/api/v1/music/refresh-metadata",
+            post(api_native_music_refresh_metadata),
+        )
+        .route(
+            "/api/v1/transition/import/books",
+            post(api_native_transition_import_books),
+        )
+        .route(
+            "/api/v1/transition/import/comics",
+            post(api_native_transition_import_comics),
+        )
+        .route(
+            "/api/v1/books/variants/evaluate",
+            post(api_native_books_variants_evaluate),
+        )
         .route("/api/v1/tv/bulk-edit", post(api_tv_bulk_edit))
+        .route("/api/v1/movies/bulk-edit", post(api_movie_tag_edit))
         .route(
             "/api/v1/tv/{id}/seasons/{season}/monitored",
             post(api_tv_season_monitored),
@@ -106,6 +174,10 @@ pub fn router() -> Router<WebAppState> {
         .route(
             "/api/v1/policy/configs/{id}/sync",
             post(api_policy_bundle_sync),
+        )
+        .route(
+            "/api/v1/policy/import",
+            post(api_policy_import).layer(DefaultBodyLimit::max(256 * 1024)),
         )
         .route("/api/v1/policy/import-yaml", post(api_policy_import_yaml))
         .route(
@@ -195,6 +267,12 @@ pub fn router() -> Router<WebAppState> {
             get(api_rss_feeds_list).post(api_rss_feeds_add),
         )
         .route(
+            "/api/v1/feeds/rss/opml",
+            get(api_rss_opml_export)
+                .post(api_rss_opml_import)
+                .layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
             "/api/v1/feeds/rss/{id}",
             patch(api_rss_feeds_update)
                 .put(api_rss_feeds_update)
@@ -262,6 +340,11 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/guardian/automation/run",
             post(api_guardian_automation_run),
         )
+        .route(
+            "/api/v1/guardian/replacement",
+            get(api_guardian_replacement),
+        )
+        .route("/api/v1/guardian/duplicates", get(api_guardian_duplicates))
         .route("/api/v1/guardian/orphans", get(api_guardian_orphans_list))
         .route(
             "/api/v1/guardian/orphans/scan",
@@ -420,6 +503,588 @@ pub fn router() -> Router<WebAppState> {
             "/api/v1/retention/items/{id}/exempt",
             post(api_retention_item_exempt),
         )
+        // Operational Compat: Bazarr API & Tautulli API v2 (real ControlPlane delegation)
+        .route("/bazarr/api/system/status", get(bazarr_system_status))
+        .route(
+            "/bazarr/api/system/languages/profiles",
+            get(bazarr_language_profiles),
+        )
+        .route("/bazarr/api/episodes/wanted", get(bazarr_episodes_wanted))
+        .route("/bazarr/api/movies/wanted", get(bazarr_movies_wanted))
+        .route("/bazarr/api/history/episodes", get(bazarr_history_episodes))
+        .route("/bazarr/api/history/movies", get(bazarr_history_movies))
+        .route("/bazarr/api/subtitles", post(bazarr_subtitles_download))
+        .route("/tautulli/api/v2", get(tautulli_api_v2))
+}
+
+// ---------------------------------------------------------------------------
+// Operational Parity Security, Isolation, Redaction & Validation Helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct ParityAdminCaller {
+    principal_id: String,
+    username: Option<String>,
+    is_session_user: bool,
+}
+
+fn with_no_store(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+pub(crate) fn json_err_no_store(status: StatusCode, msg: impl Into<String>) -> Response {
+    with_no_store(json_err(status, msg))
+}
+
+fn json_ok_no_store(mut val: Value) -> Response {
+    sanitize_operational_json(&mut val);
+    with_no_store(Json(val).into_response())
+}
+
+fn json_status_no_store(status: StatusCode, mut val: Value) -> Response {
+    sanitize_operational_json(&mut val);
+    with_no_store((status, Json(val)).into_response())
+}
+
+pub(crate) fn control_result_sanitized(res: monarr_core::Result<Value>) -> Response {
+    match res {
+        Ok(v) => json_ok_no_store(v),
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+fn valid_admin_token(sec: &Option<SecretString>) -> Option<SecretString> {
+    let raw = sec.as_ref()?.expose_secret().trim();
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("[redacted]")
+        || (raw.starts_with("${") && raw.ends_with('}'))
+    {
+        return None;
+    }
+    Some(SecretString::new(raw.to_string()))
+}
+
+fn single_api_key_matches(headers: &HeaderMap, expected: &SecretString) -> bool {
+    let mut values = headers.get_all("x-api-key").iter();
+    let Some(first) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    first
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|k| SecretString::new(k.to_string()) == *expected)
+}
+
+pub(crate) fn require_parity_admin(
+    st: &WebAppState,
+    eff_cfg_ext: Option<&Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<&Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: &HeaderMap,
+    query_apikey: Option<&str>,
+) -> std::result::Result<ParityAdminCaller, Response> {
+    let live = eff_cfg_ext
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let principal = maybe_principal.and_then(|Extension(p)| p.as_ref());
+    if let Some(p) = principal {
+        if !p.is_admin {
+            return Err(json_err_no_store(
+                StatusCode::FORBIDDEN,
+                "forbidden: admin role required",
+            ));
+        }
+        let has_valid_session = matches!(p.kind.as_str(), "session" | "admin_token" | "lan_bypass")
+            || (valid_admin_token(&live.auth_token).is_some() && check_auth(live, headers));
+        if has_valid_session {
+            let principal_id = p
+                .user_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| p.username.clone());
+            return Ok(ParityAdminCaller {
+                principal_id,
+                username: Some(p.username.clone()).filter(|s| !s.trim().is_empty()),
+                is_session_user: p.kind == "session",
+            });
+        }
+        return Err(json_err_no_store(StatusCode::UNAUTHORIZED, "unauthorized"));
+    }
+
+    if let Some(expected) = valid_admin_token(&live.auth_token) {
+        if check_auth(live, headers) {
+            return Ok(ParityAdminCaller {
+                principal_id: "admin_token".to_string(),
+                username: None,
+                is_session_user: false,
+            });
+        }
+        if single_api_key_matches(headers, &expected) {
+            return Ok(ParityAdminCaller {
+                principal_id: "admin_api_key".to_string(),
+                username: None,
+                is_session_user: false,
+            });
+        }
+        if let Some(qk) = query_apikey.map(str::trim).filter(|s| !s.is_empty()) {
+            if SecretString::new(qk.to_string()) == expected {
+                return Ok(ParityAdminCaller {
+                    principal_id: "admin_api_key".to_string(),
+                    username: None,
+                    is_session_user: false,
+                });
+            }
+        }
+    }
+
+    Err(json_err_no_store(StatusCode::UNAUTHORIZED, "unauthorized"))
+}
+
+fn is_restricted_marker(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if MediaKind::parse(trimmed).is_some_and(|k| k.is_restricted()) {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "restricted"
+            | "adult"
+            | "xxx"
+            | "nsfw"
+            | "jav"
+            | "hentai"
+            | "pornhub"
+            | "onlyfans"
+            | "monarr:restricted"
+    )
+}
+
+fn is_restricted_json_value(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    for key in [
+        "kind",
+        "media_kind",
+        "media_type",
+        "library_kind",
+        "section_type",
+        "category",
+    ] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            if is_restricted_marker(s) {
+                return true;
+            }
+        }
+    }
+    for key in ["restricted", "is_restricted", "adult", "is_adult"] {
+        if obj.get(key).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    if let Some(rk) = obj.get("monarr_restricted_kind") {
+        let non_empty = match rk {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        };
+        if non_empty {
+            return true;
+        }
+    }
+    for key in ["tags", "genres", "labels"] {
+        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
+            if arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(is_restricted_marker)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_restricted_and_redact_urls(val: &mut Value, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if s.contains("://") {
+                *s = monarr_core::redact_embedded_urls(s);
+            }
+        }
+        Value::Array(arr) => {
+            arr.retain(|item| !is_restricted_json_value(item));
+            for item in arr.iter_mut() {
+                strip_restricted_and_redact_urls(item, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            // Remove restricted child objects mapped directly by key (e.g. plex_library_enrichment items map)
+            let restricted_keys: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| is_restricted_json_value(v))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in restricted_keys {
+                map.remove(&k);
+            }
+            let mut updated_len: Option<usize> = None;
+            for (k, v) in map.iter_mut() {
+                let before_len = v.as_array().map(Vec::len);
+                strip_restricted_and_redact_urls(v, depth + 1);
+                if let (Some(before), Some(after)) = (before_len, v.as_array().map(Vec::len)) {
+                    if after < before
+                        && matches!(
+                            k.as_str(),
+                            "items"
+                                | "wanted"
+                                | "sessions"
+                                | "data"
+                                | "rules"
+                                | "events"
+                                | "records"
+                                | "history"
+                                | "libraries"
+                        )
+                    {
+                        updated_len = Some(after);
+                    }
+                }
+            }
+            if let Some(new_len) = updated_len {
+                for count_key in ["count", "total", "stream_count"] {
+                    if map.contains_key(count_key) {
+                        map.insert(count_key.to_string(), json!(new_len));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sanitize_operational_json(val: &mut Value) {
+    strip_restricted_and_redact_urls(val, 0);
+    monarr_core::secret::redact_json_secrets(val);
+}
+
+fn looks_like_host_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with('/')
+        || trimmed.starts_with("\\\\")
+        || (trimmed.len() >= 3
+            && trimmed.as_bytes()[0].is_ascii_alphabetic()
+            && trimmed.as_bytes()[1] == b':'
+            && matches!(trimmed.as_bytes()[2], b'\\' | b'/'))
+}
+
+fn strip_internal_paths_and_pii_for_compat(val: &mut Value, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                strip_internal_paths_and_pii_for_compat(item, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            for sensitive_key in [
+                "file_path",
+                "full_path",
+                "disk_path",
+                "storage_path",
+                "local_path",
+                "root_folder_path",
+                "mount_path",
+                "output_root",
+                "cookie_path",
+                "cookies_path",
+                "db_path",
+                "passkey",
+                "api_key",
+                "apikey",
+                "token",
+                "plex_token",
+                "auth_token",
+                "ip_address",
+                "ip_address_public",
+                "remote_addr",
+                "client_ip",
+                "machine_id",
+                "email",
+                "user_email",
+                "cookies_txt",
+            ] {
+                map.remove(sensitive_key);
+            }
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "path" | "file" | "subtitle_path" | "media_path" | "location"
+                ) {
+                    if let Some(s) = v.as_str() {
+                        if looks_like_host_path(s) {
+                            let basename = std::path::Path::new(s)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("[redacted]");
+                            *v = Value::String(basename.to_string());
+                            continue;
+                        }
+                    }
+                }
+                strip_internal_paths_and_pii_for_compat(v, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn record_matches_allowed_users(record: &Value, allowed_users: &[&str]) -> bool {
+    let Some(obj) = record.as_object() else {
+        return true;
+    };
+    let mut saw_user_field = false;
+    for key in ["account_id", "user_id", "username", "user", "friendly_name"] {
+        if let Some(raw) = obj.get(key) {
+            let candidate = match raw {
+                Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(c) = candidate {
+                saw_user_field = true;
+                if allowed_users
+                    .iter()
+                    .any(|allowed| !allowed.is_empty() && c.eq_ignore_ascii_case(allowed))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // Fail closed: if a record identifies a user and none matched the allowed scope, drop it.
+    !saw_user_field
+}
+
+fn filter_foreign_user_activity(val: &mut Value, allowed_users: &[&str], depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            arr.retain(|item| record_matches_allowed_users(item, allowed_users));
+            for item in arr.iter_mut() {
+                filter_foreign_user_activity(item, allowed_users, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            let mut updated_len: Option<usize> = None;
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "sessions" | "data" | "items" | "history" | "records"
+                ) {
+                    if let Some(arr) = v.as_array_mut() {
+                        let before = arr.len();
+                        arr.retain(|item| record_matches_allowed_users(item, allowed_users));
+                        if arr.len() < before {
+                            updated_len = Some(arr.len());
+                        }
+                        continue;
+                    }
+                }
+                filter_foreign_user_activity(v, allowed_users, depth + 1);
+            }
+            if let Some(new_len) = updated_len {
+                for count_key in ["stream_count", "count", "total"] {
+                    if map.contains_key(count_key) {
+                        map.insert(count_key.to_string(), json!(new_len));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn validate_safe_id(raw: &str, field: &str) -> std::result::Result<String, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("invalid {field}"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_safe_single_filename(raw: &str) -> std::result::Result<String, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || trimmed.starts_with('.')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "invalid subtitle filename",
+        ));
+    }
+    let ext = std::path::Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !matches!(
+        ext.as_str(),
+        "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "sup" | "smi" | "sbv" | "dfxp" | "ttml"
+    ) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "unsupported subtitle file extension",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_safe_path_or_template(raw: &str, field: &str) -> std::result::Result<(), Response> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 512
+        || trimmed.chars().any(char::is_control)
+        || trimmed.to_ascii_lowercase().contains("file://")
+    {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("invalid path field '{field}'"),
+        ));
+    }
+    for seg in trimmed.split(['/', '\\']) {
+        if seg == ".." {
+            return Err(json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                format!("path traversal is not allowed in '{field}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_public_feed_url(raw: &str) -> std::result::Result<(), Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "invalid feed URL",
+        ));
+    }
+    let parsed = monarr_kernel::validate_http_url_with_policy(trimmed, IpScopePolicy::PublicOnly)
+        .map_err(|_| {
+        json_err_no_store(StatusCode::BAD_REQUEST, "disallowed or non-public feed URL")
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "feed URL must not contain embedded credentials",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_opml_xml_safety(xml: &str) -> std::result::Result<(), Response> {
+    let upper = xml.to_ascii_uppercase();
+    if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "OPML DTD/entity declarations are not allowed",
+        ));
+    }
+    let bytes = xml.as_bytes();
+    let lower = xml.to_ascii_lowercase();
+    for attr in ["xmlurl=", "htmlurl="] {
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(attr) {
+            let after_eq = cursor + rel + attr.len();
+            if after_eq >= bytes.len() {
+                break;
+            }
+            let quote = bytes[after_eq];
+            if quote == b'"' || quote == b'\'' {
+                let start = after_eq + 1;
+                if let Some(end_rel) = xml[start..].find(quote as char) {
+                    let candidate = xml[start..start + end_rel].trim();
+                    if !candidate.is_empty() {
+                        validate_public_feed_url(candidate)?;
+                    }
+                    cursor = start + end_rel + 1;
+                    continue;
+                }
+            }
+            cursor = after_eq + 1;
+        }
+    }
+    Ok(())
+}
+
+fn validate_feed_or_preset_object(body: &Value) -> std::result::Result<(), Response> {
+    if is_restricted_json_value(body) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "restricted media kind is not permitted on this endpoint",
+        ));
+    }
+    if let Some(obj) = body.as_object() {
+        for path_field in [
+            "output_root",
+            "folder_template",
+            "filename_template",
+            "download_dir",
+            "path",
+            "file_path",
+            "poster_path",
+            "overlay_path",
+        ] {
+            if let Some(v) = obj.get(path_field).and_then(Value::as_str) {
+                validate_safe_path_or_template(v, path_field)?;
+            }
+        }
+        for url_field in ["feed_url", "url", "channel_url", "playlist_url"] {
+            if let Some(v) = obj.get(url_field).and_then(Value::as_str) {
+                if !v.trim().is_empty() {
+                    validate_public_feed_url(v)?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -450,15 +1115,23 @@ fn strip_leading_article(title: &str) -> &str {
 
 async fn api_library_wall(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<WallQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let raw_kind = q.kind.as_deref().map(str::trim).unwrap_or("");
     if raw_kind.is_empty() || raw_kind.eq_ignore_ascii_case("all") {
-        let (r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_ad, r_cf, r_lc) = tokio::join!(
+        let (r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_cf, r_lc) = tokio::join!(
             st.control.list_catalog_wall_items(MediaKind::Tv),
             st.control.list_catalog_wall_items(MediaKind::Movie),
             st.control.list_catalog_wall_items(MediaKind::Music),
@@ -467,13 +1140,10 @@ async fn api_library_wall(
             st.control.list_catalog_wall_items(MediaKind::Audiobook),
             st.control.list_catalog_wall_items(MediaKind::Comic),
             st.control.list_catalog_wall_items(MediaKind::Manga),
-            st.control.list_catalog_wall_items(MediaKind::Adult),
             st.control.list_catalog_wall_items(MediaKind::ChannelFeed),
             st.control.list_catalog_wall_items(MediaKind::LiveChannel),
         );
-        let results = [
-            r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_ad, r_cf, r_lc,
-        ];
+        let results = [r_tv, r_mv, r_mu, r_bk, r_sub, r_ab, r_cm, r_mg, r_cf, r_lc];
         let mut merged: Vec<Value> = Vec::new();
         let mut seen_ids = std::collections::HashSet::<String>::new();
         let mut first_err: Option<MonarrError> = None;
@@ -484,6 +1154,9 @@ async fn api_library_wall(
                     any_ok = true;
                     if let Some(arr) = v.get("items").and_then(Value::as_array) {
                         for item in arr {
+                            if is_restricted_json_value(item) {
+                                continue;
+                            }
                             let dedup_key = item
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -505,7 +1178,7 @@ async fn api_library_wall(
         }
         if !any_ok {
             if let Some(e) = first_err {
-                return monarr_err_response(&e);
+                return with_no_store(monarr_err_response(&e));
             }
         }
         merged.sort_by(|a, b| {
@@ -552,16 +1225,15 @@ async fn api_library_wall(
             merged.retain(|item| item.get("bucket_id").and_then(Value::as_str) == Some(bf));
         }
         let total = merged.len();
-        return Json(json!({
+        return json_ok_no_store(json!({
             "kind": "all",
             "count": total,
             "total": total,
             "items": merged,
-        }))
-        .into_response();
+        }));
     }
-    let Some(kind) = MediaKind::parse(raw_kind) else {
-        return json_err(
+    let Some(kind) = MediaKind::parse(raw_kind).filter(|k| !k.is_restricted()) else {
+        return json_err_no_store(
             StatusCode::BAD_REQUEST,
             format!("invalid kind '{raw_kind}'"),
         );
@@ -575,6 +1247,7 @@ async fn api_library_wall(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(arr) = val.get_mut("items").and_then(Value::as_array_mut) {
+                arr.retain(|item| !is_restricted_json_value(item));
                 for item in arr.iter_mut() {
                     if let Some(obj) = item.as_object_mut() {
                         let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
@@ -599,9 +1272,9 @@ async fn api_library_wall(
                     obj.insert("total".to_string(), json!(count));
                 }
             }
-            Json(val).into_response()
+            json_ok_no_store(val)
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
@@ -613,7 +1286,7 @@ async fn api_library_delete_preview(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.catalog_delete_preview(&id).await)
+    catalog_json_control_result(st.control.catalog_delete_preview(&id).await)
 }
 
 pub(crate) async fn api_library_delete(
@@ -639,6 +1312,19 @@ pub(crate) async fn api_library_delete(
     }
 }
 
+async fn api_library_bulk_delete_preview(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    with_no_store(catalog_json_control_result(
+        st.control.bulk_catalog_delete_preview(body).await,
+    ))
+}
+
 async fn api_library_bulk_delete(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
@@ -647,6 +1333,13 @@ async fn api_library_bulk_delete(
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !body
+        .get("review_digest")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return json_err(StatusCode::BAD_REQUEST, "preview catalog removal first");
     }
     match st.control.bulk_delete_catalog_items(body).await {
         Ok(v) => {
@@ -688,7 +1381,7 @@ async fn api_library_file_probe(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    json_control_result(st.control.probe_media_file(&id, &file_id).await)
+    catalog_json_control_result(st.control.probe_media_file(&id, &file_id).await)
 }
 
 pub(crate) async fn api_tv_update(
@@ -720,6 +1413,24 @@ async fn api_tv_bulk_edit(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     match st.control.bulk_edit_tv_series(body).await {
+        Ok(v) => {
+            cache.invalidate_library_and_wanted().await;
+            Json(v).into_response()
+        }
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
+async fn api_movie_tag_edit(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match st.control.bulk_edit_movie_tags(body).await {
         Ok(v) => {
             cache.invalidate_library_and_wanted().await;
             Json(v).into_response()
@@ -764,7 +1475,15 @@ async fn api_movies_discover(
     if let Err(r) = crate::auth::require_authenticated(&st, &headers, principal.as_ref()) {
         return r;
     }
-    json_control_result(st.control.movie_discover_recommendations().await)
+    use crate::auth::tracking::{filter_feed, Source};
+    let mut v = match st.control.movie_discover_recommendations().await {
+        Ok(v) => v,
+        Err(e) => return monarr_err_response(&e),
+    };
+    if let Err(resp) = filter_feed(&st, &mut v, "movie", Source::Raw).await {
+        return resp;
+    }
+    crate::auth::with_no_store_private(Json(v).into_response())
 }
 
 pub(crate) async fn api_movies_collection_detail(
@@ -820,6 +1539,7 @@ fn parse_optional_kind(raw: Option<&str>) -> std::result::Result<Option<MediaKin
         return Ok(None);
     };
     MediaKind::parse(s)
+        .filter(|k| !k.is_restricted())
         .map(Some)
         .ok_or_else(|| json_err(StatusCode::BAD_REQUEST, format!("invalid kind '{s}'")))
 }
@@ -1150,7 +1870,7 @@ async fn api_naming_preview(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let Some(kind) = MediaKind::parse(&kind_raw) else {
+    let Some(kind) = MediaKind::parse(&kind_raw).filter(|k| !k.is_restricted()) else {
         return json_err(
             StatusCode::BAD_REQUEST,
             format!("invalid kind '{kind_raw}'"),
@@ -1199,6 +1919,63 @@ async fn api_policy_configs_delete(
     json_control_result(st.control.delete_policy_config(&id).await)
 }
 
+async fn api_policy_import(
+    State(st): State<WebAppState>,
+    Extension(crate::EffectiveWebConfig(live)): Extension<crate::EffectiveWebConfig>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if !check_auth(&live, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if let Err(resp) = crate::handlers_media::parse_policy_review_tokens(&body) {
+        return resp;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return json_err(StatusCode::BAD_REQUEST, "expected a policy bundle");
+    };
+    let dry_run = match obj.remove("dry_run") {
+        Some(Value::Bool(value)) => value,
+        None => true,
+        _ => return json_err(StatusCode::BAD_REQUEST, "dry_run must be a boolean"),
+    };
+    if !dry_run
+        && obj
+            .get("plan_id")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "preview the bundle before applying",
+        );
+    }
+    let result = st.control.import_policy_profiles(body, dry_run).await;
+    let did_apply = result.as_ref().is_ok_and(|v| {
+        v.get("applied")
+            .and_then(Value::as_u64)
+            .is_none_or(|n| n > 0)
+    });
+    if !dry_run && did_apply {
+        cache.invalidate_arr_compat().await;
+        cache.invalidate_library_and_wanted().await;
+        cache.invalidate_status().await;
+    }
+    json_control_result(result)
+}
+
+fn parse_policy_dry_run_opt(val: Option<&Value>) -> std::result::Result<bool, Response> {
+    match val {
+        Some(Value::Bool(b)) => Ok(*b),
+        None => Ok(true),
+        Some(_) => Err(json_err(
+            StatusCode::BAD_REQUEST,
+            "dry_run must be a boolean",
+        )),
+    }
+}
+
 async fn api_policy_import_yaml(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
@@ -1211,14 +1988,20 @@ async fn api_policy_import_yaml(
     let Some(yaml) = body.get("yaml").and_then(Value::as_str) else {
         return json_err(StatusCode::BAD_REQUEST, "missing 'yaml'");
     };
-    let dry_run = body
-        .get("dry_run")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let dry_run = match parse_policy_dry_run_opt(body.get("dry_run")) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     match st.control.import_recyclarr_yaml(yaml, dry_run).await {
         Ok(v) => {
-            if !dry_run {
+            let changed = v
+                .get("changed_config_ids")
+                .and_then(Value::as_array)
+                .is_none_or(|a| !a.is_empty());
+            if !dry_run && changed {
                 cache.invalidate_arr_compat().await;
+                cache.invalidate_library_and_wanted().await;
+                cache.invalidate_status().await;
             }
             Json(v).into_response()
         }
@@ -1240,11 +2023,37 @@ async fn api_policy_bundle_sync(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let dry_run = payload.get("dry_run").and_then(Value::as_bool);
-    match st.control.sync_policy_bundle(&id, dry_run).await {
+    let dry_run = match parse_policy_dry_run_opt(payload.get("dry_run")) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let (review_id, preview_rev, content_digest) =
+        match crate::handlers_media::parse_policy_review_tokens(&payload) {
+            Ok(tokens) => tokens,
+            Err(resp) => return resp,
+        };
+    if !dry_run && review_id.is_none() && preview_rev.is_none() {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "preview the policy before applying (review_id or local_preview_revision required)",
+        );
+    }
+    match st
+        .control
+        .sync_policy_bundle_reviewed(
+            &id,
+            Some(dry_run),
+            review_id.as_deref(),
+            preview_rev.as_deref(),
+            content_digest.as_deref(),
+        )
+        .await
+    {
         Ok(v) => {
-            if dry_run != Some(true) {
+            if !dry_run && v.get("applied").and_then(Value::as_bool) == Some(true) {
                 cache.invalidate_arr_compat().await;
+                cache.invalidate_library_and_wanted().await;
+                cache.invalidate_status().await;
             }
             Json(v).into_response()
         }
@@ -1569,79 +2378,158 @@ async fn api_racer_announce_replay(
 // Parity 06: ytdl-sub / Feeds Handlers
 // ---------------------------------------------------------------------------
 
-async fn api_youtube_playlists(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_youtube_playlists(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(
+    control_result_sanitized(
         st.control
             .youtube_channels_list(json!({ "kind": "playlist", "limit": 500 }))
             .await,
     )
 }
 
-async fn api_youtube_presets_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_youtube_presets_list(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_list_presets().await)
+    control_result_sanitized(st.control.youtube_list_presets().await)
 }
 
 async fn api_youtube_presets_upsert(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_upsert_preset(body).await)
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    control_result_sanitized(st.control.youtube_upsert_preset(body).await)
 }
 
 async fn api_youtube_presets_update(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(mut body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id = match validate_safe_id(&id, "preset id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
     }
     if let Some(obj) = body.as_object_mut() {
         obj.insert("id".to_string(), json!(id));
     }
-    json_control_result(st.control.youtube_upsert_preset(body).await)
+    control_result_sanitized(st.control.youtube_upsert_preset(body).await)
 }
 
 async fn api_youtube_presets_delete(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_delete_preset(&id).await)
+    let id = match validate_safe_id(&id, "preset id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.youtube_delete_preset(&id).await)
 }
 
 async fn api_youtube_presets_preview(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_preview_preset(body).await)
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    control_result_sanitized(st.control.youtube_preview_preset(body).await)
 }
 
 async fn api_youtube_cookies_save(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let Some(raw) = body
         .get("cookies_txt")
@@ -1649,66 +2537,129 @@ async fn api_youtube_cookies_save(
         .or_else(|| body.get("cookies"))
         .and_then(Value::as_str)
     else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'cookies_txt'");
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'cookies_txt'");
     };
-    json_control_result(st.control.youtube_save_cookies(raw).await)
+    control_result_sanitized(st.control.youtube_save_cookies(raw).await)
 }
 
-async fn api_youtube_cookies_clear(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_youtube_cookies_clear(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_clear_cookies().await)
+    control_result_sanitized(st.control.youtube_clear_cookies().await)
 }
 
 async fn api_youtube_import_takeout(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_import_takeout(body).await)
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    control_result_sanitized(st.control.youtube_import_takeout(body).await)
 }
 
 async fn api_youtube_sync_cookies_subscriptions(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     body: Option<Json<Value>>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let payload = body.map(|b| b.0).unwrap_or_else(|| json!({}));
-    json_control_result(st.control.youtube_sync_cookies_subscriptions(payload).await)
+    if let Err(resp) = validate_feed_or_preset_object(&payload) {
+        return resp;
+    }
+    control_result_sanitized(st.control.youtube_sync_cookies_subscriptions(payload).await)
 }
 
 async fn api_youtube_import_ytdl_sub(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_import_ytdl_sub(body).await)
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    control_result_sanitized(st.control.youtube_import_ytdl_sub(body).await)
 }
 
-async fn api_youtube_progress(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_youtube_progress(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.youtube_progress().await)
+    control_result_sanitized(st.control.youtube_progress().await)
 }
 
 async fn api_rss_feeds_list(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<RssFeedsQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let bucket_filter = q
         .bucket_id
@@ -1727,124 +2678,441 @@ async fn api_rss_feeds_list(
                     }
                 }
             }
-            Json(v).into_response()
+            json_ok_no_store(v)
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
 async fn api_rss_feeds_add(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let Some(raw_url) = body
+        .get("feed_url")
+        .or_else(|| body.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'url' or 'feed_url'");
+    };
+    if let Err(resp) = validate_public_feed_url(raw_url) {
+        return resp;
+    }
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
     }
     match st.control.rss_add_feed(body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Ok(v) => json_status_no_store(StatusCode::CREATED, v),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
 async fn api_rss_feeds_update(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.rss_update_feed(&id, body).await)
+    let id = match validate_safe_id(&id, "feed id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    control_result_sanitized(st.control.rss_update_feed(&id, body).await)
 }
 
 async fn api_rss_feeds_delete(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.rss_delete_feed(&id).await)
+    let id = match validate_safe_id(&id, "feed id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.rss_delete_feed(&id).await)
 }
 
 async fn api_rss_feeds_poll(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.rss_poll_feed(&id).await)
+    let id = match validate_safe_id(&id, "feed id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.rss_poll_feed(&id).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RssItemsQuery {
     feed_id: Option<String>,
     status: Option<String>,
+    limit: Option<usize>,
 }
+
+const MAX_RSS_FEEDS_FANOUT: usize = 200;
 
 async fn api_rss_items_list(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<RssItemsQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
+
+    let status_filter = q.status.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+
     if let Some(fid) = q
         .feed_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return json_control_result(st.control.rss_list_items(fid, q.status.as_deref()).await);
+        return match st.control.rss_list_items(fid, status_filter).await {
+            Ok(mut val) => {
+                sanitize_operational_json(&mut val);
+                if q.limit.is_some() {
+                    if let Some(arr) = val.get_mut("items").and_then(Value::as_array_mut) {
+                        arr.truncate(limit);
+                        let len = arr.len();
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("count".to_string(), json!(len));
+                        }
+                    } else if let Some(arr) = val.as_array_mut() {
+                        arr.truncate(limit);
+                    }
+                }
+                with_no_store(Json(val).into_response())
+            }
+            Err(e) => with_no_store(monarr_err_response(&e)),
+        };
     }
+
     match st.control.rss_list_feeds().await {
         Ok(feeds_val) => {
             let feeds = feeds_val
-                .get("feeds")
+                .get("items")
                 .and_then(Value::as_array)
+                .or_else(|| feeds_val.get("feeds").and_then(Value::as_array))
                 .or_else(|| feeds_val.as_array())
                 .cloned()
                 .unwrap_or_default();
+            let mut seen_feeds = std::collections::HashSet::new();
+            let mut seen_items = std::collections::HashSet::new();
             let mut all_items = Vec::new();
-            for f in feeds {
-                let Some(fid) = f.get("id").and_then(Value::as_str) else {
+            'feeds: for f in feeds.into_iter().take(MAX_RSS_FEEDS_FANOUT) {
+                if is_restricted_json_value(&f) {
+                    continue;
+                }
+                let Some(fid) = f
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     continue;
                 };
-                if let Ok(items_val) = st.control.rss_list_items(fid, q.status.as_deref()).await {
-                    if let Some(arr) = items_val
-                        .get("items")
-                        .and_then(Value::as_array)
-                        .or_else(|| items_val.as_array())
-                    {
-                        all_items.extend(arr.iter().cloned());
+                if !seen_feeds.insert(fid.to_string()) {
+                    continue;
+                }
+                match st.control.rss_list_items(fid, status_filter).await {
+                    Ok(items_val) => {
+                        if let Some(arr) = items_val
+                            .get("items")
+                            .and_then(Value::as_array)
+                            .or_else(|| items_val.as_array())
+                        {
+                            for item in arr {
+                                if is_restricted_json_value(item) {
+                                    continue;
+                                }
+                                if let Some(item_id) = item
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !seen_items.insert(item_id.to_string()) {
+                                        continue;
+                                    }
+                                }
+                                all_items.push(item.clone());
+                                if all_items.len() >= limit {
+                                    break 'feeds;
+                                }
+                            }
+                        }
                     }
+                    Err(e) if matches!(e, MonarrError::Policy(_)) || e.is_module_unavailable() => {
+                        return with_no_store(monarr_err_response(&e));
+                    }
+                    Err(_) => {}
                 }
             }
-            Json(json!({ "count": all_items.len(), "items": all_items })).into_response()
+            json_ok_no_store(json!({ "count": all_items.len(), "items": all_items }))
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
-async fn api_rss_item_action(
+pub(crate) fn parse_feed_item_action_payload(
+    body: &Value,
+) -> std::result::Result<String, Response> {
+    let Some(obj) = body.as_object() else {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "action payload must be a JSON object",
+        ));
+    };
+    let Some(action) = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    else {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "missing 'action'",
+        ));
+    };
+
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "action"
+                | "operation"
+                | "recycle_operation_id"
+                | "occurrence_id"
+                | "expected_occurrence_id"
+                | "receipt_id"
+                | "expected_receipt_id"
+        ) {
+            return Err(json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                format!("unexpected field '{key}' in action payload"),
+            ));
+        }
+    }
+
+    let action_lc = action.to_ascii_lowercase();
+    if matches!(action_lc.as_str(), "restore_preview" | "restore") {
+        let field_str =
+            |k1: &str, k2: &str, label: &str| -> std::result::Result<String, Response> {
+                obj.get(k1)
+                    .or_else(|| obj.get(k2))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    .map(ToOwned::to_owned)
+                    .ok_or_else(|| {
+                        json_err_no_store(
+                            StatusCode::BAD_REQUEST,
+                            format!("'{action_lc}' requires non-empty '{label}'"),
+                        )
+                    })
+            };
+        let operation = field_str("operation", "recycle_operation_id", "operation")?;
+        let occurrence_id = field_str("occurrence_id", "expected_occurrence_id", "occurrence_id")?;
+        let receipt_id = field_str("receipt_id", "expected_receipt_id", "receipt_id")?;
+        return Ok(json!({
+            "action": action_lc,
+            "operation": operation,
+            "occurrence_id": occurrence_id,
+            "receipt_id": receipt_id,
+        })
+        .to_string());
+    }
+
+    if obj.keys().any(|k| k != "action") {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("unexpected restore fields for '{action}' action"),
+        ));
+    }
+    Ok(action.to_string())
+}
+
+pub(crate) async fn api_rss_item_action(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    let Some(action) = body.get("action").and_then(Value::as_str) else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'action'");
+    let id = match validate_safe_id(&id, "item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
-    json_control_result(st.control.rss_item_action(&id, action).await)
+    let action_payload = match parse_feed_item_action_payload(&body) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.rss_item_action(&id, &action_payload).await)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RssOpmlImportReq {
+    xml: String,
+    #[serde(default)]
+    apply: Option<bool>,
+}
+
+async fn api_rss_opml_export(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    control_result_sanitized(st.control.rss_export_opml().await)
+}
+
+async fn api_rss_opml_import(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let Ok(req) = serde_json::from_slice::<RssOpmlImportReq>(&body) else {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "invalid OPML import payload");
+    };
+    if req.xml.trim().is_empty() {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing or empty 'xml'");
+    }
+    if let Err(resp) = validate_opml_xml_safety(&req.xml) {
+        return resp;
+    }
+    let apply = req.apply.unwrap_or(false);
+    control_result_sanitized(st.control.rss_import_opml(&req.xml, apply).await)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RssPruneRetentionReq {
+    #[serde(default)]
+    apply: Option<bool>,
+}
+
+pub(crate) async fn api_rss_feeds_prune(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let apply = if body.is_empty() {
+        false
+    } else {
+        match serde_json::from_slice::<RssPruneRetentionReq>(&body) {
+            Ok(req) => req.apply.unwrap_or(false),
+            Err(_) => {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    "invalid retention prune payload: expected optional boolean 'apply'",
+                );
+            }
+        }
+    };
+    control_result_sanitized(st.control.rss_prune_retention(apply).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -2448,6 +3716,68 @@ fn format_scan_orphans_response(mut v: Value, want_state: Option<&str>) -> Respo
     Json(v).into_response()
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacementQuery {
+    source: String,
+    alternate: String,
+}
+
+async fn api_guardian_replacement(
+    State(st): State<WebAppState>,
+    Extension(crate::EffectiveWebConfig(live)): Extension<crate::EffectiveWebConfig>,
+    headers: HeaderMap,
+    Query(q): Query<ReplacementQuery>,
+) -> Response {
+    if !check_auth(&live, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(
+        st.control
+            .guardian_review_replacement(&q.source, &q.alternate)
+            .await,
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DuplicateReviewQuery {
+    catalog_item_id: Option<String>,
+    limit: Option<usize>,
+    after: Option<String>,
+}
+
+async fn api_guardian_duplicates(
+    State(st): State<WebAppState>,
+    Extension(crate::EffectiveWebConfig(live)): Extension<crate::EffectiveWebConfig>,
+    headers: HeaderMap,
+    Query(q): Query<DuplicateReviewQuery>,
+) -> Response {
+    if !check_auth(&live, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let limit = q.limit.unwrap_or(10);
+    let item = q.catalog_item_id.as_deref();
+    let after = q.after.as_deref();
+    if limit == 0
+        || (item.is_some() && after.is_some())
+        || [item, after]
+            .into_iter()
+            .flatten()
+            .any(|v| v.trim().is_empty())
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid duplicate review selection",
+        );
+    }
+    json_control_result(
+        st.control
+            .guardian_review_duplicates(item, limit, after)
+            .await,
+    )
+}
+
 async fn api_guardian_orphans_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -2490,26 +3820,70 @@ async fn api_guardian_orphans_scan(State(st): State<WebAppState>, headers: Heade
     json_control_result(st.control.guardian_scan_orphans().await)
 }
 
-async fn api_guardian_orphans_stage(
-    State(st): State<WebAppState>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrphanStageBody {
+    #[serde(default)]
+    ids: Vec<String>,
+    dry_run: Option<bool>,
+    review_digest: Option<String>,
+    policy_digest: Option<String>,
+    #[serde(default)]
+    purge_expired: bool,
+}
+
+async fn reviewed_orphan_stage(
+    st: WebAppState,
+    cache: Arc<WebReadCache>,
     headers: HeaderMap,
     body: Bytes,
+    allow_purge_preview: bool,
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let payload = match parse_optional_json_body(&body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
+    let Ok(request) = serde_json::from_slice::<OrphanStageBody>(&body) else {
+        return json_err(StatusCode::BAD_REQUEST, "invalid orphan staging request");
     };
-    let ids: Option<Vec<String>> = payload.get("ids").and_then(Value::as_array).map(|a| {
-        a.iter()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect()
-    });
-    let dry_run = payload.get("dry_run").and_then(Value::as_bool);
-    json_control_result(st.control.guardian_stage_orphans(ids, dry_run).await)
+    if request.purge_expired {
+        if !allow_purge_preview || !request.ids.is_empty() {
+            return json_err(StatusCode::BAD_REQUEST, "cannot combine purge and staging");
+        }
+        return json_control_result(st.control.guardian_purge_orphans(Some(true)).await);
+    }
+    if request.ids.is_empty() {
+        return json_err(StatusCode::BAD_REQUEST, "select at least one orphan");
+    }
+    let dry_run = request.dry_run.unwrap_or(true);
+    let principal = crate::handlers_transfers::derive_web_principal(&st.cfg, &headers);
+    match st
+        .control
+        .guardian_stage_orphans_reviewed(
+            request.ids,
+            dry_run,
+            &principal,
+            request.review_digest.as_deref(),
+            request.policy_digest.as_deref(),
+        )
+        .await
+    {
+        Ok(report) => {
+            if !dry_run {
+                cache.invalidate_guardian_and_transfers().await;
+            }
+            with_no_store(Json(report).into_response())
+        }
+        Err(error) => crate::handlers_transfers::review_conflict_or_err(&error),
+    }
+}
+
+async fn api_guardian_orphans_stage(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    reviewed_orphan_stage(st, cache, headers, body, false).await
 }
 
 async fn api_guardian_orphans_purge(
@@ -2530,31 +3904,11 @@ async fn api_guardian_orphans_purge(
 
 async fn api_guardian_orphans_clean(
     State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
-    }
-    let payload = match parse_optional_json_body(&body) {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
-    let dry_run = payload.get("dry_run").and_then(Value::as_bool);
-    if payload
-        .get("purge_expired")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return json_control_result(st.control.guardian_purge_orphans(dry_run).await);
-    }
-    let ids: Option<Vec<String>> = payload.get("ids").and_then(Value::as_array).map(|a| {
-        a.iter()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect()
-    });
-    json_control_result(st.control.guardian_stage_orphans(ids, dry_run).await)
+    reviewed_orphan_stage(st, cache, headers, body, true).await
 }
 
 async fn api_guardian_orphans_restore(
@@ -2568,9 +3922,20 @@ async fn api_guardian_orphans_restore(
     json_control_result(st.control.guardian_restore_orphan(&id).await)
 }
 
-async fn api_hygiene_rules_get(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_hygiene_rules_get(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     match st.control.get_redacted_config().await {
         Ok(cfg) => {
@@ -2579,28 +3944,41 @@ async fn api_hygiene_rules_get(State(st): State<WebAppState>, headers: HeaderMap
                 .cloned()
                 .or_else(|| cfg.get("arr").and_then(|a| a.get("cleanuperr")).cloned())
                 .unwrap_or_else(|| json!({}));
-            Json(json!({ "rules": cleanuperr.get("rules").cloned().unwrap_or_else(|| json!([])), "config": cleanuperr })).into_response()
+            json_ok_no_store(json!({
+                "rules": cleanuperr.get("rules").cloned().unwrap_or_else(|| json!([])),
+                "config": cleanuperr,
+            }))
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
 async fn api_hygiene_rules_upsert(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    if !body.is_object() {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "expected JSON object");
     }
     match st
         .control
         .patch_config(json!({ "cleanuperr": body.clone() }))
         .await
     {
-        Ok(_) => Json(json!({ "ok": true, "rule": body })).into_response(),
-        Err(MonarrError::Parse(_)) => Json(json!({ "ok": true, "rule": body })).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Ok(_) => json_ok_no_store(json!({ "ok": true, "rule": body })),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
@@ -2611,11 +3989,19 @@ struct HygieneHistoryQuery {
 
 async fn api_hygiene_history(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<HygieneHistoryQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
     match st.control.cleanuperr_history(limit).await {
@@ -2627,26 +4013,34 @@ async fn api_hygiene_history(
                     }
                 }
             }
-            Json(v).into_response()
+            json_ok_no_store(v)
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
 async fn api_hygiene_execute(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
     let dry_run = payload.get("dry_run").and_then(Value::as_bool);
-    json_control_result(st.control.cleanuperr_execute(dry_run).await)
+    control_result_sanitized(st.control.cleanuperr_execute(dry_run).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -2662,15 +4056,23 @@ struct SubtitlesWantedQuery {
 
 async fn api_subtitles_wanted(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<SubtitlesWantedQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let kind = match parse_optional_kind(q.kind.as_deref()) {
         Ok(k) => k,
-        Err(r) => return r,
+        Err(r) => return with_no_store(r),
     };
     let offset = q.offset.unwrap_or(0);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
@@ -2691,27 +4093,37 @@ async fn api_subtitles_wanted(
     };
     match res {
         Ok(v) => {
-            let items = v
+            let raw_items = v
                 .get("items")
                 .or_else(|| v.get("wanted"))
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let raw_len = raw_items.len();
+            let items: Vec<Value> = raw_items
+                .into_iter()
+                .filter(|item| !is_restricted_json_value(item))
+                .collect();
+            let removed = raw_len.saturating_sub(items.len());
             let already_paginated = v.get("paginated").and_then(Value::as_bool).unwrap_or(false);
             let total = v
                 .get("total")
                 .and_then(Value::as_u64)
-                .map(|n| n as usize)
+                .map(|n| (n as usize).saturating_sub(removed))
                 .unwrap_or(items.len());
             let page: Vec<Value> = if already_paginated {
                 items.into_iter().take(limit).collect()
             } else {
                 items.into_iter().skip(offset).take(limit).collect()
             };
-            Json(json!({ "total": total, "items": page, "offset": offset, "limit": limit }))
-                .into_response()
+            json_ok_no_store(json!({
+                "total": total,
+                "items": page,
+                "offset": offset,
+                "limit": limit,
+            }))
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
@@ -2777,7 +4189,10 @@ mod subtitles_wanted_tests {
             paginated_response,
         });
         let st = WebAppState {
-            cfg: WebConfig::default(),
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("adm-tok")),
+                ..WebConfig::default()
+            },
             control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
             mcp: None,
             events: EventBus::default(),
@@ -2785,12 +4200,23 @@ mod subtitles_wanted_tests {
         (st, ctrl)
     }
 
+    fn admin_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer adm-tok"),
+        );
+        h
+    }
+
     #[tokio::test]
     async fn api_subtitles_wanted_forwards_pagination_and_handles_both_modes() {
         let (st_p, ctrl_p) = test_state(true);
         let resp = api_subtitles_wanted(
             State(st_p),
-            HeaderMap::new(),
+            None,
+            None,
+            admin_headers(),
             Query(SubtitlesWantedQuery {
                 offset: Some(10),
                 limit: Some(25),
@@ -2814,7 +4240,9 @@ mod subtitles_wanted_tests {
         let (st_u, _) = test_state(false);
         let resp_u = api_subtitles_wanted(
             State(st_u),
-            HeaderMap::new(),
+            None,
+            None,
+            admin_headers(),
             Query(SubtitlesWantedQuery {
                 offset: Some(1),
                 limit: Some(1),
@@ -2872,74 +4300,125 @@ fn normalize_subtitle_profile(mut body: Value, id_override: Option<&str>) -> Val
 
 async fn api_subtitles_profiles_list(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.subtitles_list_profiles().await)
+    control_result_sanitized(st.control.subtitles_list_profiles().await)
 }
 
 async fn api_subtitles_profiles_upsert(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let req = normalize_subtitle_profile(body, None);
-    json_control_result(st.control.subtitles_upsert_profile(req).await)
+    control_result_sanitized(st.control.subtitles_upsert_profile(req).await)
 }
 
 async fn api_subtitles_profiles_update(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
+    let id = match validate_safe_id(&id, "profile id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let req = normalize_subtitle_profile(body, Some(&id));
-    json_control_result(st.control.subtitles_upsert_profile(req).await)
+    control_result_sanitized(st.control.subtitles_upsert_profile(req).await)
 }
 
 async fn api_subtitles_profiles_delete(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.subtitles_delete_profile(&id).await)
+    let id = match validate_safe_id(&id, "profile id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.subtitles_delete_profile(&id).await)
 }
 
-async fn api_subtitles_providers(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_subtitles_providers(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let (secrets, cfg) = tokio::join!(st.control.secrets_list(), st.control.get_redacted_config(),);
     let secrets = secrets.unwrap_or_else(|_| json!({}));
     let cfg = cfg.unwrap_or_else(|_| json!({}));
-    let is_configured = |key: &str| {
-        secrets
-            .get("secrets")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|s| {
-                    s.get("key").and_then(Value::as_str) == Some(key)
-                        && s.get("configured")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                })
-            })
+    let credential = |key: &str| {
+        secrets["secrets"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|s| s["key"] == key))
+            .unwrap_or(&Value::Null)
     };
+    let application = credential("media.opensubtitles_api_key");
+    let account = credential("media.opensubtitles_username");
+    let os_configured = application["configured"] == true;
+    let subdl_configured = credential("media.subdl_api_key")["configured"] == true;
     let sub_cfg = cfg
         .get("subtitles")
         .or_else(|| cfg.get("arr").and_then(|a| a.get("subtitles")));
     let provider_enabled = |id: &str, default_enabled: bool| {
+        if let Some(enabled) = secrets["subtitle_providers"][id].as_bool() {
+            return enabled;
+        }
         sub_cfg
             .and_then(|s| s.get("providers"))
             .and_then(|p| p.get(id))
@@ -2947,19 +4426,23 @@ async fn api_subtitles_providers(State(st): State<WebAppState>, headers: HeaderM
             .and_then(Value::as_bool)
             .unwrap_or(default_enabled)
     };
-    Json(json!({
+    json_ok_no_store(json!({
         "providers": [
             {
                 "provider": "opensubtitles",
                 "name": "OpenSubtitles v1",
-                "enabled": provider_enabled("opensubtitles", is_configured("media.opensubtitles_api_key")),
-                "configured": is_configured("media.opensubtitles_api_key"),
+                "enabled": provider_enabled("opensubtitles", os_configured),
+                "configured": os_configured,
+                "api_plan": application["api_plan"],
+                "consumer_vip": application["consumer_vip"],
+                "account_vip": account["account_vip"],
+                "allowed_downloads": account["allowed_downloads"],
             },
             {
                 "provider": "subdl",
                 "name": "SubDL",
-                "enabled": provider_enabled("subdl", is_configured("media.subdl_api_key")),
-                "configured": is_configured("media.subdl_api_key"),
+                "enabled": provider_enabled("subdl", subdl_configured),
+                "configured": subdl_configured,
             },
             {
                 "provider": "podnapisi",
@@ -2975,24 +4458,31 @@ async fn api_subtitles_providers(State(st): State<WebAppState>, headers: HeaderM
             },
         ]
     }))
-    .into_response()
 }
 
 async fn api_subtitles_provider_update(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(mut body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let provider = id.trim().to_ascii_lowercase();
     if !matches!(
         provider.as_str(),
         "opensubtitles" | "subdl" | "podnapisi" | "gestdown"
     ) {
-        return json_err(
+        return json_err_no_store(
             StatusCode::NOT_FOUND,
             format!("unknown subtitle provider '{id}'"),
         );
@@ -3014,7 +4504,7 @@ async fn api_subtitles_provider_update(
                     .secrets_set(sk, json!({ "value": api_key }))
                     .await
                 {
-                    return monarr_err_response(&e);
+                    return with_no_store(monarr_err_response(&e));
                 }
             }
         }
@@ -3029,7 +4519,7 @@ async fn api_subtitles_provider_update(
                     .secrets_set("media.opensubtitles_username", json!({ "value": u }))
                     .await
                 {
-                    return monarr_err_response(&e);
+                    return with_no_store(monarr_err_response(&e));
                 }
             }
             if let Some(p) = obj
@@ -3042,7 +4532,7 @@ async fn api_subtitles_provider_update(
                     .secrets_set("media.opensubtitles_password", json!({ "value": p }))
                     .await
                 {
-                    return monarr_err_response(&e);
+                    return with_no_store(monarr_err_response(&e));
                 }
             }
         }
@@ -3053,44 +4543,53 @@ async fn api_subtitles_provider_update(
     let req = json!({
         "action": "upsert_provider",
         "provider": provider,
+        "enabled": body.get("enabled"),
         "config": body,
     });
     match st.control.subtitles_download(req).await {
         Ok(v) => {
             let _ = st.control.patch_config(patch_body).await;
-            Json(json!({ "ok": true, "provider": provider, "result": v })).into_response()
+            json_ok_no_store(json!({ "ok": true, "provider": provider, "result": v }))
         }
         Err(e) if e.is_module_unavailable() => {
-            json_control_result(st.control.patch_config(patch_body).await)
+            control_result_sanitized(st.control.patch_config(patch_body).await)
         }
-        Err(e) => monarr_err_response(&e),
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
 async fn api_subtitles_provider_test(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let provider = id.trim().to_ascii_lowercase();
     if !matches!(
         provider.as_str(),
         "opensubtitles" | "subdl" | "podnapisi" | "gestdown"
     ) {
-        return json_err(
+        return json_err_no_store(
             StatusCode::NOT_FOUND,
             format!("unknown subtitle provider '{id}'"),
         );
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
-    json_control_result(
+    control_result_sanitized(
         st.control
             .subtitles_download(json!({
                 "action": "test_provider",
@@ -3103,13 +4602,25 @@ async fn api_subtitles_provider_test(
 
 async fn api_subtitles_item_profile(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
+    let id = match validate_safe_id(&id, "item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let profile_id_opt = body
         .get("profile_id")
         .and_then(Value::as_str)
@@ -3126,7 +4637,7 @@ async fn api_subtitles_item_profile(
     } else {
         profile_id_opt.unwrap_or_default()
     };
-    json_control_result(
+    control_result_sanitized(
         st.control
             .subtitles_set_item_profile(&id, &encoded_arg)
             .await,
@@ -3135,51 +4646,87 @@ async fn api_subtitles_item_profile(
 
 async fn api_subtitles_item_tracks(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.subtitles_item_tracks(&id).await)
+    let id = match validate_safe_id(&id, "item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.subtitles_item_tracks(&id).await)
 }
 
 async fn api_subtitles_item_search(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    let payload = match parse_optional_json_body(&body) {
-        Ok(v) => v,
+    let id = match validate_safe_id(&id, "item id") {
+        Ok(id) => id,
         Err(resp) => return resp,
     };
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return with_no_store(resp),
+    };
     let file_id = payload.get("file_id").and_then(Value::as_str);
-    json_control_result(st.control.subtitles_search_item(&id, file_id).await)
+    control_result_sanitized(st.control.subtitles_search_item(&id, file_id).await)
 }
 
 async fn api_subtitles_file_search(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(file_id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
+    let file_id = match validate_safe_id(&file_id, "file id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
     let item_id = payload
         .get("catalog_item_id")
         .or_else(|| payload.get("item_id"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    json_control_result(
+    control_result_sanitized(
         st.control
             .subtitles_search_item(item_id, Some(&file_id))
             .await,
@@ -3188,29 +4735,55 @@ async fn api_subtitles_file_search(
 
 async fn api_subtitles_download(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.subtitles_download(body).await)
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    control_result_sanitized(st.control.subtitles_download(body).await)
 }
 
 async fn api_subtitles_file_download(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(file_id): AxumPath<String>,
     Json(mut body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let file_id = match validate_safe_id(&file_id, "file id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
     }
     if let Some(obj) = body.as_object_mut() {
         obj.entry("media_file_id".to_string())
             .or_insert_with(|| json!(file_id));
     }
-    json_control_result(st.control.subtitles_download(body).await)
+    control_result_sanitized(st.control.subtitles_download(body).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3224,14 +4797,26 @@ struct SubtitleUploadQuery {
 
 async fn api_subtitles_file_upload(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(file_id): AxumPath<String>,
     Query(q): Query<SubtitleUploadQuery>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
+    let file_id = match validate_safe_id(&file_id, "file id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let mut lang = q.lang.or(q.language);
     let mut forced = q.forced;
     let mut hi = q.hi;
@@ -3272,7 +4857,7 @@ async fn api_subtitles_file_upload(
             }
         }
         let Some(bytes) = sub_data.filter(|b| !b.is_empty()) else {
-            return json_err(
+            return json_err_no_store(
                 StatusCode::BAD_REQUEST,
                 "missing subtitle file in multipart payload",
             );
@@ -3309,7 +4894,10 @@ async fn api_subtitles_file_upload(
             match base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
                 Ok(b) => b,
                 Err(_) => {
-                    return json_err(StatusCode::BAD_REQUEST, "invalid base64 subtitle payload")
+                    return json_err_no_store(
+                        StatusCode::BAD_REQUEST,
+                        "invalid base64 subtitle payload",
+                    )
                 }
             }
         } else if let Some(txt) = v
@@ -3319,58 +4907,85 @@ async fn api_subtitles_file_upload(
         {
             txt.as_bytes().to_vec()
         } else {
-            return json_err(StatusCode::BAD_REQUEST, "missing subtitle content");
+            return json_err_no_store(StatusCode::BAD_REQUEST, "missing subtitle content");
         }
     } else {
         body.to_vec()
     };
     if raw_bytes.is_empty() {
-        return json_err(StatusCode::BAD_REQUEST, "empty subtitle payload");
+        return json_err_no_store(StatusCode::BAD_REQUEST, "empty subtitle payload");
     }
+    let safe_filename = match filename {
+        Some(raw) => match validate_safe_single_filename(&raw) {
+            Ok(name) => name,
+            Err(resp) => return resp,
+        },
+        None => "uploaded.srt".to_string(),
+    };
     let content_base64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
     let req = json!({
         "action": "manual_upload",
         "source": "manual_upload",
         "media_file_id": file_id,
-        "filename": filename.unwrap_or_else(|| "uploaded.srt".to_string()),
+        "filename": safe_filename,
         "lang": lang.unwrap_or_else(|| "en".to_string()),
         "forced": forced.unwrap_or(false),
         "hi": hi.unwrap_or(false),
         "content_base64": content_base64,
         "upload_size_bytes": raw_bytes.len(),
     });
-    json_control_result(st.control.subtitles_download(req).await)
+    control_result_sanitized(st.control.subtitles_download(req).await)
 }
 
 async fn api_subtitles_sync(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.subtitles_sync(body).await)
+    control_result_sanitized(st.control.subtitles_sync(body).await)
 }
 
 async fn api_subtitles_track_sync(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
+    let id = match validate_safe_id(&id, "track id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     let mut payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
     if let Some(obj) = payload.as_object_mut() {
         obj.entry("track_id".to_string())
             .or_insert_with(|| json!(id));
     }
-    json_control_result(st.control.subtitles_sync(payload).await)
+    control_result_sanitized(st.control.subtitles_sync(payload).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3380,29 +4995,49 @@ struct SubBlacklistQuery {
 
 async fn api_subtitles_blacklist_list(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<SubBlacklistQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.subtitles_blacklist(q.item_id.as_deref()).await)
+    control_result_sanitized(st.control.subtitles_blacklist(q.item_id.as_deref()).await)
 }
 
 async fn api_subtitles_track_blacklist(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    let payload = match parse_optional_json_body(&body) {
-        Ok(v) => v,
+    let id = match validate_safe_id(&id, "track id") {
+        Ok(id) => id,
         Err(resp) => return resp,
     };
-    json_control_result(
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return with_no_store(resp),
+    };
+    control_result_sanitized(
         st.control
             .subtitles_download(json!({
                 "action": "blacklist_track",
@@ -3415,13 +5050,25 @@ async fn api_subtitles_track_blacklist(
 
 async fn api_subtitles_track_delete(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(
+    let id = match validate_safe_id(&id, "track id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(
         st.control
             .subtitles_download(json!({
                 "action": "delete_track",
@@ -3439,14 +5086,22 @@ struct LimitQuery {
 
 async fn api_subtitles_history(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    json_control_result(st.control.subtitles_history(limit).await)
+    control_result_sanitized(st.control.subtitles_history(limit).await)
 }
 
 async fn api_postprocess_jobs_list(
@@ -3514,13 +5169,13 @@ fn normalize_kometa_rule(mut body: Value, id_override: Option<&str>) -> Value {
             obj.entry("id".to_string()).or_insert_with(|| json!(""));
         }
         obj.entry("name".to_string())
-            .or_insert_with(|| json!("Collection Rule"));
+            .or_insert_with(|| json!(""));
         obj.entry("rule_kind".to_string())
             .or_insert_with(|| json!("collection"));
         obj.entry("media_kind".to_string())
             .or_insert_with(|| json!("movie"));
         obj.entry("enabled".to_string())
-            .or_insert_with(|| json!(true));
+            .or_insert_with(|| json!(false));
         obj.entry("priority".to_string())
             .or_insert_with(|| json!(0));
         obj.entry("plex_section_keys".to_string())
@@ -3562,23 +5217,48 @@ fn normalize_kometa_rule(mut body: Value, id_override: Option<&str>) -> Value {
     body
 }
 
-async fn api_kometa_rules_list(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_kometa_rules_list(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.kometa_list_rules().await)
+    control_result_sanitized(st.control.kometa_list_rules().await)
 }
 
 async fn api_kometa_rules_upsert(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    if body.get("id").and_then(Value::as_str).is_some_and(|s|!s.is_empty()){
+        return json_err_no_store(StatusCode::BAD_REQUEST,"Use the existing rule's update action.");
     }
     let req = normalize_kometa_rule(body, None);
-    json_control_result(st.control.kometa_upsert_rule(req).await)
+    control_result_sanitized(st.control.kometa_upsert_rule(req).await)
 }
 
 fn find_kometa_rule_by_id(list_val: &Value, id: &str) -> Option<Value> {
@@ -3614,64 +5294,111 @@ fn merge_kometa_rule_update(existing: Option<Value>, patch: Value, id: &str) -> 
 
 async fn api_kometa_rules_update(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
+    let id = match validate_safe_id(&id, "rule id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     if !body.is_object() {
-        return json_err(StatusCode::BAD_REQUEST, "expected JSON object");
+        return json_err_no_store(StatusCode::BAD_REQUEST, "expected JSON object");
+    }
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
     }
     let existing = match st.control.kometa_list_rules().await {
         Ok(val) => find_kometa_rule_by_id(&val, &id),
-        Err(e) => return json_control_result(Err(e)),
+        Err(e) => return with_no_store(monarr_err_response(&e)),
     };
+    if existing.is_none(){return json_err_no_store(StatusCode::NOT_FOUND,"Collection rule not found");}
     let req = merge_kometa_rule_update(existing, body, &id);
-    json_control_result(st.control.kometa_upsert_rule(req).await)
+    if let Err(resp) = validate_feed_or_preset_object(&req) {
+        return resp;
+    }
+    control_result_sanitized(st.control.kometa_upsert_rule(req).await)
 }
 
 async fn api_kometa_rules_delete(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.kometa_delete_rule(&id).await)
+    let id = match validate_safe_id(&id, "rule id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.kometa_delete_rule(&id).await)
 }
 
 async fn api_kometa_import_yaml(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let Some(yaml) = body.get("yaml").and_then(Value::as_str) else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'yaml'");
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'yaml'");
     };
     let dry_run = body
         .get("dry_run")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
-    json_control_result(st.control.kometa_import_yaml(yaml, dry_run).await)
+        .unwrap_or(true);
+    control_result_sanitized(st.control.kometa_import_yaml(yaml, dry_run).await)
 }
 
 async fn api_kometa_dry_run(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
     let rule_ids: Option<Vec<String>> =
         payload.get("rule_ids").and_then(Value::as_array).map(|a| {
@@ -3680,21 +5407,32 @@ async fn api_kometa_dry_run(
                 .map(ToOwned::to_owned)
                 .collect()
         });
-    json_control_result(st.control.kometa_dry_run(rule_ids).await)
+    control_result_sanitized(st.control.kometa_dry_run(rule_ids).await)
 }
 
 async fn api_kometa_sync(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
+    if let Err(resp) = validate_feed_or_preset_object(&payload) {
+        return resp;
+    }
     let dry_run = payload.get("dry_run").and_then(Value::as_bool);
     if dry_run == Some(true) {
         let rule_ids: Option<Vec<String>> =
@@ -3705,60 +5443,94 @@ async fn api_kometa_sync(
                     .collect()
             });
         match st.control.kometa_dry_run(rule_ids).await {
-            Ok(v) => return Json(v).into_response(),
+            Ok(v) => return json_ok_no_store(v),
             Err(e) if e.is_module_unavailable() => {}
-            Err(e) => return monarr_err_response(&e),
+            Err(e) => return with_no_store(monarr_err_response(&e)),
         }
     }
-    match st.control.kometa_sync_plex(payload.clone()).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) if e.is_module_unavailable() => {
-            json_control_result(st.control.sync_collections_to_plex(payload).await)
-        }
-        Err(e) => monarr_err_response(&e),
-    }
+    control_result_sanitized(st.control.kometa_sync_plex(payload).await)
 }
 
-async fn api_kometa_overlay_status(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+async fn api_kometa_overlay_status(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    json_control_result(st.control.kometa_overlay_status().await)
+    control_result_sanitized(st.control.kometa_overlay_status().await)
 }
 
 async fn api_kometa_overlay_preview_body(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    let Some(item_id) = body
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    let Some(raw_item_id) = body
         .get("item_id")
         .or_else(|| body.get("catalog_item_id"))
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
     else {
-        return json_err(StatusCode::BAD_REQUEST, "missing 'item_id'");
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'item_id'");
     };
-    json_control_result(st.control.kometa_overlay_preview(&item_id, body).await)
+    let item_id = match validate_safe_id(raw_item_id, "item_id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.kometa_overlay_preview(&item_id, body).await)
 }
 
 async fn api_kometa_overlay_preview_id(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    let payload = match parse_optional_json_body(&body) {
-        Ok(v) => v,
+    let id = match validate_safe_id(&id, "item id") {
+        Ok(id) => id,
         Err(resp) => return resp,
     };
-    json_control_result(st.control.kometa_overlay_preview(&id, payload).await)
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return with_no_store(resp),
+    };
+    if let Err(resp) = validate_feed_or_preset_object(&payload) {
+        return resp;
+    }
+    control_result_sanitized(st.control.kometa_overlay_preview(&id, payload).await)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3781,8 +5553,12 @@ async fn api_kometa_poster_get(
 ) -> Response {
     let principal = maybe_principal.and_then(|Extension(p)| p);
     if let Err(r) = crate::auth::require_authenticated(&st, &headers, principal.as_ref()) {
-        return r;
+        return with_no_store(r);
     }
+    let id = match validate_safe_id(&id, "poster id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
     if is_truthy_param(q.original.as_deref()) {
         if let Ok(v) = st
             .control
@@ -3801,21 +5577,26 @@ async fn api_kometa_poster_get(
                         .and_then(Value::as_str)
                         .unwrap_or("image/jpeg")
                         .to_string();
-                    return (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response();
+                    return with_no_store(
+                        (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response(),
+                    );
                 }
             }
         }
+        return json_err_no_store(StatusCode::NOT_FOUND,"Verified poster backup unavailable");
     }
     if q.overlay_preview == Some(1) {
-        if let Ok(v) = st.control.kometa_overlay_preview(&id, json!({})).await {
+        if let Ok(v) = st.control.kometa_overlay_preview(&id, json!({"show_resolution":true,"show_hdr":true,"show_audio":true})).await {
             if let Some(b64) = v.get("jpeg_base64").and_then(Value::as_str) {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-                    return (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        bytes,
-                    )
-                        .into_response();
+                    return with_no_store(
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jpeg")],
+                            bytes,
+                        )
+                            .into_response(),
+                    );
                 }
             }
         }
@@ -3825,71 +5606,3285 @@ async fn api_kometa_poster_get(
         .artwork_signed(&id, "poster", -1, None, 0, "")
         .await
     {
-        Ok((bytes, ct)) => (StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Ok((bytes, ct)) => {
+            with_no_store((StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response())
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
     }
 }
 
 async fn api_kometa_overlay_apply(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
-    json_control_result(st.control.kometa_overlay_apply(payload).await)
+    if let Err(resp) = validate_feed_or_preset_object(&payload) {
+        return resp;
+    }
+    if let Some(raw_item_id) = payload.get("item_id").and_then(Value::as_str) {
+        if let Err(resp) = validate_safe_id(raw_item_id, "item_id") {
+            return resp;
+        }
+    }
+    control_result_sanitized(st.control.kometa_overlay_apply(payload).await)
 }
 
 async fn api_kometa_overlay_reset(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
-    let item_id = payload.get("item_id").and_then(Value::as_str);
-    json_control_result(st.control.kometa_overlay_reset(item_id).await)
+    let item_id = match payload.get("item_id").and_then(Value::as_str) {
+        Some(raw) => match validate_safe_id(raw, "item_id") {
+            Ok(id) => Some(id),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    control_result_sanitized(st.control.kometa_overlay_reset(item_id.as_deref()).await)
 }
 
 async fn api_retention_item_exempt(
     State(st): State<WebAppState>,
-    Extension(cache): Extension<Arc<WebReadCache>>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     body: Bytes,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id = match validate_safe_id(&id, "item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let payload = match parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return with_no_store(resp),
+    };
+    if let Some(exempt_val) = payload.get("exempt") {
+        if !exempt_val.is_boolean() {
+            return json_err_no_store(StatusCode::BAD_REQUEST, "'exempt' must be a boolean");
+        }
+    }
+    match st.control.guardian_restore_orphan(&id).await {
+        Ok(v) => {
+            if let Some(Extension(cache)) = cache {
+                cache.invalidate_library_and_wanted().await;
+            }
+            json_ok_no_store(v)
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operational Compat Handlers: Bazarr (/bazarr/api/...) & Tautulli (/tautulli/api/v2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct BazarrCompatQuery {
+    apikey: Option<String>,
+    start: Option<usize>,
+    length: Option<usize>,
+}
+
+async fn bazarr_system_status(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<BazarrCompatQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q.apikey.as_deref(),
+    ) {
+        return resp;
+    }
+    match st.control.status_json().await {
+        Ok(mut status) => {
+            sanitize_operational_json(&mut status);
+            strip_internal_paths_and_pii_for_compat(&mut status, 0);
+            json_ok_no_store(json!({
+                "data": {
+                    "bazarr_version": "monarr-compat",
+                    "status": status,
+                }
+            }))
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn bazarr_language_profiles(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<BazarrCompatQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q.apikey.as_deref(),
+    ) {
+        return resp;
+    }
+    match st.control.subtitles_list_profiles().await {
+        Ok(mut profiles) => {
+            sanitize_operational_json(&mut profiles);
+            strip_internal_paths_and_pii_for_compat(&mut profiles, 0);
+            json_ok_no_store(json!({ "data": profiles }))
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn bazarr_wanted_by_kind(
+    st: &WebAppState,
+    eff_cfg_ext: Option<&Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<&Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: &HeaderMap,
+    q: BazarrCompatQuery,
+    kind: MediaKind,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        st,
+        eff_cfg_ext,
+        maybe_principal,
+        headers,
+        q.apikey.as_deref(),
+    ) {
+        return resp;
+    }
+    let offset = q.start.unwrap_or(0);
+    let limit = q.length.unwrap_or(50).clamp(1, 200);
+    let wanted_key = format!("__wanted__:{}?offset={offset}&limit={limit}", kind.as_str());
+    let res = match st.control.subtitles_item_tracks(&wanted_key).await {
+        Ok(v)
+            if v.get("items").and_then(Value::as_array).is_some()
+                || v.get("wanted").and_then(Value::as_array).is_some() =>
+        {
+            Ok(v)
+        }
+        Ok(_) => st.control.wanted_missing(Some(kind)).await,
+        Err(e) if e.is_module_unavailable() => st.control.wanted_missing(Some(kind)).await,
+        Err(e) => Err(e),
+    };
+    match res {
+        Ok(v) => {
+            let raw_items = v
+                .get("items")
+                .or_else(|| v.get("wanted"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let raw_len = raw_items.len();
+            let items: Vec<Value> = raw_items
+                .into_iter()
+                .filter(|item| !is_restricted_json_value(item))
+                .collect();
+            let removed = raw_len.saturating_sub(items.len());
+            let already_paginated = v.get("paginated").and_then(Value::as_bool).unwrap_or(false);
+            let total = v
+                .get("total")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).saturating_sub(removed))
+                .unwrap_or(items.len());
+            let mut page: Value = Value::Array(if already_paginated {
+                items.into_iter().take(limit).collect()
+            } else {
+                items.into_iter().skip(offset).take(limit).collect()
+            });
+            sanitize_operational_json(&mut page);
+            strip_internal_paths_and_pii_for_compat(&mut page, 0);
+            json_ok_no_store(json!({
+                "data": page,
+                "total": total,
+            }))
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn bazarr_episodes_wanted(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<BazarrCompatQuery>,
+) -> Response {
+    bazarr_wanted_by_kind(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q,
+        MediaKind::Tv,
+    )
+    .await
+}
+
+async fn bazarr_movies_wanted(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<BazarrCompatQuery>,
+) -> Response {
+    bazarr_wanted_by_kind(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q,
+        MediaKind::Movie,
+    )
+    .await
+}
+
+async fn bazarr_history_by_kind(
+    st: &WebAppState,
+    eff_cfg_ext: Option<&Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<&Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: &HeaderMap,
+    q: BazarrCompatQuery,
+    expected_kind: MediaKind,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        st,
+        eff_cfg_ext,
+        maybe_principal,
+        headers,
+        q.apikey.as_deref(),
+    ) {
+        return resp;
+    }
+    let limit = q.length.unwrap_or(100).clamp(1, 500);
+    match st.control.subtitles_history(limit).await {
+        Ok(v) => {
+            let raw_items = v
+                .get("items")
+                .or_else(|| v.get("data"))
+                .and_then(Value::as_array)
+                .or_else(|| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut filtered: Vec<Value> = raw_items
+                .into_iter()
+                .filter(|item| !is_restricted_json_value(item))
+                .filter(|item| {
+                    let kind_str = item
+                        .get("kind")
+                        .or_else(|| item.get("media_kind"))
+                        .and_then(Value::as_str);
+                    match kind_str {
+                        Some(k) => MediaKind::parse(k) == Some(expected_kind),
+                        None => true,
+                    }
+                })
+                .collect();
+            let total = filtered.len();
+            let mut data = Value::Array(std::mem::take(&mut filtered));
+            sanitize_operational_json(&mut data);
+            strip_internal_paths_and_pii_for_compat(&mut data, 0);
+            json_ok_no_store(json!({
+                "data": data,
+                "total": total,
+            }))
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn bazarr_history_episodes(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<BazarrCompatQuery>,
+) -> Response {
+    bazarr_history_by_kind(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q,
+        MediaKind::Tv,
+    )
+    .await
+}
+
+async fn bazarr_history_movies(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<BazarrCompatQuery>,
+) -> Response {
+    bazarr_history_by_kind(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q,
+        MediaKind::Movie,
+    )
+    .await
+}
+
+async fn bazarr_subtitles_download(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<BazarrCompatQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q.apikey.as_deref(),
+    ) {
+        return resp;
+    }
+    if !body.is_object() {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "expected JSON object");
+    }
+    if let Err(resp) = validate_feed_or_preset_object(&body) {
+        return resp;
+    }
+    let Some(target_id) = body
+        .get("id")
+        .or_else(|| body.get("media_file_id"))
+        .or_else(|| body.get("sonarrEpisodeId"))
+        .or_else(|| body.get("radarrId"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+    else {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "missing subtitle target identifier",
+        );
+    };
+    if let Err(resp) = validate_safe_id(&target_id, "subtitle target id") {
+        return resp;
+    }
+    if let Some(fname) = body.get("filename").and_then(Value::as_str) {
+        if let Err(resp) = validate_safe_single_filename(fname) {
+            return resp;
+        }
+    }
+    match st.control.subtitles_download(body).await {
+        Ok(mut res) => {
+            sanitize_operational_json(&mut res);
+            strip_internal_paths_and_pii_for_compat(&mut res, 0);
+            json_ok_no_store(json!({ "data": res }))
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TautulliQuery {
+    cmd: Option<String>,
+    apikey: Option<String>,
+    account_id: Option<String>,
+    section_key: Option<String>,
+    user_id: Option<String>,
+    length: Option<usize>,
+}
+
+fn tautulli_error(status: StatusCode, msg: &str) -> Response {
+    with_no_store(
+        (
+            status,
+            Json(json!({
+                "response": {
+                    "result": "error",
+                    "message": msg,
+                }
+            })),
+        )
+            .into_response(),
+    )
+}
+
+fn tautulli_ok(mut data: Value) -> Response {
+    sanitize_operational_json(&mut data);
+    strip_internal_paths_and_pii_for_compat(&mut data, 0);
+    with_no_store(
+        Json(json!({
+            "response": {
+                "result": "success",
+                "message": null,
+                "data": data,
+            }
+        }))
+        .into_response(),
+    )
+}
+
+async fn tautulli_api_v2(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<TautulliQuery>,
+) -> Response {
+    let caller = match require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        q.apikey.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let cmd = q
+        .cmd
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if cmd.is_empty() {
+        return tautulli_error(StatusCode::BAD_REQUEST, "missing required 'cmd' parameter");
+    }
+
+    let requested_user = match q
+        .user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_safe_id(raw, "user_id") {
+            Ok(id) => Some(id),
+            Err(_) => return tautulli_error(StatusCode::BAD_REQUEST, "invalid 'user_id'"),
+        },
+        None => None,
+    };
+
+    match cmd.as_str() {
+        "arnold" | "status" | "get_server_info" => {
+            let res = match st.control.plex_status().await {
+                Ok(v) => Ok(v),
+                Err(e) if e.is_module_unavailable() => st.control.status_json().await,
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(v) => tautulli_ok(v),
+                Err(e) => with_no_store(monarr_err_response(&e)),
+            }
+        }
+        "get_activity" => match st.control.plex_sessions().await {
+            Ok(mut v) => {
+                let mut allowed: Vec<&str> = Vec::new();
+                if caller.is_session_user {
+                    allowed.push(caller.principal_id.as_str());
+                    if let Some(ref uname) = caller.username {
+                        allowed.push(uname.as_str());
+                    }
+                } else if let Some(ref uid) = requested_user {
+                    allowed.push(uid.as_str());
+                }
+                filter_foreign_user_activity(&mut v, &allowed, 0);
+                tautulli_ok(v)
+            }
+            Err(e) => with_no_store(monarr_err_response(&e)),
+        },
+        "get_history" => {
+            let acct_opt = q
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sec_opt = q
+                .section_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if acct_opt.is_some() || sec_opt.is_some() {
+                let (Some(raw_acct), Some(raw_sec)) = (acct_opt, sec_opt) else {
+                    return tautulli_error(
+                        StatusCode::BAD_REQUEST,
+                        "both 'account_id' and 'section_key' are required for scoped history",
+                    );
+                };
+                let Ok(acct) = validate_safe_id(raw_acct, "account_id") else {
+                    return tautulli_error(StatusCode::BAD_REQUEST, "invalid 'account_id'");
+                };
+                let Ok(sec) = validate_safe_id(raw_sec, "section_key") else {
+                    return tautulli_error(StatusCode::BAD_REQUEST, "invalid 'section_key'");
+                };
+                if caller.is_session_user
+                    && !acct.eq_ignore_ascii_case(&caller.principal_id)
+                    && caller
+                        .username
+                        .as_deref()
+                        .is_none_or(|u| !acct.eq_ignore_ascii_case(u))
+                {
+                    return tautulli_error(
+                        StatusCode::FORBIDDEN,
+                        "forbidden: cannot query foreign user history",
+                    );
+                }
+                match st
+                    .control
+                    .plex_history_aggregate(&caller.principal_id, &acct, &sec)
+                    .await
+                {
+                    Ok(mut v) => {
+                        filter_foreign_user_activity(&mut v, &[acct.as_str()], 0);
+                        if let Some(limit) = q.length.map(|n| n.clamp(1, 500)) {
+                            for key in ["items", "data", "history", "records"] {
+                                if let Some(arr) = v.get_mut(key).and_then(Value::as_array_mut) {
+                                    arr.truncate(limit);
+                                }
+                            }
+                        }
+                        tautulli_ok(v)
+                    }
+                    Err(e) => with_no_store(monarr_err_response(&e)),
+                }
+            } else {
+                match st.control.telemetry_summary().await {
+                    Ok(mut v) => {
+                        let mut allowed: Vec<&str> = Vec::new();
+                        if caller.is_session_user {
+                            allowed.push(caller.principal_id.as_str());
+                            if let Some(ref uname) = caller.username {
+                                allowed.push(uname.as_str());
+                            }
+                        } else if let Some(ref uid) = requested_user {
+                            allowed.push(uid.as_str());
+                        }
+                        filter_foreign_user_activity(&mut v, &allowed, 0);
+                        tautulli_ok(v)
+                    }
+                    Err(e) => with_no_store(monarr_err_response(&e)),
+                }
+            }
+        }
+        "get_libraries" => match st.control.plex_library_enrichment().await {
+            Ok(v) => tautulli_ok(v),
+            Err(e) => with_no_store(monarr_err_response(&e)),
+        },
+        _ => tautulli_error(StatusCode::BAD_REQUEST, "unsupported Tautulli command"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 1.8 Native Media Files, Release Parser, Filters, Music & Offline Import
+// ---------------------------------------------------------------------------
+
+fn scrub_arr_field_secrets_inner(val: &mut Value, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                scrub_arr_field_secrets_inner(item, depth + 1);
+            }
+        }
+        Value::Object(map) => {
+            let is_secret_field = map.get("name").and_then(Value::as_str).is_some_and(|n| {
+                let norm: String = n
+                    .chars()
+                    .filter(|c| *c != '_' && *c != '-' && !c.is_whitespace())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                [
+                    "password",
+                    "passkey",
+                    "apikey",
+                    "secret",
+                    "token",
+                    "cookie",
+                    "auth",
+                    "credential",
+                    "pin",
+                    "privatekey",
+                    "accesskey",
+                ]
+                .iter()
+                .any(|kw| norm.contains(kw))
+            }) || map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("password"))
+                || map.get("privacy").and_then(Value::as_str).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("password") || p.eq_ignore_ascii_case("apikey")
+                });
+            if is_secret_field {
+                for vkey in ["value", "defaultValue"] {
+                    if let Some(slot) = map.get_mut(vkey) {
+                        if !slot.is_null() {
+                            *slot = Value::String("***REDACTED***".to_string());
+                        }
+                    }
+                }
+            }
+            for v in map.values_mut() {
+                scrub_arr_field_secrets_inner(v, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scrub_arr_field_secrets(val: &mut Value) {
+    sanitize_operational_json(val);
+    scrub_arr_field_secrets_inner(val, 0);
+}
+
+fn normalize_native_file_domain(
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, Response> {
+    let Some(d) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let lower = d.to_ascii_lowercase();
+    match lower.as_str() {
+        "tv" | "series" => Ok(Some("tv".to_string())),
+        "movie" | "movies" => Ok(Some("movie".to_string())),
+        "music" | "audio" => Ok(Some("music".to_string())),
+        _ => Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported media file domain '{d}'"),
+        )),
+    }
+}
+
+fn validate_native_file_edit_patch(patch: &Value) -> std::result::Result<(), Response> {
+    if is_restricted_json_value(patch) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "restricted media kind is not permitted on this endpoint",
+        ));
+    }
+    let Some(obj) = patch.as_object() else {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "file metadata update must be a JSON object",
+        ));
+    };
+    for forbidden in [
+        "path",
+        "relativePath",
+        "relative_path",
+        "originalFilePath",
+        "original_file_path",
+        "file_path",
+        "size",
+        "size_bytes",
+    ] {
+        if obj.contains_key(forbidden) {
+            return Err(json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                format!("mutating immutable field '{forbidden}' is not allowed"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeFilesQuery {
+    domain: Option<String>,
+}
+
+async fn api_native_library_item_files_list(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<NativeFilesQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id = match validate_safe_id(&id, "catalog item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let domain = match normalize_native_file_domain(q.domain.as_deref()) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(
+        st.control
+            .native_library_files_list(Some(&id), domain.as_deref())
+            .await,
+    )
+}
+
+async fn api_native_library_item_file_get(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath((id, file_id)): AxumPath<(String, String)>,
+    Query(q): Query<NativeFilesQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id = match validate_safe_id(&id, "catalog item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let file_id = match validate_safe_id(&file_id, "file id") {
+        Ok(fid) => fid,
+        Err(resp) => return resp,
+    };
+    let domain = match normalize_native_file_domain(q.domain.as_deref()) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    match st
+        .control
+        .native_library_files_list(Some(&id), domain.as_deref())
+        .await
+    {
+        Ok(val) => {
+            let files = val
+                .get("files")
+                .or_else(|| val.get("items"))
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array());
+            let matched = files.and_then(|arr| {
+                arr.iter().find(|entry| {
+                    !is_restricted_json_value(entry)
+                        && ["id", "file_id", "compat_id"].iter().any(|k| {
+                            entry.get(*k).is_some_and(|v| match v {
+                                Value::String(s) => s == &file_id,
+                                Value::Number(n) => n.to_string() == file_id,
+                                _ => false,
+                            })
+                        })
+                })
+            });
+            match matched {
+                Some(entry) => json_ok_no_store(entry.clone()),
+                None => json_err_no_store(
+                    StatusCode::NOT_FOUND,
+                    format!("file '{file_id}' not found on catalog item '{id}'"),
+                ),
+            }
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_library_item_file_edit(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
+    headers: HeaderMap,
+    AxumPath((id, file_id)): AxumPath<(String, String)>,
+    Query(q): Query<NativeFilesQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id = match validate_safe_id(&id, "catalog item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let fid: u64 = match file_id.trim().parse::<u64>().ok().filter(|&n| n > 0) {
+        Some(n) => n,
+        None => {
+            return json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                "file_id must be a positive integer",
+            );
+        }
+    };
+    let domain = match normalize_native_file_domain(
+        q.domain
+            .as_deref()
+            .or_else(|| body.get("domain").and_then(Value::as_str)),
+    ) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_native_file_edit_patch(&body) {
+        return resp;
+    }
+    match st
+        .control
+        .native_library_files_edit(Some(&id), domain.as_deref(), vec![(fid, body)])
+        .await
+    {
+        Ok(v) => {
+            if let Some(Extension(cache)) = cache {
+                cache.invalidate_library_and_wanted().await;
+            }
+            json_ok_no_store(v)
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_library_files_bulk_edit(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
+    headers: HeaderMap,
+    Query(q): Query<NativeFilesQuery>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let catalog_item_id = match body
+        .get("catalog_item_id")
+        .or_else(|| body.get("item_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_safe_id(raw, "catalog_item_id") {
+            Ok(id) => Some(id),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    let domain = match normalize_native_file_domain(
+        q.domain
+            .as_deref()
+            .or_else(|| body.get("domain").and_then(Value::as_str)),
+    ) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    let raw_list = body
+        .get("updates")
+        .or_else(|| body.get("files"))
+        .and_then(Value::as_array)
+        .or_else(|| body.as_array());
+    let Some(entries) = raw_list else {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "missing 'updates' array for bulk file metadata edit",
+        );
+    };
+    if entries.is_empty() || entries.len() > 200 {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "bulk file edit requires between 1 and 200 entries",
+        );
+    }
+    let mut updates: Vec<(u64, Value)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Err(resp) = validate_native_file_edit_patch(entry) {
+            return resp;
+        }
+        let fid = entry
+            .get("id")
+            .or_else(|| entry.get("file_id"))
+            .and_then(|v| match v {
+                Value::Number(n) => n.as_u64(),
+                Value::String(s) => s.trim().parse::<u64>().ok(),
+                _ => None,
+            })
+            .filter(|&n| n > 0);
+        let Some(fid) = fid else {
+            return json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                "each file edit entry requires a positive integer 'id'",
+            );
+        };
+        updates.push((fid, entry.clone()));
+    }
+    match st
+        .control
+        .native_library_files_edit(catalog_item_id.as_deref(), domain.as_deref(), updates)
+        .await
+    {
+        Ok(v) => {
+            if let Some(Extension(cache)) = cache {
+                cache.invalidate_library_and_wanted().await;
+            }
+            json_ok_no_store(v)
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_library_file_verify_audio(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath((id, file_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id = match validate_safe_id(&id, "catalog item id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let file_id = match validate_safe_id(&file_id, "file id") {
+        Ok(fid) => fid,
+        Err(resp) => return resp,
+    };
+    control_result_sanitized(st.control.native_verify_audio_file(&id, &file_id).await)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ParseReleaseQuery {
+    title: Option<String>,
+}
+
+fn render_parsed_release_response(raw_title: &str) -> Response {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.chars().any(char::is_control) {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "invalid or empty 'title'");
+    }
+    let parsed = monarr_scoring::parse_release(trimmed);
+    let mut custom_formats: Vec<String> = Vec::new();
+    if parsed.is_proper {
+        custom_formats.push("Proper".to_string());
+    }
+    if parsed.is_repack {
+        custom_formats.push("Repack".to_string());
+    }
+    if parsed.is_lossless_audio {
+        custom_formats.push("Lossless Audio".to_string());
+    }
+    if let Some(ref ed) = parsed.edition {
+        if !ed.trim().is_empty() {
+            custom_formats.push(ed.clone());
+        }
+    }
+    if let Some(ref ft) = parsed.format_tag {
+        if !ft.trim().is_empty() {
+            custom_formats.push(ft.clone());
+        }
+    }
+    json_ok_no_store(json!({
+        "title": parsed.clean_title,
+        "quality": parsed.quality_label,
+        "languages": parsed.languages,
+        "custom_formats": custom_formats,
+        "parsed": parsed,
+    }))
+}
+
+async fn api_native_library_parse_get(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<ParseReleaseQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let Some(title) = q.title.as_deref() else {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'title' query parameter");
+    };
+    render_parsed_release_response(title)
+}
+
+async fn api_native_library_parse_post(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let Some(title) = body
+        .get("title")
+        .or_else(|| body.get("release_title"))
+        .and_then(Value::as_str)
+    else {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'title'");
+    };
+    render_parsed_release_response(title)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeFiltersQuery {
+    domain: Option<String>,
+}
+
+enum NativeFilterBackend {
+    Arr(&'static str),
+    Indexers,
+}
+
+fn resolve_native_filter_backend(
+    raw: Option<&str>,
+) -> std::result::Result<NativeFilterBackend, Response> {
+    let dom = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("tv")
+        .to_ascii_lowercase();
+    match dom.as_str() {
+        "tv" | "series" | "sonarr" => Ok(NativeFilterBackend::Arr("sonarr")),
+        "movie" | "movies" | "radarr" => Ok(NativeFilterBackend::Arr("radarr")),
+        "music" | "lidarr" => Ok(NativeFilterBackend::Arr("lidarr")),
+        "indexer" | "indexers" | "prowlarr" => Ok(NativeFilterBackend::Indexers),
+        _ => Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported filter domain '{dom}'"),
+        )),
+    }
+}
+
+async fn api_native_filters_list(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<NativeFiltersQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let backend = match resolve_native_filter_backend(q.domain.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let res = match backend {
+        NativeFilterBackend::Arr(arr_domain) => {
+            st.control
+                .arr_compat_custom_filters(arr_domain, "native", json!({ "action": "list" }))
+                .await
+        }
+        NativeFilterBackend::Indexers => st.control.prowlarr_custom_filters_list("native").await,
+    };
+    match res {
+        Ok(mut val) => {
+            scrub_arr_field_secrets(&mut val);
+            with_no_store(Json(val).into_response())
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_filters_create(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<NativeFiltersQuery>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    if !body.is_object() {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "expected JSON object");
+    }
+    if is_restricted_json_value(&body) {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "restricted media kind is not permitted on this endpoint",
+        );
+    }
+    let raw_domain = q
+        .domain
+        .as_deref()
+        .or_else(|| body.get("domain").and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+    let backend = match resolve_native_filter_backend(raw_domain.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    scrub_arr_field_secrets(&mut body);
+    let res = match backend {
+        NativeFilterBackend::Arr(arr_domain) => {
+            st.control
+                .arr_compat_custom_filters(
+                    arr_domain,
+                    "native",
+                    json!({ "action": "upsert", "filter": body }),
+                )
+                .await
+        }
+        NativeFilterBackend::Indexers => {
+            st.control
+                .prowlarr_custom_filter_upsert("native", None, body)
+                .await
+        }
+    };
+    match res {
+        Ok(mut val) => {
+            scrub_arr_field_secrets(&mut val);
+            with_no_store((StatusCode::CREATED, Json(val)).into_response())
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_filters_update(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<NativeFiltersQuery>,
+    Json(mut body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id_num: i64 = match id.trim().parse::<i64>().ok().filter(|&n| n > 0) {
+        Some(n) => n,
+        None => {
+            return json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                "filter id must be a positive integer",
+            );
+        }
+    };
+    if !body.is_object() {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "expected JSON object");
+    }
+    if is_restricted_json_value(&body) {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "restricted media kind is not permitted on this endpoint",
+        );
+    }
+    let raw_domain = q
+        .domain
+        .as_deref()
+        .or_else(|| body.get("domain").and_then(Value::as_str))
+        .map(ToOwned::to_owned);
+    let backend = match resolve_native_filter_backend(raw_domain.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    scrub_arr_field_secrets(&mut body);
+    let res = match backend {
+        NativeFilterBackend::Arr(arr_domain) => {
+            st.control
+                .arr_compat_custom_filters(
+                    arr_domain,
+                    "native",
+                    json!({ "action": "upsert", "id": id_num, "filter": body }),
+                )
+                .await
+        }
+        NativeFilterBackend::Indexers => {
+            st.control
+                .prowlarr_custom_filter_upsert("native", Some(id_num), body)
+                .await
+        }
+    };
+    match res {
+        Ok(mut val) => {
+            scrub_arr_field_secrets(&mut val);
+            with_no_store(Json(val).into_response())
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_filters_delete(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<NativeFiltersQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let id_num: i64 = match id.trim().parse::<i64>().ok().filter(|&n| n > 0) {
+        Some(n) => n,
+        None => {
+            return json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                "filter id must be a positive integer",
+            );
+        }
+    };
+    let backend = match resolve_native_filter_backend(q.domain.as_deref()) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    match backend {
+        NativeFilterBackend::Arr(arr_domain) => control_result_sanitized(
+            st.control
+                .arr_compat_custom_filters(
+                    arr_domain,
+                    "native",
+                    json!({ "action": "delete", "id": id_num }),
+                )
+                .await,
+        ),
+        NativeFilterBackend::Indexers => match st
+            .control
+            .prowlarr_custom_filter_delete("native", id_num)
+            .await
+        {
+            Ok(deleted) => json_ok_no_store(json!({ "deleted": deleted, "id": id_num })),
+            Err(e) => with_no_store(monarr_err_response(&e)),
+        },
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MusicAlbumsQuery {
+    artist_id: Option<u64>,
+}
+
+async fn api_native_music_artists_list(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    match st.control.music_catalog_snapshot(None).await {
+        Ok(v) => {
+            let artists = v.get("artists").cloned().unwrap_or_else(|| v.clone());
+            json_ok_no_store(json!({ "artists": artists }))
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_music_artist_get(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let artist_id: u64 = match id.trim().parse::<u64>().ok().filter(|&n| n > 0) {
+        Some(n) => n,
+        None => {
+            return json_err_no_store(
+                StatusCode::BAD_REQUEST,
+                "artist id must be a positive integer",
+            );
+        }
+    };
+    control_result_sanitized(st.control.music_catalog_snapshot(Some(artist_id)).await)
+}
+
+async fn api_native_music_albums_list(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<MusicAlbumsQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    match st.control.music_catalog_snapshot(q.artist_id).await {
+        Ok(v) => {
+            let albums = v.get("albums").cloned().unwrap_or_else(|| json!([]));
+            json_ok_no_store(json!({ "albums": albums }))
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_music_albums_monitor(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let Some(raw_ids) = body
+        .get("album_ids")
+        .or_else(|| body.get("albumIds"))
+        .and_then(Value::as_array)
+    else {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'album_ids' array");
+    };
+    let Some(monitored) = body.get("monitored").and_then(Value::as_bool) else {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'monitored' boolean");
+    };
+    if raw_ids.is_empty() || raw_ids.len() > 250 {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "album_ids must contain between 1 and 250 items",
+        );
+    }
+    let mut album_ids = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        let s = match raw {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => {
+                return json_err_no_store(
+                    StatusCode::BAD_REQUEST,
+                    "album_ids entries must be strings or integers",
+                );
+            }
+        };
+        let safe = match validate_safe_id(&s, "album_id") {
+            Ok(id) => id,
+            Err(resp) => return resp,
+        };
+        album_ids.push(safe);
+    }
+    match st.control.music_albums_monitor(album_ids, monitored).await {
+        Ok(v) => {
+            if let Some(Extension(cache)) = cache {
+                cache.invalidate_library_and_wanted().await;
+            }
+            json_ok_no_store(v)
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MusicRetagQuery {
+    artist_id: Option<String>,
+    album_id: Option<String>,
+}
+
+async fn api_native_music_retag_preview(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<MusicRetagQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let artist_id = match q
+        .artist_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_safe_id(raw, "artist_id") {
+            Ok(id) => Some(id),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    let album_id = match q
+        .album_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match validate_safe_id(raw, "album_id") {
+            Ok(id) => Some(id),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    control_result_sanitized(
+        st.control
+            .music_retag_preview(artist_id.as_deref(), album_id.as_deref())
+            .await,
+    )
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MusicHistoryQuery {
+    artist_id: Option<u64>,
+    album_id: Option<u64>,
+    page: Option<u32>,
+    page_size: Option<u32>,
+    ascending: Option<bool>,
+}
+
+async fn api_native_music_history(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Query(q): Query<MusicHistoryQuery>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let query = monarr_core::LidarrHistoryQuery {
+        since: None,
+        artist_ids: q.artist_id.into_iter().collect(),
+        album_id: q.album_id,
+        download_id: None,
+        event_types: Vec::new(),
+        include_artist: true,
+        include_album: true,
+        include_track: true,
+        ascending: q.ascending.unwrap_or(false),
+        page: q.page,
+        page_size: q.page_size.unwrap_or(50).clamp(1, 200),
+    };
+    control_result_sanitized(st.control.lidarr_history(query).await)
+}
+
+async fn api_native_music_rss_sync(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    let idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    control_result_sanitized(
+        st.control
+            .lidarr_command_execute(json!({ "name": "RssSync" }), idem)
+            .await,
+    )
+}
+
+async fn api_native_music_refresh_metadata(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
     let payload = match parse_optional_json_body(&body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return with_no_store(resp),
     };
-    let exempt = payload
-        .get("exempt")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    match st.control.guardian_restore_orphan(&id).await {
-        Ok(v) => {
-            cache.invalidate_library_and_wanted().await;
-            Json(v).into_response()
+    let mut cmd = json!({ "name": "RefreshArtist" });
+    if let Some(aid) = payload
+        .get("artist_id")
+        .or_else(|| payload.get("artistId"))
+        .and_then(Value::as_u64)
+    {
+        if let Some(obj) = cmd.as_object_mut() {
+            obj.insert("artistId".to_string(), json!(aid));
         }
-        Err(MonarrError::Policy(msg)) => json_err(StatusCode::FORBIDDEN, msg),
-        Err(_) => Json(json!({
-            "ok": true,
-            "item_id": id,
-            "exempt": exempt,
-        }))
-        .into_response(),
+    }
+    let idem = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    control_result_sanitized(st.control.lidarr_command_execute(cmd, idem).await)
+}
+
+fn validate_offline_import_payload(
+    body: &Value,
+    allowed_apps: &[&str],
+) -> std::result::Result<(), Response> {
+    let Some(obj) = body.as_object() else {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "expected JSON object",
+        ));
+    };
+    if is_restricted_json_value(body) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "restricted media kind is not permitted on this endpoint",
+        ));
+    }
+    let Some(app) = obj
+        .get("app")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(json_err_no_store(StatusCode::BAD_REQUEST, "missing 'app'"));
+    };
+    if !allowed_apps.iter().any(|a| app.eq_ignore_ascii_case(a)) {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported offline import app '{app}'"),
+        ));
+    }
+    let Some(snap) = obj
+        .get("snapshot_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "missing 'snapshot_path'",
+        ));
+    };
+    validate_safe_path_or_template(snap, "snapshot_path")?;
+    Ok(())
+}
+
+async fn api_native_transition_import_books(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    if let Err(resp) = validate_offline_import_payload(&body, &["readarr", "chaptarr", "listenarr"])
+    {
+        return resp;
+    }
+    let mutating = body
+        .get("stage")
+        .or_else(|| body.get("apply"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match st.control.transition_import_books(body).await {
+        Ok(v) => {
+            if mutating {
+                if let Some(Extension(cache)) = cache {
+                    cache.invalidate_library_and_wanted().await;
+                }
+            }
+            json_ok_no_store(v)
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_transition_import_comics(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    cache: Option<Extension<Arc<WebReadCache>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    if let Err(resp) =
+        validate_offline_import_payload(&body, &["kapowarr", "mylar3", "suwayomi", "kaizoku"])
+    {
+        return resp;
+    }
+    let mutating = body
+        .get("stage")
+        .or_else(|| body.get("apply"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match st.control.transition_import_comics(body).await {
+        Ok(v) => {
+            if mutating {
+                if let Some(Extension(cache)) = cache {
+                    cache.invalidate_library_and_wanted().await;
+                }
+            }
+            json_ok_no_store(v)
+        }
+        Err(e) => with_no_store(monarr_err_response(&e)),
+    }
+}
+
+async fn api_native_books_variants_evaluate(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    if !body.is_object() {
+        return json_err_no_store(StatusCode::BAD_REQUEST, "expected JSON object");
+    }
+    if is_restricted_json_value(&body) {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "restricted media kind is not permitted on this endpoint",
+        );
+    }
+    control_result_sanitized(st.control.books_evaluate_variants(body).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::AuthPrincipal;
+    use async_trait::async_trait;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use monarr_core::config::WebConfig;
+    use monarr_core::{EventBus, ModuleDescriptor, ModuleId, Result, SecretString};
+    use monarr_kernel::ControlPlane;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    struct RssMockControl {
+        feeds_payload: Value,
+        items_by_feed: HashMap<String, Vec<Value>>,
+        recorded_calls: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl RssMockControl {
+        fn new(feeds_payload: Value, items_by_feed: HashMap<String, Vec<Value>>) -> Self {
+            Self {
+                feeds_payload,
+                items_by_feed,
+                recorded_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Option<String>)> {
+            self.recorded_calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for RssMockControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::Policy("not implemented in mock".into()))
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, patch: Value) -> Result<Value> {
+            Ok(patch)
+        }
+        async fn rss_list_feeds(&self) -> Result<Value> {
+            Ok(self.feeds_payload.clone())
+        }
+        async fn rss_list_items(&self, feed_id: &str, status: Option<&str>) -> Result<Value> {
+            self.recorded_calls
+                .lock()
+                .unwrap()
+                .push((feed_id.to_string(), status.map(str::to_string)));
+            let mut items = self.items_by_feed.get(feed_id).cloned().unwrap_or_default();
+            if let Some(st) = status.map(str::trim).filter(|s| !s.is_empty()) {
+                items.retain(|it| {
+                    it.get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(st))
+                });
+            }
+            Ok(json!({ "total": items.len(), "count": items.len(), "items": items }))
+        }
+    }
+
+    fn make_state(control: Arc<dyn ControlPlane>, token: Option<&str>) -> WebAppState {
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: token.map(|t| SecretString::new(t.to_string())),
+                auth_bypass_local_lan: false,
+                ..Default::default()
+            },
+            control,
+            mcp: None,
+            events: EventBus::default(),
+        }
+    }
+
+    async fn get_json(app: &Router, uri: &str, token: Option<&str>) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method("GET").uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    fn make_principal(is_admin: bool) -> AuthPrincipal {
+        AuthPrincipal {
+            kind: "session".to_string(),
+            user_id: Some(if is_admin { "u-admin" } else { "u-viewer" }.to_string()),
+            username: if is_admin { "admin" } else { "viewer" }.to_string(),
+            role: if is_admin { "admin" } else { "viewer" }.to_string(),
+            is_admin,
+            movie_quota_limit: None,
+            tv_quota_limit: None,
+            raw_user: None,
+        }
+    }
+
+    fn sample_items_by_feed() -> HashMap<String, Vec<Value>> {
+        HashMap::from([
+            (
+                "rss-1".to_string(),
+                vec![
+                    json!({ "id": "item-1", "feed_id": "rss-1", "status": "downloaded" }),
+                    json!({ "id": "item-2", "feed_id": "rss-1", "status": "queued" }),
+                ],
+            ),
+            (
+                "rss-2".to_string(),
+                vec![json!({ "id": "item-3", "feed_id": "rss-2", "status": "downloaded" })],
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn rss_items_combined_listing_maps_real_and_legacy_shapes_and_preserves_filters() {
+        let by_feed = sample_items_by_feed();
+
+        // Real engine shape: { total, count, items: [...] }, skipping empty/blank/duplicate ids.
+        let real_ctrl = Arc::new(RssMockControl::new(
+            json!({
+                "total": 6,
+                "count": 6,
+                "items": [
+                    { "id": "rss-1", "title": "Feed 1" },
+                    { "id": "", "title": "Empty" },
+                    { "id": "   ", "title": "Blank" },
+                    { "title": "Missing ID" },
+                    { "id": "rss-2", "title": "Feed 2" },
+                    { "id": "rss-1", "title": "Duplicate Feed 1" }
+                ]
+            }),
+            by_feed.clone(),
+        ));
+        let app = crate::build_router(make_state(real_ctrl.clone(), Some("adm-tok")), None);
+
+        let (status, body) = get_json(&app, "/api/v1/feeds/rss/items", Some("adm-tok")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 3);
+        assert_eq!(body["items"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            real_ctrl.calls(),
+            vec![("rss-1".to_string(), None), ("rss-2".to_string(), None)]
+        );
+
+        let (status, body) = get_json(
+            &app,
+            "/api/v1/feeds/rss/items?status=downloaded",
+            Some("adm-tok"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 2);
+        assert!(body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|it| it["status"] == "downloaded"));
+
+        // Specific feed_id preserves baseline { total, count, items } response shape and bounded limit.
+        let (status, body) = get_json(
+            &app,
+            "/api/v1/feeds/rss/items?feed_id=rss-1",
+            Some("adm-tok"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["count"], 2);
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+
+        let (status, body) = get_json(
+            &app,
+            "/api/v1/feeds/rss/items?feed_id=rss-1&limit=1",
+            Some("adm-tok"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+
+        // Legacy { "feeds": [...] } shape.
+        let legacy_ctrl = Arc::new(RssMockControl::new(
+            json!({ "feeds": [{ "id": "rss-2" }] }),
+            by_feed,
+        ));
+        let legacy_app = crate::build_router(make_state(legacy_ctrl, Some("adm-tok")), None);
+        let (status, body) =
+            get_json(&legacy_app, "/api/v1/feeds/rss/items", Some("adm-tok")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["items"][0]["id"], "item-3");
+
+        // Empty result from real-shaped list_feeds.
+        let empty_ctrl = Arc::new(RssMockControl::new(
+            json!({ "total": 0, "count": 0, "items": [] }),
+            HashMap::new(),
+        ));
+        let empty_app = crate::build_router(make_state(empty_ctrl, Some("adm-tok")), None);
+        let (status, body) = get_json(&empty_app, "/api/v1/feeds/rss/items", Some("adm-tok")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "count": 0, "items": [] }));
+    }
+
+    #[tokio::test]
+    async fn rss_items_listing_enforces_admin_auth_forbidden_and_bounded_limit() {
+        let ctrl = Arc::new(RssMockControl::new(
+            json!({ "total": 2, "count": 2, "items": [{ "id": "rss-1" }, { "id": "rss-2" }] }),
+            sample_items_by_feed(),
+        ));
+
+        // Unauthenticated request (even with auth_token = None and no principal) must fail closed.
+        let unauth_app = router().with_state(make_state(ctrl.clone(), None));
+        let (status, _) = get_json(&unauth_app, "/api/v1/feeds/rss/items", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(ctrl.calls().is_empty());
+
+        // Non-admin viewer principal is forbidden and never invokes control-plane listing.
+        let viewer_app = router()
+            .layer(Extension(Some(make_principal(false))))
+            .with_state(make_state(ctrl.clone(), None));
+        let (status, _) = get_json(&viewer_app, "/api/v1/feeds/rss/items", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(ctrl.calls().is_empty());
+
+        // Admin principal is authorized and respects bounded limit.
+        let admin_app = router()
+            .layer(Extension(Some(make_principal(true))))
+            .with_state(make_state(ctrl, None));
+        let (status, body) = get_json(&admin_app, "/api/v1/feeds/rss/items?limit=2", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["count"], 2);
+        assert_eq!(body["items"].as_array().unwrap().len(), 2);
+    }
+
+    struct OperationalParityMockControl {
+        calls: Mutex<Vec<String>>,
+        fail_restore_not_found: bool,
+        fail_patch_parse: bool,
+    }
+
+    impl OperationalParityMockControl {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fail_restore_not_found: false,
+                fail_patch_parse: false,
+            }
+        }
+
+        fn record(&self, name: &str) {
+            self.calls.lock().unwrap().push(name.to_string());
+        }
+
+        fn recorded(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for OperationalParityMockControl {
+        async fn status_json(&self) -> Result<Value> {
+            self.record("status_json");
+            Ok(json!({
+                "ok": true,
+                "version": "1.0.0",
+                "db_path": "/var/lib/monarr/monarr.db",
+                "api_key": "super-secret-key"
+            }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::Policy("not implemented".into()))
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, patch: Value) -> Result<Value> {
+            self.record("patch_config");
+            if self.fail_patch_parse {
+                return Err(MonarrError::Parse("invalid hygiene rule schema".into()));
+            }
+            Ok(patch)
+        }
+        async fn list_catalog_wall_items(&self, kind: MediaKind) -> Result<Value> {
+            if kind == MediaKind::Movie {
+                Ok(json!({
+                    "total": 2,
+                    "count": 2,
+                    "items": [
+                        { "id": "mv-1", "title": "The Matrix", "kind": "movie" },
+                        { "id": "ad-1", "title": "Secret Adult Film", "kind": "adult" }
+                    ]
+                }))
+            } else {
+                Ok(json!({ "total": 0, "count": 0, "items": [] }))
+            }
+        }
+        async fn subtitles_list_profiles(&self) -> Result<Value> {
+            self.record("subtitles_list_profiles");
+            Ok(json!([{ "id": "sp-en", "name": "English", "api_key": "leaked-key" }]))
+        }
+        async fn subtitles_item_tracks(&self, item_id: &str) -> Result<Value> {
+            self.record(&format!("subtitles_item_tracks:{item_id}"));
+            Ok(json!({
+                "total": 2,
+                "items": [
+                    {
+                        "id": "w-1",
+                        "title": "Public Episode",
+                        "kind": "tv",
+                        "file_path": "/mnt/storage/tv/Show/S01E01.mkv",
+                        "path": "/mnt/storage/tv/Show/S01E01.en.srt",
+                        "download_url": "https://sub.example.com/dl?passkey=topsecret99"
+                    },
+                    {
+                        "id": "w-2",
+                        "title": "Hidden Adult Clip",
+                        "monarr_restricted_kind": "adult",
+                        "file_path": "/mnt/restricted/clip.mkv"
+                    }
+                ]
+            }))
+        }
+        async fn subtitles_history(&self, limit: usize) -> Result<Value> {
+            self.record(&format!("subtitles_history:{limit}"));
+            Ok(json!({
+                "items": [
+                    {
+                        "id": "h-1",
+                        "kind": "tv",
+                        "title": "Show S01E01",
+                        "file_path": "/mnt/tv/Show.S01E01.mkv",
+                        "passkey": "secret-passkey"
+                    },
+                    {
+                        "id": "h-2",
+                        "kind": "adult",
+                        "title": "Restricted Title"
+                    },
+                    {
+                        "id": "h-3",
+                        "kind": "movie",
+                        "title": "The Matrix"
+                    }
+                ]
+            }))
+        }
+        async fn subtitles_download(&self, req: Value) -> Result<Value> {
+            self.record("subtitles_download");
+            Ok(json!({
+                "downloaded": true,
+                "req": req,
+                "file_path": "/mnt/tv/Show.en.srt"
+            }))
+        }
+        async fn plex_status(&self) -> Result<Value> {
+            self.record("plex_status");
+            Ok(json!({
+                "connected": true,
+                "server_name": "LivingRoomPlex",
+                "plex_token": "secret-plex-tok",
+                "db_path": "/var/lib/plex/com.plexapp.plugins.library.db"
+            }))
+        }
+        async fn plex_sessions(&self) -> Result<Value> {
+            self.record("plex_sessions");
+            Ok(json!({
+                "stream_count": 3,
+                "sessions": [
+                    {
+                        "session_id": "s-admin",
+                        "title": "The Matrix",
+                        "kind": "movie",
+                        "user_id": "u-admin",
+                        "username": "admin",
+                        "file_path": "/mnt/movies/Matrix.mkv",
+                        "ip_address": "10.0.0.5"
+                    },
+                    {
+                        "session_id": "s-foreign",
+                        "title": "Bob Private Movie",
+                        "kind": "movie",
+                        "user_id": "u-bob",
+                        "username": "bob",
+                        "ip_address": "203.0.113.99"
+                    },
+                    {
+                        "session_id": "s-restricted",
+                        "title": "Restricted Adult Stream",
+                        "kind": "adult",
+                        "user_id": "u-admin",
+                        "username": "admin"
+                    }
+                ]
+            }))
+        }
+        async fn plex_history_aggregate(
+            &self,
+            principal_id: &str,
+            account_id: &str,
+            section_key: &str,
+        ) -> Result<Value> {
+            self.record(&format!(
+                "plex_history_aggregate:{principal_id}:{account_id}:{section_key}"
+            ));
+            Ok(json!({
+                "items": [
+                    {
+                        "title": "Dune",
+                        "account_id": account_id,
+                        "kind": "movie",
+                        "file_path": "/mnt/movies/Dune.mkv"
+                    },
+                    {
+                        "title": "Foreign Watch",
+                        "account_id": "u-other",
+                        "kind": "movie"
+                    },
+                    {
+                        "title": "Adult History Leak",
+                        "account_id": account_id,
+                        "monarr_restricted_kind": "adult"
+                    }
+                ]
+            }))
+        }
+        async fn plex_library_enrichment(&self) -> Result<Value> {
+            self.record("plex_library_enrichment");
+            Ok(json!({
+                "libraries": [
+                    { "key": "1", "title": "Movies", "kind": "movie", "mount_path": "/mnt/movies" },
+                    { "key": "9", "title": "Adult Vault", "kind": "adult", "mount_path": "/mnt/vault" }
+                ]
+            }))
+        }
+        async fn telemetry_summary(&self) -> Result<Value> {
+            self.record("telemetry_summary");
+            Ok(json!({ "requests": 10 }))
+        }
+        async fn guardian_restore_orphan(&self, id: &str) -> Result<Value> {
+            self.record(&format!("guardian_restore_orphan:{id}"));
+            if self.fail_restore_not_found {
+                return Err(MonarrError::NotFound(format!("item '{id}' not found")));
+            }
+            Ok(json!({ "restored": id }))
+        }
+        async fn rss_add_feed(&self, req: Value) -> Result<Value> {
+            self.record("rss_add_feed");
+            Ok(json!({
+                "id": "rss-new",
+                "url": req.get("url").or_else(|| req.get("feed_url")).cloned().unwrap_or(Value::Null),
+                "passkey_url": "https://tracker.example.com/rss?passkey=rawsecret123"
+            }))
+        }
+        async fn rss_import_opml(&self, _xml: &str, apply: bool) -> Result<Value> {
+            self.record(&format!("rss_import_opml:{apply}"));
+            Ok(json!({ "dry_run": !apply, "count": 1 }))
+        }
+        async fn youtube_upsert_preset(&self, req: Value) -> Result<Value> {
+            self.record("youtube_upsert_preset");
+            Ok(req)
+        }
+        async fn kometa_upsert_rule(&self, req: Value) -> Result<Value> {
+            self.record("kometa_upsert_rule");
+            Ok(req)
+        }
+    }
+
+    async fn send_req(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        headers_extra: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (k, v) in headers_extra {
+            builder = builder.header(*k, *v);
+        }
+        let req = if let Some(b) = body {
+            builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(b.to_string()))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let hdrs = resp.headers().clone();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, hdrs, parsed)
+    }
+
+    #[tokio::test]
+    async fn p09_bazarr_compat_enforces_admin_rbac_filters_restricted_validates_inputs_and_delegates_control_plane(
+    ) {
+        let ctrl = Arc::new(OperationalParityMockControl::new());
+
+        // 1. Fail-closed 401 when unauthenticated (even if auth_token = None).
+        let unauth_app = router().with_state(make_state(ctrl.clone(), None));
+        let (st, hdrs, _) =
+            send_req(&unauth_app, "GET", "/bazarr/api/system/status", &[], None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 2. Non-admin viewer principal gets 403 and never touches ControlPlane.
+        let viewer_app = router()
+            .layer(Extension(Some(make_principal(false))))
+            .with_state(make_state(ctrl.clone(), Some("adm-key")));
+        let (st, hdrs, _) = send_req(
+            &viewer_app,
+            "GET",
+            "/bazarr/api/episodes/wanted",
+            &[("x-api-key", "adm-key")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(ctrl.recorded().is_empty());
+
+        // 3. Duplicate X-API-KEY header rejected with 401.
+        let app = router().with_state(make_state(ctrl.clone(), Some("adm-key")));
+        let (st, _, _) = send_req(
+            &app,
+            "GET",
+            "/bazarr/api/system/status",
+            &[("x-api-key", "adm-key"), ("x-api-key", "adm-key")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 4. Valid X-API-KEY delegates to ControlPlane, strips internal paths/secrets & restricted items.
+        let (st, hdrs, body) = send_req(
+            &app,
+            "GET",
+            "/bazarr/api/system/status",
+            &[("x-api-key", "adm-key")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(body["data"]["bazarr_version"], "monarr-compat");
+        let status_s = body.to_string();
+        assert!(!status_s.contains("/var/lib/monarr"));
+        assert!(!status_s.contains("super-secret-key"));
+
+        let (st, _, body) = send_req(
+            &app,
+            "GET",
+            "/bazarr/api/episodes/wanted?start=0&length=10",
+            &[("x-api-key", "adm-key")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["title"], "Public Episode");
+        assert_eq!(body["data"][0]["path"], "S01E01.en.srt");
+        let wanted_s = body.to_string();
+        assert!(!wanted_s.contains("Hidden Adult Clip"));
+        assert!(!wanted_s.contains("/mnt/storage"));
+        assert!(!wanted_s.contains("topsecret99"));
+
+        let (st, _, body) = send_req(
+            &app,
+            "GET",
+            "/bazarr/api/history/episodes",
+            &[("x-api-key", "adm-key")],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["data"][0]["id"], "h-1");
+        assert!(!body.to_string().contains("Restricted Title"));
+        assert!(!body.to_string().contains("secret-passkey"));
+
+        // 5. Path-traversal filename / restricted kind rejected on Bazarr & REST upload.
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/bazarr/api/subtitles",
+            &[("x-api-key", "adm-key")],
+            Some(json!({ "id": "ep-1", "filename": "../../etc/passwd.srt" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/bazarr/api/subtitles",
+            &[("x-api-key", "adm-key")],
+            Some(json!({ "id": "ep-1", "kind": "adult" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/subtitles/files/mf-1/upload",
+            &[("authorization", "Bearer adm-key")],
+            Some(json!({ "filename": "../escape.srt", "content": "1\n00:00:01,000 --> 00:00:02,000\nHi" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, body) = send_req(
+            &app,
+            "POST",
+            "/bazarr/api/subtitles",
+            &[("x-api-key", "adm-key")],
+            Some(json!({ "id": "ep-1", "filename": "show.en.srt" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["data"]["downloaded"], true);
+        assert!(!body.to_string().contains("/mnt/tv"));
+    }
+
+    #[tokio::test]
+    async fn p16_tautulli_compat_enforces_admin_rbac_rejects_unknown_cmd_isolates_foreign_users_and_delegates_control_plane(
+    ) {
+        let ctrl = Arc::new(OperationalParityMockControl::new());
+
+        // 1. Unauthenticated -> 401 no-store.
+        let app = router().with_state(make_state(ctrl.clone(), Some("tau-key")));
+        let (st, hdrs, _) = send_req(
+            &app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_server_info",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 2. Non-admin viewer -> 403 no-store.
+        let viewer_app = router()
+            .layer(Extension(Some(make_principal(false))))
+            .with_state(make_state(ctrl.clone(), Some("tau-key")));
+        let (st, hdrs, _) = send_req(
+            &viewer_app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_activity&apikey=tau-key",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(ctrl.recorded().is_empty());
+
+        // 3. Unknown or missing command fails closed with 400 (zero stubbed 200 {}).
+        let (st, hdrs, body) = send_req(
+            &app,
+            "GET",
+            "/tautulli/api/v2?cmd=unknown_cmd&apikey=tau-key",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(body["response"]["result"], "error");
+
+        // 4. get_server_info delegates to plex_status() and redacts secrets & internal paths.
+        let (st, _, body) = send_req(
+            &app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_server_info&apikey=tau-key",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body["response"]["result"], "success");
+        assert_eq!(body["response"]["data"]["server_name"], "LivingRoomPlex");
+        assert!(!body.to_string().contains("secret-plex-tok"));
+        assert!(!body.to_string().contains("/var/lib/plex"));
+
+        // 5. get_activity for admin session keeps own public session, strips foreign user & restricted session.
+        let admin_app = router()
+            .layer(Extension(Some(make_principal(true))))
+            .with_state(make_state(ctrl.clone(), Some("tau-key")));
+        let (st, hdrs, body) = send_req(
+            &admin_app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_activity",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let sessions = body["response"]["data"]["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], "s-admin");
+        assert_eq!(body["response"]["data"]["stream_count"], 1);
+        let act_s = body.to_string();
+        assert!(!act_s.contains("Bob Private Movie"));
+        assert!(!act_s.contains("203.0.113.99"));
+        assert!(!act_s.contains("Restricted Adult Stream"));
+        assert!(!act_s.contains("/mnt/movies"));
+
+        // 6. get_history forbids foreign account_id for admin session, rejects partial params,
+        //    and delegates scoped self-history to plex_history_aggregate().
+        let (st, _, _) = send_req(
+            &admin_app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_history&account_id=u-bob&section_key=1",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _, _) = send_req(
+            &admin_app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_history&account_id=u-admin",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, body) = send_req(
+            &admin_app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_history&account_id=u-admin&section_key=1",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let items = body["response"]["data"]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "Dune");
+        assert!(!body.to_string().contains("Foreign Watch"));
+        assert!(!body.to_string().contains("Adult History Leak"));
+        assert!(ctrl
+            .recorded()
+            .iter()
+            .any(|c| c == "plex_history_aggregate:u-admin:u-admin:1"));
+
+        // 7. get_libraries delegates to plex_library_enrichment() and strips restricted libraries & mount paths.
+        let (st, _, body) = send_req(
+            &admin_app,
+            "GET",
+            "/tautulli/api/v2?cmd=get_libraries",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let libs = body["response"]["data"]["libraries"].as_array().unwrap();
+        assert_eq!(libs.len(), 1);
+        assert_eq!(libs[0]["title"], "Movies");
+        assert!(!body.to_string().contains("Adult Vault"));
+        assert!(!body.to_string().contains("/mnt/movies"));
+    }
+
+    #[tokio::test]
+    async fn p14_p16_feeds_kometa_maintainerr_hygiene_enforce_ssrf_path_safety_restricted_isolation_and_zero_stub_errors(
+    ) {
+        let mut ctrl_inner = OperationalParityMockControl::new();
+        ctrl_inner.fail_restore_not_found = true;
+        ctrl_inner.fail_patch_parse = true;
+        let ctrl = Arc::new(ctrl_inner);
+        let app = router().with_state(make_state(ctrl.clone(), Some("adm-tok")));
+        let auth = &[("authorization", "Bearer adm-tok")];
+
+        // 1. Maintainerr retention exempt fails closed on backend error (ZERO fabricated 200 ok:true).
+        let (st, hdrs, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/retention/items/mv-missing/exempt",
+            auth,
+            Some(json!({ "exempt": true })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 2. Hygiene rules upsert fails closed on Parse error (ZERO fabricated 200 ok:true).
+        let (st, hdrs, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/hygiene/rules",
+            auth,
+            Some(json!({ "name": "bad-rule" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+
+        // 3. Feeds SSRF, credentials-in-URL, path traversal, and restricted kind fail closed.
+        for bad_payload in [
+            json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
+            json!({ "url": "http://127.0.0.1:8080/internal" }),
+            json!({ "url": "file:///etc/passwd" }),
+            json!({ "url": "https://user:pass@feeds.example.com/rss" }),
+            json!({ "url": "https://feeds.example.com/rss", "output_root": "../escape" }),
+            json!({ "url": "https://feeds.example.com/rss", "kind": "adult" }),
+        ] {
+            let (st, hdrs, _) =
+                send_req(&app, "POST", "/api/v1/feeds/rss", auth, Some(bad_payload)).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        }
+
+        // Valid public feed succeeds and redacts embedded passkey URLs in response.
+        let (st, hdrs, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/feeds/rss",
+            auth,
+            Some(json!({ "url": "https://feeds.example.com/rss" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(!body.to_string().contains("rawsecret123"));
+
+        // 4. OPML import blocks XXE and SSRF xmlUrl without echoing the secret URL.
+        let (st, _, err_body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/feeds/rss/opml",
+            auth,
+            Some(json!({ "xml": "<!DOCTYPE foo [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><opml/>" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(!err_body.to_string().contains("/etc/passwd"));
+
+        let (st, _, err_body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/feeds/rss/opml",
+            auth,
+            Some(json!({ "xml": "<opml><body><outline xmlUrl=\"http://127.0.0.1/secret-rss\"/></body></opml>" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(!err_body.to_string().contains("secret-rss"));
+
+        // 5. YouTube presets & Kometa rules reject path traversal and restricted media kinds.
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/youtube/presets",
+            auth,
+            Some(json!({ "name": "bad", "folder_template": "../../etc" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/collections/rules",
+            auth,
+            Some(json!({ "name": "Bad Adult Collection", "media_kind": "adult" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/collections/rules",
+            auth,
+            Some(json!({ "name": "Traversal Overlay", "overlay_path": "../secret.png" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 6. Library wall strips restricted items even if leaked by backend.
+        let (st, hdrs, body) = send_req(&app, "GET", "/api/v1/library/wall", auth, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["items"][0]["title"], "The Matrix");
+        assert!(!body.to_string().contains("Secret Adult Film"));
+    }
+
+    struct NativeWave18MockControl {
+        calls: Mutex<Vec<String>>,
+        saved_filters: Mutex<Vec<Value>>,
+    }
+
+    impl NativeWave18MockControl {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                saved_filters: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn record(&self, tag: impl Into<String>) {
+            self.calls.lock().unwrap().push(tag.into());
+        }
+
+        fn recorded(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for NativeWave18MockControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::Policy("not implemented".into()))
+        }
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, patch: Value) -> Result<Value> {
+            Ok(patch)
+        }
+        async fn native_library_files_list(
+            &self,
+            catalog_item_id: Option<&str>,
+            domain: Option<&str>,
+        ) -> Result<Value> {
+            self.record(format!(
+                "native_library_files_list:{:?}:{:?}",
+                catalog_item_id, domain
+            ));
+            Ok(json!({
+                "catalog_item_id": catalog_item_id,
+                "files": [
+                    { "id": 101, "quality": "WEBDL-2160p", "releaseGroup": "NTb" },
+                    { "id": 102, "quality": "Bluray-1080p", "monarr_restricted_kind": "adult" }
+                ]
+            }))
+        }
+        async fn native_library_files_edit(
+            &self,
+            catalog_item_id: Option<&str>,
+            domain: Option<&str>,
+            updates: Vec<(u64, Value)>,
+        ) -> Result<Value> {
+            self.record(format!(
+                "native_library_files_edit:{:?}:{:?}:{}",
+                catalog_item_id,
+                domain,
+                updates.len()
+            ));
+            Ok(
+                json!({ "updated": updates.len(), "files": updates.into_iter().map(|(id, v)| json!({ "id": id, "patch": v })).collect::<Vec<_>>() }),
+            )
+        }
+        async fn native_verify_audio_file(
+            &self,
+            catalog_item_id: &str,
+            file_id: &str,
+        ) -> Result<Value> {
+            self.record(format!(
+                "native_verify_audio_file:{catalog_item_id}:{file_id}"
+            ));
+            Ok(json!({
+                "codec": "flac",
+                "file_len": 42000000,
+                "audio_start_offset": 8192,
+                "verified_offset": 21000000,
+                "consecutive_frames_verified": 3
+            }))
+        }
+        async fn arr_compat_custom_filters(
+            &self,
+            domain: &str,
+            principal: &str,
+            op: Value,
+        ) -> Result<Value> {
+            self.record(format!("arr_compat_custom_filters:{domain}:{principal}"));
+            if op.get("action").and_then(Value::as_str) == Some("upsert") {
+                if let Some(f) = op.get("filter") {
+                    self.saved_filters.lock().unwrap().push(f.clone());
+                }
+                return Ok(
+                    json!({ "id": 1, "filter": op.get("filter").cloned().unwrap_or(Value::Null) }),
+                );
+            }
+            if op.get("action").and_then(Value::as_str) == Some("delete") {
+                return Ok(json!({ "deleted": true, "id": op.get("id") }));
+            }
+            Ok(Value::Array(self.saved_filters.lock().unwrap().clone()))
+        }
+        async fn prowlarr_custom_filters_list(&self, principal_key: &str) -> Result<Value> {
+            self.record(format!("prowlarr_custom_filters_list:{principal_key}"));
+            Ok(json!([{ "id": 7, "label": "Fast Indexers" }]))
+        }
+        async fn music_catalog_snapshot(&self, artist_id: Option<u64>) -> Result<Value> {
+            self.record(format!("music_catalog_snapshot:{artist_id:?}"));
+            Ok(json!({
+                "artists": [{ "id": 11, "name": "Boards of Canada" }],
+                "albums": [{ "id": 22, "artist_id": 11, "title": "Geogaddi", "monitored": true }]
+            }))
+        }
+        async fn music_albums_monitor(
+            &self,
+            album_ids: Vec<String>,
+            monitored: bool,
+        ) -> Result<Value> {
+            self.record(format!(
+                "music_albums_monitor:{}:{monitored}",
+                album_ids.join(",")
+            ));
+            Ok(json!({ "updated": album_ids.len(), "monitored": monitored }))
+        }
+        async fn music_retag_preview(
+            &self,
+            artist_id: Option<&str>,
+            album_id: Option<&str>,
+        ) -> Result<Value> {
+            self.record(format!("music_retag_preview:{artist_id:?}:{album_id:?}"));
+            Ok(json!({ "changes": [{ "track_id": "t-1", "field": "album", "after": "Geogaddi" }] }))
+        }
+        async fn lidarr_history(&self, query: monarr_core::LidarrHistoryQuery) -> Result<Value> {
+            self.record(format!("lidarr_history:page_size={}", query.page_size));
+            Ok(json!({ "totalRecords": 1, "records": [{ "id": 1, "eventType": "grabbed" }] }))
+        }
+        async fn lidarr_command_execute(
+            &self,
+            body: Value,
+            _idempotency_key: Option<String>,
+        ) -> Result<Value> {
+            let cname = body.get("name").and_then(Value::as_str).unwrap_or("");
+            self.record(format!("lidarr_command_execute:{cname}"));
+            Ok(json!({ "id": 99, "name": cname, "status": "completed" }))
+        }
+        async fn transition_import_books(&self, req: Value) -> Result<Value> {
+            self.record(format!(
+                "transition_import_books:{}",
+                req.get("app").and_then(Value::as_str).unwrap_or("")
+            ));
+            Ok(json!({ "files_moved": 0, "preview": true }))
+        }
+        async fn transition_import_comics(&self, req: Value) -> Result<Value> {
+            self.record(format!(
+                "transition_import_comics:{}",
+                req.get("app").and_then(Value::as_str).unwrap_or("")
+            ));
+            Ok(json!({ "files_moved": 0, "preview": true }))
+        }
+        async fn books_evaluate_variants(&self, _req: Value) -> Result<Value> {
+            self.record("books_evaluate_variants");
+            Ok(json!({ "satisfied": true, "matched_variants": ["epub"] }))
+        }
+    }
+
+    #[tokio::test]
+    async fn p18_native_library_files_parse_filters_music_and_offline_transition_work_with_compat_disabled(
+    ) {
+        let ctrl = Arc::new(NativeWave18MockControl::new());
+        // All compat shims disabled!
+        let mut st = make_state(ctrl.clone(), Some("native-tok"));
+        st.cfg.enable_sonarr_compat = false;
+        st.cfg.enable_radarr_compat = false;
+        st.cfg.enable_lidarr_compat = false;
+        st.cfg.enable_seerr_compat = false;
+        let app = router().with_state(st);
+        let auth = &[("authorization", "Bearer native-tok")];
+
+        // 1. Auth fail-closed (401) across native routes.
+        let (code, hdrs, _) = send_req(&app, "GET", "/api/v1/library/tv-1/files", &[], None).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED);
+        assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(ctrl.recorded().is_empty());
+
+        // 2. Native library files list, single get (strips restricted), single edit, bulk edit, audio verify.
+        let (code, _, body) = send_req(
+            &app,
+            "GET",
+            "/api/v1/library/tv-1/files?domain=tv",
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["files"].as_array().unwrap().len(), 1);
+        assert_eq!(body["files"][0]["id"], 101);
+
+        let (code, _, body) =
+            send_req(&app, "GET", "/api/v1/library/tv-1/files/101", auth, None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["releaseGroup"], "NTb");
+
+        // Restricted or absent file on item returns 404.
+        let (code, _, _) =
+            send_req(&app, "GET", "/api/v1/library/tv-1/files/102", auth, None).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+
+        // Immutable field mutation (`path`/`size`) fails closed with 400.
+        let (code, _, _) = send_req(
+            &app,
+            "PATCH",
+            "/api/v1/library/tv-1/files/101",
+            auth,
+            Some(json!({ "path": "/etc/passwd" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let (code, _, _) = send_req(
+            &app,
+            "PATCH",
+            "/api/v1/library/files",
+            auth,
+            Some(json!({ "domain": "movie", "updates": [{ "id": 101, "size": 999 }] })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        // Valid single + bulk edits and audio verify succeed.
+        let (code, _, body) = send_req(
+            &app,
+            "PATCH",
+            "/api/v1/library/tv-1/files/101",
+            auth,
+            Some(json!({ "releaseGroup": "FLUX" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["updated"], 1);
+
+        let (code, _, body) = send_req(
+            &app,
+            "PUT",
+            "/api/v1/library/files",
+            auth,
+            Some(json!({ "domain": "tv", "updates": [{ "id": 101, "releaseGroup": "NTb" }] })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["updated"], 1);
+
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/library/mus-1/files/55/verify-audio",
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["codec"], "flac");
+        assert_eq!(body["consecutive_frames_verified"], 3);
+
+        // 3. Native release parser (GET & POST).
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/library/parse",
+            auth,
+            Some(json!({ "title": "Severance.S02E01.2160p.WEB-DL.DDP5.1.Atmos.DV.H.265-NTb" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["title"], "Severance");
+        assert!(body["parsed"].is_object());
+
+        // 4. Native saved filters scrub nested *arr secret fields before persisting & returning.
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/filters?domain=tv",
+            auth,
+            Some(json!({
+                "label": "4K HDR",
+                "fields": [{ "name": "api_key", "value": "FILTER-SECRET-CANARY-991" }]
+            })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED);
+        assert!(!body.to_string().contains("FILTER-SECRET-CANARY-991"));
+        assert!(!ctrl.saved_filters.lock().unwrap()[0]
+            .to_string()
+            .contains("FILTER-SECRET-CANARY-991"));
+
+        let (code, _, body) =
+            send_req(&app, "GET", "/api/v1/filters?domain=indexers", auth, None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body[0]["label"], "Fast Indexers");
+
+        // 5. Native Music routes work with enable_lidarr_compat = false.
+        let (code, _, body) = send_req(&app, "GET", "/api/v1/music/artists", auth, None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["artists"][0]["name"], "Boards of Canada");
+
+        let (code, _, body) = send_req(&app, "GET", "/api/v1/music/albums", auth, None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["albums"][0]["title"], "Geogaddi");
+
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/music/albums/monitor",
+            auth,
+            Some(json!({ "album_ids": ["22"], "monitored": true })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["updated"], 1);
+
+        let (code, _, body) = send_req(
+            &app,
+            "GET",
+            "/api/v1/music/retag-preview?artist_id=11",
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["changes"][0]["after"], "Geogaddi");
+
+        let (code, _, body) = send_req(
+            &app,
+            "GET",
+            "/api/v1/music/history?page_size=25",
+            auth,
+            None,
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["totalRecords"], 1);
+
+        let (code, _, body) = send_req(&app, "POST", "/api/v1/music/rss-sync", auth, None).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["name"], "RssSync");
+
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/music/refresh-metadata",
+            auth,
+            Some(json!({ "artist_id": 11 })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["name"], "RefreshArtist");
+
+        // 6. Offline Books/Comics migration rejects traversal/unknown app and delegates safely + variant evaluator.
+        let (code, _, _) = send_req(
+            &app,
+            "POST",
+            "/api/v1/transition/import/books",
+            auth,
+            Some(json!({ "app": "readarr", "snapshot_path": "/tmp/../etc/passwd" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/transition/import/books",
+            auth,
+            Some(json!({ "app": "chaptarr", "snapshot_path": "/backups/chaptarr.db" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["files_moved"], 0);
+
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/transition/import/comics",
+            auth,
+            Some(json!({ "app": "kapowarr", "snapshot_path": "/backups/kapowarr.db" })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["files_moved"], 0);
+
+        let (code, _, body) = send_req(
+            &app,
+            "POST",
+            "/api/v1/books/variants/evaluate",
+            auth,
+            Some(json!({ "requested": "ebook", "available": ["epub"] })),
+        )
+        .await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body["satisfied"], true);
+    }
+
+    struct RssPruneMockControl {
+        calls: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl RssPruneMockControl {
+        fn new() -> Self {
+            Self {
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl monarr_kernel::ControlPlane for RssPruneMockControl {
+        async fn status_json(&self) -> monarr_core::Result<Value> {
+            Ok(json!({ "status": "ok" }))
+        }
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(
+            &self,
+            id: monarr_core::ModuleId,
+            _enabled: bool,
+        ) -> monarr_core::Result<monarr_core::ModuleDescriptor> {
+            Err(monarr_core::MonarrError::ModuleNotCompiled(id))
+        }
+        async fn get_redacted_config(&self) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn rss_prune_retention(&self, apply: bool) -> monarr_core::Result<Value> {
+            self.calls.lock().unwrap().push(apply);
+            if apply {
+                Ok(json!({
+                    "applied": true,
+                    "eligible_count": 3,
+                    "pruned_count": 2,
+                    "skipped_count": 1,
+                }))
+            } else {
+                Ok(json!({
+                    "applied": false,
+                    "eligible_count": 3,
+                    "pruned_count": 0,
+                    "candidates": [{ "feed_id": "f-1", "item_id": "i-1" }],
+                }))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn api_rss_feeds_prune_enforces_admin_auth_defaults_to_preview_and_applies_explicitly() {
+        let ctrl = Arc::new(RssPruneMockControl::new());
+        let mut cfg = monarr_core::config::WebConfig::default();
+        cfg.auth_token = Some(monarr_core::SecretString::new("prune-admin-tok"));
+        let st = WebAppState {
+            cfg,
+            control: Arc::clone(&ctrl) as Arc<dyn monarr_kernel::ControlPlane>,
+            mcp: None,
+            events: monarr_core::EventBus::default(),
+        };
+
+        // 1. Unauthenticated request fails closed with 401.
+        let unauth = api_rss_feeds_prune(
+            State(st.clone()),
+            None,
+            None,
+            HeaderMap::new(),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Non-admin session principal fails closed with 403.
+        let non_admin = crate::auth::AuthPrincipal {
+            kind: "session".into(),
+            user_id: Some("u-2".into()),
+            username: "viewer".into(),
+            role: "requester".into(),
+            is_admin: false,
+            movie_quota_limit: None,
+            tv_quota_limit: None,
+            raw_user: None,
+        };
+        let forbidden = api_rss_feeds_prune(
+            State(st.clone()),
+            None,
+            Some(Extension(Some(non_admin))),
+            HeaderMap::new(),
+            Bytes::from_static(br#"{"apply":true}"#),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert!(ctrl.calls.lock().unwrap().is_empty());
+
+        // 3. Authorized admin with empty body defaults safely to apply=false (dry-run preview).
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer prune-admin-tok".parse().unwrap(),
+        );
+        let preview_resp = api_rss_feeds_prune(
+            State(st.clone()),
+            None,
+            None,
+            admin_headers.clone(),
+            Bytes::new(),
+        )
+        .await;
+        assert_eq!(preview_resp.status(), StatusCode::OK);
+        let preview_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(preview_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preview_json["applied"], json!(false));
+        assert_eq!(preview_json["eligible_count"], json!(3));
+        assert_eq!(preview_json["pruned_count"], json!(0));
+
+        // 4. Malformed/unknown field body rejected with 400 before invoking ControlPlane.
+        let bad_resp = api_rss_feeds_prune(
+            State(st.clone()),
+            None,
+            None,
+            admin_headers.clone(),
+            Bytes::from_static(br#"{"apply":true,"unexpected":1}"#),
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 5. Explicit apply=true invokes ControlPlane::rss_prune_retention(true).
+        let apply_resp = api_rss_feeds_prune(
+            State(st),
+            None,
+            None,
+            admin_headers,
+            Bytes::from_static(br#"{"apply":true}"#),
+        )
+        .await;
+        assert_eq!(apply_resp.status(), StatusCode::OK);
+        let apply_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(apply_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(apply_json["applied"], json!(true));
+        assert_eq!(apply_json["pruned_count"], json!(2));
+        assert_eq!(ctrl.calls.lock().unwrap().as_slice(), &[false, true]);
     }
 }

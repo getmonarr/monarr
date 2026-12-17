@@ -14,6 +14,9 @@ all = [
     "sonarr",
     "radarr",
     "feeds",
+    "media-music",
+    "media-books",
+    "media-illustrated",
     "tdarr",
     "checkrr",
     "kometa",
@@ -26,8 +29,11 @@ all = [
 sonarr = []
 radarr = []
 feeds = []
-tdarr = []
-checkrr = []
+media-music = []
+media-books = []
+media-illustrated = []
+tdarr = ["dep:monarr-probe"]
+checkrr = ["dep:monarr-probe"]
 kometa = []
 recyclarr = []
 seerr = []
@@ -46,6 +52,7 @@ image.workspace = true
 monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
+monarr-probe = { workspace = true, optional = true }
 monarr-scoring.workspace = true
 monarr-storage.workspace = true
 percent-encoding.workspace = true
@@ -65,4 +72,7 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+monarr-mediaserver.workspace = true
 tempfile.workspace = true
+tower.workspace = true

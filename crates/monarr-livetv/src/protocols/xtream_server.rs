@@ -1,6 +1,8 @@
-use crate::epg::resolve_programmes_for_channels;
 use crate::ingest::load_source_secret;
 use crate::ingest::xtream::build_xc_stream_url;
+use crate::playout::{
+    resolve_epg_programmes_with_playout, try_open_playout_stream_response, PlayoutStreamOutput,
+};
 use crate::protocols::auth::{
     authenticate_xc_credentials, extract_peer_ip, format_channel_number, load_scoped_channels,
     normalize_base_url, resolve_effective_stream_profile, ClientProtocolScope,
@@ -404,8 +406,8 @@ async fn build_xc_epg_listings(
     };
     let window_end = now_utc.saturating_add(7 * 86_400);
 
-    let progs_map = resolve_programmes_for_channels(
-        engine.db(),
+    let (progs_map, _) = resolve_epg_programmes_with_playout(
+        engine,
         std::slice::from_ref(&scoped.channel),
         window_start,
         window_end,
@@ -864,6 +866,17 @@ async fn xc_live_stream(
     else {
         return (StatusCode::NOT_FOUND, "channel not found").into_response();
     };
+
+    if let Some(resp) = try_open_playout_stream_response(
+        &engine,
+        &scoped.channel,
+        PlayoutStreamOutput::MpegTs,
+        method == Method::HEAD,
+    )
+    .await
+    {
+        return resp;
+    }
 
     if method == Method::HEAD {
         let mut resp = Response::new(Body::empty());

@@ -1,0 +1,437 @@
+//! Recovery for a proven obsolete library / download hardlink pair only.
+//! The ordinary single-file recycle path deliberately continues to require nlink == 1.
+
+use super::{FileIdentity, RecycleLocation, StorageEngine};
+use monarr_core::{MonarrError, Result};
+use sha2::{Digest, Sha256};
+use std::path::{Component, Path, PathBuf};
+
+const BIN: &str = ".monarr-recycle";
+
+fn hold(reason: &str) -> MonarrError {
+    MonarrError::Storage(format!("superseded pair on hold: {reason}"))
+}
+
+fn parent(path: &Path) -> Result<&Path> {
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path.as_os_str().as_encoded_bytes().contains(&0)
+        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        || monarr_core::types::is_restricted_catalog_path(path)
+        || path.components().any(|c| match c {
+            Component::RootDir => false,
+            Component::Normal(name) => name.as_encoded_bytes().eq_ignore_ascii_case(BIN.as_bytes()),
+            _ => true,
+        })
+    {
+        return Err(hold("unsafe original path"));
+    }
+    path.parent().ok_or_else(|| hold("missing parent"))
+}
+
+impl StorageEngine {
+    /// Compute both journal destinations without accessing or creating anything.
+    /// A change of role, path or file revision changes both opaque names.
+    pub fn superseded_destinations(
+        library: &Path,
+        download: &Path,
+        expected: &FileIdentity,
+    ) -> Result<(PathBuf, PathBuf)> {
+        let lib = parent(library)?;
+        let dl = parent(download)?;
+        if lib == dl
+            || expected.nlink != 2
+            || expected.dev == 0
+            || expected.ino == 0
+            || expected.size_bytes == 0
+        {
+            return Err(hold(
+                "expected two distinct parents and a two-link media file",
+            ));
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"monarr.superseded.v1\0");
+        for path in [library, download] {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            digest.update((bytes.len() as u64).to_be_bytes());
+            digest.update(bytes);
+        }
+        digest.update(expected.dev.to_be_bytes());
+        digest.update(expected.ino.to_be_bytes());
+        digest.update(expected.size_bytes.to_be_bytes());
+        digest.update(expected.modified_at.timestamp().to_be_bytes());
+        digest.update(expected.modified_at.timestamp_subsec_nanos().to_be_bytes());
+        let token = hex::encode(digest.finalize());
+        Ok((
+            lib.join(BIN).join(format!("superseded-{token}-library")),
+            dl.join(BIN).join(format!("superseded-{token}-download")),
+        ))
+    }
+
+    /// The caller must validate roots and ownership, confirm detachment and
+    /// persist the approved intent before staging or resuming a partial move.
+    /// Inspection never creates directories. A partial pair has no single
+    /// location and is an error on inspection. Only a journaled retry with
+    /// `stage = true` may finish it, using exactly the original identity.
+    pub fn recycle_superseded_pair(
+        library: &Path,
+        download: &Path,
+        expected: &FileIdentity,
+        stage: bool,
+    ) -> Result<RecycleLocation> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            let (lib, dl) = Self::superseded_destinations(library, download, expected)?;
+            exclusive::run([(library, &lib), (download, &dl)], expected, stage)
+        }
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+        {
+            let _ = (library, download, expected, stage);
+            Err(hold("exclusive rename unsupported"))
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+mod exclusive {
+    use super::*;
+    use rustix::fs::{
+        flock, fstat, fsync, mkdirat, openat, renameat_with, statat, AtFlags, FileType,
+        FlockOperation, Mode, OFlags, RawMode, RenameFlags, CWD,
+    };
+    use rustix::io::Errno;
+    use std::ffi::OsStr;
+    use std::io::Error as IoError;
+    use std::os::fd::OwnedFd;
+    use RecycleLocation::{Original, Staged};
+
+    fn dir_flags() -> OFlags {
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+    }
+
+    // Walk from / each time so a pinned but renamed parent cannot silently
+    // turn a successful move into a journal entry for a different directory.
+    fn open_parent(path: &Path) -> Result<OwnedFd> {
+        let mut fd = openat(CWD, "/", dir_flags(), Mode::empty()).map_err(IoError::from)?;
+        for component in path.components() {
+            match component {
+                Component::RootDir => continue,
+                Component::Normal(name) => {
+                    fd = openat(&fd, name, dir_flags(), Mode::empty()).map_err(IoError::from)?;
+                }
+                _ => return Err(hold("unsafe directory component")),
+            }
+        }
+        Ok(fd)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn directory(fd: &OwnedFd, device: u64, private: bool) -> Result<u64> {
+        let st = fstat(fd).map_err(IoError::from)?;
+        if st.st_dev as u64 != device || st.st_ino == 0 || (private && st.st_mode & 0o777 != 0o700)
+        {
+            return Err(hold(
+                "directory is on another device or recycle directory is not private",
+            ));
+        }
+        Ok(st.st_ino as u64)
+    }
+
+    fn bin(fd: &OwnedFd) -> Result<Option<OwnedFd>> {
+        match openat(fd, BIN, dir_flags(), Mode::empty()) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(IoError::from(e).into()),
+        }
+    }
+
+    fn present(fd: &OwnedFd, name: &OsStr, expected: &FileIdentity) -> Result<bool> {
+        let st = match statat(fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(false),
+            Err(e) => return Err(IoError::from(e).into()),
+        };
+        #[allow(clippy::unnecessary_cast)]
+        if FileType::from_raw_mode(st.st_mode as RawMode) != FileType::RegularFile
+            || StorageEngine::identity_from_stat(&st) != *expected
+        {
+            return Err(hold("wrong file, revision or link count"));
+        }
+        Ok(true)
+    }
+
+    struct Side<'a> {
+        path: &'a Path,
+        source: &'a OsStr,
+        target: &'a OsStr,
+        from: OwnedFd,
+        to: Option<OwnedFd>,
+    }
+
+    impl<'a> Side<'a> {
+        fn open((original, staged): (&'a Path, &'a Path)) -> Result<Self> {
+            let path = parent(original)?;
+            let from = open_parent(path)?;
+            Ok(Self {
+                path,
+                source: original.file_name().ok_or_else(|| hold("missing source"))?,
+                target: staged
+                    .file_name()
+                    .ok_or_else(|| hold("missing destination"))?,
+                to: bin(&from)?,
+                from,
+            })
+        }
+
+        fn prepare(&mut self) -> Result<()> {
+            if self.to.is_none() {
+                mkdirat(&self.from, BIN, Mode::RWXU).map_err(IoError::from)?;
+                fsync(&self.from).map_err(IoError::from)?;
+                self.to = bin(&self.from)?;
+            }
+            self.destination().map(|_| ())
+        }
+
+        fn destination(&self) -> Result<&OwnedFd> {
+            self.to
+                .as_ref()
+                .ok_or_else(|| hold("missing recycle directory"))
+        }
+
+        fn location(
+            &self,
+            expected: &FileIdentity,
+            dirs: &mut Vec<u64>,
+        ) -> Result<RecycleLocation> {
+            let current = open_parent(self.path)?;
+            let id = directory(&self.from, expected.dev, false)?;
+            if directory(&current, expected.dev, false)? != id || dirs.contains(&id) {
+                return Err(hold("aliased or replaced parent"));
+            }
+            dirs.push(id);
+            let staged = match (&self.to, bin(&current)?) {
+                (None, None) => false,
+                (Some(to), Some(now)) => {
+                    let id = directory(to, expected.dev, true)?;
+                    if directory(&now, expected.dev, true)? != id || dirs.contains(&id) {
+                        return Err(hold("aliased or replaced recycle directory"));
+                    }
+                    dirs.push(id);
+                    present(to, self.target, expected)?
+                }
+                _ => return Err(hold("recycle directory changed")),
+            };
+            match (present(&self.from, self.source, expected)?, staged) {
+                (true, false) => Ok(Original),
+                (false, true) => Ok(Staged),
+                _ => Err(hold("missing or ambiguous link")),
+            }
+        }
+
+        fn lock(&self, at: RecycleLocation, expected: &FileIdentity) -> Result<OwnedFd> {
+            let (fd, name) = match at {
+                Original => (&self.from, self.source),
+                Staged => (self.destination()?, self.target),
+            };
+            let lock = openat(
+                fd,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(IoError::from)?;
+            flock(&lock, FlockOperation::NonBlockingLockExclusive)
+                .map_err(|_| hold("staging busy or locking unavailable"))?;
+            if StorageEngine::identity_from_stat(&fstat(&lock).map_err(IoError::from)?) != *expected
+            {
+                return Err(hold("file changed before lock"));
+            }
+            Ok(lock)
+        }
+    }
+
+    fn inspect(pair: &[Side<'_>; 2], expected: &FileIdentity) -> Result<[RecycleLocation; 2]> {
+        let mut dirs = Vec::with_capacity(4);
+        Ok([
+            pair[0].location(expected, &mut dirs)?,
+            pair[1].location(expected, &mut dirs)?,
+        ])
+    }
+
+    pub(super) fn run(
+        paths: [(&Path, &Path); 2],
+        expected: &FileIdentity,
+        stage: bool,
+    ) -> Result<RecycleLocation> {
+        let mut pair = [Side::open(paths[0])?, Side::open(paths[1])?];
+        let mut locations = inspect(&pair, expected)?;
+        if !stage {
+            return if locations[0] == locations[1] {
+                Ok(locations[0])
+            } else {
+                Err(hold("partial staging needs journal recovery"))
+            };
+        }
+
+        let _lock = pair[0].lock(locations[0], expected)?;
+        for side in &mut pair {
+            side.prepare()?;
+        }
+        // Move the download first, keeping the library name until the last
+        // possible point. Sync both sides even on retries after a crash.
+        for index in [1, 0] {
+            if inspect(&pair, expected)? != locations {
+                return Err(hold("pair changed during staging"));
+            }
+            let side = &pair[index];
+            let to = side.destination()?;
+            if locations[index] == Original {
+                if !present(&side.from, side.source, expected)? {
+                    return Err(hold("source vanished before staging"));
+                }
+                renameat_with(
+                    &side.from,
+                    side.source,
+                    to,
+                    side.target,
+                    RenameFlags::NOREPLACE,
+                )
+                .map_err(IoError::from)?;
+                locations[index] = Staged;
+            }
+            fsync(to).map_err(IoError::from)?;
+            fsync(&side.from).map_err(IoError::from)?;
+            if inspect(&pair, expected)? != locations {
+                return Err(hold("could not confirm exclusive staging"));
+            }
+        }
+        Ok(Staged)
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_vendor = "apple", target_os = "android")
+))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    use tempfile::{tempdir, TempDir};
+
+    fn fixture() -> Result<(TempDir, PathBuf, PathBuf, FileIdentity)> {
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let lib = root.join("library/episode.mkv");
+        let dl = root.join("downloads/file.mkv");
+        fs::create_dir(lib.parent().unwrap())?;
+        fs::create_dir(dl.parent().unwrap())?;
+        fs::write(&dl, b"video")?;
+        fs::hard_link(&dl, &lib)?;
+        let expected = StorageEngine::inspect_file(&lib)?;
+        Ok((dir, lib, dl, expected))
+    }
+
+    #[test]
+    fn stages_exact_pair_idempotently_and_leaves_regular_recycle_strict() -> Result<()> {
+        let (_dir, lib, dl, expected) = fixture()?;
+        let (a, b) = StorageEngine::superseded_destinations(&lib, &dl, &expected)?;
+        let run = |stage| StorageEngine::recycle_superseded_pair(&lib, &dl, &expected, stage);
+        assert_eq!(run(false)?, RecycleLocation::Original);
+        assert!(StorageEngine::recycle_file(&lib, &a, &expected, true).is_err());
+        for path in [&a, &b] {
+            assert!(!path.parent().unwrap().exists());
+        }
+        assert_eq!(run(true)?, RecycleLocation::Staged);
+        assert_eq!(run(false)?, RecycleLocation::Staged);
+        assert_eq!(run(true)?, RecycleLocation::Staged);
+        assert!(!lib.exists() && !dl.exists());
+        for path in [&a, &b] {
+            let parent = path.parent().unwrap();
+            assert_eq!(parent.file_name().unwrap(), BIN);
+            assert_eq!(fs::metadata(parent)?.permissions().mode() & 0o777, 0o700);
+            assert_eq!(StorageEngine::inspect_file(path)?, expected);
+            assert_eq!(fs::read(path)?, b"video");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovers_each_interrupted_move_only_with_intact_identity() -> Result<()> {
+        for download_first in [true, false] {
+            let (_dir, lib, dl, expected) = fixture()?;
+            let (a, b) = StorageEngine::superseded_destinations(&lib, &dl, &expected)?;
+            let run = |stage| StorageEngine::recycle_superseded_pair(&lib, &dl, &expected, stage);
+            let (source, target, other) = if download_first {
+                (&dl, &b, &lib)
+            } else {
+                (&lib, &a, &dl)
+            };
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(target.parent().unwrap())?;
+            fs::rename(source, target)?;
+            assert!(run(false).is_err());
+            fs::write(source, b"replacement")?;
+            assert!(run(true).is_err());
+            assert_eq!(fs::read(source)?, b"replacement");
+            assert_eq!(fs::read(other)?, b"video");
+            fs::remove_file(source)?;
+            assert_eq!(run(true)?, RecycleLocation::Staged);
+            assert_eq!(StorageEngine::inspect_file(&a)?, expected);
+            assert_eq!(StorageEngine::inspect_file(&b)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_aliases_extra_or_missing_links_and_revision_changes() -> Result<()> {
+        let (_dir, lib, dl, expected) = fixture()?;
+        let run = || StorageEngine::recycle_superseded_pair(&lib, &dl, &expected, true);
+        let other = lib.with_file_name("other");
+        assert!(StorageEngine::superseded_destinations(&lib, &lib, &expected).is_err());
+        assert!(
+            StorageEngine::superseded_destinations(&lib, Path::new("../dl"), &expected).is_err()
+        );
+        fs::hard_link(&lib, &other)?;
+        assert!(run().is_err());
+        fs::remove_file(&dl)?;
+        assert_eq!(StorageEngine::inspect_file(&lib)?, expected);
+        assert!(run().is_err());
+        fs::rename(&other, &dl)?;
+        fs::write(&lib, b"changed revision")?;
+        assert!(run().is_err());
+        assert_eq!(fs::read(&dl)?, b"changed revision");
+        assert_eq!(fs::read(&lib)?, b"changed revision");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_symlinks_nonprivate_bins_and_collisions_before_either_move() -> Result<()> {
+        let (_dir, lib, dl, expected) = fixture()?;
+        let (a, b) = StorageEngine::superseded_destinations(&lib, &dl, &expected)?;
+        let run = || StorageEngine::recycle_superseded_pair(&lib, &dl, &expected, true);
+        let alias = dl.parent().unwrap().with_file_name("alias");
+        symlink(dl.parent().unwrap(), &alias)?;
+        let alternate = alias.join(dl.file_name().unwrap());
+        assert!(StorageEngine::recycle_superseded_pair(&lib, &alternate, &expected, true).is_err());
+        let parent = a.parent().unwrap();
+        symlink(&alias, parent)?;
+        assert!(run().is_err());
+        fs::remove_file(parent)?;
+        fs::create_dir(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
+        assert!(run().is_err());
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        symlink(&dl, &a)?;
+        assert!(run().is_err());
+        fs::remove_file(&a)?;
+        fs::write(&a, b"occupied")?;
+        assert!(run().is_err());
+        assert_eq!(fs::read(&a)?, b"occupied");
+        assert_eq!(StorageEngine::inspect_file(&lib)?, expected);
+        assert_eq!(StorageEngine::inspect_file(&dl)?, expected);
+        assert!(!b.exists());
+        Ok(())
+    }
+}

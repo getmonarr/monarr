@@ -7,8 +7,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{
-    CloseEvent, Headers, MessageEvent, Request, RequestCredentials, RequestInit, RequestMode,
-    Response, WebSocket,
+    CloseEvent, Headers, MessageEvent, ReferrerPolicy, Request, RequestCredentials, RequestInit,
+    RequestMode, Response, WebSocket,
 };
 
 #[derive(Clone, Debug)]
@@ -184,11 +184,22 @@ async fn api_send_req(
     Ok(parsed)
 }
 
+#[inline]
+fn is_state_changing_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
+        || method.eq_ignore_ascii_case("DELETE")
+}
+
 fn api_base_init(method: &str) -> Result<(RequestInit, Headers), ApiError> {
     let opts = RequestInit::new();
     opts.set_method(method);
     opts.set_mode(RequestMode::SameOrigin);
     opts.set_credentials(RequestCredentials::Include);
+    if is_state_changing_method(method) {
+        opts.set_referrer_policy(ReferrerPolicy::Origin);
+    }
 
     let headers = Headers::new().map_err(|e| js_api_err(0, "headers error: ", &e))?;
     let _ = headers.set("Accept", "application/json");
@@ -196,6 +207,16 @@ fn api_base_init(method: &str) -> Result<(RequestInit, Headers), ApiError> {
         let _ = headers.set("Authorization", &crate::api::fmt_pre("Bearer ", &(tok)));
     }
     Ok((opts, headers))
+}
+
+/// A candidate token must be verified independently of any browser session.
+pub async fn verify_access_token(token: &str) -> Result<Value, ApiError> {
+    let (opts, headers) = api_base_init("GET")?;
+    opts.set_credentials(RequestCredentials::Omit);
+    headers
+        .set("Authorization", &fmt_pre("Bearer ", &token))
+        .map_err(|e| js_api_err(0, "invalid token: ", &e))?;
+    api_send_req("/api/v1/auth/me", &opts, &headers).await
 }
 
 pub async fn api_req(method: &str, path: &str, body: Option<Value>) -> Result<Value, ApiError> {
@@ -465,7 +486,7 @@ pub fn spawn_mutation(
             Ok(_) => {
                 app.toast("ok", ok_msg);
                 if let Some(t) = tick {
-                    t.update(|n| *n += 1);
+                    let _ = t.try_update(|n| *n += 1);
                 } else {
                     app.trigger_refresh();
                 }
@@ -1426,6 +1447,53 @@ pub fn arr_field<'a>(v: &'a Value, keys: &[&str]) -> &'a [Value] {
     &[]
 }
 
+#[inline(never)]
+pub fn str_list(v: &Value, key: &str) -> Vec<String> {
+    arr_field(v, &[key])
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[inline(never)]
+pub fn join_arr_str(v: &Value, key: &str) -> String {
+    let mut out = String::new();
+    for x in arr_field(v, &[key]) {
+        if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(s);
+        }
+    }
+    out
+}
+
+const UNCERTAIN_KWS: &[&str] = &[
+    "unknown",
+    "unavailable",
+    "unverified",
+    "ambiguous",
+    "stale",
+    "offline",
+    "cannot verify",
+    "missing",
+    "timeout",
+    "inventory",
+    "uncertain",
+    "mismatch",
+    "multiple",
+];
+
+#[inline(never)]
+pub fn is_uncertain_text(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    UNCERTAIN_KWS.iter().any(|kw| low.contains(kw))
+}
+
 pub fn strip_html_noise(raw: &str) -> String {
     let cleaned = raw
         .trim()
@@ -2050,7 +2118,12 @@ pub fn js_err_msg(e: &JsValue) -> String {
     if let Some(s) = e.as_string() {
         return s;
     }
-    String::from(js_sys::JsString::from(e.clone()))
+    // Fetch rejects with TypeError or DOMException objects, not strings.
+    // A JsString cast is unchecked and panics when converted to String.
+    js_sys::Reflect::get(e, &JsValue::from_str("message"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(|| "Browser request failed".into())
 }
 
 #[inline(never)]
@@ -2565,10 +2638,32 @@ macro_rules! sbuf {
 
 pub(crate) use sbuf;
 
+#[cfg(target_arch = "wasm32")]
 pub fn url_encode(raw: &str) -> String {
     js_sys::encode_uri_component(raw)
         .as_string()
         .unwrap_or_else(|| raw.to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn url_encode(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
+        {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2677,5 +2772,29 @@ mod api_ws_tests {
                 any_paused: false,
             }
         );
+    }
+
+    #[test]
+    fn url_encode_matches_encode_uri_component() {
+        use super::url_encode;
+        assert_eq!(url_encode("abc/123"), "abc%2F123");
+        assert_eq!(url_encode("hello world"), "hello%20world");
+        assert_eq!(url_encode("-_.!~*'()"), "-_.!~*'()");
+        assert_eq!(url_encode("café 🎬"), "caf%C3%A9%20%F0%9F%8E%AC");
+        assert_eq!(url_encode("a+b=c&d?e#f"), "a%2Bb%3Dc%26d%3Fe%23f");
+    }
+
+    #[test]
+    fn state_changing_methods_only_exclude_get_head_and_options() {
+        use super::is_state_changing_method;
+        assert!(is_state_changing_method("POST"));
+        assert!(is_state_changing_method("post"));
+        assert!(is_state_changing_method("PUT"));
+        assert!(is_state_changing_method("PATCH"));
+        assert!(is_state_changing_method("DELETE"));
+        assert!(!is_state_changing_method("GET"));
+        assert!(!is_state_changing_method("get"));
+        assert!(!is_state_changing_method("HEAD"));
+        assert!(!is_state_changing_method("OPTIONS"));
     }
 }

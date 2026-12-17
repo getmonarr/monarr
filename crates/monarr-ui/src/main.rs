@@ -1,6 +1,8 @@
 mod api;
 mod components;
 mod json_lite;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod player;
 mod shell;
 mod state;
 mod views;
@@ -31,6 +33,15 @@ fn App() -> impl IntoView {
         app.navigate(back);
     });
 
+    // Globe shares the shell queue, including its session and dismissal rules.
+    let notify = Closure::<dyn FnMut(String, String)>::new(move |kind: String, message: String| {
+        if matches!(app.route.get_untracked(), Route::Globe) && app.auth.get_untracked().is_admin {
+            app.for_session().toast(&kind, message);
+        }
+    });
+    let _ = js_sys::Reflect::set(&window(), &JsValue::from_str("monarrGlobeNotice"), notify.as_ref());
+    notify.forget();
+
     // Browser back / forward (popstate)
     {
         let on_pop = Closure::<dyn FnMut()>::new(move || {
@@ -43,10 +54,13 @@ fn App() -> impl IntoView {
 
     // Global Keyboard Shortcuts (Cmd/Ctrl+K, Shift+I, ?, Escape, g <chord>)
     {
-        let chord_armed = RwSignal::new(false);
+        let chord_until = RwSignal::new(0.0);
         let on_key =
             Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |ev: web_sys::KeyboardEvent| {
                 let key = ev.key();
+                let now = ev.time_stamp();
+                let armed = now < chord_until.get_untracked();
+                chord_until.set(0.0);
                 if (ev.meta_key() || ev.ctrl_key()) && key.eq_ignore_ascii_case("k") {
                     ev.prevent_default();
                     app.cmd_open.update(|v| *v = !*v);
@@ -54,6 +68,7 @@ fn App() -> impl IntoView {
                 }
                 if key == "Escape" {
                     app.cmd_open.set(false);
+                    app.mobile_rail_open.set(false);
                     app.shortcuts_open.set(false);
                     app.modules_popover_open.set(false);
                     app.speed_popover_open.set(false);
@@ -97,8 +112,7 @@ fn App() -> impl IntoView {
                 if !app.auth.get_untracked().is_admin {
                     return;
                 }
-                if chord_armed.get_untracked() {
-                    chord_armed.set(false);
+                if armed {
                     match key.to_ascii_lowercase().as_str() {
                         "o" => app.navigate(Route::Overview),
                         "l" => app.navigate(Route::Library(LibraryTab::Tv)),
@@ -113,14 +127,7 @@ fn App() -> impl IntoView {
                         _ => {}
                     }
                 } else if key.eq_ignore_ascii_case("g") && !ev.meta_key() && !ev.ctrl_key() {
-                    chord_armed.set(true);
-                    let ca = chord_armed;
-                    let cb = Closure::once(move || ca.set(false));
-                    let _ = window().set_timeout_with_callback_and_timeout_and_arguments_0(
-                        cb.as_ref().unchecked_ref(),
-                        1000,
-                    );
-                    cb.forget();
+                    chord_until.set(now + 1000.0);
                 }
             });
         if let Some(doc) = window().document() {
@@ -133,6 +140,7 @@ fn App() -> impl IntoView {
     // Admin-shell hydration (status, modules, transfers, event stream) hits
     // admin-only endpoints; the requester portal loads its own data.
     let start_runtime = move || {
+        let app = app.for_session();
         if !app.auth.get_untracked().unlocked || !app.auth.get_untracked().is_admin {
             return;
         }
@@ -189,60 +197,84 @@ fn App() -> impl IntoView {
 
     Effect::new(move |_| {
         spawn_local(async move {
-            match api_get("/api/v1/auth/me").await {
-                Ok(v) => {
-                    // Fail closed: a response that omits `auth_required`
-                    // must never unlock the admin shell on its own.
-                    let auth_req = v
-                        .get("auth_required")
-                        .and_then(|x| x.as_bool())
-                        .unwrap_or(true);
-                    let authed = b_field(&v, &["authenticated"]) || !auth_req;
-                    let is_admin = if !auth_req {
-                        true
-                    } else {
-                        b_field(&v, &["is_admin"])
-                    };
-                    let role = s_field(&v, &["role"]).to_string();
-                    let username = s_field(&v, &["username"]).to_string();
-                    app.auth.set(AuthSession {
-                        checked: true,
-                        unlocked: authed,
-                        auth_required: auth_req,
-                        is_admin,
-                        role: if role.is_empty() {
-                            "admin".to_string()
-                        } else {
-                            role
-                        },
-                        username: if username.is_empty() {
-                            "admin".to_string()
-                        } else {
-                            username
-                        },
-                        portal_preview: false,
-                    });
-                    if authed {
-                        if !is_admin && !matches!(app.route.get_untracked(), Route::Requests(_)) {
-                            app.navigate(Route::Requests(RequestsTab::Discover));
-                        }
-                        start_runtime();
+            let mut auth = AuthSession {
+                checked: true,
+                auth_required: true,
+                logout_pending: api::get_stored(components::auth_gate::LOGOUT_PENDING).is_some(),
+                ..AuthSession::default()
+            };
+            if !auth.logout_pending {
+                if let Ok(me) = api_get("/api/v1/auth/me").await {
+                    auth = AuthSession::verified(&me);
+                    if !auth.unlocked || auth.session_user {
+                        api::clear_token();
                     }
                 }
-                Err(_) => {
-                    app.auth.set(AuthSession {
-                        checked: true,
-                        unlocked: false,
-                        auth_required: true,
-                        ..AuthSession::default()
-                    });
-                }
+            }
+            let unlocked = auth.unlocked;
+            app.auth.set(auth);
+            if unlocked {
+                start_runtime();
             }
         });
     });
 
+    // Cover direct links and browser history without pushing a second history entry.
+    Effect::new(move |_| {
+        let auth = app.auth.get();
+        if auth.unlocked
+            && !auth.is_admin
+            && !matches!(
+                app.route.get(),
+                Route::Requests(
+                    RequestsTab::Discover | RequestsTab::Requests | RequestsTab::Issues
+                )
+            )
+        {
+            let target = Route::Requests(RequestsTab::Discover);
+            if let Ok(hist) = window().history() {
+                let _ = hist.replace_state_with_url(&JsValue::NULL, "", Some(&target.to_path()));
+            }
+            app.route.set(target);
+        }
+    });
+
+    // The release loader links the administrative views into this instance's
+    // function table on first use. Development builds have a single module.
+    let admin_ready = RwSignal::new(None::<bool>);
+    let admin_loading = RwSignal::new(false);
     let route_body = move || {
         let r = app.route.get();
+        if matches!(r, Route::Ops(_) | Route::Settings(_)) {
+            let status = admin_ready.get();
+            if status == Some(false) {
+                return view! {
+                    <div class="card stack" role="alert">
+                        <p>"Couldn’t load the administration tools. Refresh to get the latest version."</p>
+                        <button class="btn" on:click=move |_| { let _ = window().location().reload(); }>"Refresh"</button>
+                    </div>
+                }.into_any();
+            }
+            if status.is_none() {
+                if let Ok(load) = js_sys::Reflect::get(&window(), &"monarrLoadAdmin".into())
+                    .and_then(|v| v.dyn_into::<js_sys::Function>())
+                {
+                    if !admin_loading.get_untracked() {
+                        admin_loading.set(true);
+                        spawn_local(async move {
+                            let ok = match load.call0(&JsValue::UNDEFINED) {
+                                Ok(promise) => wasm_bindgen_futures::JsFuture::from(
+                                    js_sys::Promise::resolve(&promise)
+                                ).await.is_ok(),
+                                Err(_) => false,
+                            };
+                            let _ = admin_ready.try_set(Some(ok));
+                        });
+                    }
+                    return view! { <p role="status">"Loading administration tools…"</p> }.into_any();
+                }
+            }
+        }
         match r {
             Route::Overview => views::overview::overview_view(),
             Route::Library(t) => {
@@ -300,9 +332,10 @@ fn App() -> impl IntoView {
             if !auth.unlocked {
                 return auth_gate(std::sync::Arc::new(start_runtime));
             }
+            provide_context(app.for_session());
             if !auth.is_admin {
                 let req_sig = Signal::derive(move || match app.route.get() {
-                    Route::Requests(cur) => cur,
+                    Route::Requests(cur @ (RequestsTab::Requests | RequestsTab::Issues)) => cur,
                     _ => RequestsTab::Discover,
                 });
                 return shell::portal_shell(
@@ -315,6 +348,8 @@ fn App() -> impl IntoView {
 }
 
 fn main() {
+    #[cfg(target_arch = "wasm32")]
+    player::install();
     #[cfg(debug_assertions)]
     console_error_panic_hook::set_once();
     let app_el = window()

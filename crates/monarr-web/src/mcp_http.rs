@@ -85,7 +85,12 @@ pub(crate) async fn mcp_http_handler(
         .as_ref()
         .map(|Extension(c)| c.0.as_ref())
         .unwrap_or(&st.cfg);
-    if !eff_cfg.enable_mcp_http {
+    if !eff_cfg.enable_mcp_http
+        || match &st.mcp {
+            Some(bridge) => !bridge.http_enabled().await,
+            None => false,
+        }
+    {
         return json_err(StatusCode::NOT_FOUND, "MCP over HTTP is disabled");
     }
     let principal = maybe_principal.and_then(|Extension(p)| p);
@@ -101,10 +106,17 @@ pub(crate) async fn mcp_http_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let supplied_tok = bearer.or(api_key);
-    let has_dedicated_mcp_tok = st.mcp.as_ref().and_then(|m| m.auth_token()).is_some();
-    let static_matched = if let Some(mcp_tok) = st.mcp.as_ref().and_then(|m| m.auth_token()) {
+    let explicit_auth = match &st.mcp {
+        Some(bridge) => bridge.requires_mcp_credentials().await,
+        None => false,
+    };
+    let has_dedicated_mcp_tok =
+        explicit_auth || st.mcp.as_ref().and_then(|m| m.auth_token()).is_some();
+    let static_matched = if explicit_auth && supplied_tok.is_some_and(|t| t.starts_with("cap1.")) {
+        false
+    } else if let Some(mcp_tok) = st.mcp.as_ref().and_then(|m| m.auth_token()) {
         supplied_tok.is_some_and(|tok| SecretString::new(tok.to_string()) == *mcp_tok)
-    } else if supplied_tok.is_some_and(|tok| tok.starts_with("cap1.")) {
+    } else if explicit_auth || supplied_tok.is_some_and(|tok| tok.starts_with("cap1.")) {
         false
     } else if let Some(ref p) = principal {
         if !p.is_admin {

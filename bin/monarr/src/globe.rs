@@ -271,12 +271,6 @@ impl GlobeService {
             .unwrap_or(false)
     }
 
-    pub fn clear_auto_home(&self) {
-        if let Ok(mut guard) = self.auto_home.lock() {
-            *guard = None;
-        }
-    }
-
     pub async fn detect_wan_home(&self, enabled: bool, force: bool) -> Option<GlobeHomeAnchor> {
         if !enabled {
             return None;
@@ -297,11 +291,23 @@ impl GlobeService {
             *guard = Some(Instant::now());
         }
 
-        let http = monarr_kernel::HttpClientPool::default().standard().clone();
+        let anchor = self.lookup_wan_home().await?;
+        if let Ok(mut guard) = self.auto_home.lock() {
+            *guard = Some(anchor.clone());
+        }
+        Some(anchor)
+    }
+
+    /// A user-requested preview must not change the active anchor or opt in to
+    /// future background lookups. Only detect_wan_home updates the auto cache.
+    pub async fn lookup_wan_home(&self) -> Option<GlobeHomeAnchor> {
+        let http = monarr_kernel::HttpClientPool::try_shared()
+            .ok()?
+            .no_redirect_ssrf();
 
         // Prefer local offline City MMDB when loaded so no geo coordinates are queried externally.
         if self.resolver.info().city_loaded {
-            if let Some(ip) = fetch_public_wan_ip(&http).await {
+            if let Some(ip) = fetch_public_wan_ip(http).await {
                 let loc = self.resolver.resolve(ip, None);
                 if loc.precision == GeoPrecision::City
                     && (loc.lat.abs() > 0.01 || loc.lon.abs() > 0.01)
@@ -312,16 +318,6 @@ impl GlobeService {
                         label: loc.area_label,
                         configured: true,
                     };
-                    if let Ok(mut guard) = self.auto_home.lock() {
-                        *guard = Some(anchor.clone());
-                    }
-                    info!(
-                        label = %anchor.label,
-                        lat = anchor.lat,
-                        lon = anchor.lon,
-                        source = "local_mmdb",
-                        "auto-resolved WAN home anchor"
-                    );
                     return Some(anchor);
                 }
             }
@@ -339,16 +335,6 @@ impl GlobeService {
                 continue;
             };
             if let Some(anchor) = parse_wan_geo_json(&val) {
-                if let Ok(mut guard) = self.auto_home.lock() {
-                    *guard = Some(anchor.clone());
-                }
-                info!(
-                    label = %anchor.label,
-                    lat = anchor.lat,
-                    lon = anchor.lon,
-                    source = "wan_geo",
-                    "auto-resolved WAN home anchor"
-                );
                 return Some(anchor);
             }
         }

@@ -2,7 +2,7 @@
 
 use crate::middleware::{
     bytes_json_response, check_auth, json_control_result, json_err, monarr_err_response,
-    parse_optional_json_body,
+    parse_optional_json_body, INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
 };
 use crate::transfer_ops;
 use crate::WebAppState;
@@ -26,6 +26,7 @@ use monarr_core::TransferAction;
 use monarr_core::TransferInfo;
 use monarr_core::TransferSource;
 use monarr_core::TransferState;
+pub(crate) use monarr_kernel::control::GuardianPruneRequest as PruneBody;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
@@ -83,17 +84,81 @@ pub(crate) struct AddTransferBody {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ControlTransferBody {
+    attempt: Option<monarr_core::TransferAttemptRef>,
     action: String,
     delete_policy: Option<String>,
+    dry_run: Option<bool>,
+    instance_id: Option<String>,
+    review_digest: Option<String>,
+    policy_digest: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct PruneBody {
-    pub(crate) dry_run: Option<bool>,
-    #[serde(alias = "policy")]
-    pub(crate) delete_policy: Option<String>,
-    #[serde(default, alias = "hashes")]
-    pub(crate) info_hashes: Option<Vec<String>>,
+/// Derives a canonical, non-forgery server-side principal identifier from verified HTTP auth headers.
+pub(crate) fn derive_web_principal(
+    cfg: &monarr_core::config::WebConfig,
+    headers: &HeaderMap,
+) -> String {
+    if let Some(auth_hdr) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth_hdr.strip_prefix("Bearer ").map(str::trim) {
+            if !tok.is_empty() {
+                return monarr_core::principal_from_secret("bearer", tok);
+            }
+        }
+    }
+    if headers
+        .get(crate::auth::INTERNAL_SESSION_AUTH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some(crate::auth::SESSION_AUTH_NONCE.as_str())
+    {
+        if let Some(cookie) = headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+        {
+            let trimmed = cookie.trim();
+            if !trimmed.is_empty() {
+                return monarr_core::principal_from_secret("session", trimmed);
+            }
+        }
+        return "session:verified".to_string();
+    }
+    if cfg.auth_bypass_local_lan
+        && headers
+            .get(INTERNAL_LAN_BYPASS_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some(LAN_BYPASS_NONCE.as_str())
+    {
+        return "lan:local".to_string();
+    }
+    if cfg.auth_token.as_ref().is_none_or(|t| t.is_empty()) {
+        return "local-default".to_string();
+    }
+    "authenticated:web".to_string()
+}
+
+pub(crate) fn review_conflict_or_err(err: &MonarrError) -> Response {
+    if let MonarrError::Policy(msg) = err {
+        let low = msg.to_ascii_lowercase();
+        if low.contains("review_digest")
+            || low.contains("policy_digest")
+            || low.contains("principal")
+            || low.contains("consumed")
+            || low.contains("expired")
+            || low.contains("drifted")
+            || low.contains("re-preview")
+            || low.contains("preview required")
+            || low.contains("operation scope")
+        {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": msg, "code": "stale_review" })),
+            )
+                .into_response();
+        }
+    }
+    monarr_err_response(err)
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +168,8 @@ pub(crate) struct GuardianHistoryParams {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TransfersParams {
+    #[serde(default)]
+    summary: bool,
     q: Option<String>,
     category: Option<String>,
     tag: Option<String>,
@@ -363,7 +430,7 @@ pub(crate) async fn api_transfers_list(
         || instance_needle.is_some();
     let has_paging = p.offset.is_some() || p.limit.is_some();
 
-    if !has_filters && !has_paging {
+    if !p.summary && !has_filters && !has_paging {
         return match cache.get_transfers_full_json(&st).await {
             Ok(bytes) => bytes_json_response((*bytes).clone()),
             Err(e) => monarr_err_response(&e),
@@ -375,47 +442,65 @@ pub(crate) async fn api_transfers_list(
         Err(e) => return monarr_err_response(&e),
     };
 
-    let matched: Vec<&TransferInfo> = list
-        .iter()
-        .filter(|t| {
-            if let Some(ref q) = q_needle {
-                let name_match = t.name.to_ascii_lowercase().contains(q);
-                let hash_match = t.info_hash.to_ascii_lowercase().contains(q);
-                let tracker_match = t
-                    .tracker_domain
-                    .as_deref()
-                    .is_some_and(|d| d.to_ascii_lowercase().contains(q));
-                if !(name_match || hash_match || tracker_match) {
-                    return false;
-                }
+    let matched = list.iter().filter(|t| {
+        if let Some(ref q) = q_needle {
+            let name_match = t.name.to_ascii_lowercase().contains(q);
+            let hash_match = t.info_hash.to_ascii_lowercase().contains(q);
+            let tracker_match = t
+                .tracker_domain
+                .as_deref()
+                .is_some_and(|d| d.to_ascii_lowercase().contains(q));
+            if !(name_match || hash_match || tracker_match) {
+                return false;
             }
-            if let Some(ref cat) = cat_needle {
-                if t.category
-                    .as_deref()
-                    .is_none_or(|c| c.to_ascii_lowercase() != *cat)
-                {
-                    return false;
-                }
+        }
+        if let Some(ref cat) = cat_needle {
+            if t.category
+                .as_deref()
+                .is_none_or(|c| c.to_ascii_lowercase() != *cat)
+            {
+                return false;
             }
-            if let Some(ref tag) = tag_needle {
-                if !t.tags.iter().any(|tg| tg.to_ascii_lowercase() == *tag) {
-                    return false;
-                }
+        }
+        if let Some(ref tag) = tag_needle {
+            if !t.tags.iter().any(|tg| tg.to_ascii_lowercase() == *tag) {
+                return false;
             }
-            if let Some(ref st_f) = state_needle {
-                if transfer_state_str(t.state) != st_f {
-                    return false;
-                }
+        }
+        if let Some(ref st_f) = state_needle {
+            if transfer_state_str(t.state) != st_f {
+                return false;
             }
-            if let Some(ref inst_f) = instance_needle {
-                if t.instance_id.to_ascii_lowercase() != *inst_f {
-                    return false;
-                }
+        }
+        if let Some(ref inst_f) = instance_needle {
+            if t.instance_id.to_ascii_lowercase() != *inst_f {
+                return false;
             }
-            true
-        })
-        .collect();
+        }
+        true
+    });
 
+    if p.summary {
+        let (mut total, mut active) = (0usize, 0usize);
+        let (mut dl, mut ul) = (0u64, 0u64);
+        for t in matched {
+            total += 1;
+            dl = dl.saturating_add(t.download_rate_bps);
+            ul = ul.saturating_add(t.upload_rate_bps);
+            if t.download_rate_bps > 0
+                || t.upload_rate_bps > 0
+                || t.state == TransferState::Downloading
+            {
+                active += 1;
+            }
+        }
+        return Json(json!({
+            "total": total, "active": active,
+            "download_rate_bps": dl, "upload_rate_bps": ul,
+        }))
+        .into_response();
+    }
+    let matched: Vec<&TransferInfo> = matched.collect();
     let total = matched.len();
     let clamped_limit = p.limit.map(|lim| lim.clamp(1, 500));
     #[derive(Serialize)]
@@ -462,6 +547,24 @@ pub(crate) async fn api_transfer_add(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if [
+        body.torrent_base64.is_some(),
+        body.nzb_base64.is_some(),
+        body.magnet.is_some(),
+    ]
+    .into_iter()
+    .filter(|v| *v)
+    .count()
+        != 1
+    {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "provide exactly one transfer source",
+        );
+    }
+    if body.nzb_base64.is_some() && body.tracker_hint.is_some() {
+        return json_err(StatusCode::BAD_REQUEST, "unexpected tracker hint for NZB");
+    }
     let source = if let Some(b64) = body.torrent_base64 {
         match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim()) {
             Ok(bytes) => TransferSource::TorrentBytes(bytes),
@@ -474,7 +577,10 @@ pub(crate) async fn api_transfer_add(
         }
     } else if let Some(b64) = body.nzb_base64 {
         match base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64.trim()) {
-            Ok(bytes) => TransferSource::NzbBytes(bytes),
+            Ok(bytes) if (1..=monarr_core::JSON_NZB_LIMIT).contains(&bytes.len()) => {
+                TransferSource::NzbBytes(bytes)
+            }
+            Ok(_) => return json_err(StatusCode::BAD_REQUEST, "expected an NZB up to 8 MiB"),
             Err(e) => {
                 return json_err(
                     StatusCode::BAD_REQUEST,
@@ -621,6 +727,7 @@ pub(crate) async fn api_transfer_add(
         up_limit_bps: body.up_limit_bps,
         rename: clean_opt(body.rename),
         add_to_top_of_queue: body.add_to_top_of_queue,
+        usenet_binding_id: None,
         instance_id: clean_opt(body.instance_id),
     };
     let add_res = if add_opts != monarr_core::QbitAddOptions::default() {
@@ -635,6 +742,34 @@ pub(crate) async fn api_transfer_add(
         }
         Err(e) => monarr_err_response(&e),
     }
+}
+
+pub(crate) async fn api_usenet_job(
+    State(st): State<WebAppState>,
+    Extension(crate::EffectiveWebConfig(live)): Extension<crate::EffectiveWebConfig>,
+    headers: HeaderMap,
+    AxumPath((hash, instance)): AxumPath<(String, String)>,
+) -> Response {
+    if !check_auth(&live, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.usenet_job(&instance, &hash, None).await)
+}
+
+pub(crate) async fn api_usenet_edit(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    Extension(crate::EffectiveWebConfig(live)): Extension<crate::EffectiveWebConfig>,
+    headers: HeaderMap,
+    AxumPath((hash, instance)): AxumPath<(String, String)>,
+    Json(edit): Json<monarr_core::UsenetJobEdit>,
+) -> Response {
+    if !check_auth(&live, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let result = st.control.usenet_job(&instance, &hash, Some(edit)).await;
+    cache.invalidate_transfers().await;
+    json_control_result(result)
 }
 
 pub(crate) async fn api_transfer_control(
@@ -659,12 +794,118 @@ pub(crate) async fn api_transfer_control(
         Some("force_delete") => DeletePolicy::ForceDelete,
         _ => DeletePolicy::SafeHardlink,
     };
-    match st.control.control_transfer(&hash, action, policy).await {
+    if action == TransferAction::Remove {
+        if let Some(ref owner) = body.attempt {
+            if !owner.info_hash.eq_ignore_ascii_case(&hash) {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "transfer reference does not match path",
+                );
+            }
+        }
+        let dry_run = body.dry_run.unwrap_or(true);
+        let principal = derive_web_principal(&st.cfg, &headers);
+        let instance_id = body
+            .instance_id
+            .clone()
+            .or_else(|| body.attempt.as_ref().map(|a| a.instance_id.clone()));
+        let req = json!({
+            "hashes": [hash],
+            "instance_id": instance_id,
+            "action": { "action": "remove", "delete_policy": policy },
+            "dry_run": dry_run,
+            "principal": principal,
+            "attempt": body.attempt,
+            "review_digest": body.review_digest,
+            "policy_digest": body.policy_digest,
+        });
+        return match st.control.transfer_batch_control(req).await {
+            Ok(v) => {
+                if !dry_run {
+                    cache.invalidate_transfers().await;
+                }
+                Json(v).into_response()
+            }
+            Err(ref e) => review_conflict_or_err(e),
+        };
+    }
+    let result = match body.attempt {
+        Some(owner) if !owner.info_hash.eq_ignore_ascii_case(&hash) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "transfer reference does not match path",
+            )
+        }
+        Some(owner) => {
+            st.control
+                .control_transfer_attempt(&owner, action, policy)
+                .await
+        }
+        None => st.control.control_transfer(&hash, action, policy).await,
+    };
+    match result {
         Ok(()) => {
             cache.invalidate_transfers().await;
             Json(json!({ "ok": true })).into_response()
         }
         Err(e) => monarr_err_response(&e),
+    }
+}
+
+pub(crate) async fn api_transfer_staging_receipts_list(
+    State(st): State<WebAppState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    json_control_result(st.control.list_staging_receipts().await)
+}
+
+pub(crate) async fn api_transfer_staging_receipt_restore(
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+    AxumPath(receipt_id): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if !monarr_core::is_valid_staging_receipt_id(&receipt_id) {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "invalid receipt_id: expected basename without path traversal",
+        );
+    }
+    let payload = match crate::parse_optional_json_body(&body) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let dry_run = match payload.get("dry_run") {
+        None | Some(Value::Null) => true,
+        Some(v) => match v.as_bool() {
+            Some(b) => b,
+            None => return json_err(StatusCode::BAD_REQUEST, "'dry_run' must be a boolean"),
+        },
+    };
+    match st
+        .control
+        .restore_staging_receipt(&receipt_id, dry_run)
+        .await
+    {
+        Ok(v) => {
+            if !dry_run {
+                cache.invalidate_transfers().await;
+            }
+            Json(v).into_response()
+        }
+        Err(MonarrError::Storage(msg)) if msg.contains("staging receipt held:") => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": msg, "code": "staging_receipt_held" })),
+        )
+            .into_response(),
+        Err(ref e) => monarr_err_response(e),
     }
 }
 
@@ -1007,8 +1248,24 @@ pub(crate) async fn api_transfer_diagnose(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    let attempts = match st.control.transfer_attempts(&hash).await {
+        Ok(a) => a,
+        Err(MonarrError::ModuleNotCompiled(_) | MonarrError::ModuleDisabled(_)) => Vec::new(),
+        Err(e) => return monarr_err_response(&e),
+    };
+    if attempts.len() > 1 {
+        return Json(
+            json!({"cause":"multiple_owners","attempts":attempts,"requires_attempt":true}),
+        )
+        .into_response();
+    }
     match st.control.diagnose_transfer(&hash).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(mut v) => {
+            if !attempts.is_empty() && v.is_object() {
+                v["attempts"] = json!(attempts);
+            }
+            Json(v).into_response()
+        }
         Err(e) => monarr_err_response(&e),
     }
 }
@@ -1068,23 +1325,21 @@ pub(crate) async fn api_guardian_prune(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if let Some(ref hashes) = body.info_hashes {
-        if hashes.is_empty() || hashes.iter().all(|h| h.trim().is_empty()) {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                "info_hashes must contain at least one non-empty hash when specified",
-            );
-        }
+    if let Err(error) = body.validate_selection() {
+        return json_err(StatusCode::BAD_REQUEST, &error.to_string());
     }
-    let policy = body.delete_policy.as_deref().map(|s| match s {
-        "torrent_only" => DeletePolicy::TorrentOnly,
-        "force_delete" => DeletePolicy::ForceDelete,
-        _ => DeletePolicy::SafeHardlink,
-    });
     let dry_run = body.dry_run.unwrap_or(true);
+    let principal = derive_web_principal(&st.cfg, &headers);
     match st
         .control
-        .guardian_prune_selected(Some(dry_run), policy, body.info_hashes)
+        .guardian_prune_selected_reviewed(
+            Some(dry_run),
+            body.delete_policy,
+            body.info_hashes,
+            &principal,
+            body.review_digest.as_deref(),
+            body.policy_digest.as_deref(),
+        )
         .await
     {
         Ok(v) => {
@@ -1093,7 +1348,7 @@ pub(crate) async fn api_guardian_prune(
             }
             Json(v).into_response()
         }
-        Err(e) => monarr_err_response(&e),
+        Err(ref e) => review_conflict_or_err(e),
     }
 }
 
@@ -1224,4 +1479,381 @@ pub(crate) async fn api_racer_filter_delete(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.delete_racer_filter(&id).await)
+}
+
+#[cfg(test)]
+mod w02_handler_tests {
+    use crate::build_router;
+    use crate::WebAppState;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use monarr_core::config::WebConfig;
+    use monarr_core::{
+        EventBus, ModuleDescriptor, ModuleId, MonarrError, Result as CoreResult, SecretString,
+    };
+    use monarr_kernel::ControlPlane;
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct W02HandlerControl {
+        batch_reqs: Mutex<Vec<Value>>,
+        prune_live_calls: AtomicUsize,
+        prune_preview_calls: AtomicUsize,
+        prune_dry_runs: Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for W02HandlerControl {
+        async fn status_json(&self) -> CoreResult<Value> {
+            Ok(json!({}))
+        }
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            vec![]
+        }
+        async fn toggle_module(
+            &self,
+            _id: ModuleId,
+            _enabled: bool,
+        ) -> CoreResult<ModuleDescriptor> {
+            Err(MonarrError::Policy("not used".into()))
+        }
+        async fn get_redacted_config(&self) -> CoreResult<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> CoreResult<Value> {
+            Ok(json!({}))
+        }
+        async fn transfer_batch_control(&self, req: Value) -> CoreResult<Value> {
+            self.batch_reqs.lock().unwrap().push(req.clone());
+            let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
+            let principal = req
+                .get("principal")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let expected_principal = monarr_core::principal_from_secret("bearer", "test-tok");
+            if !dry_run {
+                if principal != expected_principal {
+                    return Err(MonarrError::Policy(
+                        "review_digest belongs to a different principal".into(),
+                    ));
+                }
+                if req.get("review_digest").and_then(Value::as_str) != Some("live-transfer-digest")
+                    || req.get("policy_digest").and_then(Value::as_str)
+                        != Some("live-policy-digest")
+                {
+                    return Err(MonarrError::Policy(
+                        "review_digest mismatch; re-preview required".into(),
+                    ));
+                }
+            }
+            Ok(json!({
+                "dry_run": dry_run,
+                "review_digest": "live-transfer-digest",
+                "policy_digest": "live-policy-digest",
+            }))
+        }
+        async fn guardian_prune_selected_reviewed(
+            &self,
+            dry_run: Option<bool>,
+            policy: Option<monarr_core::DeletePolicy>,
+            info_hashes: Option<Vec<String>>,
+            principal: &str,
+            review_digest: Option<&str>,
+            policy_digest: Option<&str>,
+        ) -> CoreResult<Value> {
+            let eff_dry = dry_run.unwrap_or(true);
+            self.prune_dry_runs.lock().unwrap().push(eff_dry);
+            let expected_principal = monarr_core::principal_from_secret("bearer", "test-tok");
+            if eff_dry {
+                self.prune_preview_calls.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if principal != expected_principal
+                    || review_digest != Some("live-prune-digest")
+                    || policy_digest != Some("live-prune-policy")
+                {
+                    return Err(MonarrError::Policy(
+                        "guardian review_digest mismatch or wrong principal; re-preview required"
+                            .into(),
+                    ));
+                }
+                self.prune_live_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(json!({
+                "dry_run": eff_dry,
+                "policy_used": policy.unwrap_or(monarr_core::DeletePolicy::SafeHardlink),
+                "pruned": info_hashes.unwrap_or_default(),
+                "review_digest": "live-prune-digest",
+                "policy_digest": "live-prune-policy",
+            }))
+        }
+        async fn retention_queue_execute_reviewed(
+            &self,
+            dry_run: Option<bool>,
+            principal: &str,
+            review_digest: Option<&str>,
+            policy_digest: Option<&str>,
+        ) -> CoreResult<Value> {
+            let eff_dry = dry_run.unwrap_or(true);
+            let expected_principal = monarr_core::principal_from_secret("bearer", "test-tok");
+            if !eff_dry
+                && (principal != expected_principal
+                    || review_digest != Some("live-ret-digest")
+                    || policy_digest != Some("live-ret-policy"))
+            {
+                return Err(MonarrError::Policy(
+                    "retention review_digest mismatch or wrong principal; re-preview required"
+                        .into(),
+                ));
+            }
+            Ok(json!({
+                "dry_run": eff_dry,
+                "review_digest": "live-ret-digest",
+                "policy_digest": "live-ret-policy",
+            }))
+        }
+        async fn list_staging_receipts(&self) -> CoreResult<Value> {
+            Ok(json!({
+                "receipts": [{ "receipt_id": "rm-test-1", "state": "staged" }],
+                "count": 1,
+            }))
+        }
+        async fn restore_staging_receipt(
+            &self,
+            receipt_id: &str,
+            dry_run: bool,
+        ) -> CoreResult<Value> {
+            if receipt_id == "rm-held-1" && !dry_run {
+                return Err(MonarrError::Storage(
+                    "staging receipt held: original parent identity replaced".into(),
+                ));
+            }
+            Ok(json!({
+                "ok": true,
+                "dry_run": dry_run,
+                "would_restore": dry_run,
+                "restored": !dry_run,
+                "receipt": { "receipt_id": receipt_id },
+            }))
+        }
+    }
+
+    async fn send_json(app: &axum::Router, uri: &str, body: Value) -> (StatusCode, Value) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, "Bearer test-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 32 * 1024)
+            .await
+            .unwrap();
+        let json_body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json_body)
+    }
+
+    #[tokio::test]
+    async fn w02_handlers_default_preview_and_reject_stale_digests_with_conflict() {
+        let ctrl = Arc::new(W02HandlerControl::default());
+        let app = build_router(
+            WebAppState {
+                cfg: WebConfig {
+                    auth_token: Some(SecretString::new("test-tok")),
+                    ..Default::default()
+                },
+                control: ctrl.clone(),
+                mcp: None,
+                events: EventBus::default(),
+            },
+            None,
+        );
+
+        // 1. Omitted dry_run on single transfer remove defaults to preview (dry_run: true).
+        let (st1, b1) = send_json(
+            &app,
+            "/api/v1/transfers/deadbeef/control",
+            json!({ "action": "remove" }),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(b1["dry_run"], json!(true));
+        {
+            let reqs = ctrl.batch_reqs.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0]["dry_run"], json!(true));
+            assert_eq!(reqs[0]["hashes"], json!(["deadbeef"]));
+        }
+
+        // 2. Stale review_digest on transfer apply returns 409 Conflict with code=stale_review.
+        let (st2, b2) = send_json(
+            &app,
+            "/api/v1/transfers/deadbeef/control",
+            json!({
+                "action": "remove",
+                "dry_run": false,
+                "delete_policy": "force_delete",
+                "review_digest": "stale-digest"
+            }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::CONFLICT);
+        assert_eq!(b2["code"], json!("stale_review"));
+
+        // 3. Omitted dry_run on /api/v1/guardian/prune defaults to preview (dry_run: true).
+        let (st3, b3) = send_json(&app, "/api/v1/guardian/prune", json!({})).await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(b3["dry_run"], json!(true));
+        assert_eq!(ctrl.prune_live_calls.load(Ordering::Relaxed), 0);
+
+        // 4. Stale review_digest on guardian prune apply returns 409 before any live prune executes.
+        let (st4, b4) = send_json(
+            &app,
+            "/api/v1/guardian/prune",
+            json!({
+                "dry_run": false,
+                "info_hashes": ["abc123"],
+                "review_digest": "wrong-digest"
+            }),
+        )
+        .await;
+        assert_eq!(st4, StatusCode::CONFLICT);
+        assert_eq!(b4["code"], json!("stale_review"));
+        assert_eq!(ctrl.prune_live_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(ctrl.prune_preview_calls.load(Ordering::Relaxed), 1);
+
+        // 5. Valid matching review_digest + policy_digest proceeds to live guardian prune.
+        let (st5, b5) = send_json(
+            &app,
+            "/api/v1/guardian/prune",
+            json!({
+                "dry_run": false,
+                "info_hashes": ["abc123"],
+                "review_digest": "live-prune-digest",
+                "policy_digest": "live-prune-policy"
+            }),
+        )
+        .await;
+        assert_eq!(st5, StatusCode::OK);
+        assert_eq!(b5["dry_run"], json!(false));
+        assert_eq!(ctrl.prune_live_calls.load(Ordering::Relaxed), 1);
+
+        // 6. Batch transfer remove forwards server-derived principal + digests and maps stale to 409.
+        let (st6, b6) = send_json(
+            &app,
+            "/api/v1/transfers/batch",
+            json!({
+                "hashes": ["deadbeef"],
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "dry_run": false,
+                "principal": "spoofed-client-principal",
+                "review_digest": "stale-digest"
+            }),
+        )
+        .await;
+        assert_eq!(st6, StatusCode::CONFLICT);
+        assert_eq!(b6["code"], json!("stale_review"));
+        {
+            let reqs = ctrl.batch_reqs.lock().unwrap();
+            let last = reqs.last().unwrap();
+            assert_eq!(
+                last["principal"],
+                json!(monarr_core::principal_from_secret("bearer", "test-tok"))
+            );
+        }
+
+        // 7. Retention queue execute defaults dry_run=true, rejects missing digest with 409, and applies matching receipt.
+        let (st7, b7) = send_json(&app, "/api/v1/retention/queue/execute", json!({})).await;
+        assert_eq!(st7, StatusCode::OK);
+        assert_eq!(b7["dry_run"], json!(true));
+        let (st8, b8) = send_json(
+            &app,
+            "/api/v1/retention/queue/execute",
+            json!({ "dry_run": false }),
+        )
+        .await;
+        assert_eq!(st8, StatusCode::CONFLICT);
+        assert_eq!(b8["code"], json!("stale_review"));
+        let (st9, b9) = send_json(
+            &app,
+            "/api/v1/retention/queue/execute",
+            json!({
+                "dry_run": false,
+                "review_digest": "live-ret-digest",
+                "policy_digest": "live-ret-policy"
+            }),
+        )
+        .await;
+        assert_eq!(st9, StatusCode::OK);
+        assert_eq!(b9["dry_run"], json!(false));
+
+        // 8. Staging receipt list & restore endpoints: GET list, traversal 400, default dry_run=true, live restore, and held 409.
+        let list_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/transfers/staging-receipts")
+                    .header(header::AUTHORIZATION, "Bearer test-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list_json["count"], json!(1));
+
+        for bad_id in ["bad.json", ".hidden", ".."] {
+            let (st_bad, _) = send_json(
+                &app,
+                &format!("/api/v1/transfers/staging-receipts/{bad_id}/restore"),
+                json!({}),
+            )
+            .await;
+            assert_eq!(st_bad, StatusCode::BAD_REQUEST, "bad_id={bad_id}");
+        }
+
+        let (st_prev, b_prev) = send_json(
+            &app,
+            "/api/v1/transfers/staging-receipts/rm-test-1/restore",
+            json!({}),
+        )
+        .await;
+        assert_eq!(st_prev, StatusCode::OK);
+        assert_eq!(b_prev["dry_run"], json!(true));
+        assert_eq!(b_prev["would_restore"], json!(true));
+
+        let (st_ok, b_ok) = send_json(
+            &app,
+            "/api/v1/transfers/staging-receipts/rm-test-1/restore",
+            json!({ "dry_run": false }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(b_ok["dry_run"], json!(false));
+        assert_eq!(b_ok["restored"], json!(true));
+
+        let (st_held, b_held) = send_json(
+            &app,
+            "/api/v1/transfers/staging-receipts/rm-held-1/restore",
+            json!({ "dry_run": false }),
+        )
+        .await;
+        assert_eq!(st_held, StatusCode::CONFLICT);
+        assert_eq!(b_held["code"], json!("staging_receipt_held"));
+    }
 }

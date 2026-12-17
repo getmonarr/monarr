@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tracing::debug;
@@ -18,11 +18,18 @@ use tracing::debug;
 /// Maximum per-segment NNTP `BODY` payload size (8 MiB) to bound memory usage.
 pub const MAX_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 
+/// Includes CRLF, dot stuffing and the terminating dot. Even a stream of
+/// empty lines or single dots uses at most two octets per normalized byte.
+pub const MAX_BODY_WIRE_BYTES: u64 = (MAX_SEGMENT_BYTES * 2) as u64;
+
 /// Maximum length of a single NNTP status/greeting line (8 KiB).
 const MAX_STATUS_LINE_BYTES: usize = 8 * 1024;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+// A trickle of bytes can keep resetting the idle timeout. Limit the
+// complete response as well. Waiting for pacing and quota happens earlier.
+const BODY_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Typed error returned by the async NNTP client.
 #[derive(Debug)]
@@ -31,10 +38,17 @@ pub enum NntpError {
     ArticleNotFound(String),
     /// Authentication failed or credentials rejected (`AUTHINFO` failure).
     AuthFailed(String),
+    CredentialsUnavailable,
+    QuotaExhausted,
+    ProviderQuotaExhausted,
+    QuotaUnavailable,
+    Tls,
     /// Unexpected NNTP status code, malformed response, or TLS configuration/handshake error.
     Protocol(String),
     /// Server response exceeded [`MAX_SEGMENT_BYTES`].
-    SegmentTooLarge { max_bytes: usize },
+    SegmentTooLarge {
+        max_bytes: usize,
+    },
     /// Underlying TCP/TLS I/O or timeout failure.
     Io(io::Error),
 }
@@ -44,6 +58,13 @@ impl fmt::Display for NntpError {
         match self {
             Self::ArticleNotFound(id) => write!(f, "NNTP article not found (430): <{id}>"),
             Self::AuthFailed(msg) => write!(f, "NNTP authentication failed: {msg}"),
+            Self::CredentialsUnavailable => {
+                f.write_str("NNTP credentials are unresolved or invalid")
+            }
+            Self::QuotaExhausted => f.write_str("daily NNTP allowance exhausted"),
+            Self::ProviderQuotaExhausted => f.write_str("provider NNTP allowance exhausted"),
+            Self::QuotaUnavailable => f.write_str("NNTP quota ledger unavailable"),
+            Self::Tls => f.write_str("NNTP TLS negotiation failed"),
             Self::Protocol(msg) => write!(f, "NNTP protocol error: {msg}"),
             Self::SegmentTooLarge { max_bytes } => {
                 write!(f, "NNTP segment exceeded {max_bytes} byte cap")
@@ -128,7 +149,18 @@ impl AsyncWrite for Transport {
     }
 }
 
+// A loopback test can trust its ephemeral issuer only while polling the
+// scoped future. Never install test roots into the process-wide cache.
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static TEST_TLS_CONFIG: Arc<rustls::ClientConfig>;
+}
+
 fn shared_tls_config() -> std::result::Result<Arc<rustls::ClientConfig>, NntpError> {
+    #[cfg(test)]
+    if let Ok(cfg) = TEST_TLS_CONFIG.try_with(Arc::clone) {
+        return Ok(cfg);
+    }
     static TLS_CONFIG: OnceLock<std::result::Result<Arc<rustls::ClientConfig>, String>> =
         OnceLock::new();
     let res = TLS_CONFIG.get_or_init(|| {
@@ -155,6 +187,20 @@ pub struct NntpClient {
 impl NntpClient {
     /// Connect to an NNTP server, verify the `200`/`201` greeting, and authenticate if configured.
     pub async fn connect(server: &NntpServerConfig) -> std::result::Result<Self, NntpError> {
+        let invalid = |value: &str| {
+            value.trim().is_empty()
+                || value.trim().starts_with("${")
+                || value.trim() == "[REDACTED]"
+                || value.contains(['\r', '\n', '\0'])
+        };
+        if server
+            .password
+            .as_ref()
+            .is_some_and(|pass| server.username.is_none() || invalid(pass.expose_secret()))
+            || server.username.as_deref().is_some_and(invalid)
+        {
+            return Err(NntpError::CredentialsUnavailable);
+        }
         let tcp = timeout(
             CONNECT_TIMEOUT,
             TcpStream::connect((server.host.as_str(), server.port)),
@@ -170,9 +216,7 @@ impl NntpClient {
         let transport = if server.use_tls {
             let tls_cfg = shared_tls_config()?;
             let connector = TlsConnector::from(tls_cfg);
-            let sni = ServerName::try_from(server.host.clone()).map_err(|e| {
-                NntpError::Protocol(format!("invalid TLS server name '{}': {e}", server.host))
-            })?;
+            let sni = ServerName::try_from(server.host.clone()).map_err(|_| NntpError::Tls)?;
             let tls_stream = timeout(CONNECT_TIMEOUT, connector.connect(sni, tcp))
                 .await
                 .map_err(|_| {
@@ -180,7 +224,8 @@ impl NntpClient {
                         io::ErrorKind::TimedOut,
                         "NNTP TLS handshake timed out",
                     ))
-                })??;
+                })?
+                .map_err(|_| NntpError::Tls)?;
             Transport::Tls(Box::new(tls_stream))
         } else {
             Transport::Plain(tcp)
@@ -191,11 +236,10 @@ impl NntpClient {
             server_name: server.name.clone(),
         };
 
-        let (code, msg) = client.read_status_line().await?;
+        let (code, _) = client.read_status_line().await?;
         if code != 200 && code != 201 {
             return Err(NntpError::Protocol(format!(
-                "unexpected NNTP greeting from '{}': {code} {msg}",
-                client.server_name
+                "unexpected NNTP greeting ({code})"
             )));
         }
 
@@ -226,7 +270,7 @@ impl NntpClient {
 
         self.write_command(&format!("AUTHINFO USER {user}\r\n"))
             .await?;
-        let (code, msg) = self.read_status_line().await?;
+        let (code, _) = self.read_status_line().await?;
         match code {
             281 => Ok(()),
             381 => {
@@ -246,20 +290,26 @@ impl NntpClient {
                 }
                 self.write_command(&format!("AUTHINFO PASS {pass}\r\n"))
                     .await?;
-                let (pass_code, pass_msg) = self.read_status_line().await?;
+                let (pass_code, _) = self.read_status_line().await?;
                 if pass_code == 281 {
                     Ok(())
                 } else {
-                    Err(NntpError::AuthFailed(format!(
-                        "server '{}' rejected credentials ({pass_code} {pass_msg})",
-                        self.server_name
-                    )))
+                    Err(Self::auth_error(pass_code))
                 }
             }
-            _ => Err(NntpError::AuthFailed(format!(
-                "AUTHINFO USER rejected by '{}' ({code} {msg})",
-                self.server_name
-            ))),
+            _ => Err(Self::auth_error(code)),
+        }
+    }
+
+    fn auth_error(code: u16) -> NntpError {
+        // RFC 3977 §3.2.1 permits temporary service failures on any
+        // command. Do not latch them as a bad login or immediately repeat
+        // the rejected exchange. Never include provider reply text.
+        match code {
+            400 | 403 => NntpError::Protocol(format!(
+                "NNTP service temporarily unavailable during authentication ({code})"
+            )),
+            _ => NntpError::AuthFailed(format!("AUTHINFO rejected ({code})")),
         }
     }
 
@@ -269,16 +319,77 @@ impl NntpClient {
         &mut self,
         message_id: &str,
     ) -> std::result::Result<Vec<u8>, NntpError> {
+        self.fetch_body_counted(message_id, &mut 0).await
+    }
+
+    pub(super) async fn fetch_body_counted(
+        &mut self,
+        message_id: &str,
+        wire_bytes: &mut u64,
+    ) -> std::result::Result<Vec<u8>, NntpError> {
+        self.fetch_limited(message_id, wire_bytes, MAX_BODY_WIRE_BYTES)
+            .await
+    }
+
+    /// Fetch exactly one article and close this connection. The limit counts
+    /// NNTP body octets including CRLF, dot stuffing and the final terminator.
+    /// Consuming the connection prevents reuse after an incomplete response.
+    pub async fn fetch_one(
+        mut self,
+        message_id: &str,
+        max_wire_bytes: u64,
+    ) -> std::result::Result<(Vec<u8>, u64), NntpError> {
+        let mut wire_bytes = 0;
+        let article = self
+            .fetch_limited(message_id, &mut wire_bytes, max_wire_bytes)
+            .await?;
+        self.quit().await;
+        Ok((article, wire_bytes))
+    }
+
+    async fn fetch_limited(
+        &mut self,
+        message_id: &str,
+        wire_bytes: &mut u64,
+        max_wire_bytes: u64,
+    ) -> std::result::Result<Vec<u8>, NntpError> {
+        if !(3..=MAX_BODY_WIRE_BYTES).contains(&max_wire_bytes) {
+            return Err(NntpError::Protocol("invalid NNTP body limit".into()));
+        }
         let clean_id = normalize_message_id(message_id)?;
         self.write_command(&format!("BODY <{clean_id}>\r\n"))
             .await?;
 
-        let (code, msg) = self.read_status_line().await?;
+        let (code, args) = self.read_status_line().await?;
         match code {
-            222 => self.read_dot_terminated_body().await,
+            222 => {
+                // RFC 3977 §§3.2, 6 and 6.2.3. A number (possibly zero)
+                // and the exact opaque ID precede any optional commentary.
+                let mut parts = args.split(' ');
+                let number = parts.next().unwrap_or_default();
+                let id = parts
+                    .next()
+                    .and_then(|id| id.strip_prefix('<')?.strip_suffix('>'));
+                if !(1..=16).contains(&number.len())
+                    || !number.bytes().all(|c| c.is_ascii_digit())
+                    || number.parse::<i32>().is_err()
+                    || id != Some(clean_id)
+                {
+                    return Err(NntpError::Protocol("invalid NNTP BODY identity".into()));
+                }
+                self.read_dot_terminated_body(
+                    wire_bytes,
+                    max_wire_bytes,
+                    Instant::now() + BODY_TIMEOUT,
+                )
+                .await
+            }
             430 => Err(NntpError::ArticleNotFound(clean_id.to_string())),
+            480..=482 => Err(NntpError::AuthFailed(format!(
+                "BODY access denied ({code})"
+            ))),
             _ => Err(NntpError::Protocol(format!(
-                "unexpected BODY response from '{}' for <{clean_id}>: {code} {msg}",
+                "unexpected BODY response from '{}': {code}",
                 self.server_name
             ))),
         }
@@ -344,38 +455,64 @@ impl NntpClient {
             ))
         })??;
 
-        let trimmed = line.strip_suffix(b"\r").unwrap_or(&line);
+        let trimmed = line
+            .strip_suffix(b"\r")
+            .ok_or_else(|| NntpError::Protocol("missing CRLF on NNTP status".into()))?;
+        if trimmed.contains(&b'\r') || trimmed.contains(&0) {
+            return Err(NntpError::Protocol("invalid NNTP status framing".into()));
+        }
         let text = String::from_utf8_lossy(trimmed);
         let (code_str, msg) = match text.split_once(' ') {
-            Some((c, m)) => (c, m.trim().to_string()),
+            Some((c, m)) => (c, m.to_string()),
             None => (text.as_ref(), String::new()),
         };
+        if code_str.len() != 3 || !code_str.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(NntpError::Protocol("malformed NNTP status code".into()));
+        }
         let code = code_str
             .parse::<u16>()
-            .map_err(|_| NntpError::Protocol(format!("malformed NNTP status code: {text:?}")))?;
+            .map_err(|_| NntpError::Protocol("malformed NNTP status code".into()))?;
         Ok((code, msg))
     }
 
-    async fn read_dot_terminated_body(&mut self) -> std::result::Result<Vec<u8>, NntpError> {
+    async fn read_dot_terminated_body(
+        &mut self,
+        wire_bytes: &mut u64,
+        max_wire_bytes: u64,
+        deadline: Instant,
+    ) -> std::result::Result<Vec<u8>, NntpError> {
         let mut out = Vec::new();
         let mut line_buf = Vec::with_capacity(256);
 
+        let timed_out = || {
+            NntpError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "NNTP body read timed out",
+            ))
+        };
         loop {
-            let buf = timeout(IO_TIMEOUT, self.reader.fill_buf())
+            let now = Instant::now();
+            // A buffered line may be immediately ready even after expiry.
+            if now >= deadline {
+                return Err(timed_out());
+            }
+            let buf = timeout_at(deadline.min(now + IO_TIMEOUT), self.reader.fill_buf())
                 .await
-                .map_err(|_| {
-                    NntpError::Io(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "NNTP body read idle timed out",
-                    ))
-                })??;
+                .map_err(|_| timed_out())??;
             if buf.is_empty() {
                 return Err(NntpError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "NNTP connection closed before '.' terminator",
                 )));
             }
-            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let newline = buf.iter().position(|&b| b == b'\n');
+            *wire_bytes += newline.map_or(buf.len(), |pos| pos + 1) as u64;
+            if *wire_bytes > max_wire_bytes {
+                return Err(NntpError::SegmentTooLarge {
+                    max_bytes: MAX_SEGMENT_BYTES.min(max_wire_bytes as usize),
+                });
+            }
+            if let Some(pos) = newline {
                 if out.len() + line_buf.len() + pos + 1 > MAX_SEGMENT_BYTES {
                     return Err(NntpError::SegmentTooLarge {
                         max_bytes: MAX_SEGMENT_BYTES,
@@ -384,9 +521,17 @@ impl NntpClient {
                 line_buf.extend_from_slice(&buf[..pos]);
                 self.reader.consume(pos + 1);
 
-                let line = line_buf.strip_suffix(b"\r").unwrap_or(&line_buf);
+                let line = line_buf
+                    .strip_suffix(b"\r")
+                    .ok_or_else(|| NntpError::Protocol("missing CRLF on NNTP BODY line".into()))?;
                 if line == b"." {
                     break;
+                }
+                if line.contains(&b'\r')
+                    || line.contains(&0)
+                    || (line.starts_with(b".") && !line.starts_with(b".."))
+                {
+                    return Err(NntpError::Protocol("invalid NNTP BODY framing".into()));
                 }
                 let unstuffed = dot_unstuff_line(line);
                 if out.len() + unstuffed.len() + 1 > MAX_SEGMENT_BYTES {
@@ -413,16 +558,17 @@ impl NntpClient {
     }
 }
 
-fn normalize_message_id(raw: &str) -> std::result::Result<&str, NntpError> {
+pub(crate) fn normalize_message_id(raw: &str) -> std::result::Result<&str, NntpError> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix('<')
         .and_then(|s| s.strip_suffix('>'))
         .unwrap_or(trimmed);
-    if stripped.is_empty() || stripped.contains(['<', '>', '\r', '\n', ' ', '\t']) {
-        return Err(NntpError::Protocol(format!(
-            "invalid NNTP message-id: {raw:?}"
-        )));
+    if !(1..=248).contains(&stripped.len())
+        || !stripped.bytes().all(|b| b.is_ascii_graphic())
+        || stripped.contains(['<', '>'])
+    {
+        return Err(NntpError::Protocol("invalid NNTP message-id".into()));
     }
     Ok(stripped)
 }
@@ -514,6 +660,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_body_requires_matching_opaque_identity_framing_and_terminator() {
+        async fn exchange(response: &'static [u8]) -> std::result::Result<Vec<u8>, NntpError> {
+            bounded(response, MAX_BODY_WIRE_BYTES)
+                .await
+                .map(|(bytes, _)| bytes)
+        }
+        async fn bounded(
+            response: &'static [u8],
+            limit: u64,
+        ) -> std::result::Result<(Vec<u8>, u64), NntpError> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let provider = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (read, mut write) = socket.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                assert_eq!(
+                    BufReader::new(read)
+                        .lines()
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some("BODY <A@test>")
+                );
+                write.write_all(response).await.unwrap();
+            });
+            let client = NntpClient::connect(&plain_server(port, None, None))
+                .await
+                .unwrap();
+            let result = client.fetch_one("<A@test>", limit).await;
+            provider.await.unwrap();
+            result
+        }
+        let wire = b"222 0 <A@test>\r\n..abc\r\n.\r\n";
+        assert_eq!(bounded(wire, 10).await.unwrap(), (b".abc\n".to_vec(), 10));
+        assert!(matches!(
+            bounded(wire, 9).await,
+            Err(NntpError::SegmentTooLarge { max_bytes: 9 })
+        ));
+        assert_eq!(
+            exchange(b"222 00027 <A@test> optional text\r\n..stuffed\r\n.\r\n")
+                .await
+                .unwrap(),
+            b".stuffed\n"
+        );
+        for bad in [
+            b"222 0 <a@test>\r\nwrong\r\n.\r\n".as_slice(),
+            b"0222 0 <A@test>\r\n.\r\n",
+            b"222 +1 <A@test>\r\n.\r\n",
+            b"222 2147483648 <A@test>\r\n.\r\n",
+            b"222 0 A@test\r\n.\r\n",
+            b"222 0 <A@test>\n.\r\n",
+            b"222 0 <A@test>\r\n.unstuffed\r\n.\r\n",
+            b"222 0 <A@test>\r\n.\n",
+        ] {
+            assert!(matches!(exchange(bad).await, Err(NntpError::Protocol(_))));
+        }
+        assert!(
+            matches!(exchange(b"222 0 <A@test>\r\npartial\r\n").await, Err(NntpError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+        assert!(normalize_message_id(&"a".repeat(248)).is_ok());
+        for bad in ["a\0b", "a\rb", "a\tb", "a b", "Café", &"a".repeat(249)] {
+            assert!(normalize_message_id(bad).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_body_deadline_expires_with_a_partial_response_and_keeps_wire_count() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let provider = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (read, mut write) = socket.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "BODY <a@test>");
+            write
+                .write_all(b"222 0 <a@test>\r\npartial\r\n")
+                .await
+                .unwrap();
+            // Stay connected but never finish this body.
+            assert!(lines.next_line().await.unwrap().is_none());
+        });
+        let mut client = NntpClient::connect(&plain_server(port, None, None))
+            .await
+            .unwrap();
+        client.write_command("BODY <a@test>\r\n").await.unwrap();
+        assert_eq!(client.read_status_line().await.unwrap().0, 222);
+        assert!(!client.reader.fill_buf().await.unwrap().is_empty());
+        let mut wire = 0;
+        let result = timeout(
+            Duration::from_secs(2),
+            client.read_dot_terminated_body(
+                &mut wire,
+                MAX_BODY_WIRE_BYTES,
+                Instant::now() + Duration::from_millis(100),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result,Err(NntpError::Io(e)) if e.kind()==io::ErrorKind::TimedOut));
+        assert_eq!(wire, 9);
+        drop(client);
+        provider.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn enforces_8mib_segment_cap() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -546,6 +800,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observed_health_is_passive_and_auth_failures_latch_until_reload() {
+        use crate::UsenetEngine;
+        use monarr_core::{config::UsenetConfig, TransferBackend};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let engine = |pass: &str| {
+            UsenetEngine::new(UsenetConfig {
+                servers: vec![plain_server(port, Some("fixture-user"), Some(pass))],
+                ..Default::default()
+            })
+        };
+        for pass in ["", "${secret:nntp.password}", "[REDACTED]"] {
+            let invalid = engine(pass);
+            invalid.health_check().await.unwrap_err();
+            let observation = &invalid.status().await.servers[0];
+            assert_eq!(
+                observation.last_failure_class.as_deref(),
+                Some("configuration")
+            );
+            assert!(observation.last_success_at.is_none());
+        }
+        let engine = engine("test-password");
+        assert!(engine.status().await.servers[0].last_success_at.is_none());
+        assert!(timeout(Duration::from_millis(40), listener.accept())
+            .await
+            .is_err());
+        let provider = tokio::spawn(async move {
+            for accept in [true, false] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = socket.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                writer.write_all(b"200 ready\r\n").await.unwrap();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    "AUTHINFO USER fixture-user"
+                );
+                writer.write_all(b"381 pass\r\n").await.unwrap();
+                assert_eq!(
+                    lines.next_line().await.unwrap().unwrap(),
+                    "AUTHINFO PASS test-password"
+                );
+                if accept {
+                    writer.write_all(b"281 accepted\r\n").await.unwrap();
+                    assert_eq!(lines.next_line().await.unwrap().unwrap(), "QUIT");
+                } else {
+                    writer
+                        .write_all(b"481 rejected test-password\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+            listener
+        });
+        engine.health_check().await.unwrap();
+        let good = engine.status().await.servers.remove(0);
+        assert!(good.last_success_at.is_some() && good.last_success_age_secs.is_some());
+        assert!(!good.auth_rejected);
+        engine.health_check().await.unwrap_err();
+        let listener = provider.await.unwrap();
+        engine.health_check().await.unwrap_err();
+        let rejected = engine.status().await.servers.remove(0);
+        assert_eq!(rejected.last_success_at, good.last_success_at);
+        assert_eq!(
+            rejected.last_failure_class.as_deref(),
+            Some("authentication")
+        );
+        assert!(rejected.last_failure_at.is_some() && rejected.auth_rejected);
+        let json = serde_json::to_string(&rejected).unwrap();
+        assert!(!json.contains("test-password") && !json.contains("fixture-user"));
+        assert!(timeout(Duration::from_millis(40), listener.accept())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn auth_failure_never_leaks_password() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -558,7 +887,7 @@ mod tests {
             let _ = lines.next_line().await;
             w.write_all(b"381 Pass\r\n").await.unwrap();
             let _ = lines.next_line().await;
-            w.write_all(b"481 Authentication rejected\r\n")
+            w.write_all(b"481 Authentication rejected: super-secret-password-do-not-leak\r\n")
                 .await
                 .unwrap();
         });

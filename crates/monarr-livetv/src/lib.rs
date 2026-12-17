@@ -8,15 +8,14 @@ pub mod dvr;
 pub mod epg;
 pub mod ingest;
 pub mod logos;
+pub mod playout;
 pub mod protocols;
 pub mod proxy;
 pub mod vod;
 
 use crate::curation::{apply_curation_rules, is_adult_group_name, preview_curation_rules, slugify};
 use crate::epg::matcher::{apply_automatch, preview_automatch};
-use crate::epg::{
-    resolve_programmes_for_channels, sync_epg_source_with_allowed_roots, EpgSecretPayload,
-};
+use crate::epg::{sync_epg_source_with_allowed_roots, EpgSecretPayload};
 use crate::ingest::m3u::parse_m3u_str;
 use crate::ingest::{
     deterministic_stream_id, epg_vault_key, store_json_vault_secret, store_source_secret,
@@ -71,6 +70,7 @@ pub struct LiveTvEngine {
     memory: Arc<MemoryPressureMonitor>,
     events: EventBus,
     hub: Arc<StreamHub>,
+    dvr_tasks: Arc<dvr::DvrTaskLifecycle>,
     logos: LogoService,
     jellyfin_auth_token: Option<SecretString>,
     movie_root: PathBuf,
@@ -100,6 +100,7 @@ impl LiveTvEngine {
             Arc::clone(&memory),
             events.clone(),
         ));
+        let dvr_tasks = Arc::new(dvr::DvrTaskLifecycle::new());
         let logos = LogoService::new(&data_dir, cfg.logo_cache_max_mb, &vault, http.clone())
             .unwrap_or_else(|e| {
                 warn!(error = %e, "falling back to temp dir for LiveTv LogoService");
@@ -120,6 +121,7 @@ impl LiveTvEngine {
             memory,
             events,
             hub,
+            dvr_tasks,
             logos,
             jellyfin_auth_token: None,
             movie_root,
@@ -204,6 +206,14 @@ impl LiveTvEngine {
 
     pub fn hub(&self) -> &Arc<StreamHub> {
         &self.hub
+    }
+
+    pub(crate) fn dvr_tasks(&self) -> &dvr::DvrTaskLifecycle {
+        &self.dvr_tasks
+    }
+
+    pub(crate) async fn shutdown_dvr_tasks(&self) {
+        self.dvr_tasks.shutdown_and_drain().await;
     }
 
     pub fn logos(&self) -> &LogoService {
@@ -1677,8 +1687,10 @@ impl LiveTvEngine {
             })
             .collect();
 
-        let progs =
-            resolve_programmes_for_channels(&self.db, &channels, start_utc, end_utc, limit).await?;
+        let (progs, playout_revs) = playout::resolve_epg_programmes_with_playout(
+            self, &channels, start_utc, end_utc, limit,
+        )
+        .await?;
         let enriched_channels: Vec<Value> = channels
             .iter()
             .map(|ch| {
@@ -1689,6 +1701,9 @@ impl LiveTvEngine {
                         "programmes".into(),
                         serde_json::to_value(ch_progs).unwrap_or_else(|_| json!([])),
                     );
+                    if let Some(rev) = playout_revs.get(&ch.id) {
+                        obj.insert("playout_revision".into(), json!(rev));
+                    }
                 }
                 val
             })
@@ -1698,6 +1713,7 @@ impl LiveTvEngine {
             "end_utc": end_utc,
             "channels": enriched_channels,
             "programmes": progs,
+            "playout_revisions": playout_revs,
         }))
     }
 
@@ -1724,8 +1740,8 @@ impl LiveTvEngine {
             })
             .await?;
 
-        let progs_map = resolve_programmes_for_channels(
-            &self.db,
+        let (progs_map, playout_revs) = playout::resolve_epg_programmes_with_playout(
+            self,
             &page.items,
             now_utc.saturating_sub(3600),
             now_utc.saturating_add(12 * 3600),
@@ -1746,6 +1762,7 @@ impl LiveTvEngine {
                     "channel_id": ch.id,
                     "channel_number": ch.channel_number,
                     "channel_name": ch.name,
+                    "playout_revision": playout_revs.get(&ch.id).copied(),
                     "now": now_p,
                     "next": next_p,
                 })
@@ -1755,6 +1772,7 @@ impl LiveTvEngine {
         Ok(json!({
             "at_utc": now_utc,
             "items": entries,
+            "playout_revisions": playout_revs,
         }))
     }
 
@@ -1827,6 +1845,35 @@ impl LiveTvEngine {
             .or_else(|| existing.as_ref().map(|e| e.name.clone()))
             .ok_or_else(|| MonarrError::Parse("client 'name' is required".into()))?;
 
+        // Validate both supported representations before generating any credentials.
+        let invalid_network =
+            || MonarrError::Parse("Enter valid client IP addresses or CIDR networks".into());
+        let allowed_cidrs_json = if let Some(arr) = req.get("allowed_cidrs") {
+            serde_json::to_string(arr).map_err(|_| invalid_network())?
+        } else if let Some(raw) = req.get("allowed_cidrs_json") {
+            raw.as_str().ok_or_else(invalid_network)?.to_owned()
+        } else {
+            existing
+                .as_ref()
+                .map(|e| e.allowed_cidrs_json.clone())
+                .unwrap_or_else(|| "[]".into())
+        };
+        let networks: Vec<String> =
+            serde_json::from_str(&allowed_cidrs_json).map_err(|_| invalid_network())?;
+        for network in networks {
+            let cidr = network.trim();
+            let address = cidr
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .map_err(|_| invalid_network())?;
+            if !protocols::auth::ip_matches_cidr(address, cidr) {
+                return Err(invalid_network());
+            }
+        }
+
         let (token_prefix, token_hash, raw_token_once) = if let Some(ref ex) = existing {
             (ex.token_prefix.clone(), ex.token_hash.clone(), None)
         } else {
@@ -1869,17 +1916,6 @@ impl LiveTvEngine {
             (Some(hash), Some(pw))
         } else {
             (None, None)
-        };
-
-        let allowed_cidrs_json = if let Some(arr) = req.get("allowed_cidrs") {
-            serde_json::to_string(arr).unwrap_or_else(|_| "[]".into())
-        } else if let Some(s) = req.get("allowed_cidrs_json").and_then(Value::as_str) {
-            s.to_string()
-        } else {
-            existing
-                .as_ref()
-                .map(|e| e.allowed_cidrs_json.clone())
-                .unwrap_or_else(|| "[]".into())
         };
 
         let row = LiveTvClientTokenRow {
@@ -2251,6 +2287,147 @@ impl LiveTvEngine {
         let active = self.hub.active_channel_ids().await;
         let _ = cleanup_orphan_hls_dirs(&self.data_dir, &active);
     }
+
+    // =========================================================================
+    // Virtual Library Playout Scheduling (§15.4)
+    // =========================================================================
+
+    pub async fn publish_playout_revision(
+        &self,
+        req: playout::PlayoutPublishRequest,
+    ) -> Result<playout::PersistedChannelPlayout> {
+        playout::publish_playout_revision(self, req).await
+    }
+
+    pub async fn get_playout_state(
+        &self,
+        channel_id: &str,
+    ) -> Result<Option<playout::PersistedChannelPlayout>> {
+        playout::load_channel_playout(self, channel_id).await
+    }
+
+    pub async fn project_playout_guide(
+        &self,
+        channel_id: &str,
+        window_start_utc: i64,
+        window_end_utc: i64,
+    ) -> Result<Vec<playout::PlayoutGuideEntry>> {
+        playout::project_playout_guide(self, channel_id, window_start_utc, window_end_utc).await
+    }
+
+    pub async fn resolve_playout_tune(
+        &self,
+        channel_id: &str,
+        at_utc: i64,
+    ) -> Result<playout::PlayoutTuneResolution> {
+        playout::resolve_playout_tune(self, channel_id, at_utc).await
+    }
+
+    pub async fn handoff_playout_tune(
+        &self,
+        channel_id: &str,
+        at_utc: i64,
+    ) -> Result<playout::PlayoutMediaHandoff> {
+        playout::handoff_playout_tune(self, channel_id, at_utc).await
+    }
+
+    pub async fn livetv_playout_get(&self, channel_id: &str) -> Result<Value> {
+        let state = playout::sanitized_playout_status_json(self, channel_id).await?;
+        Ok(json!({
+            "channel_id": channel_id,
+            "configured": state.is_some(),
+            "playout": state,
+        }))
+    }
+
+    pub async fn livetv_playout_publish(&self, channel_id: &str, mut req: Value) -> Result<Value> {
+        if let Some(obj) = req.as_object_mut() {
+            match obj.get("channel_id").and_then(Value::as_str) {
+                Some(body_id) if body_id.trim() != channel_id.trim() => {
+                    return Err(MonarrError::Parse(
+                        "playout channel_id mismatch between path and payload".into(),
+                    ));
+                }
+                _ => {
+                    obj.insert("channel_id".into(), Value::String(channel_id.to_string()));
+                }
+            }
+            obj.entry("published_at_utc".to_string())
+                .or_insert_with(|| json!(Utc::now().timestamp()));
+            obj.entry("anchor_utc".to_string())
+                .or_insert_with(|| json!(Utc::now().timestamp()));
+            obj.entry("timezone".to_string()).or_insert_with(|| {
+                serde_json::to_value(playout::PlayoutTimezone::utc()).unwrap_or(json!({}))
+            });
+            obj.entry("order".to_string())
+                .or_insert_with(|| json!("ordered"));
+        }
+        let parsed: playout::PlayoutPublishRequest = serde_json::from_value(req)
+            .map_err(|e| MonarrError::Parse(format!("invalid playout publish payload: {e}")))?;
+        let state = playout::publish_playout_revision(self, parsed).await?;
+        serde_json::to_value(&state).map_err(|e| MonarrError::Internal(e.to_string()))
+    }
+
+    pub async fn livetv_playout_guide(&self, channel_id: &str, query: Value) -> Result<Value> {
+        let now_utc = Utc::now().timestamp();
+        let start_utc = query
+            .get("start_utc")
+            .and_then(Value::as_i64)
+            .unwrap_or(now_utc);
+        let hours = query
+            .get("hours")
+            .and_then(Value::as_i64)
+            .unwrap_or(6)
+            .clamp(1, 168);
+        let end_utc = query
+            .get("end_utc")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| start_utc.saturating_add(hours * 3600));
+        let entries = playout::project_playout_guide(self, channel_id, start_utc, end_utc).await?;
+        Ok(json!({
+            "channel_id": channel_id,
+            "start_utc": start_utc,
+            "end_utc": end_utc,
+            "entries": entries,
+        }))
+    }
+
+    pub async fn livetv_playout_handoff(&self, channel_id: &str, query: Value) -> Result<Value> {
+        let at_utc = query
+            .get("at_utc")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| Utc::now().timestamp());
+        let handoff = playout::handoff_playout_tune(self, channel_id, at_utc).await?;
+        let (media_status, media_file_id) = match &handoff.tune.media {
+            playout::PlayoutMediaResolution::Primary { media_file_id, .. } => {
+                ("primary", Some(media_file_id.clone()))
+            }
+            playout::PlayoutMediaResolution::ApprovedFiller { media_file_id, .. } => {
+                ("approved_filler", Some(media_file_id.clone()))
+            }
+            playout::PlayoutMediaResolution::Held { .. } => ("held", None),
+        };
+        Ok(json!({
+            "channel_id": handoff.tune.channel_id,
+            "revision": handoff.tune.revision,
+            "revision_digest_sha256": handoff.revision_digest_sha256,
+            "slot_index": handoff.tune.slot_index,
+            "start_utc": handoff.tune.start_utc,
+            "stop_utc": handoff.tune.stop_utc,
+            "offset_secs": handoff.tune.offset_secs,
+            "remaining_secs": handoff.tune.remaining_secs,
+            "local_start_rfc3339": handoff.tune.local_start_rfc3339,
+            "local_stop_rfc3339": handoff.tune.local_stop_rfc3339,
+            "local_at_rfc3339": handoff.tune.local_at_rfc3339,
+            "timezone_name": handoff.tune.timezone_name,
+            "timezone_offset_secs": handoff.tune.timezone_offset_secs,
+            "is_dst": handoff.tune.is_dst,
+            "display_title": handoff.tune.display_title,
+            "media_status": media_status,
+            "media_file_id": media_file_id,
+            "descriptor_verified": handoff.descriptor.is_some(),
+        }))
+    }
 }
 
 #[async_trait]
@@ -2308,6 +2485,7 @@ impl Module for LiveTvEngine {
             warn!(error = %e, "legacy kv_settings['livetv_channels'] migration warning");
         }
         dvr::recover_interrupted_dvr_and_vod(self).await;
+        self.dvr_tasks.reset_for_run();
 
         let device_id = self
             .db
@@ -2378,6 +2556,7 @@ impl Module for LiveTvEngine {
             }
         }
 
+        self.shutdown_dvr_tasks().await;
         self.hub.shutdown_all().await;
         let _ = sync_handle.await;
         if let Some(h) = ssdp_handle {

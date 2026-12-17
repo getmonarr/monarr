@@ -213,13 +213,13 @@ impl UpgradableSpecification {
             ));
         }
 
-        if new_cf_score < current_cf_score + profile.min_upgrade_format_score {
+        let gain = i64::from(new_cf_score) - i64::from(current_cf_score);
+        if gain < i64::from(profile.min_upgrade_format_score) {
             return Err(DownloadRejection::permanent(
                 DownloadRejectionReason::MinCustomFormatUpgradeNotMet,
                 format!(
                     "Custom Format gain ({}) below min_upgrade_format_score ({})",
-                    new_cf_score - current_cf_score,
-                    profile.min_upgrade_format_score
+                    gain, profile.min_upgrade_format_score
                 ),
             ));
         }
@@ -256,6 +256,46 @@ pub enum DomainDecisionContext<'a> {
         whitelisted_hardcoded_subs: Vec<String>,
         original_language: Option<Language>,
     },
+    Catalog {
+        kind: monarr_core::MediaKind,
+        target_revision: &'a str,
+        format: &'a str,
+        format_allowed: bool,
+        title_matched: bool,
+        original_language: Option<Language>,
+    },
+}
+
+/// Immutable rule inputs shared by an entire search or RSS batch. The digest
+/// cannot outlive or diverge from the borrowed rules used by the evaluator.
+#[derive(Clone, Copy, Debug)]
+pub struct DecisionRules<'a> {
+    profile: &'a ArrQualityProfile,
+    custom_formats: &'a [CustomFormat],
+    delay_profile: &'a DelayProfile,
+    release_profiles: &'a [ReleaseProfile],
+    digest: [u8; 32],
+}
+
+impl<'a> DecisionRules<'a> {
+    pub fn new(
+        profile: &'a ArrQualityProfile,
+        custom_formats: &'a [CustomFormat],
+        delay_profile: &'a DelayProfile,
+        release_profiles: &'a [ReleaseProfile],
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        // Preserve rule order. The score map is ordered by format name.
+        let bytes = serde_json::to_vec(&(profile, custom_formats, delay_profile, release_profiles))
+            .expect("typed scoring rules have JSON representations");
+        Self {
+            profile,
+            custom_formats,
+            delay_profile,
+            release_profiles,
+            digest: Sha256::digest(bytes).into(),
+        }
+    }
 }
 
 /// Complete release candidate context passed into the Decision Engine.
@@ -274,19 +314,90 @@ pub struct DecisionEvaluationInput<'a> {
     pub blocklisted: bool,
     pub user_invoked_search: bool,
     pub proper_preference: ProperDownloadTypes,
-    pub profile: &'a ArrQualityProfile,
-    pub custom_formats: &'a [CustomFormat],
-    pub delay_profile: &'a DelayProfile,
-    pub release_profiles: &'a [ReleaseProfile],
+    pub rules: DecisionRules<'a>,
     pub item_tags: &'a [String],
     pub existing_disk: Vec<ExistingMediaSnapshot>,
     pub existing_queue: Vec<ExistingMediaSnapshot>,
     pub domain: DomainDecisionContext<'a>,
 }
 
+impl DecisionEvaluationInput<'_> {
+    /// Fingerprint the actual rules (including defaults and local edits), independent
+    /// of the release, clock, search mode, queue and disk state. This differs from
+    /// the import transaction revision, which also covers non-scoring settings.
+    fn policy_revision(&self) -> String {
+        use sha2::{Digest, Sha256};
+
+        // Normalize tags since applicability only tests set membership.
+        let mut tags = self.item_tags.iter().collect::<Vec<_>>();
+        tags.sort_unstable();
+        tags.dedup();
+        let rules = (
+            "monarr.scoring.v1",
+            self.rules.digest,
+            self.proper_preference,
+            self.min_seeders,
+            tags,
+        );
+        let bytes = match &self.domain {
+            DomainDecisionContext::Tv {
+                is_anime,
+                allow_multi_season,
+                allow_split_episode,
+                season_pack_only,
+                original_language,
+                ..
+            } => serde_json::to_vec(&(
+                rules,
+                "tv",
+                is_anime,
+                allow_multi_season,
+                allow_split_episode,
+                season_pack_only,
+                original_language,
+            )),
+            DomainDecisionContext::Movie {
+                availability_label,
+                allow_hardcoded_subs,
+                whitelisted_hardcoded_subs,
+                original_language,
+                ..
+            } => serde_json::to_vec(&(
+                rules,
+                "movie",
+                availability_label,
+                allow_hardcoded_subs,
+                whitelisted_hardcoded_subs,
+                original_language,
+            )),
+            DomainDecisionContext::Catalog {
+                kind,
+                target_revision,
+                format,
+                format_allowed,
+                original_language,
+                ..
+            } => serde_json::to_vec(&(
+                rules,
+                "catalog",
+                kind,
+                target_revision,
+                format,
+                format_allowed,
+                original_language,
+            )),
+        }
+        .expect("typed scoring rules have JSON representations");
+        format!("{:x}", Sha256::digest(bytes))
+    }
+}
+
 /// Result of Sonarr/Radarr Decision Engine evaluation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadDecision {
+    /// SHA-256 of the scoring rules supplied to the canonical evaluator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<String>,
     pub release_title: String,
     pub approved: bool,
     pub temporarily_rejected: bool,
@@ -295,6 +406,17 @@ pub struct DownloadDecision {
     pub matched_custom_formats: Vec<(String, i32)>,
     pub indexer_flags: u32,
     pub rejections: Vec<DownloadRejection>,
+}
+
+fn parse_actual_title_languages(title: &str) -> Vec<Language> {
+    let mut langs = crate::parser::parse_languages(title);
+    if langs == [Language::English]
+        && !crate::parser::has_token(title, "english")
+        && !crate::parser::has_token(title, "eng")
+    {
+        langs.clear();
+    }
+    langs
 }
 
 /// Evaluate all applicable Sonarr v4 / Radarr v5 specifications for a candidate release.
@@ -340,19 +462,36 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                 year: parsed.year,
             },
         ),
+        DomainDecisionContext::Catalog {
+            original_language, ..
+        } => (
+            QualityModel::default(),
+            CustomFormatInput {
+                release_title: input.release_title.clone(),
+                release_group: crate::parser::parse_release_group(&input.release_title),
+                quality: QualityModel::default(),
+                edition: None,
+                languages: parse_actual_title_languages(&input.release_title),
+                original_language: *original_language,
+                indexer_flags: input.indexer_flags,
+                size_bytes: input.size_bytes,
+                release_type: ReleaseType::Unknown,
+                year: None,
+            },
+        ),
     };
 
-    let matched = calculate_matching_custom_formats(input.custom_formats, &cf_input);
+    let matched = calculate_matching_custom_formats(input.rules.custom_formats, &cf_input);
     let mut matched_custom_formats = Vec::with_capacity(matched.len());
     let mut cf_score = 0i32;
     for cf in &matched {
-        let s = input.profile.score_for_custom_format(cf, None);
+        let s = input.rules.profile.score_for_custom_format(cf, None);
         cf_score += s;
         matched_custom_formats.push((cf.name.clone(), s));
     }
 
     // 1. ProtocolSpecification
-    if !input.delay_profile.protocol_allowed(&input.protocol) {
+    if !input.rules.delay_profile.protocol_allowed(&input.protocol) {
         rejections.push(DownloadRejection::permanent(
             DownloadRejectionReason::ProtocolDisabled,
             format!("Protocol '{}' disabled in Delay Profile", input.protocol),
@@ -360,7 +499,10 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     }
 
     // 2. RawDiskSpecification
-    if quality.quality.is_raw_disk() && !input.profile.is_quality_allowed(quality.quality) {
+    if !matches!(input.domain, DomainDecisionContext::Catalog { .. })
+        && quality.quality.is_raw_disk()
+        && !input.rules.profile.is_quality_allowed(quality.quality)
+    {
         rejections.push(DownloadRejection::permanent(
             DownloadRejectionReason::RawDisk,
             format!("Raw disc image ({}) not wanted", quality.quality.title()),
@@ -388,46 +530,83 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     }
 
     // 5. QualityAllowedByProfileSpecification
-    if !input.profile.is_quality_allowed(quality.quality) {
-        rejections.push(DownloadRejection::permanent(
-            DownloadRejectionReason::QualityNotWanted,
-            format!(
-                "{} is not wanted in profile '{}'",
-                quality.quality.title(),
-                input.profile.name
-            ),
-        ));
+    match &input.domain {
+        DomainDecisionContext::Catalog {
+            format,
+            format_allowed,
+            title_matched,
+            ..
+        } => {
+            if format.trim().is_empty() {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::QualityNotWanted,
+                    "Release format is unknown or empty",
+                ));
+            } else if !*format_allowed {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::QualityNotWanted,
+                    format!(
+                        "Format '{}' is not wanted in profile '{}'",
+                        format.trim(),
+                        input.rules.profile.name
+                    ),
+                ));
+            }
+            if !*title_matched {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::TitleMismatch,
+                    "Release title does not match target catalog item",
+                ));
+            }
+        }
+        _ => {
+            if !input.rules.profile.is_quality_allowed(quality.quality) {
+                rejections.push(DownloadRejection::permanent(
+                    DownloadRejectionReason::QualityNotWanted,
+                    format!(
+                        "{} is not wanted in profile '{}'",
+                        quality.quality.title(),
+                        input.rules.profile.name
+                    ),
+                ));
+            }
+        }
     }
 
     // 5b. LanguageAllowedByProfileSpecification
-    if let Some(req_lang) = input.profile.language {
+    if let Some(req_lang) = input.rules.profile.language {
         if !matches!(req_lang, Language::Any | Language::Unknown) {
+            let is_catalog = matches!(input.domain, DomainDecisionContext::Catalog { .. });
+            let known_original = cf_input
+                .original_language
+                .filter(|l| !matches!(l, Language::Unknown | Language::Original | Language::Any));
             let target_lang = if req_lang == Language::Original {
-                cf_input
-                    .original_language
-                    .filter(|l| {
-                        !matches!(l, Language::Unknown | Language::Original | Language::Any)
-                    })
-                    .unwrap_or(Language::English)
+                if is_catalog {
+                    known_original
+                } else {
+                    Some(known_original.unwrap_or(Language::English))
+                }
             } else {
-                req_lang
+                Some(req_lang)
             };
-            let eff_langs = if cf_input.languages.is_empty() {
-                vec![cf_input
-                    .original_language
-                    .filter(|l| {
-                        !matches!(l, Language::Unknown | Language::Original | Language::Any)
-                    })
-                    .unwrap_or(Language::English)]
+            let eff_langs: Vec<Language> = if cf_input.languages.is_empty() {
+                if is_catalog {
+                    known_original.into_iter().collect()
+                } else {
+                    vec![known_original.unwrap_or(Language::English)]
+                }
             } else {
                 cf_input.languages.clone()
             };
-            if !eff_langs.contains(&target_lang) && !eff_langs.contains(&Language::Multi) {
+            let wanted = target_lang.is_some_and(|target| {
+                eff_langs.contains(&target) || eff_langs.contains(&Language::Multi)
+            });
+            if !wanted {
                 rejections.push(DownloadRejection::permanent(
                     DownloadRejectionReason::LanguageNotWanted,
                     format!(
                         "Language {:?} is not wanted in profile '{}' (required {:?})",
-                        eff_langs, input.profile.name, target_lang
+                        eff_langs, input.rules.profile.name, target_lang
                     ),
                 ));
             }
@@ -435,18 +614,18 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     }
 
     // 6. CustomFormatAllowedByProfileSpecification
-    if cf_score < input.profile.min_format_score {
+    if cf_score < input.rules.profile.min_format_score {
         rejections.push(DownloadRejection::permanent(
             DownloadRejectionReason::CustomFormatMinimumScore,
             format!(
                 "Custom Format score {cf_score} is below minimum {}",
-                input.profile.min_format_score
+                input.rules.profile.min_format_score
             ),
         ));
     }
 
     // 7. ReleaseRestrictionsSpecification
-    for rp in input.release_profiles {
+    for rp in input.rules.release_profiles {
         if !rp.applies_to(input.item_tags, &input.indexer_id) {
             continue;
         }
@@ -520,7 +699,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
 
             // FullSeasonSpecification: all episodes in full season pack must have aired within 24h unless overridden.
             if parsed.full_season && !parsed.special {
-                let allow_uncompleted_season = input.release_profiles.iter().any(|rp| {
+                let allow_uncompleted_season = input.rules.release_profiles.iter().any(|rp| {
                     rp.applies_to(input.item_tags, &input.indexer_id)
                         && rp.allow_season_pack_without_all_episodes_aired
                 });
@@ -539,6 +718,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
 
             // AirDateSpecification (when ReleaseProfile enables airDateRestriction)
             if let Some(best_rp) = input
+                .rules
                 .release_profiles
                 .iter()
                 .filter(|rp| {
@@ -580,7 +760,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                         check_size_bounds(
                             input.size_bytes,
                             known_season_runtime,
-                            input.profile,
+                            input.rules.profile,
                             quality.quality,
                             &mut rejections,
                         );
@@ -601,7 +781,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                             check_size_bounds(
                                 input.size_bytes,
                                 total_runtime,
-                                input.profile,
+                                input.rules.profile,
                                 quality.quality,
                                 &mut rejections,
                             );
@@ -657,18 +837,19 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
                 check_size_bounds(
                     input.size_bytes,
                     *runtime_mins,
-                    input.profile,
+                    input.rules.profile,
                     quality.quality,
                     &mut rejections,
                 );
             }
         }
+        DomainDecisionContext::Catalog { .. } => {}
     }
 
     // 10. UpgradeDiskSpecification
     for existing in &input.existing_disk {
         if let Err(rej) = UpgradableSpecification::is_upgradable(
-            input.profile,
+            input.rules.profile,
             input.proper_preference,
             &existing.quality,
             existing.custom_format_score,
@@ -682,7 +863,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     // 11. QueueSpecification
     for queued in &input.existing_queue {
         if let Err(rej) = UpgradableSpecification::is_upgradable(
-            input.profile,
+            input.rules.profile,
             input.proper_preference,
             &queued.quality,
             queued.custom_format_score,
@@ -698,20 +879,25 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
 
     // 12. DelaySpecification (only on RSS/automated evaluations)
     if !input.user_invoked_search {
-        let delay = input.delay_profile.delay_minutes(&input.protocol);
+        let delay = input.rules.delay_profile.delay_minutes(&input.protocol);
         let preferred = input
             .protocol
-            .eq_ignore_ascii_case(&input.delay_profile.preferred_protocol);
+            .eq_ignore_ascii_case(&input.rules.delay_profile.preferred_protocol);
         if delay > 0 && input.age_minutes < f64::from(delay) {
-            let is_highest = input.delay_profile.bypass_if_highest_quality
+            let is_highest = !matches!(input.domain, DomainDecisionContext::Catalog { .. })
+                && input.rules.delay_profile.bypass_if_highest_quality
                 && preferred
                 && input
+                    .rules
                     .profile
-                    .compare_quality(quality.quality, input.profile.last_allowed_quality())
+                    .compare_quality(quality.quality, input.rules.profile.last_allowed_quality())
                     != Ordering::Less;
-            let above_cf = input.delay_profile.bypass_if_above_custom_format_score
+            let above_cf = input
+                .rules
+                .delay_profile
+                .bypass_if_above_custom_format_score
                 && preferred
-                && cf_score >= input.delay_profile.minimum_custom_format_score;
+                && cf_score >= input.rules.delay_profile.minimum_custom_format_score;
             let rev_upgrade = preferred
                 && input.proper_preference == ProperDownloadTypes::PreferAndUpgrade
                 && input
@@ -737,6 +923,7 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
             .all(|r| r.rejection_type == RejectionType::Temporary);
 
     DownloadDecision {
+        policy_revision: Some(input.policy_revision()),
         release_title: input.release_title.clone(),
         approved,
         temporarily_rejected,
@@ -775,6 +962,7 @@ pub fn score_explanation_from_decision(
         .collect();
 
     crate::ScoreExplanation {
+        policy_revision: decision.policy_revision.clone(),
         parsed,
         profile: "canonical".to_string(),
         accepted: decision.approved,
@@ -994,6 +1182,81 @@ mod tests {
     use crate::quality::Revision;
 
     #[test]
+    fn policy_revision_tracks_rules_across_search_modes_and_legacy_json() {
+        let profile = ArrQualityProfile::preset("default", monarr_core::MediaKind::Tv);
+        let parsed_sp = crate::parser::parse_episode_title("Severance.S01.1080p.WEB-DL-GRP");
+        let delay = DelayProfile::default();
+        let mut input = DecisionEvaluationInput {
+            release_title: parsed_sp.release_title.clone(),
+            protocol: "torrent".into(),
+            size_bytes: 50_000_000_000,
+            seeders: Some(10),
+            peers: Some(1),
+            min_seeders: 1,
+            age_minutes: 60.0,
+            indexer_id: "idx".into(),
+            indexer_priority: 1,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: false,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            rules: DecisionRules::new(&profile, &[], &delay, &[]),
+            item_tags: &[],
+            existing_disk: Vec::new(),
+            existing_queue: Vec::new(),
+            domain: DomainDecisionContext::Tv {
+                parsed: &parsed_sp,
+                is_anime: false,
+                episode_runtimes_mins: Vec::new(),
+                episode_air_dates: vec![Some(Utc::now() - Duration::days(30))],
+                allow_multi_season: true,
+                allow_split_episode: false,
+                season_pack_only: false,
+                original_language: Some(Language::English),
+            },
+        };
+        let rules = input.rules;
+        let original = evaluate_download_decision(&input);
+        let revision = original.policy_revision.as_ref().unwrap();
+        assert_eq!(revision.len(), 64);
+        input.age_minutes = 5.0;
+        input.user_invoked_search = true;
+        input.blocklisted = true;
+        input.release_title.push_str("-another");
+        let rejected = evaluate_download_decision(&input);
+        assert!(!rejected.approved);
+        assert_eq!(rejected.policy_revision.as_ref(), Some(revision));
+        let explanation = score_explanation_from_decision(&rejected, "");
+        assert_eq!(explanation.policy_revision.as_ref(), Some(revision));
+        let mut legacy = serde_json::to_value(explanation).unwrap();
+        legacy.as_object_mut().unwrap().remove("policy_revision");
+        let decoded: crate::ScoreExplanation = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.policy_revision.is_none());
+
+        let mut updated = profile.clone();
+        updated.format_scores.insert("HD".into(), 200);
+        input.rules = DecisionRules::new(&updated, &[], &delay, &[]);
+        assert_ne!(&input.policy_revision(), revision);
+
+        let delay_change = DelayProfile {
+            torrent_delay_mins: 99,
+            ..delay.clone()
+        };
+        input.rules = DecisionRules::new(&profile, &[], &delay_change, &[]);
+        assert_ne!(&input.policy_revision(), revision);
+
+        let filters = [ReleaseProfile {
+            enabled: true,
+            ignored: vec!["sample".into()],
+            ..Default::default()
+        }];
+        input.rules = DecisionRules::new(&profile, &[], &delay, &filters);
+        assert_ne!(&input.policy_revision(), revision);
+        input.rules = rules;
+        assert_eq!(&input.policy_revision(), revision);
+    }
+
+    #[test]
     fn upgradable_specification_covers_all_seven_branches() {
         let mut profile = ArrQualityProfile::preset("default", monarr_core::MediaKind::Movie);
         profile.cutoff_format_score = 1000;
@@ -1137,10 +1400,7 @@ mod tests {
             blocklisted: false,
             user_invoked_search: false,
             proper_preference: ProperDownloadTypes::PreferAndUpgrade,
-            profile: &profile,
-            custom_formats: &[],
-            delay_profile: &delay,
-            release_profiles: &[],
+            rules: DecisionRules::new(&profile, &[], &delay, &[]),
             item_tags: &[],
             existing_disk: Vec::new(),
             existing_queue: Vec::new(),
@@ -1175,10 +1435,7 @@ mod tests {
             blocklisted: false,
             user_invoked_search: false,
             proper_preference: ProperDownloadTypes::PreferAndUpgrade,
-            profile: &profile,
-            custom_formats: &[],
-            delay_profile: &delay,
-            release_profiles: &[],
+            rules: DecisionRules::new(&profile, &[], &delay, &[]),
             item_tags: &[],
             existing_disk: Vec::new(),
             existing_queue: Vec::new(),
@@ -1201,6 +1458,7 @@ mod tests {
         // 10. Symmetry of compare_decisions_descending with prefer_indexer_flags
         let left_flag = ComparableDecision {
             decision: &DownloadDecision {
+                policy_revision: None,
                 release_title: "A".into(),
                 approved: true,
                 temporarily_rejected: false,
@@ -1245,5 +1503,329 @@ mod tests {
             )
             .reverse()
         );
+    }
+
+    #[test]
+    fn catalog_decision_rejects_empty_format_disallowed_format_title_mismatch_and_unknown_language()
+    {
+        use crate::custom_formats::{CustomFormatSpecKind, CustomFormatSpecification};
+
+        let mut profile = ArrQualityProfile::preset("default", monarr_core::MediaKind::Music);
+        profile.items.clear();
+        profile.language = Some(Language::Original);
+        let delay = DelayProfile::default();
+
+        fn make_input<'a>(
+            release_title: &str,
+            format: &'static str,
+            format_allowed: bool,
+            title_matched: bool,
+            original_language: Option<Language>,
+            rules: DecisionRules<'a>,
+        ) -> DecisionEvaluationInput<'a> {
+            DecisionEvaluationInput {
+                release_title: release_title.to_string(),
+                protocol: "torrent".into(),
+                size_bytes: 250 * 1024 * 1024,
+                seeders: Some(12),
+                peers: Some(2),
+                min_seeders: 1,
+                age_minutes: 120.0,
+                indexer_id: "idx".into(),
+                indexer_priority: 1,
+                indexer_flags: IndexerFlags::default(),
+                blocklisted: false,
+                user_invoked_search: true,
+                proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+                rules,
+                item_tags: &[],
+                existing_disk: Vec::new(),
+                existing_queue: Vec::new(),
+                domain: DomainDecisionContext::Catalog {
+                    kind: monarr_core::MediaKind::Music,
+                    target_revision: "rev-1",
+                    format,
+                    format_allowed,
+                    title_matched,
+                    original_language,
+                },
+            }
+        }
+
+        let rules = DecisionRules::new(&profile, &[], &delay, &[]);
+        let ok = evaluate_download_decision(&make_input(
+            "Artist - Album [2024] [FLAC]-GRP",
+            "flac",
+            true,
+            true,
+            Some(Language::English),
+            rules,
+        ));
+        assert!(
+            ok.approved,
+            "valid catalog candidate rejected: {:?}",
+            ok.rejections
+        );
+        assert_eq!(ok.quality, QualityModel::default());
+
+        let empty_fmt = evaluate_download_decision(&make_input(
+            "Artist - Album [2024]-GRP",
+            "   ",
+            true,
+            true,
+            Some(Language::English),
+            rules,
+        ));
+        assert!(!empty_fmt.approved);
+        assert_eq!(
+            empty_fmt.rejections[0].reason,
+            DownloadRejectionReason::QualityNotWanted
+        );
+
+        let bad_fmt = evaluate_download_decision(&make_input(
+            "Artist - Album [2024] [MP3]-GRP",
+            "mp3",
+            false,
+            true,
+            Some(Language::English),
+            rules,
+        ));
+        assert!(!bad_fmt.approved);
+        assert_eq!(
+            bad_fmt.rejections[0].reason,
+            DownloadRejectionReason::QualityNotWanted
+        );
+
+        let bad_title = evaluate_download_decision(&make_input(
+            "Other Artist - Other Album [FLAC]-GRP",
+            "flac",
+            true,
+            false,
+            Some(Language::English),
+            rules,
+        ));
+        assert!(!bad_title.approved);
+        assert_eq!(
+            bad_title.rejections[0].reason,
+            DownloadRejectionReason::TitleMismatch
+        );
+
+        // Unknown catalog language must be rejected when profile requires Original or English,
+        // without assuming English by default.
+        let unknown_orig = evaluate_download_decision(&make_input(
+            "Artist - Album [2024] [FLAC]-GRP",
+            "flac",
+            true,
+            true,
+            None,
+            rules,
+        ));
+        assert!(!unknown_orig.approved);
+        assert_eq!(
+            unknown_orig.rejections[0].reason,
+            DownloadRejectionReason::LanguageNotWanted
+        );
+
+        let mut english_profile = profile.clone();
+        english_profile.language = Some(Language::English);
+        let english_rules = DecisionRules::new(&english_profile, &[], &delay, &[]);
+        let unknown_lang_for_en = evaluate_download_decision(&make_input(
+            "Artist - Album [2024] [FLAC]-GRP",
+            "flac",
+            true,
+            true,
+            None,
+            english_rules,
+        ));
+        assert!(!unknown_lang_for_en.approved);
+        assert_eq!(
+            unknown_lang_for_en.rejections[0].reason,
+            DownloadRejectionReason::LanguageNotWanted
+        );
+
+        let explicit_en = evaluate_download_decision(&make_input(
+            "Artist - Album [ENG] [FLAC]-GRP",
+            "flac",
+            true,
+            true,
+            None,
+            english_rules,
+        ));
+        assert!(explicit_en.approved, "{:?}", explicit_en.rejections);
+
+        // Custom formats evaluate against actual title languages and release group.
+        let cfs = [
+            CustomFormat {
+                id: "cf-grp".into(),
+                name: "PreferredGroup".into(),
+                include_when_renaming: false,
+                specifications: vec![CustomFormatSpecification {
+                    name: "grp".into(),
+                    negate: false,
+                    required: true,
+                    spec: CustomFormatSpecKind::ReleaseGroup {
+                        pattern: "^GRP$".into(),
+                    },
+                }],
+                default_score: Some(50),
+            },
+            CustomFormat {
+                id: "cf-fr".into(),
+                name: "FrenchTag".into(),
+                include_when_renaming: false,
+                specifications: vec![CustomFormatSpecification {
+                    name: "fr".into(),
+                    negate: false,
+                    required: true,
+                    spec: CustomFormatSpecKind::Language {
+                        language: Language::French,
+                        except_language: false,
+                    },
+                }],
+                default_score: Some(25),
+            },
+        ];
+        let mut cf_profile = profile.clone();
+        cf_profile.language = Some(Language::Any);
+        cf_profile.min_format_score = 100;
+        let cf_rules = DecisionRules::new(&cf_profile, &cfs, &delay, &[]);
+        let cf_dec = evaluate_download_decision(&make_input(
+            "Artist - Album [French] [FLAC]-GRP",
+            "flac",
+            true,
+            true,
+            None,
+            cf_rules,
+        ));
+        assert_eq!(cf_dec.custom_format_score, 75);
+        assert!(!cf_dec.approved);
+        assert_eq!(
+            cf_dec.rejections[0].reason,
+            DownloadRejectionReason::CustomFormatMinimumScore
+        );
+
+        // Delay specification still applies to catalog items without bypassing via placeholder Unknown quality.
+        let mut delay_profile = delay.clone();
+        delay_profile.torrent_delay_mins = 60;
+        delay_profile.bypass_if_highest_quality = true;
+        let mut any_lang_profile = profile.clone();
+        any_lang_profile.language = Some(Language::Any);
+        let delay_rules = DecisionRules::new(&any_lang_profile, &[], &delay_profile, &[]);
+        let mut rss_input = make_input(
+            "Artist - Album [2024] [FLAC]-GRP",
+            "flac",
+            true,
+            true,
+            None,
+            delay_rules,
+        );
+        rss_input.user_invoked_search = false;
+        rss_input.age_minutes = 5.0;
+        let delayed = evaluate_download_decision(&rss_input);
+        assert!(!delayed.approved);
+        assert!(delayed.temporarily_rejected);
+        assert_eq!(
+            delayed.rejections[0].reason,
+            DownloadRejectionReason::MinimumAgeDelay
+        );
+    }
+
+    #[test]
+    fn catalog_policy_revision_tracks_kind_target_format_and_rules() {
+        let mut profile = ArrQualityProfile::preset("default", monarr_core::MediaKind::Book);
+        profile.items.clear();
+        profile.language = Some(Language::Any);
+        let delay = DelayProfile::default();
+        let rules = DecisionRules::new(&profile, &[], &delay, &[]);
+
+        let mut input = DecisionEvaluationInput {
+            release_title: "Author - Book Title [EPUB]-GRP".into(),
+            protocol: "torrent".into(),
+            size_bytes: 5_000_000,
+            seeders: Some(5),
+            peers: Some(1),
+            min_seeders: 1,
+            age_minutes: 90.0,
+            indexer_id: "idx".into(),
+            indexer_priority: 1,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: false,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            rules,
+            item_tags: &[],
+            existing_disk: Vec::new(),
+            existing_queue: Vec::new(),
+            domain: DomainDecisionContext::Catalog {
+                kind: monarr_core::MediaKind::Book,
+                target_revision: "target-rev-1",
+                format: "epub",
+                format_allowed: true,
+                title_matched: true,
+                original_language: Some(Language::English),
+            },
+        };
+
+        let baseline = evaluate_download_decision(&input)
+            .policy_revision
+            .expect("catalog decision should emit policy_revision");
+        assert_eq!(baseline.len(), 64);
+
+        // Per-release / clock / search-mode / title_matched changes must not alter policy_revision.
+        input.age_minutes = 1.0;
+        input.user_invoked_search = true;
+        input.blocklisted = true;
+        input.release_title.push_str("-alt");
+        if let DomainDecisionContext::Catalog { title_matched, .. } = &mut input.domain {
+            *title_matched = false;
+        }
+        assert_eq!(input.policy_revision(), baseline);
+
+        // Changing kind, target_revision, format, format_allowed, original_language, or rules changes revision.
+        if let DomainDecisionContext::Catalog { kind, .. } = &mut input.domain {
+            *kind = monarr_core::MediaKind::Audiobook;
+        }
+        assert_ne!(input.policy_revision(), baseline);
+        if let DomainDecisionContext::Catalog { kind, .. } = &mut input.domain {
+            *kind = monarr_core::MediaKind::Book;
+        }
+        assert_eq!(input.policy_revision(), baseline);
+
+        if let DomainDecisionContext::Catalog {
+            target_revision, ..
+        } = &mut input.domain
+        {
+            *target_revision = "target-rev-2";
+        }
+        assert_ne!(input.policy_revision(), baseline);
+        if let DomainDecisionContext::Catalog {
+            target_revision, ..
+        } = &mut input.domain
+        {
+            *target_revision = "target-rev-1";
+        }
+
+        if let DomainDecisionContext::Catalog { format_allowed, .. } = &mut input.domain {
+            *format_allowed = false;
+        }
+        assert_ne!(input.policy_revision(), baseline);
+        if let DomainDecisionContext::Catalog { format_allowed, .. } = &mut input.domain {
+            *format_allowed = true;
+        }
+
+        if let DomainDecisionContext::Catalog { format, .. } = &mut input.domain {
+            *format = "pdf";
+        }
+        assert_ne!(input.policy_revision(), baseline);
+        if let DomainDecisionContext::Catalog { format, .. } = &mut input.domain {
+            *format = "epub";
+        }
+
+        let mut updated_profile = profile.clone();
+        updated_profile.min_format_score = 10;
+        input.rules = DecisionRules::new(&updated_profile, &[], &delay, &[]);
+        assert_ne!(input.policy_revision(), baseline);
+        input.rules = rules;
+        assert_eq!(input.policy_revision(), baseline);
     }
 }

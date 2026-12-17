@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use monarr_core::config::GuardianConfig;
-use monarr_core::{DeletePolicy, MediaKind, MonarrError, Result};
-use monarr_db::rusqlite::{params, OptionalExtension};
+use monarr_core::{DeletePolicy, MediaKind, MonarrError, Result, TransferAttemptRef, TransferInfo};
+use monarr_db::rusqlite::{params, Connection, OptionalExtension};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -178,6 +178,173 @@ pub struct ProtectedInodeContext {
     pub crossseed_paths: HashSet<PathBuf>,
     pub crossseed_hashes: HashSet<String>,
     pub inode_count: u64,
+}
+
+// The approval, strike counter and blocklist event are hash-based. Neither
+// another active owner nor a previous generation can share that authority.
+struct GuardianOwner {
+    binding: Option<String>,
+    catalog_item: Option<String>,
+    attempt: Option<TransferAttemptRef>,
+}
+
+fn unsafe_owner() -> MonarrError {
+    MonarrError::Policy("ambiguous, stale or unconfirmed Guardian transfer owner".into())
+}
+
+fn guardian_owner(
+    conn: &Connection,
+    hash: &str,
+    observed: Option<&TransferInfo>,
+) -> Result<GuardianOwner> {
+    let db_error = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+    if hash.is_empty()
+        || observed.is_some_and(|t| {
+            !t.info_hash.eq_ignore_ascii_case(hash)
+                || t.id.trim().is_empty()
+                || t.backend == monarr_core::TransferBackendKind::Usenet
+        })
+    {
+        return Err(unsafe_owner());
+    }
+    let blocked: bool = conn.query_row(
+        "SELECT (SELECT count(*) FROM torrent_attempts WHERE info_hash=?1)>1
+           OR EXISTS(SELECT 1 FROM torrent_attempts WHERE info_hash=?1 AND
+             (ended_at IS NOT NULL OR generation<>1 OR coalesce(trim(remote_id),'')='' OR trim(instance_id)=''))
+           OR EXISTS(SELECT 1 FROM torrent_attempts_v41 v JOIN transfer_resolution_holds h
+             ON h.source='attempt' AND h.row_key=v.job_id WHERE v.info_hash=?1 COLLATE NOCASE)
+           OR EXISTS(SELECT 1 FROM transfer_resolution_holds WHERE source='snapshot' AND row_key=?1 COLLATE NOCASE)
+           OR EXISTS(SELECT 1 FROM usenet_jobs WHERE info_hash=?1 COLLATE NOCASE)
+           OR EXISTS(SELECT 1 FROM kv_settings WHERE key IN
+               ('bt.handoff.v1.'||lower(?1), 'bt.crossseed.v1.'||lower(?1)))
+           OR (SELECT count(*) FROM transfers WHERE info_hash=?1 COLLATE NOCASE)>1
+           OR (SELECT count(*) FROM transfer_bindings WHERE info_hash=?1 COLLATE NOCASE)>1
+           OR (SELECT count(DISTINCT binding_id) FROM transfer_file_bindings
+               WHERE info_hash=?1 COLLATE NOCASE AND trim(binding_id)<>'')>1
+           OR (SELECT count(DISTINCT catalog_item_id) FROM transfer_file_bindings
+               WHERE info_hash=?1 COLLATE NOCASE AND trim(catalog_item_id)<>'')>1
+           OR (EXISTS(SELECT 1 FROM transfer_file_bindings WHERE info_hash=?1 COLLATE NOCASE AND imported_at IS NOT NULL)
+               AND EXISTS(SELECT 1 FROM transfer_file_bindings WHERE info_hash=?1 COLLATE NOCASE AND imported_at IS NULL))
+           OR EXISTS(SELECT 1 FROM reader_deliveries rd JOIN media_files mf ON mf.id=rd.media_file_id
+               WHERE rd.state='claimed' AND mf.superseded=0
+                 AND (mf.source_info_hash=?1 COLLATE NOCASE
+                      OR EXISTS(SELECT 1 FROM transfer_file_bindings tfb
+                                WHERE tfb.info_hash=?1 COLLATE NOCASE AND tfb.media_file_id=mf.id)))
+           OR EXISTS(SELECT 1 FROM import_effects ie JOIN media_files mf ON mf.id=ie.media_file_id
+               WHERE ie.state IN ('held','reserved') AND mf.superseded=0
+                 AND (mf.source_info_hash=?1 COLLATE NOCASE
+                      OR EXISTS(SELECT 1 FROM transfer_file_bindings tfb
+                                WHERE tfb.info_hash=?1 COLLATE NOCASE AND tfb.media_file_id=mf.id)))
+           OR EXISTS(SELECT 1 FROM postprocess_jobs pj JOIN media_files mf ON mf.id=pj.media_file_id
+               WHERE pj.status='running' AND mf.superseded=0
+                 AND (mf.source_info_hash=?1 COLLATE NOCASE
+                      OR EXISTS(SELECT 1 FROM transfer_file_bindings tfb
+                                WHERE tfb.info_hash=?1 COLLATE NOCASE AND tfb.media_file_id=mf.id)))
+           OR EXISTS(SELECT 1 FROM retention_queue rq JOIN media_files mf ON mf.catalog_item_id=rq.catalog_item_id
+               WHERE rq.status IN ('staging','restoring') AND mf.superseded=0
+                 AND (mf.source_info_hash=?1 COLLATE NOCASE
+                      OR EXISTS(SELECT 1 FROM transfer_file_bindings tfb
+                                WHERE tfb.info_hash=?1 COLLATE NOCASE AND tfb.media_file_id=mf.id)))
+           OR EXISTS(SELECT 1 FROM kv_settings k JOIN media_files mf ON k.key='publication.rename.v1.'||mf.id
+               WHERE coalesce(json_extract(k.value_json,'$.committed'),0)=0 AND mf.superseded=0
+                 AND (mf.source_info_hash=?1 COLLATE NOCASE
+                      OR EXISTS(SELECT 1 FROM transfer_file_bindings tfb
+                                WHERE tfb.info_hash=?1 COLLATE NOCASE AND tfb.media_file_id=mf.id)))",
+        [hash], |r| r.get(0),
+    ).map_err(db_error)?;
+    if blocked {
+        return Err(unsafe_owner());
+    }
+    let attempt = conn
+        .query_row(
+            "SELECT job_id,driver,instance_id,info_hash,remote_id,generation,explicit_owner,v2_hash
+         FROM torrent_attempts WHERE info_hash=?1 AND ended_at IS NULL",
+            [hash],
+            |r| {
+                Ok(monarr_db::TorrentAttempt {
+                    job_id: r.get(0)?,
+                    driver: r.get(1)?,
+                    instance_id: r.get(2)?,
+                    info_hash: r.get(3)?,
+                    remote_id: r.get(4)?,
+                    generation: r.get(5)?,
+                    explicit_owner: r.get(6)?,
+                    v2_hash: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_error)?;
+    if attempt
+        .as_ref()
+        .is_some_and(|a| observed.is_some_and(|t| !a.owns_live_row(t)))
+    {
+        return Err(unsafe_owner());
+    }
+    let snapshot = conn.query_row(
+        "SELECT backend,instance_id,remote_id,added_at FROM transfers WHERE info_hash=?1 COLLATE NOCASE",
+        [hash], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?)),
+    ).optional().map_err(db_error)?;
+    if let Some((driver, instance, remote, added_at)) = snapshot {
+        if attempt.as_ref().is_some_and(|a| {
+            a.driver != driver
+                || !a.instance_id.eq_ignore_ascii_case(&instance)
+                || a.remote_id.as_ref() != Some(&remote)
+        }) || observed.is_some_and(|t| {
+            driver != t.backend.to_string()
+                || !instance.eq_ignore_ascii_case(&t.instance_id)
+                || t.id != remote
+                || DateTime::parse_from_rfc3339(&added_at)
+                    .ok()
+                    .map(|at| at.with_timezone(&Utc))
+                    != Some(t.added_at)
+        }) {
+            return Err(unsafe_owner());
+        }
+    }
+    let binding = conn.query_row(
+        "SELECT b.id,b.catalog_item_id,b.attempt_id,b.state,c.kind,
+           EXISTS(SELECT 1 FROM transfer_resolution_holds h WHERE h.source='binding' AND h.row_key=b.id)
+         FROM transfer_bindings b LEFT JOIN catalog_items c ON c.id=b.catalog_item_id
+         WHERE b.info_hash=?1 COLLATE NOCASE",
+        [hash], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+                       r.get::<_,String>(3)?, r.get::<_,Option<String>>(4)?, r.get::<_,bool>(5)?)),
+    ).optional().map_err(db_error)?;
+    let (binding, catalog_item) = match binding {
+        Some((id, item, job, state, kind, held))
+            if !held
+                && state != "held"
+                && kind
+                    .as_deref()
+                    .and_then(MediaKind::parse)
+                    .is_some_and(|k| !k.is_restricted())
+                && job == attempt.as_ref().map(|a| a.job_id.as_str()).unwrap_or("") =>
+        {
+            (Some(id), Some(item))
+        }
+        None if attempt.is_none() => (None, None),
+        _ => return Err(unsafe_owner()),
+    };
+    let mismatched_file_binding: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM transfer_file_bindings
+                WHERE info_hash=?1 COLLATE NOCASE
+                  AND trim(binding_id)<>''
+                  AND (?2 IS NULL OR binding_id<>?2)
+            )",
+            params![hash, binding],
+            |r| r.get(0),
+        )
+        .map_err(db_error)?;
+    if mismatched_file_binding {
+        return Err(unsafe_owner());
+    }
+    Ok(GuardianOwner {
+        binding,
+        catalog_item,
+        attempt: attempt.map(|a| a.reference()).transpose()?,
+    })
 }
 
 #[derive(Clone)]
@@ -797,13 +964,108 @@ impl GuardianStore {
             .await
     }
 
+    pub(crate) async fn restricted_cleanuperr_hashes(&self) -> Result<HashSet<String>> {
+        let mut restricted = self.db.restricted_transfer_hashes().await?;
+        self.db
+            .with_conn(move |conn| {
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT DISTINCT LOWER(TRIM(mf.source_info_hash)), c.kind
+                             FROM media_files mf
+                             LEFT JOIN catalog_items c ON c.id = mf.catalog_item_id
+                             WHERE mf.source_info_hash IS NOT NULL
+                               AND TRIM(mf.source_info_hash) != ''",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for row in rows {
+                        let (ih, kind_opt) =
+                            row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if kind_opt
+                            .as_deref()
+                            .and_then(MediaKind::parse)
+                            .is_none_or(|k| k.is_restricted())
+                        {
+                            restricted.insert(ih);
+                        }
+                    }
+                }
+
+                for sql in [
+                    "SELECT DISTINCT LOWER(TRIM(g.info_hash)), c.kind
+                     FROM grab_history g
+                     INNER JOIN catalog_items c ON c.id = g.catalog_item_id
+                     WHERE g.info_hash IS NOT NULL AND TRIM(g.info_hash) != ''",
+                    "SELECT DISTINCT LOWER(TRIM(b.info_hash)), c.kind
+                     FROM blocklist_entries b
+                     INNER JOIN catalog_items c ON c.id = b.catalog_item_id
+                     WHERE b.info_hash IS NOT NULL AND TRIM(b.info_hash) != ''",
+                ] {
+                    let mut stmt = conn
+                        .prepare_cached(sql)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for row in rows {
+                        let (ih, kind_s) = row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if MediaKind::parse(&kind_s).is_none_or(|k| k.is_restricted()) {
+                            restricted.insert(ih);
+                        }
+                    }
+                }
+
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT LOWER(TRIM(source_info_hash)), LOWER(TRIM(candidate_info_hash))
+                             FROM crossseed_records
+                             WHERE TRIM(source_info_hash) != ''
+                               AND TRIM(candidate_info_hash) != ''",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut pairs = Vec::new();
+                    for row in rows {
+                        pairs.push(row.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    }
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for (src, cand) in &pairs {
+                            if restricted.contains(src) && restricted.insert(cand.clone()) {
+                                changed = true;
+                            }
+                            if restricted.contains(cand) && restricted.insert(src.clone()) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+
+                Ok(restricted)
+            })
+            .await
+    }
+
     pub async fn list_cleanuperr_audit_log(
         &self,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<CleanuperrAuditRecord>> {
-        let lim = i64::try_from(limit.clamp(1, 500)).unwrap_or(100);
-        let off = i64::try_from(offset).unwrap_or(0);
+        let lim = limit.clamp(1, 500);
+        let restricted = self.restricted_cleanuperr_hashes().await?;
         self.db
             .with_conn(move |conn| {
                 let mut stmt = conn
@@ -811,12 +1073,11 @@ impl GuardianStore {
                         "SELECT id, info_hash, release_title, category, verdict, action_taken,
                                 dry_run, blocklisted, retry_emitted, reason, created_at
                          FROM cleanuperr_audit_log
-                         ORDER BY created_at DESC
-                         LIMIT ?1 OFFSET ?2",
+                         ORDER BY created_at DESC",
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let rows = stmt
-                    .query_map(params![lim, off], |row| {
+                    .query_map([], |row| {
                         let created_s: String = row.get(10)?;
                         Ok(CleanuperrAuditRecord {
                             id: row.get(0)?,
@@ -833,24 +1094,78 @@ impl GuardianStore {
                         })
                     })
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut out = Vec::new();
+                let mut skipped = 0usize;
+                let mut out = Vec::with_capacity(lim);
                 for r in rows {
-                    out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                    let rec = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let norm = normalize_info_hash(&rec.info_hash);
+                    if norm.is_empty() || restricted.contains(&norm) {
+                        continue;
+                    }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
+                    out.push(rec);
+                    if out.len() >= lim {
+                        break;
+                    }
                 }
                 Ok(out)
             })
             .await
     }
 
-    /// Single-owner atomic blocklist write executed inside one SQLite WAL transaction:
-    /// 1. Marks matching `transfer_bindings` rows as `blocklisted = 1`.
-    /// 2. Inserts an idempotent row into `blocklist_entries` (deduped on `info_hash`).
-    /// 3. Appends `grab_history` outcome `'blocklisted'` when `catalog_item_id` is known.
+    pub(crate) async fn verify_transfer(
+        &self,
+        t: &TransferInfo,
+    ) -> Result<Option<TransferAttemptRef>> {
+        let t = t.clone();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(guardian_owner(&tx, &t.info_hash, Some(&t))?.attempt)
+            })
+            .await
+    }
+
+    /// Automatic failure handling needs a single live acquisition target.
+    /// Never spend strikes on an unbound, completed or already handled job.
+    pub(crate) async fn cleanup_attempt(
+        &self,
+        t: &TransferInfo,
+    ) -> Result<Option<TransferAttemptRef>> {
+        let t = t.clone();
+        self.db.with_conn(move |conn| {
+            let db_error=|e:monarr_db::rusqlite::Error|MonarrError::Database(e.to_string());
+            let tx=conn.transaction().map_err(db_error)?;
+            let owner=guardian_owner(&tx,&t.info_hash,Some(&t))?;
+            let Some(attempt)=owner.attempt else { return Ok(None) };
+            let pending:bool=tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM transfer_bindings
+                 WHERE id=?1 AND attempt_id=?2 AND blocklisted=0 AND state IN ('snatched','downloading','stalled','failed'))",
+                params![owner.binding,attempt.job_id],|r|r.get(0)).map_err(db_error)?;
+            Ok(pending.then_some(attempt))
+        }).await
+    }
+
+    /// Legacy hash-only callers cannot mutate a managed torrent receipt.
     pub async fn atomic_blocklist_transfer(
         &self,
         req: &AtomicBlocklistRequest,
     ) -> Result<AtomicBlocklistOutcome> {
+        self.atomic_blocklist_observed(req, None).await
+    }
+
+    pub(crate) async fn atomic_blocklist_observed(
+        &self,
+        req: &AtomicBlocklistRequest,
+        observed: Option<&TransferInfo>,
+    ) -> Result<AtomicBlocklistOutcome> {
         let req_c = req.clone();
+        let observed = observed.cloned();
         self.db
             .with_conn(move |conn| {
                 let ih = req_c.info_hash.trim().to_ascii_lowercase();
@@ -859,12 +1174,18 @@ impl GuardianStore {
                     .unchecked_transaction()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
 
+                let owner = guardian_owner(&tx, &ih, observed.as_ref())?;
+                if owner.catalog_item != req_c.catalog_item_id || (owner.attempt.is_some() && observed.is_none()) {
+                    return Err(unsafe_owner());
+                }
                 let bindings_updated = tx
                     .execute(
                         "UPDATE transfer_bindings
                          SET blocklisted = 1, state = 'blocklisted', blocklist_reason = ?2, updated_at = ?3
-                         WHERE LOWER(info_hash) = ?1",
-                        params![ih, req_c.reason, now_s],
+                         WHERE id=?4 AND info_hash=?1 COLLATE NOCASE AND attempt_id=?5
+                           AND state!='held' AND blocklisted=0",
+                        params![ih, req_c.reason, now_s, owner.binding,
+                            owner.attempt.as_ref().map(|a| a.job_id.as_str()).unwrap_or("")],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
 
@@ -902,7 +1223,7 @@ impl GuardianStore {
                 }
 
                 let mut inserted_grab_history = false;
-                if let Some(ref item_id) = req_c.catalog_item_id {
+                if let Some(ref item_id) = req_c.catalog_item_id.as_ref().filter(|_| bindings_updated != 0) {
                     let gh_id = format!("gh-bl-{}-{}", stable_slug(&ih), Utc::now().timestamp_nanos_opt().unwrap_or(0));
                     let first_node = req_c.node_ids.first().cloned();
                     tx.execute(
@@ -944,15 +1265,15 @@ impl GuardianStore {
         let ih = info_hash.trim().to_ascii_lowercase();
         self.db
             .with_conn(move |conn| {
-                let row = conn
+                let tx = conn.transaction().map_err(|e| MonarrError::Database(e.to_string()))?;
+                let owner = guardian_owner(&tx, &ih, None)?;
+                let row = tx
                     .query_row(
                         "SELECT tb.catalog_item_id, tb.node_ids_json, tb.indexer_id, tb.release_title, ci.kind
                          FROM transfer_bindings tb
                          LEFT JOIN catalog_items ci ON ci.id = tb.catalog_item_id
-                         WHERE LOWER(tb.info_hash) = ?1
-                         ORDER BY tb.updated_at DESC
-                         LIMIT 1",
-                        params![ih],
+                         WHERE tb.id=?1",
+                        params![owner.binding],
                         |r| {
                             Ok((
                                 r.get::<_, String>(0)?,
@@ -986,95 +1307,10 @@ impl GuardianStore {
     }
 
     pub async fn load_protected_inode_context(&self) -> Result<ProtectedInodeContext> {
-        self.db
-            .with_conn(|conn| {
-                let mut ctx = ProtectedInodeContext::default();
-
-                {
-                    let mut stmt = conn
-                        .prepare("SELECT path, dev, ino FROM media_files WHERE superseded = 0")
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, i64>(1)?,
-                                r.get::<_, i64>(2)?,
-                            ))
-                        })
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for row in rows {
-                        let (path_s, dev, ino) =
-                            row.map_err(|e| MonarrError::Database(e.to_string()))?;
-                        ctx.library_paths.insert(PathBuf::from(path_s));
-                        if ino > 0 {
-                            ctx.library_inodes.insert((dev.max(0) as u64, ino as u64));
-                        }
-                    }
-                }
-
-                {
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT source_info_hash, candidate_info_hash, link_path, source_path
-                             FROM crossseed_records",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, Option<String>>(3)?,
-                            ))
-                        })
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for row in rows {
-                        let (src_h, cand_h, link_p, src_p) =
-                            row.map_err(|e| MonarrError::Database(e.to_string()))?;
-                        if !src_h.trim().is_empty() {
-                            ctx.crossseed_hashes.insert(src_h.trim().to_ascii_lowercase());
-                        }
-                        if !cand_h.trim().is_empty() {
-                            ctx.crossseed_hashes.insert(cand_h.trim().to_ascii_lowercase());
-                        }
-                        if !link_p.trim().is_empty() {
-                            ctx.crossseed_paths.insert(PathBuf::from(link_p));
-                        }
-                        if let Some(sp) = src_p.filter(|s| !s.trim().is_empty()) {
-                            ctx.crossseed_paths.insert(PathBuf::from(sp));
-                        }
-                    }
-                }
-
-                {
-                    let inode_count: i64 = conn
-                        .query_row("SELECT COUNT(*) FROM inode_index", [], |r| r.get(0))
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    ctx.inode_count = inode_count.max(0) as u64;
-
-                    let mut stmt = conn
-                        .prepare(
-                            "SELECT dev, ino FROM inode_index WHERE nlink > 1
-                             UNION
-                             SELECT dev, ino FROM inode_index GROUP BY dev, ino HAVING COUNT(*) > 1",
-                        )
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    let rows = stmt
-                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    for row in rows {
-                        let (dev, ino) = row.map_err(|e| MonarrError::Database(e.to_string()))?;
-                        if ino > 0 {
-                            ctx.shared_inodes.insert((dev.max(0) as u64, ino as u64));
-                        }
-                    }
-                }
-
-                Ok(ctx)
-            })
+        let raw = self.db.load_protected_inode_snapshot().await?;
+        tokio::task::spawn_blocking(move || crate::orphans::build_protected_inode_context(raw))
             .await
+            .map_err(|e| MonarrError::Internal(format!("inode protection task failed: {e}")))
     }
 
     pub async fn load_kv_timestamps(&self, key: &str) -> Result<BTreeMap<String, DateTime<Utc>>> {
@@ -1440,6 +1676,10 @@ fn map_orphan_row(
     })
 }
 
+fn normalize_info_hash(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
+
 fn stable_slug(s: &str) -> String {
     let mut out = String::with_capacity(s.len().min(48));
     for ch in s.chars() {
@@ -1798,4 +2038,141 @@ fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_audit(
+        id: &str,
+        hash: &str,
+        title: &str,
+        created_at: DateTime<Utc>,
+    ) -> CleanuperrAuditRecord {
+        CleanuperrAuditRecord {
+            id: id.to_string(),
+            info_hash: hash.to_string(),
+            release_title: title.to_string(),
+            category: Some("tv-sonarr".to_string()),
+            verdict: "stalled_candidate_for_swap".to_string(),
+            action_taken: "dry_run".to_string(),
+            dry_run: true,
+            blocklisted: false,
+            retry_emitted: false,
+            reason: "synthetic test".to_string(),
+            created_at,
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanuperr_audit_log_filters_restricted_media_ahead_of_pagination() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let store = GuardianStore::new(db.clone());
+        let base = Utc::now();
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES ('pub-movie','movie','Public Movie','/movies/pub','now','now'),
+                        ('pub-tv','tv','Public Show','/tv/pub','now','now');",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+
+        // Before restricted bindings exist, all synthetic rows are public.
+        let initial_rows = vec![
+            sample_audit(
+                "aud-1",
+                "pub_unbound_1",
+                "Public.Unbound.1",
+                base + Duration::seconds(1),
+            ),
+            sample_audit(
+                "aud-2",
+                "pub_tv_src_2",
+                "Public.Tv.Source.2",
+                base + Duration::seconds(2),
+            ),
+            sample_audit(
+                "aud-3",
+                "  PUB_MOVIE_3 ",
+                "Public.Movie.3",
+                base + Duration::seconds(3),
+            ),
+            sample_audit(
+                "aud-4",
+                "  ADULT_BIND_4 ",
+                "Secret.Adult.Bind.4",
+                base + Duration::seconds(4),
+            ),
+            sample_audit(
+                "aud-5",
+                "ADULT_SRC_5",
+                "Secret.Adult.Source.5",
+                base + Duration::seconds(5),
+            ),
+            sample_audit(
+                "aud-6",
+                "XXX_CS_6",
+                "Secret.Xxx.CrossSeed.6",
+                base + Duration::seconds(6),
+            ),
+        ];
+        store
+            .record_cleanuperr_audit_batch(&initial_rows, 30)
+            .await?;
+
+        let before = store.list_cleanuperr_audit_log(10, 0).await?;
+        assert_eq!(before.len(), 6);
+
+        // Bind public and restricted rows across transfer_bindings, media_files.source_info_hash, and crossseed_records.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                 VALUES ('rest-adult','adult','Restricted Adult','/adult/1','now','now'),
+                        ('rest-xxx',' XXX ','Restricted Xxx','/xxx/1','now','now');
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,release_title,state,created_at,updated_at)
+                 VALUES ('tb-pub','pub_movie_3','pub-movie','Public.Movie.3','snatched','now','now'),
+                        ('tb-rest','  adult_bind_4  ','rest-adult','Secret.Adult.Bind.4','snatched','now','now');
+                 INSERT INTO media_files(id,catalog_item_id,path,size_bytes,source_info_hash,imported_at)
+                 VALUES ('mf-pub','pub-tv','/tv/pub/ep1.mkv',100,'  PUB_TV_SRC_2 ','now'),
+                        ('mf-rest','rest-adult','/adult/1/clip.mkv',100,'  adult_src_5 ','now');
+                 INSERT INTO crossseed_records(id,source_info_hash,candidate_info_hash,tracker_domain,link_path,verified,injected,created_at)
+                 VALUES ('cs-rest','adult_src_5','  xxx_cs_6 ','tracker.example','/adult/1/cs.mkv',1,1,'now');
+                 PRAGMA foreign_keys = ON;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+
+        // After restricted bindings exist, only public rows remain and pagination counts only public rows.
+        let page0 = store.list_cleanuperr_audit_log(2, 0).await?;
+        let page0_ids: Vec<&str> = page0.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(page0_ids, ["aud-3", "aud-2"]);
+
+        let page1 = store.list_cleanuperr_audit_log(2, 2).await?;
+        let page1_ids: Vec<&str> = page1.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(page1_ids, ["aud-1"]);
+
+        let all_after = store.list_cleanuperr_audit_log(50, 0).await?;
+        assert!(all_after
+            .iter()
+            .all(|r| !r.release_title.contains("Secret")));
+
+        // Underlying audit rows remain untouched in SQLite.
+        let raw_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM cleanuperr_audit_log", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await?;
+        assert_eq!(raw_count, 6);
+
+        Ok(())
+    }
 }

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Architecture &amp; Invariants — Monarr</title>
-  <meta name="description" content="Technical architecture of Monarr: 6-archetype capability consolidation across 24 Cargo features, SQLite WAL EXCLUSIVE/FULL substrate, priority quota lanes, deep qBittorrent 4.x/5.x delta sync, POSIX inode provenance, and fail-closed security.">
+  <meta name="description" content="Technical architecture of Monarr: 6-archetype capability consolidation across 27 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL substrate, priority quota lanes, deep qBittorrent 4.x/5.x delta sync, POSIX inode provenance, and fail-closed security.">
   <meta name="theme-color" content="#080c14">
   <link rel="canonical" href="https://getmonarr.com/architecture.html">
   <meta property="og:type" content="website">
@@ -15,7 +15,7 @@
   <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Monarr Architecture &amp; Systems Invariants">
-  <meta name="twitter:description" content="6 archetypes, 25 Cargo features, SQLite WAL EXCLUSIVE/FULL, BEP-27 private-tracker isolation, and MCP two-phase confirm_token security.">
+  <meta name="twitter:description" content="6 archetypes, 27 selectable Cargo features, SQLite WAL EXCLUSIVE/FULL, BEP-27 private-tracker isolation, and MCP two-phase confirm_token security.">
   <meta name="twitter:image" content="https://getmonarr.com/assets/brand/og-image.png">
   <link rel="icon" href="assets/brand/favicon.ico" sizes="any">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
@@ -97,7 +97,7 @@
             <div class="kpi-label">Structural Archetypes (A–F)</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-value">25</div>
+            <div class="kpi-value">27</div>
             <div class="kpi-label">Compile-Time Cargo Features</div>
           </div>
           <div class="kpi-card">
@@ -147,7 +147,7 @@
       <div class="container">
         <div class="section-header-stack">
           <span class="section-eyebrow">02 // First-Principles Consolidation</span>
-          <h2 class="section-title">6 Archetypes Mapping All 25 Cargo Features</h2>
+          <h2 class="section-title">6 Archetypes Mapping All 27 Selectable Cargo Features</h2>
           <p class="section-lead">
             Every feature flag declared in <code class="mono-inline">bin/monarr/Cargo.toml</code> belongs to an explicit architectural archetype. Compile everything via <code class="mono-inline">default = ["full"]</code> or ship lean binaries such as <code class="mono-inline">nas-mediacenter</code> with runtime hot-toggling per module.
           </p>
@@ -159,7 +159,7 @@
               <tr>
                 <th scope="col">Archetype</th>
                 <th scope="col">Shared Foundation</th>
-                <th scope="col">Cargo Features (25 Total)</th>
+                <th scope="col">Cargo Features (27 Total)</th>
                 <th scope="col">Upstream *arr Equivalents</th>
                 <th scope="col">Isolated Dissimilar Domain Axes</th>
               </tr>
@@ -178,6 +178,9 @@
                     <code class="feature-tag feature-tag-accent">media-tv</code>
                     <code class="feature-tag feature-tag-accent">media-movies</code>
                     <code class="feature-tag feature-tag-accent">media-feeds</code>
+                    <code class="feature-tag feature-tag-accent">media-music</code>
+                    <code class="feature-tag feature-tag-accent">media-books</code>
+                    <code class="feature-tag feature-tag-accent">media-illustrated</code>
                   </div>
                 </td>
                 <td>
@@ -311,7 +314,7 @@
           <article class="panel-card">
             <div class="panel-card-header">
               <h3 class="panel-card-title">Profile: <code class="mono-inline">full</code> (Default)</h3>
-              <span class="badge badge-accent">24 / 24 features</span>
+              <span class="badge badge-accent">27 / 27 features</span>
             </div>
             <p class="panel-card-copy">
               Ships the entire unified control plane: all media catalogs, deep qBittorrent 4.x/5.x + Transmission clients, Usenet, cross-seeding, Guardian, transcode, integrity, Live TV, MediaServer, Plex, Web UI, and MCP.
@@ -321,17 +324,17 @@
           <article class="panel-card">
             <div class="panel-card-header">
               <h3 class="panel-card-title">Profile: <code class="mono-inline">nas-mediacenter</code></h3>
-              <span class="badge badge-ok">17 features · musl static</span>
+              <span class="badge badge-ok">21 features · musl static</span>
             </div>
             <p class="panel-card-copy">
-              Purpose-built static musl NAS profile: <code class="mono-inline">indexers</code>, <code class="mono-inline">bt-external</code>, <code class="mono-inline">media-tv</code>, <code class="mono-inline">media-movies</code>, <code class="mono-inline">media-subtitles</code>, <code class="mono-inline">media-feeds</code>, <code class="mono-inline">crossseed</code>, <code class="mono-inline">guardian</code>, <code class="mono-inline">racer</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">plex</code>, <code class="mono-inline">horizon</code>, <code class="mono-inline">web</code>, <code class="mono-inline">mcp</code>.
+              Purpose-built static musl NAS profile: <code class="mono-inline">indexers</code>, <code class="mono-inline">bt-external</code>, <code class="mono-inline">media-tv</code>, <code class="mono-inline">media-movies</code>, <code class="mono-inline">media-subtitles</code>, <code class="mono-inline">media-feeds</code>, <code class="mono-inline">media-music</code>, <code class="mono-inline">media-books</code>, <code class="mono-inline">media-illustrated</code>, <code class="mono-inline">live-tv</code>, <code class="mono-inline">crossseed</code>, <code class="mono-inline">guardian</code>, <code class="mono-inline">racer</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">plex</code>, <code class="mono-inline">horizon</code>, <code class="mono-inline">web</code>, <code class="mono-inline">mcp</code>.
             </p>
           </article>
 
           <article class="panel-card">
             <div class="panel-card-header">
               <h3 class="panel-card-title">Profile: <code class="mono-inline">arr-ecosystem</code></h3>
-              <span class="badge badge-violet">8 companion features</span>
+              <span class="badge badge-violet">9 companion features</span>
             </div>
             <p class="panel-card-copy">
               Modular feature group bundling <code class="mono-inline">media-feeds</code>, <code class="mono-inline">transcode</code>, <code class="mono-inline">integrity</code>, <code class="mono-inline">collections</code>, <code class="mono-inline">policy-sync</code>, <code class="mono-inline">requests</code>, <code class="mono-inline">retention</code>, <code class="mono-inline">notifications</code>, and <code class="mono-inline">live-tv</code>.
@@ -347,7 +350,7 @@
           <span class="section-eyebrow">03 // Unified Storage &amp; Data Engineering</span>
           <h2 class="section-title">SQLite WAL Substrate &amp; <code class="mono-inline">0002_arr_ecosystem.sql</code> Graph</h2>
           <p class="section-lead">
-            Every module reads and mutates a single <code class="mono-inline">monarr.db</code> file configured in <code class="mono-inline">crates/monarr-db/src/lib.rs</code>. Locking is locked exclusively before WAL activation so SQLite never exposes a host-visible <code class="mono-inline">-shm</code> file to incompatible external tools.
+            Every module reads and mutates a single <code class="mono-inline">monarr.db</code> file configured in <code class="mono-inline">crates/monarr-db/src/schema.rs</code>. Locking is locked exclusively before WAL activation so SQLite never exposes a host-visible <code class="mono-inline">-shm</code> file to incompatible external tools.
           </p>
         </div>
 
@@ -359,15 +362,15 @@
             </div>
             <div class="code-block">
               <div class="code-header">
-                <span>monarr.db // crates/monarr-db/src/lib.rs</span>
+                <span>monarr.db // crates/monarr-db/src/schema.rs</span>
                 <button type="button" class="copy-btn" data-copy-target="sqlite-pragmas-code">Copy</button>
               </div>
-              <pre id="sqlite-pragmas-code">-- Acquired prior to WAL: zero -shm file
+              <pre id="sqlite-pragmas-code">PRAGMA busy_timeout = 5000;
+-- File-backed databases acquire exclusive locking before WAL.
 PRAGMA locking_mode = EXCLUSIVE;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
 PRAGMA temp_store = MEMORY;
 PRAGMA cache_size = -12000;
 PRAGMA mmap_size = 0;
@@ -376,7 +379,7 @@ PRAGMA journal_size_limit = 8388608;
 PRAGMA quick_check(1);</pre>
             </div>
             <p class="panel-card-copy">
-              Ordered migrations (<code class="mono-inline">0001_initial.sql</code> through <code class="mono-inline">0031_livetv_dispatcharr.sql</code>) run inside one managed connection with graceful WAL checkpointing on shutdown.
+              Ordered migrations from <code class="mono-inline">crates/monarr-db/migrations</code> run inside one managed connection with graceful WAL checkpointing on shutdown.
             </p>
           </article>
 
@@ -613,7 +616,7 @@ PRAGMA quick_check(1);</pre>
               </tr>
               <tr>
                 <td class="archetype-cell">Accidental or Hijacked Destructive MCP Calls</td>
-                <td>Two-phase <code class="mono-inline">confirm_token</code> gate (300s single-use TTL bound to exact tool &amp; action fingerprint) + <code class="mono-inline">2 MiB</code> / <code class="mono-inline">32</code>-depth JSON caps.</td>
+                <td>Two-phase <code class="mono-inline">confirm_token</code> gate (300s single-use TTL bound to exact tool &amp; action fingerprint) + <code class="mono-inline">24 MiB</code> / <code class="mono-inline">32</code>-depth JSON caps.</td>
                 <td>First call returns dry-run impact preview + <code class="mono-inline">confirm_token</code>; mutations without a matching live token fail cleanly without side effects.</td>
                 <td><code class="mono-inline">crates/monarr-mcp/src/lib.rs</code></td>
               </tr>

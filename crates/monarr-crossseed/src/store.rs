@@ -178,7 +178,9 @@ pub async fn record_crossseed_detailed(db: &Database, rec: &CrossSeedRecordRow) 
                 total_files = excluded.total_files,
                 partial_match = excluded.partial_match,
                 missing_bytes = excluded.missing_bytes,
-                reason = excluded.reason",
+                reason = excluded.reason,
+                created_at = excluded.created_at
+             WHERE crossseed_records.injected = 0",
             params![
                 id,
                 row.source_info_hash,
@@ -212,7 +214,7 @@ pub async fn list_crossseed_records(
 ) -> Result<(Vec<CrossSeedRecordRow>, usize)> {
     let filter = filter.clone();
     db.with_conn(move |conn| {
-        let mut clauses: Vec<String> = Vec::new();
+        let mut clauses: Vec<String> = vec!["(injected = 1 OR COALESCE(reason, '') NOT GLOB 'dry_run:*')".into()];
         let mut args: Vec<SqlValue> = Vec::new();
 
         if let Some(ref tracker) = filter.tracker {
@@ -366,6 +368,37 @@ fn sum_inode_bytes_under_path(conn: &monarr_db::rusqlite::Connection, path: &str
     Ok(sum.max(0) as u64)
 }
 
+// These legacy projections have only a hash. Count every snapshot before
+// filtering category, including differently cased siblings and empty labels.
+// A historical or pending receipt cannot establish a live source.
+const UNIQUE_SNAPSHOTS: &str = "
+WITH snapshots AS (
+    SELECT lower(info_hash) AS hash,max(total_bytes) AS total_bytes,max(category) AS category,
+           max(backend) AS backend,max(instance_id) AS instance_id,max(remote_id) AS remote_id,
+           max(info_hash_v2) AS v2
+    FROM transfers WHERE (?1 IS NULL OR info_hash=?1 COLLATE NOCASE)
+    GROUP BY lower(info_hash) HAVING count(*)=1
+), evidence AS (
+    SELECT info_hash,count(*) AS owners,max(job_id) AS job_id,max(driver) AS driver,
+           max(instance_id) AS instance_id,max(remote_id) AS remote_id,max(v2_hash) AS v2,
+           max(ended_at) AS ended_at,max(generation) AS generation
+    FROM torrent_attempts WHERE (?1 IS NULL OR info_hash=?1)
+    GROUP BY info_hash
+), unresolved AS (
+    SELECT lower(v.info_hash) AS hash FROM torrent_attempts_v41 v
+    JOIN transfer_resolution_holds h ON h.source='attempt' AND h.row_key=v.job_id
+    UNION SELECT lower(row_key) FROM transfer_resolution_holds WHERE source='snapshot'
+    UNION SELECT lower(info_hash) FROM usenet_jobs
+), unique_snapshots AS (
+    SELECT s.* FROM snapshots s LEFT JOIN evidence a ON a.info_hash=s.hash
+    WHERE s.hash NOT IN (SELECT hash FROM unresolved)
+      AND s.backend IN ('qbittorrent','qbit','transmission')
+      AND (a.owners IS NULL OR (a.owners=1 AND a.ended_at IS NULL AND a.generation=1
+        AND a.driver=s.backend AND a.instance_id=s.instance_id COLLATE NOCASE
+        AND trim(a.instance_id)<>'' AND trim(a.remote_id)<>'' AND a.remote_id=s.remote_id
+        AND (a.v2 IS NULL OR a.v2=s.v2 COLLATE NOCASE)))
+)";
+
 fn transfer_total_bytes(conn: &monarr_db::rusqlite::Connection, info_hash: &str) -> Result<u64> {
     let ih = info_hash.trim();
     if ih.is_empty() || ih.eq_ignore_ascii_case("local-index") {
@@ -373,7 +406,7 @@ fn transfer_total_bytes(conn: &monarr_db::rusqlite::Connection, info_hash: &str)
     }
     let total: Option<i64> = conn
         .query_row(
-            "SELECT total_bytes FROM transfers WHERE LOWER(info_hash) = LOWER(?1) LIMIT 1",
+            &format!("{UNIQUE_SNAPSHOTS} SELECT total_bytes FROM unique_snapshots"),
             params![ih],
             |row| row.get(0),
         )
@@ -437,7 +470,7 @@ pub async fn get_crossseed_summary_counts(db: &Database) -> Result<CrossSeedDbCo
                     COALESCE(SUM(CASE WHEN injected = 1 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN partial_match = 1 THEN 1 ELSE 0 END), 0),
                     COUNT(DISTINCT CASE WHEN injected = 1 THEN LOWER(tracker_domain) ELSE NULL END)
-                 FROM crossseed_records",
+                 FROM crossseed_records WHERE injected = 1 OR COALESCE(reason, '') NOT GLOB 'dry_run:*'",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
@@ -637,6 +670,33 @@ pub async fn list_due_crossseed_search_targets(
     recent_search_cutoff: DateTime<Utc>,
     limit: usize,
 ) -> Result<Vec<CrossSeedSearchStateRow>> {
+    list_due_targets(db, exclude_older_cutoff, recent_search_cutoff, limit, false).await
+}
+
+pub(crate) async fn mark_preview(
+    db: &Database, subject_key: &str, status: &str, advance: bool,
+) -> Result<()> {
+    let key = subject_key.to_owned();
+    let status = status.to_owned();
+    let checked = advance.then(||Utc::now().to_rfc3339());
+    db.with_conn(move |conn| {
+        conn.execute(
+            "INSERT INTO crossseed_preview_state (subject_key, checked_at, last_status) VALUES (?1, ?2, ?3)
+             ON CONFLICT(subject_key) DO UPDATE SET checked_at = COALESCE(excluded.checked_at, checked_at),
+                                                  last_status = excluded.last_status",
+            params![key, checked, status],
+        ).map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }).await
+}
+
+pub(crate) async fn list_due_targets(
+    db: &Database,
+    exclude_older_cutoff: Option<DateTime<Utc>>,
+    recent_search_cutoff: DateTime<Utc>,
+    limit: usize,
+    preview: bool,
+) -> Result<Vec<CrossSeedSearchStateRow>> {
     let limit_i64 = limit.clamp(1, 250) as i64;
     let older_str = exclude_older_cutoff.map(|d| d.to_rfc3339());
     let recent_str = recent_search_cutoff.to_rfc3339();
@@ -650,6 +710,8 @@ pub async fn list_due_crossseed_search_targets(
                  FROM crossseed_search_state
                  WHERE (?1 IS NULL OR first_seen_at >= ?1)
                    AND (last_searched_at IS NULL OR last_searched_at <= ?2)
+                   AND (?4 = 0 OR NOT EXISTS (SELECT 1 FROM crossseed_preview_state p
+                        WHERE p.subject_key = crossseed_search_state.subject_key AND p.checked_at > ?2))
                  ORDER BY CASE WHEN last_searched_at IS NULL THEN 0 ELSE 1 END ASC,
                           last_searched_at ASC,
                           first_seen_at DESC
@@ -658,7 +720,7 @@ pub async fn list_due_crossseed_search_targets(
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let rows = stmt
             .query_map(
-                params![older_str, recent_str, limit_i64],
+                params![older_str, recent_str, limit_i64, preview],
                 map_search_state_row,
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -669,6 +731,48 @@ pub async fn list_due_crossseed_search_targets(
         Ok(out)
     })
     .await
+}
+
+/// Distinguish eligible inventory from batch progress and provider quotas.
+pub async fn search_eligibility(
+    db: &Database,
+    now: DateTime<Utc>,
+    max_age: Option<u64>,
+    cooldown: u64,
+) -> Result<serde_json::Value> {
+    let cutoff = max_age.and_then(|s| chrono::Duration::try_seconds(i64::try_from(s).ok()?))
+        .and_then(|d|now.checked_sub_signed(d)).map(|d|d.to_rfc3339());
+    db.with_conn(move |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT first_seen_at, last_searched_at, checked_at, p.last_status
+             FROM crossseed_search_state LEFT JOIN crossseed_preview_state p USING(subject_key)"
+        ).map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut rows=stmt.query([]).map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut due=[0usize;2];
+        let mut next=[None,None];
+        let mut aged_out=0usize;
+        let mut preview_held=0usize;
+        while let Some(row)=rows.next().map_err(|e| MonarrError::Database(e.to_string()))? {
+            let first:String=row.get(0).map_err(|e| MonarrError::Database(e.to_string()))?;
+            if cutoff.as_ref().is_some_and(|oldest|first<*oldest) {
+                aged_out+=1;
+                continue;
+            }
+            let live=parse_opt_rfc3339_utc(row.get(1).ok());
+            let preview=parse_opt_rfc3339_utc(row.get(2).ok()).max(live);
+            if row.get::<_,String>(3).ok().as_deref()==Some("quota_deferred") {preview_held+=1;}
+            for (i,at) in [live,preview].into_iter().enumerate() {
+                let ready=at.and_then(|t|t.checked_add_signed(chrono::Duration::try_seconds(cooldown as i64)?));
+                if let Some(when)=ready.filter(|d| *d>now) {
+                    if next[i].is_none_or(|n|n>when) {next[i]=Some(when);}
+                } else {
+                    due[i]+=1;
+                }
+            }
+        }
+        Ok(serde_json::json!({"due_live":due[0],"due_preview":due[1],"age_excluded":aged_out,
+            "next_live":next[0],"next_preview":next[1],"preview_deferred":preview_held}))
+    }).await
 }
 
 pub async fn get_search_cursor_stats(db: &Database) -> Result<CrossSeedSearchCursorStats> {
@@ -826,6 +930,29 @@ pub async fn list_recent_rss_seen(db: &Database, limit: usize) -> Result<Vec<Cro
             out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
         }
         Ok(out)
+    })
+    .await
+}
+
+/// The pre-fetch decision needs only a bounded count. Keep the scan in
+/// idx_inode_size and stop at the cap instead of sorting all hits by nlink.
+pub(crate) async fn count_size_candidates(
+    db: &Database,
+    min_size: u64,
+    max_size: u64,
+    limit: usize,
+) -> Result<usize> {
+    let lo = min_size.min(i64::MAX as u64) as i64;
+    let hi = max_size.min(i64::MAX as u64) as i64;
+    let cap = limit.min(500) as i64;
+    db.with_conn(move |conn| {
+        conn.prepare_cached(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM inode_index WHERE size_bytes BETWEEN ?1 AND ?2 LIMIT ?3
+             )",
+        )
+        .and_then(|mut stmt| stmt.query_row(params![lo, hi, cap], |row| row.get(0)))
+        .map_err(|e| MonarrError::Database(e.to_string()))
     })
     .await
 }
@@ -997,11 +1124,22 @@ pub async fn list_external_ids_for_transfer(
     db.with_conn(move |conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT e.catalog_item_id, e.scheme, e.value
+                &format!("{UNIQUE_SNAPSHOTS}
+                 SELECT e.catalog_item_id, e.scheme, e.value
                  FROM transfer_bindings tb
-                 JOIN external_ids e ON e.catalog_item_id = tb.catalog_item_id
-                 WHERE LOWER(tb.info_hash) = ?1
-                 ORDER BY e.scheme ASC, e.value ASC",
+                 JOIN external_ids e ON e.catalog_item_id=tb.catalog_item_id
+                 JOIN catalog_items c ON c.id=tb.catalog_item_id AND NOT monarr_restricted_kind(c.kind)
+                 LEFT JOIN evidence a ON a.info_hash=tb.info_hash
+                 WHERE tb.info_hash=?1 COLLATE NOCASE AND tb.state!='held' AND tb.blocklisted=0
+                   AND ?1 NOT IN (SELECT hash FROM unresolved)
+                   AND NOT EXISTS (SELECT 1 FROM transfer_resolution_holds h
+                       WHERE h.source='binding' AND h.row_key=tb.id)
+                   AND (NOT EXISTS (SELECT 1 FROM transfers WHERE info_hash=?1 COLLATE NOCASE)
+                     OR EXISTS (SELECT 1 FROM unique_snapshots))
+                   AND ((a.owners IS NULL AND tb.attempt_id='') OR (a.owners=1 AND a.generation=1
+                     AND a.ended_at IS NULL AND trim(a.remote_id)<>'' AND trim(a.instance_id)<>''
+                     AND tb.attempt_id=a.job_id))
+                 ORDER BY e.scheme ASC, e.value ASC"),
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let rows = stmt
@@ -1027,11 +1165,11 @@ pub async fn find_transfer_category_map(db: &Database) -> Result<HashMap<String,
     db.with_conn(|conn| {
         let mut stmt = conn
             .prepare(
-                "SELECT LOWER(info_hash), category FROM transfers WHERE category IS NOT NULL AND category != ''",
+                &format!("{UNIQUE_SNAPSHOTS} SELECT hash,category FROM unique_snapshots WHERE trim(category)<>''"),
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .query_map([Option::<String>::None], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let mut map = HashMap::new();
         for r in rows {
@@ -1046,6 +1184,39 @@ pub async fn find_transfer_category_map(db: &Database) -> Result<HashMap<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn crossseed_owner_requires_unique_matching_snapshot_and_live_attempt() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                    VALUES ('movie','movie','Movie','/media','now','now');
+                 INSERT INTO external_ids VALUES ('ext','movie','tmdb','123');
+                 INSERT INTO transfers(info_hash,name,backend,state,save_path,total_bytes,added_at,updated_at,instance_id,remote_id,category)
+                    VALUES ('AbC','A','qbittorrent','seeding','/a',123,'now','now','A','one','movies');
+                 INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,remote_id,created_at,accepted_at,generation)
+                    VALUES ('job','qbittorrent','A','abc','{}','one','now','now',1);
+                 INSERT INTO transfer_bindings(id,info_hash,catalog_item_id,attempt_id,release_title,created_at,updated_at)
+                    VALUES ('job','abc','movie','job','Movie','now','now');",
+            ).map_err(|e| MonarrError::Database(e.to_string()))
+        }).await?;
+        assert_eq!(db.with_conn(|c| transfer_total_bytes(c, "ABC")).await?, 123);
+        assert_eq!(find_transfer_category_map(&db).await?["abc"], "movies");
+        assert_eq!(list_external_ids_for_transfer(&db, "abc").await?.len(), 1);
+        for sql in [
+            "INSERT INTO transfers(info_hash,name,backend,state,save_path,total_bytes,added_at,updated_at,instance_id)
+             VALUES ('abc','B','qbittorrent','seeding','/b',999,'now','now','B');",
+            "DELETE FROM transfers WHERE instance_id='B'; UPDATE transfers SET remote_id='recycled';",
+            "UPDATE transfers SET remote_id='one'; UPDATE torrent_attempts SET ended_at='removed';",
+        ] {
+            db.with_conn(move |c| c.execute_batch(sql).map_err(|e|MonarrError::Database(e.to_string()))).await?;
+            assert_eq!(db.with_conn(|c|transfer_total_bytes(c,"abc")).await?,0);
+            assert!(find_transfer_category_map(&db).await?.is_empty());
+            assert!(list_external_ids_for_transfer(&db,"abc").await?.is_empty());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn summary_counts_separate_library_hardlinks_from_crossseed_savings() {

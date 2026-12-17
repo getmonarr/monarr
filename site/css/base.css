@@ -459,6 +459,12 @@ code, pre, kbd, .mono {
   min-width: 0;
 }
 
+.code-header > span, .panel-card-copy, .deploy-panel-card li, .panel-card li, .mono-inline {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.code-header .copy-btn { flex-shrink: 0; }
+
 .code-block pre {
   margin: 0;
   padding: 1rem;
@@ -538,7 +544,7 @@ code, pre, kbd, .mono {
   }
 }
 
-@media (max-width: 768px) {
+@media (max-width: 900px) {
   .container {
     padding-inline: 1rem;
     max-width: 100%;

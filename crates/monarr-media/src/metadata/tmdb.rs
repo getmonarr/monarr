@@ -300,12 +300,17 @@ impl TmdbClient {
 
     pub async fn verify_key(&self) -> Result<String> {
         let val = self.get_json("configuration", &[]).await?;
-        let has_images = val.get("images").is_some();
-        Ok(if has_images {
-            "TMDB Connected".to_string()
-        } else {
-            "TMDB Connected (minimal configuration)".to_string()
-        })
+        if val.get("success").and_then(Value::as_bool) == Some(false)
+            || !val
+                .pointer("/images/secure_base_url")
+                .and_then(Value::as_str)
+                .is_some_and(|url| !url.trim().is_empty())
+        {
+            return Err(MonarrError::Parse(
+                "TMDB did not return a valid configuration".into(),
+            ));
+        }
+        Ok("TMDB Connected".to_string())
     }
 
     pub async fn search_movie(

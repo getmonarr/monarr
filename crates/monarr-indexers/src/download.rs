@@ -7,20 +7,14 @@ use crate::flaresolverr::{is_cloudflare_challenge, is_flaresolverr_forbidden};
 use crate::telemetry::{
     is_btn_torrent_already_snatched, record_indexer_download_telemetry, LatencyWindow,
 };
-use crate::{
-    is_permanent_auth_error, validate_proxy_url, IndexerHub, ManagedIndexer,
-    MAX_CACHED_PROXY_CLIENTS, PERMANENT_AUTH_BACKOFF_SECS,
-};
+use crate::{is_permanent_auth_error, IndexerHub, ManagedIndexer, PERMANENT_AUTH_BACKOFF_SECS};
 use monarr_core::config::IndexerKind;
 use monarr_core::{
-    is_immutable_btn_tracker_domain, redact_url_secrets, IndexerSearchIntent, MonarrError, Result,
-    SecretString,
+    is_immutable_btn_tracker_domain, prowlarr_stable_id, redact_url_secrets, IndexerSearchIntent,
+    MonarrError, Result, SecretString,
 };
-use monarr_kernel::http::{
-    read_bounded_bytes, validate_http_url_with_policy, IpScopePolicy, SsrfValidatingResolver,
-};
+use monarr_kernel::http::{read_bounded_bytes, validate_http_url_with_policy, IpScopePolicy};
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
-use reqwest::redirect::Policy;
 use reqwest::Client;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -78,6 +72,14 @@ fn origin_key(url: &Url) -> (String, String, u16) {
     )
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Loopback external-CDN origin allowlist restricted strictly to explicit
+    /// cross-origin redirect/enclosure test fixtures. Production builds always
+    /// enforce strict `IpScopePolicy::PublicOnly` outside `matched`.
+    pub(crate) static TEST_CROSS_ORIGIN_TARGETS: Vec<(String, u16)>;
+}
+
 /// Validate URL scheme and literal IP/host restrictions against `configured_origins`.
 /// DNS resolution validation occurs fail-closed at connect time via `HttpClientPool`'s
 /// `SsrfValidatingResolver`.
@@ -100,13 +102,54 @@ fn validate_ssrf_target(
     let allow_private = configured_origins
         .iter()
         .any(|(h, p)| h == &host_pre && (*p == 0 || *p == port_pre));
+    #[cfg(test)]
+    let allow_private = allow_private
+        || TEST_CROSS_ORIGIN_TARGETS
+            .try_with(|targets| {
+                targets
+                    .iter()
+                    .any(|(h, p)| h == &host_pre && (*p == 0 || *p == port_pre))
+            })
+            .unwrap_or(false);
     let policy = if allow_private {
         IpScopePolicy::AllowPrivateButBlockMetadata
     } else {
         IpScopePolicy::PublicOnly
     };
-    let parsed = validate_http_url_with_policy(raw_url, policy)?;
+    let parsed = validate_http_url_with_policy(raw_url, policy)
+        .map_err(|e| MonarrError::Policy(redact_url_secrets(&e.to_string())))?;
     Ok((parsed, allow_private))
+}
+
+fn sanitize_download_filename(raw: Option<&str>, is_nzb: bool) -> String {
+    let ext = if is_nzb { ".nzb" } else { ".torrent" };
+    let cleaned = raw
+        .map(str::trim)
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
+    let base = cleaned.trim_matches('.');
+    if base.is_empty() {
+        return format!("release{ext}");
+    }
+    let lowered = base.to_ascii_lowercase();
+    if lowered.ends_with(".torrent") || lowered.ends_with(".nzb") {
+        let stem = base
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(base)
+            .trim_matches('.');
+        if stem.is_empty() {
+            format!("release{ext}")
+        } else {
+            format!("{stem}{ext}")
+        }
+    } else {
+        format!("{base}{ext}")
+    }
 }
 
 fn is_btn_target(resolved_is_btn: bool, url: &Url) -> bool {
@@ -179,13 +222,7 @@ fn parse_content_disposition_filename(header_val: Option<&str>) -> Option<String
     None
 }
 
-fn looks_like_html_or_challenge(bytes: &[u8], content_type: Option<&str>) -> bool {
-    if let Some(ct) = content_type {
-        let ct_l = ct.to_ascii_lowercase();
-        if ct_l.contains("text/html") || ct_l.contains("application/xhtml") {
-            return true;
-        }
-    }
+fn looks_like_html_or_challenge(bytes: &[u8]) -> bool {
     let sample_len = bytes.len().min(2048);
     let sample = String::from_utf8_lossy(&bytes[..sample_len]);
     let trimmed = sample.trim_start().to_ascii_lowercase();
@@ -198,52 +235,43 @@ fn looks_like_html_or_challenge(bytes: &[u8], content_type: Option<&str>) -> boo
         || trimmed.contains("attention required! | cloudflare")
 }
 
-/// Sanity-check that fetched bytes are either valid `.nzb` XML or a bencoded `.torrent` dictionary (`d...e`).
+/// Inspect the bounded body independently of the URL and untrusted headers.
+/// Full metainfo and article validation remains with the selected downloader.
 pub fn validate_torrent_or_nzb_payload(
     bytes: &[u8],
-    content_type: Option<&str>,
-    url: &str,
+    _content_type: Option<&str>,
+    _url: &str,
 ) -> std::result::Result<(), String> {
     if bytes.is_empty() {
-        return Err("downloaded payload is empty".to_string());
+        return Err("downloaded payload is empty".into());
     }
-    if looks_like_html_or_challenge(bytes, content_type) {
+    if looks_like_html_or_challenge(bytes) {
         return Err(
-            "tracker returned HTML/Cloudflare interstitial instead of torrent payload".to_string(),
+            "tracker returned HTML/Cloudflare interstitial instead of torrent payload".into(),
         );
     }
-
-    let is_nzb_ct = content_type.is_some_and(|ct| {
-        let l = ct.to_ascii_lowercase();
-        l.contains("nzb") || l.contains("application/xml") || l.contains("text/xml")
-    });
-    let is_nzb_url = url
-        .split('?')
-        .next()
-        .is_some_and(|p| p.to_ascii_lowercase().ends_with(".nzb"));
-    let prefix = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]);
-    let prefix_trim = prefix.trim_start();
-    if is_nzb_ct
-        || is_nzb_url
-        || prefix_trim.starts_with("<?xml")
-        || prefix_trim.starts_with("<nzb")
+    if bytes.first() == Some(&b'd')
+        && bytes.get(1).is_some_and(u8::is_ascii_digit)
+        && bytes.last() == Some(&b'e')
     {
-        let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
-        if sample.contains("<nzb") {
-            return Ok(());
+        return Ok(());
+    }
+    let mut reader = quick_xml::Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    loop {
+        use quick_xml::events::Event;
+        match reader.read_event() {
+            Ok(Event::Decl(_) | Event::DocType(_) | Event::Comment(_) | Event::PI(_)) => {}
+            Ok(Event::Start(root) | Event::Empty(root)) if root.local_name().as_ref() == b"nzb" => {
+                return Ok(())
+            }
+            _ => {
+                return Err(
+                    "downloaded payload has neither a torrent dictionary nor an NZB root".into(),
+                )
+            }
         }
-        return Err("XML response is not a valid NZB document".to_string());
     }
-
-    // Strict bencode dictionary root sanity check (`d<len>:<key>...e`).
-    if bytes.first() != Some(&b'd')
-        || !bytes.get(1).is_some_and(u8::is_ascii_digit)
-        || bytes.last() != Some(&b'e')
-    {
-        return Err("downloaded payload is not a valid bencoded .torrent dictionary".to_string());
-    }
-
-    Ok(())
 }
 
 async fn read_body_capped(
@@ -254,36 +282,8 @@ async fn read_body_capped(
     read_bounded_bytes(resp, cap).await
 }
 
-fn is_sensitive_auth_header(name: &str) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "authorization" | "cookie" | "apiuser" | "apikey" | "x-api-key"
-    )
-}
-
 pub(crate) fn managed_requires_no_proxy(m: &ManagedIndexer) -> bool {
-    let url_low = m.cfg.url.to_ascii_lowercase();
-    let is_strict = matches!(
-        m.cfg.kind,
-        IndexerKind::BtnJsonRpc
-            | IndexerKind::Ptp
-            | IndexerKind::Hdbits
-            | IndexerKind::BeyondHd
-            | IndexerKind::FileList
-            | IndexerKind::Avistaz
-    ) || url_low.contains("broadcasthe.net")
-        || url_low.contains("landof.tv")
-        || url_low.contains("passthepopcorn.me")
-        || url_low.contains("hdbits.org")
-        || url_low.contains("beyond-hd.me")
-        || url_low.contains("filelist.io")
-        || url_low.contains("avistaz.to")
-        || url_low.contains("cinemaz.to")
-        || url_low.contains("privatehd.to")
-        || url_low.contains("exoticaz.to")
-        || url_low.contains("animez.to");
-    (is_strict || m.cfg.ignore_env_proxy == Some(true) || m.privacy.as_deref() == Some("private"))
+    crate::private_transport(&m.cfg, m.privacy.as_deref(), m.implementation.as_deref())
         && m.cfg.ignore_env_proxy != Some(false)
 }
 
@@ -312,7 +312,95 @@ fn tracker_aliases_for_managed(m: &ManagedIndexer) -> Vec<&'static str> {
     }
 }
 
+fn unique_owner<'a>(
+    mut candidates: impl Iterator<Item = &'a ManagedIndexer>,
+) -> Result<Option<&'a ManagedIndexer>> {
+    let owner = candidates.next();
+    if candidates.next().is_some() {
+        return Err(MonarrError::Policy(
+            "ambiguous download provider, supply a unique indexer ID".into(),
+        ));
+    }
+    Ok(owner)
+}
+
+/// An unscoped announce URL carries no provider identity. Never borrow a
+/// proxy, quota or credentials from a sibling port or a related domain.
+fn download_owner<'a>(
+    providers: &'a [ManagedIndexer],
+    hint: Option<&str>,
+    raw_url: &str,
+) -> Result<Option<&'a ManagedIndexer>> {
+    if let Some(hint) = hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(owner) = unique_owner(
+            providers
+                .iter()
+                .filter(|m| m.cfg.id.eq_ignore_ascii_case(hint)),
+        )? {
+            return Ok(Some(owner));
+        }
+        let alias = hint.to_ascii_lowercase();
+        if let Some(owner) = unique_owner(providers.iter().filter(|m| {
+            m.cfg.name.eq_ignore_ascii_case(hint)
+                || tracker_aliases_for_managed(m).contains(&alias.as_str())
+        }))? {
+            return Ok(Some(owner));
+        }
+    }
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return Ok(None);
+    };
+    let origin = origin_key(&url);
+    unique_owner(providers.iter().filter(|m| {
+        m.cfg.enabled
+            && m.searchable
+            && Url::parse(m.cfg.url.trim()).is_ok_and(|u| origin_key(&u) == origin)
+    }))
+}
+
+/// The provider generation that authorized a download. Waiting on the
+/// semaphore, quota, rate bucket or a redirect must not outlive it.
+struct DownloadBinding {
+    id: String,
+    client: std::sync::Weak<dyn monarr_core::IndexerClient>,
+    active: bool,
+    scoped: bool,
+}
+
 impl IndexerHub {
+    /// Runtime disable and delete do not move the DB proxy revision, so check
+    /// the live adapter immediately before every request. The read lock is
+    /// released before the caller performs any I/O.
+    async fn ensure_download_binding_current(
+        &self,
+        revision: u64,
+        binding: Option<&DownloadBinding>,
+    ) -> Result<()> {
+        let Some(binding) = binding else {
+            return Ok(());
+        };
+        let live = self.routing_revision() == revision
+            && self.db.ensure_indexer_revision(revision).await.is_ok()
+            && {
+                let guard = self.indexers.read().await;
+                guard.iter().any(|m| {
+                    m.cfg.id == binding.id
+                        && binding.client.ptr_eq(&Arc::downgrade(&m.client))
+                        && (!binding.active || (m.cfg.enabled && m.searchable))
+                })
+            };
+        if live {
+            Ok(())
+        } else if binding.scoped {
+            Err(MonarrError::NotFound("expired download reference".into()))
+        } else {
+            Err(MonarrError::Indexer {
+                indexer: binding.id.clone(),
+                message: "indexer was changed, disabled or removed during download".into(),
+            })
+        }
+    }
+
     /// Return a map of `indexer_id -> domain` across all currently registered indexers.
     pub async fn indexer_domains(&self) -> HashMap<String, String> {
         let guard = self.indexers.read().await;
@@ -325,28 +413,13 @@ impl IndexerHub {
         out
     }
 
-    /// Resolve an `indexer_id` whose configured base URL domain matches `url`.
+    /// Resolve an indexer ID only when one active provider owns this origin.
     pub async fn resolve_indexer_for_url(&self, url: &str) -> Option<String> {
-        let target_host = extract_domain(url)?;
         let guard = self.indexers.read().await;
-        // Prefer exact host match, then subdomain suffix match.
-        for m in guard.iter() {
-            if let Some(dom) = extract_domain(&m.cfg.url) {
-                if dom == target_host {
-                    return Some(m.cfg.id.clone());
-                }
-            }
-        }
-        for m in guard.iter() {
-            if let Some(dom) = extract_domain(&m.cfg.url) {
-                if target_host.ends_with(&format!(".{dom}"))
-                    || dom.ends_with(&format!(".{target_host}"))
-                {
-                    return Some(m.cfg.id.clone());
-                }
-            }
-        }
-        None
+        download_owner(&guard, None, url)
+            .ok()
+            .flatten()
+            .map(|m| m.cfg.id.clone())
     }
 
     /// Unified authenticated `.torrent` / `.nzb` byte fetcher with default 8 MiB max cap.
@@ -356,12 +429,29 @@ impl IndexerHub {
         download_url: &str,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
+        self.download_torrent_bytes_with_intent(
+            indexer_id,
+            download_url,
+            max_bytes,
+            IndexerSearchIntent::Interactive,
+        )
+        .await
+    }
+
+    /// Unified authenticated `.torrent` / `.nzb` byte fetcher with explicit `IndexerSearchIntent`.
+    pub async fn download_torrent_bytes_with_intent(
+        &self,
+        indexer_id: Option<&str>,
+        download_url: &str,
+        max_bytes: usize,
+        intent: IndexerSearchIntent,
+    ) -> Result<Vec<u8>> {
         let res = self
             .download_release_payload(TorrentDownloadRequest {
                 indexer_id,
                 url: download_url,
                 max_bytes,
-                intent: IndexerSearchIntent::Interactive,
+                intent,
                 extra_headers: &[],
                 timeout_override: None,
             })
@@ -373,6 +463,89 @@ impl IndexerHub {
     pub async fn download_release_payload(
         &self,
         req: TorrentDownloadRequest<'_>,
+    ) -> Result<DownloadedReleasePayload> {
+        self.download_bound_release_payload(req, None).await
+    }
+
+    /// Guarded Prowlarr v1 `/api/v1/indexer/{id}/download` helper.
+    ///
+    /// Resolves `indexer_id` strictly against enabled searchable providers (by canonical ID
+    /// or unique positive numeric Prowlarr ID), binds the download to that live provider's
+    /// adapter and revision, enforces owning-origin SSRF + redirect + payload verification,
+    /// records audit telemetry, and classifies MIME/filename from verified bytes.
+    pub async fn download_prowlarr_indexer_link(
+        &self,
+        indexer_id: &str,
+        raw_link: &str,
+        filename_hint: Option<&str>,
+    ) -> Result<(Vec<u8>, String, String)> {
+        let trimmed_id = indexer_id.trim();
+        let trimmed_link = raw_link.trim();
+        if trimmed_id.is_empty() {
+            return Err(MonarrError::Policy("indexer ID is required".into()));
+        }
+        if trimmed_link.is_empty() || trimmed_link.chars().any(char::is_control) {
+            return Err(MonarrError::Policy("invalid download link".into()));
+        }
+        if is_magnet_uri(trimmed_link) {
+            return Err(MonarrError::Policy(
+                "magnet URI is not supported for binary download".into(),
+            ));
+        }
+
+        let (resolved_id, scope) = {
+            let guard = self.indexers.read().await;
+            let revision = self.routing_revision();
+            let numeric_id = trimmed_id.parse::<i64>().ok().filter(|&n| n > 0);
+            let mut matched = guard.iter().filter(|m| {
+                m.cfg.enabled
+                    && m.searchable
+                    && (m.cfg.id.eq_ignore_ascii_case(trimmed_id)
+                        || numeric_id.is_some_and(|n| prowlarr_stable_id(&m.cfg.id) == n))
+            });
+            let Some(owner) = matched.next() else {
+                return Err(MonarrError::NotFound(
+                    "unknown or disabled indexer".to_string(),
+                ));
+            };
+            if matched.next().is_some() {
+                return Err(MonarrError::Policy("ambiguous indexer ID".to_string()));
+            }
+            (
+                owner.cfg.id.clone(),
+                crate::torznab::DownloadScope {
+                    revision,
+                    client: Arc::downgrade(&owner.client),
+                },
+            )
+        };
+
+        let payload = self
+            .download_bound_release_payload(
+                TorrentDownloadRequest::simple(Some(&resolved_id), trimmed_link),
+                Some(&scope),
+            )
+            .await?;
+
+        let is_torrent = payload.bytes.first() == Some(&b'd');
+        let content_type = if is_torrent {
+            "application/x-bittorrent".to_string()
+        } else {
+            "application/x-nzb".to_string()
+        };
+        let filename = sanitize_download_filename(
+            filename_hint
+                .filter(|s| !s.trim().is_empty())
+                .or(payload.filename.as_deref()),
+            !is_torrent,
+        );
+        Ok((payload.bytes, content_type, filename))
+    }
+
+    pub(super) async fn download_bound_release_payload(
+        &self,
+        req: TorrentDownloadRequest<'_>,
+        scope: Option<&crate::torznab::DownloadScope>,
     ) -> Result<DownloadedReleasePayload> {
         if req.max_bytes == 0 {
             return Err(MonarrError::Policy("max_bytes must be > 0".into()));
@@ -387,26 +560,32 @@ impl IndexerHub {
         }
         let cap = req.max_bytes.min(DEFAULT_MAX_TORRENT_BYTES);
         let timeout = req.timeout_override.unwrap_or(DEFAULT_DOWNLOAD_TIMEOUT);
-        self.hydrate_btn_budget_from_db_if_needed().await;
+        self.hydrate_provider_quotas_if_needed().await;
 
-        // Snapshot configured origins (for safe local Torznab/Prowlarr allowance) & resolve indexer.
+        // Snapshot configured direct indexer origins (for safe local Torznab/Newznab allowance) & resolve indexer.
         struct ResolvedMeta {
             id: String,
             cfg: monarr_core::config::IndexerConfig,
+            proxy_http: Option<Client>,
             auth_headers: Vec<(String, SecretString)>,
             is_btn: bool,
-            bucket: monarr_kernel::TokenBucket,
-            breaker: monarr_kernel::CircuitBreaker,
+            bucket: crate::gate::ClockRateBucket,
+            breaker: crate::gate::ClockCircuitBreaker,
             quota: Arc<monarr_db::PersistentHourlyQuotaBudget>,
-            client_enforces_quota: bool,
+            arbiter: Arc<crate::gate::ProviderArbiter>,
             latency: LatencyWindow,
+            binding: DownloadBinding,
         }
 
-        let (configured_origins, resolved): (Vec<(String, u16)>, Option<ResolvedMeta>) = {
-            let target_host = extract_domain(req.url);
+        let (configured_origins, resolved, revision) = {
             let guard = self.indexers.read().await;
+            let matched = download_owner(&guard, req.indexer_id, req.url)?;
+
+            // Scope private/local origin allowance strictly to the owning enabled
+            // provider. Never allow one indexer (or a redirect from it) to borrow a
+            // sibling or disabled provider's private/loopback origin.
             let mut origins = Vec::new();
-            for m in guard.iter() {
+            if let Some(m) = matched.filter(|m| m.cfg.enabled) {
                 if let Ok(u) = Url::parse(m.cfg.url.trim()) {
                     if let Some(h) = u.host_str() {
                         origins.push((
@@ -416,153 +595,93 @@ impl IndexerHub {
                     }
                 }
             }
-            let arr_sources = self.arr_sources.read().await.clone();
-            for src in arr_sources.iter() {
-                if let Ok(u) = Url::parse(src.url.trim()) {
-                    if let Some(h) = u.host_str() {
-                        origins.push((
-                            h.trim_matches(['[', ']']).to_ascii_lowercase(),
-                            u.port_or_known_default().unwrap_or(0),
-                        ));
-                    }
+
+            // Check the exact adapter under the same lock as the credential
+            // snapshot. A previously issued link cannot use a replacement
+            // provider, alias, or a different proxy configuration.
+            let revision = self.routing_revision();
+            if let Some(scope) = scope {
+                if revision != scope.revision
+                    || !matched.is_some_and(|m| {
+                        m.cfg.enabled
+                            && m.searchable
+                            && req.indexer_id == Some(m.cfg.id.as_str())
+                            && scope.client.ptr_eq(&Arc::downgrade(&m.client))
+                    })
+                {
+                    return Err(MonarrError::NotFound("expired download reference".into()));
                 }
             }
-
-            let find_by_hint = |hint: &str| -> Option<&ManagedIndexer> {
-                let hint_l = hint.trim().to_ascii_lowercase();
-                if hint_l.is_empty() {
-                    return None;
-                }
-                guard
-                    .iter()
-                    .find(|m| m.cfg.id.eq_ignore_ascii_case(&hint_l))
-                    .or_else(|| {
-                        guard.iter().find(|m| {
-                            m.cfg.name.eq_ignore_ascii_case(&hint_l)
-                                || tracker_aliases_for_managed(m).contains(&hint_l.as_str())
-                        })
-                    })
-            };
-
-            let matched = req.indexer_id.and_then(find_by_hint).or_else(|| {
-                target_host.as_ref().and_then(|th| {
-                    guard.iter().find(|m| {
-                        extract_domain(&m.cfg.url).is_some_and(|dom| {
-                            dom == *th
-                                || th.ends_with(&format!(".{dom}"))
-                                || dom.ends_with(&format!(".{th}"))
-                        })
-                    })
-                })
-            });
-
+            self.db.ensure_indexer_revision(revision).await?;
             let meta = matched.map(|m| ResolvedMeta {
                 id: m.cfg.id.clone(),
                 cfg: m.cfg.clone(),
+                proxy_http: m.proxy_http.clone(),
                 auth_headers: m.client.download_auth_headers(),
                 is_btn: m.cfg.kind == IndexerKind::BtnJsonRpc
                     || m.cfg.url.to_ascii_lowercase().contains("broadcasthe.net"),
                 bucket: m.bucket.clone(),
                 breaker: m.breaker.clone(),
                 quota: Arc::clone(&m.quota),
-                client_enforces_quota: m.client_enforces_quota,
+                arbiter: Arc::clone(&m.arbiter),
                 latency: m.latency.clone(),
+                binding: DownloadBinding {
+                    id: m.cfg.id.clone(),
+                    client: Arc::downgrade(&m.client),
+                    active: m.cfg.enabled && m.searchable,
+                    scoped: scope.is_some(),
+                },
             });
-            (origins, meta)
+            (origins, meta, revision)
         };
 
         // 1. Validate initial URL against SSRF before touching network (DNS resolved at connect time).
         let (initial_url, initial_allow_private) =
             validate_ssrf_target(req.url, &configured_origins)?;
+        // A provider can return an external CDN URL even without redirecting.
+        // Download it anonymously, just like a cross-origin redirect.
+        let initial_origin = origin_key(&initial_url);
+        let provider_origin = resolved.as_ref().is_none_or(|m| {
+            Url::parse(m.cfg.url.trim()).is_ok_and(|url| origin_key(&url) == initial_origin)
+        });
+        let custom_proxy_client = resolved.as_ref().and_then(|m| m.proxy_http.as_ref());
+        if let Some(m) = &resolved {
+            if custom_proxy_client.is_none()
+                && m.cfg
+                    .proxy_url
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty())
+            {
+                return Err(MonarrError::Indexer {
+                    indexer: m.id.clone(),
+                    message: "required indexer proxy is unavailable".into(),
+                });
+            }
+        }
 
         // 2. Central BTN zero-HTML-crawl & repeat-snatch enforcement (`rules.php 1.11`) pre-flight.
         let resolved_is_btn = resolved.as_ref().is_some_and(|m| m.is_btn);
         enforce_btn_hop_guards(&self.db, resolved_is_btn, &initial_url).await?;
 
-        // 3. Concurrency semaphore + breaker + rate bucket + hourly quota.
+        // 3. Concurrency semaphore; actual breaker + arbiter + quota + rate bucket gate each attempt at send time.
         let _permit = self
             .download_semaphore
             .acquire()
             .await
             .map_err(|_| MonarrError::Internal("download semaphore closed".into()))?;
-
-        if let Some(ref m) = resolved {
-            if let Err(until) = m.breaker.check_ready() {
-                return Err(MonarrError::Indexer {
-                    indexer: m.id.clone(),
-                    message: format!(
-                        "circuit breaker open until {}",
-                        until.format("%H:%M:%S UTC")
-                    ),
-                });
-            }
-            if !m.client_enforces_quota {
-                if let Err(_msg) = m.quota.try_acquire(req.intent).await {
-                    return Err(MonarrError::RateLimited {
-                        retry_after_ms: 60_000,
-                    });
-                }
-            }
-            tokio::time::timeout(timeout, m.bucket.acquire())
-                .await
-                .map_err(|_| MonarrError::RateLimited {
-                    retry_after_ms: 5_000,
-                })?;
-        }
-
-        // Select optional cached custom proxy HTTP client (built with SsrfValidatingResolver + Policy::none()).
-        let custom_proxy_client = if let Some(ref m) = resolved {
-            let effective_proxy = {
-                let proxy_router = self.proxy_router.read().await;
-                proxy_router
-                    .resolve_proxy_for_indexer(&m.cfg, &[])
-                    .map(str::to_string)
-            };
-            if let Some(purl) = effective_proxy {
-                validate_proxy_url(&purl).map_err(|msg| MonarrError::Indexer {
-                    indexer: m.id.clone(),
-                    message: msg,
-                })?;
-                let cached = self.proxy_clients.read().await.get(&purl).cloned();
-                if let Some(client) = cached {
-                    Some(client)
-                } else {
-                    let proxy = reqwest::Proxy::all(&purl).map_err(|e| MonarrError::Indexer {
-                        indexer: m.id.clone(),
-                        message: format!("invalid proxy '{}': {e}", redact_url_secrets(&purl)),
-                    })?;
-                    let built = Client::builder()
-                        .user_agent("Monarr/0.1.0")
-                        .proxy(proxy)
-                        .dns_resolver(Arc::new(
-                            SsrfValidatingResolver::allow_private_block_metadata(),
-                        ))
-                        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
-                        .timeout(DEFAULT_DOWNLOAD_TIMEOUT)
-                        .redirect(Policy::none())
-                        .build()
-                        .map_err(|e| MonarrError::Network(format!("proxy client build: {e}")))?;
-                    let mut cache = self.proxy_clients.write().await;
-                    if cache.len() >= MAX_CACHED_PROXY_CLIENTS && !cache.contains_key(&purl) {
-                        if let Some(evict_key) = cache.keys().next().cloned() {
-                            cache.remove(&evict_key);
-                        }
-                    }
-                    cache.insert(purl, built.clone());
-                    Some(built)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        // The provider may have been disabled or removed while this request
+        // waited for a permit. Never spend its quota on a stale snapshot.
+        let binding = resolved.as_ref().map(|m| &m.binding);
+        self.ensure_download_binding_current(revision, binding)
+            .await?;
 
         let started = Instant::now();
         let flaresolverr_guard = self.flaresolverr.read().await.clone();
         let mut cf_override: Option<(SecretString, String)> =
             if let (Some(ref m), Some(ref fs)) = (&resolved, &flaresolverr_guard) {
-                if m.cfg.flaresolverr_enabled
+                if custom_proxy_client.is_none()
+                    && provider_origin
+                    && m.cfg.flaresolverr_enabled
                     && !is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name)
                 {
                     fs.cached_clearance_for_url(initial_url.as_str())
@@ -575,56 +694,112 @@ impl IndexerHub {
             };
 
         let mut solved_cf_once = false;
+        let cancel_token = tokio_util::sync::CancellationToken::new();
 
         let fetch_result: Result<DownloadedReleasePayload> = 'attempt: loop {
             // Single unified manual redirect loop enforcing SSRF scope, cross-origin auth stripping,
             // BTN zero-HTML-crawl URL guard, and BTN repeat-snatch ledger check on EVERY hop.
             let (resp, current_url): (reqwest::Response, Url) = {
                 let mut current_url = initial_url.clone();
-                let initial_origin = origin_key(&initial_url);
                 let mut allow_private_hop = initial_allow_private;
                 let mut final_pair: Option<(reqwest::Response, Url)> = None;
 
                 for hop in 0..=MAX_REDIRECT_HOPS {
-                    let client = custom_proxy_client.as_ref().unwrap_or_else(|| {
+                    let client = custom_proxy_client.unwrap_or_else(|| {
                         if allow_private_hop {
                             self.http_pool.no_redirect_lan_safe()
                         } else {
                             self.http_pool.no_redirect_ssrf()
                         }
                     });
+                    // reqwest promotes URL userinfo to Basic credentials when
+                    // building a request. A release link or Location must never
+                    // supply its own credentials, even on the first hop.
+                    if !current_url.username().is_empty() || current_url.password().is_some() {
+                        break 'attempt Err(MonarrError::Policy(
+                            "download URL contains embedded credentials".into(),
+                        ));
+                    }
                     let same_origin = origin_key(&current_url) == initial_origin;
                     let mut builder = client.get(current_url.as_str()).timeout(timeout);
 
-                    if same_origin {
-                        if let Some(ref m) = resolved {
-                            for (k, v) in &m.auth_headers {
+                    if provider_origin && same_origin {
+                        let auth = resolved
+                            .as_ref()
+                            .map(|m| m.auth_headers.as_slice())
+                            .unwrap_or_default();
+                        for (k, v) in auth.iter().chain(req.extra_headers) {
+                            if !k.eq_ignore_ascii_case("proxy-authorization") {
                                 builder = builder.header(k.as_str(), v.expose_secret());
                             }
-                        }
-                        for (k, v) in req.extra_headers {
-                            builder = builder.header(k.as_str(), v.expose_secret());
                         }
                         if let Some((ref cf_cookie, ref cf_ua)) = cf_override {
                             builder = builder
                                 .header("Cookie", cf_cookie.expose_secret())
                                 .header("User-Agent", cf_ua.as_str());
                         }
-                    } else {
-                        // Explicit defense-in-depth: never forward extra non-sensitive headers with auth.
-                        for (k, v) in req.extra_headers {
-                            if !is_sensitive_auth_header(k) {
-                                builder = builder.header(k.as_str(), v.expose_secret());
-                            }
-                        }
                     }
 
-                    let resp = match builder.send().await {
+                    // This is a direct HTTP send, including for adapters that
+                    // account for their own RPCs. A redirect is another request.
+                    let _arbiter_permit = if let Some(m) = &resolved {
+                        let permit =
+                            m.arbiter
+                                .acquire(req.intent, &cancel_token)
+                                .await
+                                .map_err(|rej| MonarrError::Indexer {
+                                    indexer: m.id.clone(),
+                                    message: rej.message(),
+                                })?;
+                        if let Err(until) = m.breaker.check_ready() {
+                            break 'attempt Err(MonarrError::Indexer {
+                                indexer: m.id.clone(),
+                                message: format!(
+                                    "circuit breaker open until {}",
+                                    until.format("%H:%M:%S UTC")
+                                ),
+                            });
+                        }
+                        if m.quota.can_acquire(req.intent).await.is_err() {
+                            break 'attempt Err(MonarrError::RateLimited {
+                                retry_after_ms: 60_000,
+                            });
+                        }
+                        if tokio::time::timeout(timeout, m.bucket.wait_ready())
+                            .await
+                            .is_err()
+                        {
+                            break 'attempt Err(MonarrError::RateLimited {
+                                retry_after_ms: 5_000,
+                            });
+                        }
+                        Some(permit)
+                    } else {
+                        None
+                    };
+                    // A proxy may have been revoked while waiting on quota or a redirect.
+                    self.ensure_download_binding_current(revision, binding)
+                        .await?;
+                    self.db.ensure_indexer_revision(revision).await?;
+                    if let Some(m) = &resolved {
+                        if m.quota.try_acquire(req.intent).await.is_err() {
+                            break 'attempt Err(MonarrError::RateLimited {
+                                retry_after_ms: 60_000,
+                            });
+                        }
+                        if m.bucket.try_acquire().is_err() {
+                            break 'attempt Err(MonarrError::RateLimited {
+                                retry_after_ms: 5_000,
+                            });
+                        }
+                    }
+                    let proxy = resolved.as_ref().and_then(|m| m.cfg.proxy_url.as_deref());
+                    let resp = match crate::proxy_ipv6::send(builder, proxy).await {
                         Ok(r) => r,
                         Err(e) => {
                             break 'attempt Err(MonarrError::Network(format!(
-                                "download request failed ({}): {e}",
-                                redact_url_secrets(current_url.as_str())
+                                "download request failed: {}",
+                                redact_url_secrets(&e.to_string())
                             )));
                         }
                     };
@@ -655,7 +830,8 @@ impl IndexerHub {
                             Ok(u) => u,
                             Err(e) => {
                                 break 'attempt Err(MonarrError::Policy(format!(
-                                    "invalid redirect location: {e}"
+                                    "invalid redirect location: {}",
+                                    redact_url_secrets(&e.to_string())
                                 )));
                             }
                         };
@@ -673,7 +849,11 @@ impl IndexerHub {
                                 IpScopePolicy::PublicOnly,
                             ) {
                                 Ok(validated) => validated,
-                                Err(e) => break 'attempt Err(e),
+                                Err(e) => {
+                                    break 'attempt Err(MonarrError::Policy(redact_url_secrets(
+                                        &e.to_string(),
+                                    )))
+                                }
                             }
                         };
                         // Re-enforce BTN zero-HTML-crawl & repeat-snatch checks on redirect targets!
@@ -724,11 +904,18 @@ impl IndexerHub {
                     && is_cloudflare_challenge(status.as_u16(), &headers_clone, &snippet)
                 {
                     if let (Some(ref m), Some(ref fs)) = (&resolved, &flaresolverr_guard) {
-                        if m.cfg.flaresolverr_enabled
+                        if provider_origin
+                            && origin_key(&current_url) == initial_origin
+                            && m.cfg.flaresolverr_enabled
                             && !is_flaresolverr_forbidden(m.cfg.kind, &m.cfg.url, &m.cfg.name)
                             && fs.is_configured()
                         {
-                            fs.invalidate_for_url(initial_url.as_str());
+                            self.ensure_download_binding_current(revision, binding)
+                                .await?;
+                            self.db.ensure_indexer_revision(revision).await?;
+                            if custom_proxy_client.is_none() {
+                                fs.invalidate_for_url(initial_url.as_str());
+                            }
                             let sol = fs
                                 .solve_get(&m.cfg, initial_url.as_str(), m.cfg.proxy_url.as_deref())
                                 .await?;
@@ -804,7 +991,7 @@ impl IndexerHub {
                             .await;
                 }
                 Err(e) => {
-                    let msg = e.to_string();
+                    let msg = monarr_core::redact_embedded_urls(&e.to_string());
                     if is_permanent_auth_error(&msg) {
                         let _ = m.breaker.record_permanent_failure_transition(
                             msg.clone(),
@@ -845,6 +1032,389 @@ mod tests {
     use monarr_core::EventBus;
     use monarr_db::Database;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn crossseed_download_requires_a_unique_origin_or_provider_id() -> Result<()> {
+        let sibling = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", server.local_addr()?);
+        let url = format!("{base}/file?apikey=private-link");
+        let requests = Arc::new(AtomicUsize::new(0));
+        let hits = requests.clone();
+        let app = Router::new().route(
+            "/file",
+            get(move |headers: axum::http::HeaderMap| {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    assert!(headers
+                        .get("authorization")
+                        .is_some_and(|h| h == "right-key"));
+                    b"d4:infod1:ai1eee".to_vec()
+                }
+            }),
+        );
+        let injected = url.replacen("http://", "http://test:private-password@", 1);
+        let redirect_link = injected.clone();
+        let app = app.route(
+            "/redirect",
+            get(move || async move {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, redirect_link)
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+        let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+        let cfg = |id: &str, origin: String, key: &str| IndexerConfig {
+            id: id.to_owned(),
+            name: "shared".into(),
+            url: origin,
+            kind: IndexerKind::Gazelle,
+            api_key: Some(SecretString::new(key)),
+            ..Default::default()
+        };
+        let sibling_cfg = cfg(
+            "sibling",
+            format!("http://{}", sibling.local_addr()?),
+            "wrong-key",
+        );
+        let right = cfg("right", base.clone(), "right-key");
+        let collision = cfg("other", format!("{base}/alt"), "other-key");
+        let db = Database::open_in_memory()?;
+        let start = |configs: &[IndexerConfig]| {
+            IndexerHub::from_configs(configs, db.clone(), EventBus::default())
+        };
+        let hub = start(&[sibling_cfg, right.clone()])?;
+        assert_eq!(
+            hub.resolve_indexer_for_url(&url).await.as_deref(),
+            Some("right")
+        );
+        // CrossSeedEngine passes no indexer ID for an HTTP announce.
+        let bytes = hub.download_torrent_bytes(None, &url, 1024).await?;
+        assert_eq!(bytes, b"d4:infod1:ai1eee");
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        for link in [injected, format!("{base}/redirect")] {
+            let err = hub
+                .download_torrent_bytes(Some("right"), &link, 1024)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)), "{err}");
+            assert!(!err.to_string().contains("private-"));
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
+
+        let ambiguous = start(&[right, collision])?;
+        assert_eq!(ambiguous.resolve_indexer_for_url(&url).await, None);
+        for hint in [None, Some("shared")] {
+            let err = ambiguous
+                .download_torrent_bytes(hint, &url, 1024)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            assert!(err.to_string().contains("ambiguous"));
+            assert!(!err.to_string().contains("private-link"));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let explicit = ambiguous
+            .download_torrent_bytes(Some("right"), &url, 1024)
+            .await?;
+        assert_eq!(explicit, bytes);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn w07_redirects_charge_each_send_and_preserve_interactive_reserve() -> Result<()> {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", server.local_addr()?);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = hits.clone();
+        let app = Router::new().fallback(move |uri: axum::http::Uri| {
+            let requests = requests.clone();
+            async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                if uri.path() == "/start" {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(header::LOCATION, "/file")
+                        .body(Body::empty())
+                        .unwrap()
+                } else {
+                    Response::new(Body::from("d4:infod1:ai1eee"))
+                }
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+        let provider = IndexerConfig {
+            id: "redirect".into(),
+            name: "redirect".into(),
+            url: base.clone(),
+            kind: IndexerKind::Gazelle,
+            max_queries_per_hour: Some(3),
+            interactive_reserve: Some(2),
+            burst: 10,
+            ..Default::default()
+        };
+        let db = Database::open_in_memory()?;
+        let start = || {
+            IndexerHub::from_configs(
+                std::slice::from_ref(&provider),
+                db.clone(),
+                EventBus::default(),
+            )
+        };
+        let hub = start()?;
+        let url = format!("{base}/start");
+        let err = hub
+            .download_torrent_bytes_with_intent(
+                Some("redirect"),
+                &url,
+                1024,
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::RateLimited { .. }), "{err}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hub.download_torrent_bytes(Some("redirect"), &url, 1024)
+                .await?,
+            b"d4:infod1:ai1eee"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        drop(hub);
+        assert!(matches!(
+            start()?
+                .download_torrent_bytes(Some("redirect"), &url, 1024)
+                .await,
+            Err(MonarrError::RateLimited { .. })
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn queued_scoped_download_rechecks_disabled_or_removed_provider() -> Result<()> {
+        use monarr_core::{IndexerResource, IndexerResourceAction, SecretVault};
+        use serde_json::json;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        let app = Router::new().route(
+            "/file",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    b"d4:infod1:ai1eee".to_vec()
+                }
+            }),
+        );
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let proxy_port = proxy_listener.local_addr()?.port();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_counter = Arc::clone(&proxy_hits);
+        let proxy_app = Router::new().fallback(move || {
+            let proxy_counter = Arc::clone(&proxy_counter);
+            async move {
+                proxy_counter.fetch_add(1, Ordering::SeqCst);
+                StatusCode::BAD_GATEWAY
+            }
+        });
+        let proxy_srv =
+            tokio::spawn(async move { axum::serve(proxy_listener, proxy_app).await.unwrap() });
+
+        let cfg = IndexerConfig {
+            id: "queued".into(),
+            name: "Queued".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/api"),
+            api_key: Some(SecretString::new("tz-key")),
+            enabled: true,
+            ..Default::default()
+        };
+        let url = format!("http://{addr}/file?apikey=private-link");
+        let vault = SecretVault::from_raw_key([21; 32]);
+
+        #[derive(Clone, Copy, Debug)]
+        enum WaitMutation {
+            Disable,
+            Remove,
+            RotateSourceCredential,
+            RotateProxyCredential,
+            RotateProxyCredentialViaDb,
+        }
+
+        for mutation in [
+            WaitMutation::Disable,
+            WaitMutation::Remove,
+            WaitMutation::RotateSourceCredential,
+            WaitMutation::RotateProxyCredential,
+            WaitMutation::RotateProxyCredentialViaDb,
+        ] {
+            let db = Database::open_in_memory()?;
+            let hub = IndexerHub::from_configs(
+                std::slice::from_ref(&cfg),
+                db.clone(),
+                EventBus::default(),
+            )?;
+            let mut proxy_row = None;
+            if matches!(
+                mutation,
+                WaitMutation::RotateProxyCredential | WaitMutation::RotateProxyCredentialViaDb
+            ) {
+                hub.indexer_resource(
+                    &vault,
+                    IndexerResource::Tag,
+                    IndexerResourceAction::Create(json!({
+                        "label": "proxied",
+                        "indexerIds": ["queued"]
+                    })),
+                )
+                .await?;
+                let row = hub
+                    .indexer_resource(
+                        &vault,
+                        IndexerResource::Proxy,
+                        IndexerResourceAction::Create(json!({
+                            "name": "gateway",
+                            "implementation": "Http",
+                            "tags": [1],
+                            "fields": [
+                                {"name": "host", "value": "127.0.0.1"},
+                                {"name": "port", "value": proxy_port},
+                                {"name": "username", "value": "alice"},
+                                {"name": "password", "value": "initial-proxy-pass"}
+                            ]
+                        })),
+                    )
+                    .await?;
+                proxy_row = Some(row);
+            }
+
+            let (scope, quota) = {
+                let guard = hub.indexers.read().await;
+                let m = guard
+                    .iter()
+                    .find(|m| m.cfg.id == "queued")
+                    .expect("provider registered");
+                let scope = crate::torznab::DownloadScope {
+                    revision: hub.routing_revision(),
+                    client: Arc::downgrade(&m.client),
+                };
+                (scope, Arc::clone(&m.quota))
+            };
+            let baseline = Arc::strong_count(&quota);
+            // Hold every permit so the authorized request must queue.
+            let permits = Arc::clone(&hub.download_semaphore)
+                .acquire_many_owned(MAX_CONCURRENT_DOWNLOADS as u32)
+                .await
+                .expect("download semaphore open");
+            let task = tokio::spawn({
+                let hub = hub.clone();
+                let url = url.clone();
+                async move {
+                    hub.download_bound_release_payload(
+                        TorrentDownloadRequest::simple(Some("queued"), &url),
+                        Some(&scope),
+                    )
+                    .await
+                }
+            });
+            // The authorized snapshot clones the quota handle after the scope
+            // check and before the permit wait, with no network I/O between.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while Arc::strong_count(&quota) == baseline {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("scoped download authorized and queued on the semaphore");
+
+            match mutation {
+                WaitMutation::Disable => {
+                    hub.upsert_runtime_indexer(IndexerConfig {
+                        enabled: false,
+                        ..cfg.clone()
+                    })
+                    .await;
+                }
+                WaitMutation::Remove => {
+                    assert!(hub.remove_runtime_indexer("queued").await);
+                }
+                WaitMutation::RotateSourceCredential => {
+                    hub.upsert_runtime_indexer(IndexerConfig {
+                        api_key: Some(SecretString::new("rotated-tz-key")),
+                        ..cfg.clone()
+                    })
+                    .await;
+                }
+                WaitMutation::RotateProxyCredential => {
+                    let mut row = proxy_row.take().expect("proxy created");
+                    let id = row["id"].as_i64().unwrap();
+                    row["fields"][3]["value"] = json!("rotated-proxy-pass");
+                    hub.indexer_resource(
+                        &vault,
+                        IndexerResource::Proxy,
+                        IndexerResourceAction::Replace(id, row),
+                    )
+                    .await?;
+                }
+                WaitMutation::RotateProxyCredentialViaDb => {
+                    let mut row = proxy_row.take().expect("proxy created");
+                    let id = row["id"].as_i64().unwrap();
+                    row["fields"][3]["value"] = json!("rotated-proxy-pass");
+                    let other = IndexerHub::from_configs(
+                        std::slice::from_ref(&cfg),
+                        db.clone(),
+                        EventBus::default(),
+                    )?;
+                    other
+                        .indexer_resource(
+                            &vault,
+                            IndexerResource::Proxy,
+                            IndexerResourceAction::Replace(id, row),
+                        )
+                        .await?;
+                }
+            }
+            drop(permits);
+
+            let err = tokio::time::timeout(Duration::from_secs(10), task)
+                .await
+                .expect("queued download finished")
+                .expect("download task joined")
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::NotFound(_)),
+                "{mutation:?}: {err:?}"
+            );
+            let msg = err.to_string();
+            for secret in [
+                "private-link",
+                "tz-key",
+                "rotated-tz-key",
+                "initial-proxy-pass",
+                "rotated-proxy-pass",
+            ] {
+                assert!(!msg.contains(secret), "{mutation:?}: leaked {secret}");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 0, "{mutation:?}");
+            assert_eq!(proxy_hits.load(Ordering::SeqCst), 0, "{mutation:?}");
+        }
+        proxy_srv.abort();
+        srv.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn download_blocks_btn_html_before_http_and_rechecks_redirects_and_trips_breaker_on_5xx()
@@ -1037,5 +1607,386 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn retired_arr_sources_grant_no_private_origin_download_authority() -> Result<()> {
+        use monarr_core::config::{ArrAppKind, ArrSourceConfig, IndexerConfig};
+
+        let sonarr_hits = Arc::new(AtomicUsize::new(0));
+        let sonarr_hits_c = Arc::clone(&sonarr_hits);
+        let radarr_hits = Arc::new(AtomicUsize::new(0));
+        let radarr_hits_c = Arc::clone(&radarr_hits);
+        let prowlarr_hits = Arc::new(AtomicUsize::new(0));
+        let prowlarr_hits_c = Arc::clone(&prowlarr_hits);
+        let lidarr_hits = Arc::new(AtomicUsize::new(0));
+        let lidarr_hits_c = Arc::clone(&lidarr_hits);
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits_c = Arc::clone(&direct_hits);
+
+        let sonarr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let sonarr_addr = sonarr_listener.local_addr()?;
+        let sonarr_app = Router::new().fallback(move || {
+            let c = Arc::clone(&sonarr_hits_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                b"d4:infod1:ai1eee".to_vec()
+            }
+        });
+        let sonarr_srv =
+            tokio::spawn(async move { axum::serve(sonarr_listener, sonarr_app).await.unwrap() });
+
+        let radarr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let radarr_addr = radarr_listener.local_addr()?;
+        let radarr_app = Router::new().fallback(move || {
+            let c = Arc::clone(&radarr_hits_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                b"d4:infod1:ai1eee".to_vec()
+            }
+        });
+        let radarr_srv =
+            tokio::spawn(async move { axum::serve(radarr_listener, radarr_app).await.unwrap() });
+
+        let prowlarr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let prowlarr_addr = prowlarr_listener.local_addr()?;
+        let prowlarr_app = Router::new().route(
+            "/1/download",
+            get(move || {
+                let c = Arc::clone(&prowlarr_hits_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    b"d4:infod1:ai1eee".to_vec()
+                }
+            }),
+        );
+        let prowlarr_srv =
+            tokio::spawn(
+                async move { axum::serve(prowlarr_listener, prowlarr_app).await.unwrap() },
+            );
+
+        let lidarr_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let lidarr_addr = lidarr_listener.local_addr()?;
+        let lidarr_app = Router::new().fallback(move || {
+            let c = Arc::clone(&lidarr_hits_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                b"d4:infod1:ai1eee".to_vec()
+            }
+        });
+        let lidarr_srv =
+            tokio::spawn(async move { axum::serve(lidarr_listener, lidarr_app).await.unwrap() });
+
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let direct_addr = direct_listener.local_addr()?;
+        let direct_app = Router::new().route(
+            "/dl/1.torrent",
+            get(move || {
+                let c = Arc::clone(&direct_hits_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    b"d4:infod1:ai1eee".to_vec()
+                }
+            }),
+        );
+        let direct_srv =
+            tokio::spawn(async move { axum::serve(direct_listener, direct_app).await.unwrap() });
+
+        let direct_cfgs = vec![IndexerConfig {
+            id: "direct-torznab".into(),
+            name: "Direct Torznab".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{direct_addr}/api"),
+            enabled: true,
+            ..Default::default()
+        }];
+
+        let arr_sources = vec![
+            ArrSourceConfig {
+                id: "sonarr-legacy".into(),
+                name: "Sonarr".into(),
+                kind: ArrAppKind::Sonarr,
+                url: format!("http://{sonarr_addr}"),
+                api_key: SecretString::new("sonarr-legacy-key"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: true,
+            },
+            ArrSourceConfig {
+                id: "radarr-legacy".into(),
+                name: "Radarr".into(),
+                kind: ArrAppKind::Radarr,
+                url: format!("http://{radarr_addr}"),
+                api_key: SecretString::new("radarr-legacy-key"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: true,
+            },
+            ArrSourceConfig {
+                id: "prowlarr".into(),
+                name: "Prowlarr".into(),
+                kind: ArrAppKind::Prowlarr,
+                url: format!("http://{prowlarr_addr}"),
+                api_key: SecretString::new("prowlarr-key"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
+            ArrSourceConfig {
+                id: "lidarr-legacy".into(),
+                name: "Lidarr".into(),
+                kind: ArrAppKind::Lidarr,
+                url: format!("http://{lidarr_addr}"),
+                api_key: SecretString::new("lidarr-key"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
+        ];
+
+        let hub = IndexerHub::from_configs_and_arr(
+            &direct_cfgs,
+            &arr_sources,
+            Database::open_in_memory()?,
+            EventBus::default(),
+        )?;
+
+        for blocked_url in [
+            format!("http://{sonarr_addr}/release.torrent"),
+            format!("http://{radarr_addr}/release.torrent"),
+            format!("http://{prowlarr_addr}/1/download"),
+            format!("http://{lidarr_addr}/release.torrent"),
+        ] {
+            let err = hub
+                .download_torrent_bytes(None, &blocked_url, 1024)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy SSRF refusal for {blocked_url}, got {err:?}"
+            );
+        }
+        assert_eq!(sonarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(radarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(prowlarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(lidarr_hits.load(Ordering::SeqCst), 0);
+
+        let bytes = hub
+            .download_torrent_bytes(None, &format!("http://{direct_addr}/dl/1.torrent"), 1024)
+            .await?;
+        assert_eq!(bytes, b"d4:infod1:ai1eee");
+        assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+
+        sonarr_srv.abort();
+        radarr_srv.abort();
+        prowlarr_srv.abort();
+        lidarr_srv.abort();
+        direct_srv.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prowlarr_indexer_download_enforces_ownership_ssrf_redirect_isolation_and_no_secret_leak(
+    ) -> Result<()> {
+        let sibling_hits = Arc::new(AtomicUsize::new(0));
+        let sibling_hits_c = Arc::clone(&sibling_hits);
+        let sibling_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let sibling_addr = sibling_listener.local_addr()?;
+        let sibling_app = Router::new().fallback(move || {
+            let c = Arc::clone(&sibling_hits_c);
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                b"d4:infod1:ai1eee".to_vec()
+            }
+        });
+        let sibling_srv =
+            tokio::spawn(async move { axum::serve(sibling_listener, sibling_app).await.unwrap() });
+
+        let owner_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let owner_addr = owner_listener.local_addr()?;
+        let redir_sibling = format!("http://{sibling_addr}/stolen.torrent?passkey=sibling-secret");
+        let owner_app = Router::new()
+            .route(
+                "/good.torrent",
+                get(|| async {
+                    (
+                        [(
+                            header::CONTENT_DISPOSITION,
+                            "attachment; filename=\"My.Show.S01E01.torrent\"",
+                        )],
+                        b"d4:infod1:ai1eee".to_vec(),
+                    )
+                }),
+            )
+            .route("/good.nzb", get(|| async { "<nzb><file/></nzb>" }))
+            .route(
+                "/redir-sibling",
+                get(move || {
+                    let target = redir_sibling.clone();
+                    async move {
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(header::LOCATION, target)
+                            .body(Body::empty())
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/redir-metadata",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            header::LOCATION,
+                            "http://169.254.169.254/latest/meta-data?passkey=meta-secret",
+                        )
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/redir-rfc1918",
+                get(|| async {
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(
+                            header::LOCATION,
+                            "http://10.20.30.40/a.torrent?apikey=rfc-secret",
+                        )
+                        .body(Body::empty())
+                        .unwrap()
+                }),
+            );
+        let owner_srv =
+            tokio::spawn(async move { axum::serve(owner_listener, owner_app).await.unwrap() });
+
+        let owner_cfg = IndexerConfig {
+            id: "owner-ix".into(),
+            name: "Owner".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{owner_addr}/api"),
+            api_key: Some(SecretString::new("owner-secret-key")),
+            enabled: true,
+            ..Default::default()
+        };
+        let sibling_cfg = IndexerConfig {
+            id: "sibling-ix".into(),
+            name: "Sibling".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{sibling_addr}/api"),
+            api_key: Some(SecretString::new("sibling-secret-key")),
+            enabled: true,
+            ..Default::default()
+        };
+        let disabled_cfg = IndexerConfig {
+            id: "disabled-ix".into(),
+            name: "Disabled".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{owner_addr}/api"),
+            enabled: false,
+            ..Default::default()
+        };
+
+        let db = Database::open_in_memory()?;
+        let hub = IndexerHub::from_configs(
+            &[owner_cfg, sibling_cfg, disabled_cfg],
+            db.clone(),
+            EventBus::default(),
+        )?;
+
+        // 1. Valid `.torrent` fetch by canonical ID and numeric Prowlarr ID.
+        let (t_bytes, t_mime, t_name) = hub
+            .download_prowlarr_indexer_link(
+                "owner-ix",
+                &format!("http://{owner_addr}/good.torrent?passkey=owner-pass"),
+                None,
+            )
+            .await?;
+        assert_eq!(t_bytes, b"d4:infod1:ai1eee");
+        assert_eq!(t_mime, "application/x-bittorrent");
+        assert_eq!(t_name, "My.Show.S01E01.torrent");
+
+        let stable = prowlarr_stable_id("owner-ix").to_string();
+        let (n_bytes, n_mime, n_name) = hub
+            .download_prowlarr_indexer_link(
+                &stable,
+                &format!("http://{owner_addr}/good.nzb"),
+                Some("Episode.01"),
+            )
+            .await?;
+        assert_eq!(n_bytes, b"<nzb><file/></nzb>");
+        assert_eq!(n_mime, "application/x-nzb");
+        assert_eq!(n_name, "Episode.01.nzb");
+
+        // 2. Unknown / disabled indexer rejected fail-closed.
+        for bad_id in ["unknown-ix", "disabled-ix"] {
+            let err = hub
+                .download_prowlarr_indexer_link(
+                    bad_id,
+                    &format!("http://{owner_addr}/good.torrent"),
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::NotFound(_)), "{bad_id}: {err:?}");
+        }
+
+        // 3. Cross-indexer private-origin SSRF and bad redirects all blocked without leaking secrets.
+        for bad_link in [
+            format!("http://{sibling_addr}/stolen.torrent?passkey=direct-secret"),
+            format!("http://{owner_addr}/redir-sibling?passkey=owner-secret"),
+            format!("http://{owner_addr}/redir-metadata?passkey=owner-secret"),
+            format!("http://{owner_addr}/redir-rfc1918?passkey=owner-secret"),
+            "http://169.254.169.254/latest/meta-data?apikey=meta-direct".to_string(),
+            "http://192.168.1.50/a.torrent?passkey=lan-secret".to_string(),
+            format!("http://user:cred-secret@{owner_addr}/good.torrent"),
+            "file:///etc/passwd".to_string(),
+        ] {
+            let err = hub
+                .download_prowlarr_indexer_link("owner-ix", &bad_link, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy refusal for {bad_link}, got {err:?}"
+            );
+            let msg = err.to_string();
+            for secret in [
+                "direct-secret",
+                "owner-secret",
+                "sibling-secret",
+                "meta-secret",
+                "rfc-secret",
+                "meta-direct",
+                "lan-secret",
+                "cred-secret",
+            ] {
+                assert!(!msg.contains(secret), "leaked {secret} in {msg}");
+            }
+        }
+        assert_eq!(sibling_hits.load(Ordering::SeqCst), 0);
+
+        let health = crate::telemetry::list_indexer_health_telemetry(&db).await?;
+        let owner_health = health
+            .iter()
+            .find(|h| h.indexer_id == "owner-ix")
+            .expect("owner-ix download telemetry recorded");
+        assert!(owner_health.total_downloads >= 2);
+        if let Some(ref last_err) = owner_health.last_error {
+            for secret in [
+                "owner-secret",
+                "sibling-secret",
+                "meta-secret",
+                "rfc-secret",
+                "cred-secret",
+            ] {
+                assert!(!last_err.contains(secret), "telemetry leaked {secret}");
+            }
+        }
+
+        owner_srv.abort();
+        sibling_srv.abort();
+        Ok(())
     }
 }

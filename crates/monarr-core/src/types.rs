@@ -1,9 +1,9 @@
 use crate::arr::ArrArchetype;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Canonical identifier for every modular capability in Monarr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -32,6 +32,9 @@ pub enum ModuleId {
     Plex,
     Web,
     Mcp,
+    MediaMusic,
+    MediaBooks,
+    MediaIllustrated,
 }
 
 impl ModuleId {
@@ -59,6 +62,9 @@ impl ModuleId {
         ModuleId::Plex,
         ModuleId::Web,
         ModuleId::Mcp,
+        ModuleId::MediaMusic,
+        ModuleId::MediaBooks,
+        ModuleId::MediaIllustrated,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -86,6 +92,9 @@ impl ModuleId {
             Self::Plex => "plex",
             Self::Web => "web",
             Self::Mcp => "mcp",
+            Self::MediaMusic => "media-music",
+            Self::MediaBooks => "media-books",
+            Self::MediaIllustrated => "media-illustrated",
         }
     }
 
@@ -104,6 +113,15 @@ impl ModuleId {
             "media-feeds" | "media_feeds" | "feeds" | "pinchflat" | "podgrab" => {
                 Some(Self::MediaFeeds)
             }
+            "media-music" | "media_music" | "music_catalog" | "music-catalog" | "music"
+            | "lidarr" => Some(Self::MediaMusic),
+            "media-books" | "media_books" | "book_catalog" | "book-catalog" => {
+                Some(Self::MediaBooks)
+            }
+            "media-illustrated"
+            | "media_illustrated"
+            | "illustrated_catalog"
+            | "illustrated-catalog" => Some(Self::MediaIllustrated),
             "crossseed" | "cross-seed" | "cross_seed" => Some(Self::CrossSeed),
             "guardian" | "hnr" | "qbit_manage" | "cleanuperr" | "decluttarr" | "swaparr" => {
                 Some(Self::Guardian)
@@ -130,9 +148,12 @@ impl ModuleId {
 
     pub fn archetype(&self) -> ArrArchetype {
         match self {
-            Self::MediaTv | Self::MediaMovies | Self::MediaFeeds => {
-                ArrArchetype::CatalogAcquisition
-            }
+            Self::MediaTv
+            | Self::MediaMovies
+            | Self::MediaFeeds
+            | Self::MediaMusic
+            | Self::MediaBooks
+            | Self::MediaIllustrated => ArrArchetype::CatalogAcquisition,
             Self::Indexers | Self::Racer | Self::Horizon => ArrArchetype::DiscoveryAndSignal,
             Self::BtExternal | Self::Usenet | Self::CrossSeed | Self::Guardian => {
                 ArrArchetype::TransportAndLifecycle
@@ -209,6 +230,37 @@ pub enum MediaKind {
 }
 
 impl MediaKind {
+    /// Keep legacy kinds decodable without exposing them to shared clients.
+    /// Provisioning a restricted library needs a separate permission and roots.
+    pub fn is_restricted(self) -> bool {
+        matches!(self, Self::Adult)
+    }
+
+    pub fn ensure_public_catalog(self) -> crate::Result<()> {
+        if self.is_restricted() {
+            return Err(crate::MonarrError::Policy(
+                "catalog scope unavailable".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn catalog_module(self) -> crate::Result<ModuleId> {
+        match self {
+            Self::Tv => Ok(ModuleId::MediaTv),
+            Self::Movie => Ok(ModuleId::MediaMovies),
+            Self::Music => Ok(ModuleId::MediaMusic),
+            Self::Subtitle => Ok(ModuleId::MediaSubtitles),
+            Self::ChannelFeed => Ok(ModuleId::MediaFeeds),
+            Self::LiveChannel => Ok(ModuleId::LiveTv),
+            Self::Book | Self::Audiobook => Ok(ModuleId::MediaBooks),
+            Self::Comic | Self::Manga => Ok(ModuleId::MediaIllustrated),
+            Self::Adult => Err(crate::MonarrError::Policy(
+                "catalog scope unavailable".into(),
+            )),
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Tv => "tv",
@@ -245,6 +297,20 @@ impl MediaKind {
             _ => None,
         }
     }
+}
+
+pub fn is_restricted_catalog_component(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("adult")
+        || trimmed.eq_ignore_ascii_case("xxx")
+        || trimmed.eq_ignore_ascii_case("whisparr")
+}
+
+/// Lexically checks whether any `/` or `\` path component is a restricted catalog alias.
+pub fn is_restricted_catalog_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(is_restricted_catalog_component)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,17 +381,31 @@ pub enum TransferBackendKind {
     Usenet,
 }
 
+impl TransferBackendKind {
+    /// Returns `true` for retired external Usenet backend aliases (`sabnzbd`, `nzbget`),
+    /// ignoring surrounding whitespace and ASCII case.
+    pub fn is_retired_usenet_alias(raw: &str) -> bool {
+        let trimmed = raw.trim();
+        trimmed.eq_ignore_ascii_case("sabnzbd") || trimmed.eq_ignore_ascii_case("nzbget")
+    }
+}
+
 impl<'de> Deserialize<'de> for TransferBackendKind {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         let raw = String::deserialize(deserializer)?;
+        if Self::is_retired_usenet_alias(&raw) {
+            return Err(serde::de::Error::custom(
+                "retired usenet backend alias is not supported; review migration and use the explicit native 'usenet' backend",
+            ));
+        }
         let norm = raw.trim().to_ascii_lowercase();
         match norm.as_str() {
             "qbittorrent" | "qbit" => Ok(Self::Qbittorrent),
             "transmission" => Ok(Self::Transmission),
-            "usenet" | "sabnzbd" | "nzbget" => Ok(Self::Usenet),
+            "usenet" => Ok(Self::Usenet),
             "native_bt" | "native-bt" | "monarr_bt" | "monarr-bt" | "monarrbt" => {
                 tracing::warn!(
                     legacy_backend = %raw,
@@ -409,6 +489,9 @@ pub struct TransferFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransferInfo {
+    /// Server-side projection only. Client input and saved snapshots cannot grant verification.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub monarr_verified: Option<bool>,
     pub id: String,
     pub info_hash: String,
     pub name: String,
@@ -583,6 +666,7 @@ impl Default for TransferInfo {
             total_wasted: None,
             error_message: None,
             queue_position: None,
+            monarr_verified: None,
             info_hash_v2: None,
         }
     }
@@ -593,6 +677,326 @@ pub enum TransferSource {
     Magnet(String),
     TorrentBytes(Vec<u8>),
     NzbBytes(Vec<u8>),
+}
+
+/// Both peers explicitly opt in at submission time. History stays path-free.
+pub const USENET_HANDOFF_HEADER: &str = "x-monarr-verified-handoff";
+
+/// An empty set imposes no additional restriction on the authenticated scope.
+#[derive(Default)]
+pub struct UsenetQueueFilters {
+    /// Include compact duplicate records in NZBGet history only.
+    pub include_hidden: bool,
+    pub categories: BTreeSet<String>,
+    pub ids: BTreeSet<i32>,
+    pub statuses: BTreeSet<String>,
+}
+
+/// Moves preserve the relative order of the selected groups or files.
+/// Only the file API supports Reorder, which uses the supplied order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsenetQueueMove {
+    Top,
+    Bottom,
+    Offset(i32),
+    Reorder,
+}
+
+pub use UsenetQueueMove as UsenetFileMove;
+
+pub enum UsenetFileSelection {
+    Group(i32),
+    Files(BTreeSet<i32>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum UsenetDuplicateMode {
+    Score,
+    All,
+    Force,
+}
+
+/// Metadata for an ordinary NZBGet upload. An empty key selects name matching.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsenetDuplicatePolicy {
+    pub name: String,
+    pub key: String,
+    pub score: i32,
+    pub mode: UsenetDuplicateMode,
+    /// Immutable request value for replay comparison. The current priority
+    /// belongs to the schedule. Omit zero to preserve older checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_priority: Option<std::num::NonZeroI32>,
+    /// Part of the upload identity. A replay never undoes later moves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initial_top: bool,
+}
+
+impl UsenetDuplicatePolicy {
+    pub fn valid(&self) -> bool {
+        let reserved = |s: &str| {
+            s.get(.."monarr_".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("monarr_"))
+        };
+        valid_nzbget_title(&self.name)
+            && !reserved(&self.name)
+            && !reserved(&self.key)
+            && self.key.len() <= 256
+            && self.key.trim() == self.key
+            && !self.key.contains(['/', '\\'])
+            && !matches!(self.key.as_str(), "." | "..")
+            && !self.key.chars().any(char::is_control)
+    }
+}
+
+/// Operator assessment for duplicate selection. This is independent of a
+/// transfer's completion state and grants no authority to import an output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum UsenetHistoryMark {
+    Good,
+    Bad,
+    Success,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsenetHistoryAction {
+    Mark(UsenetHistoryMark),
+    Return,
+    Process,
+    Redownload,
+}
+
+/// A position in the caller's visible SAB queue or another group handle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsenetSabDestination {
+    Index(usize),
+    Id(i32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UsenetSabSort {
+    Name,
+    Size,
+    AverageAge,
+    RemainingFraction,
+    RemainingBytes,
+}
+
+/// Commands admitted by the native download-client endpoints. Deliberately
+/// omit Debug and serialization because an upload can contain private NZB data.
+pub enum UsenetQueueCommand {
+    Version,
+    Categories,
+    /// Live totals restricted to the same visible groups as listgroups.
+    Status,
+    /// NZBGet can request every visible active group. SABnzbd requires an ID.
+    Files {
+        group: Option<i32>,
+        /// Inclusive NZBGet file IDs. Mutually exclusive with a group.
+        range: Option<std::ops::RangeInclusive<i32>>,
+    },
+    /// One atomic edit within a single native NZB generation.
+    ToggleFiles {
+        ids: BTreeSet<i32>,
+        paused: bool,
+    },
+    PausePars {
+        selection: UsenetFileSelection,
+        extra_only: bool,
+    },
+    MoveFiles {
+        group: Option<i32>,
+        ids: Vec<i32>,
+        movement: UsenetFileMove,
+    },
+    MoveGroups {
+        ids: Vec<i32>,
+        movement: UsenetQueueMove,
+    },
+    SabSwitch {
+        id: i32,
+        destination: UsenetSabDestination,
+    },
+    SabPriority {
+        id: i32,
+        priority: i32,
+    },
+    SabSort {
+        field: UsenetSabSort,
+        descending: bool,
+    },
+    Output {
+        id: i32,
+        marker: String,
+        info_hash: String,
+    },
+    List {
+        history: bool,
+        start: usize,
+        limit: usize,
+        filters: UsenetQueueFilters,
+    },
+    Append {
+        bytes: Vec<u8>,
+        category: String,
+        paused: bool,
+        marker: Option<String>,
+        verified_handoff: bool,
+        duplicate: Option<UsenetDuplicatePolicy>,
+    },
+    /// Only a plain SAB upload may participate in SAB queue scheduling.
+    AppendSab {
+        bytes: Vec<u8>,
+        category: String,
+        paused: bool,
+        priority: i32,
+    },
+    /// Explicit consumer submission, distinct from a Monarr peer or an
+    /// anonymous upload even when all three contain the same NZB.
+    AppendNzbget {
+        bytes: Vec<u8>,
+        category: String,
+        priority: i32,
+        paused: bool,
+        title: String,
+        drone: String,
+    },
+    Toggle {
+        id: i32,
+        paused: bool,
+    },
+    GroupSetPriority {
+        id: i32,
+        priority: i32,
+    },
+    History {
+        id: i32,
+        action: UsenetHistoryAction,
+    },
+}
+
+impl UsenetQueueCommand {
+    pub fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Self::Append { .. }
+                | Self::AppendSab { .. }
+                | Self::SabSwitch { .. }
+                | Self::SabPriority { .. }
+                | Self::SabSort { .. }
+                | Self::AppendNzbget { .. }
+                | Self::Toggle { .. }
+                | Self::GroupSetPriority { .. }
+                | Self::History { .. }
+                | Self::ToggleFiles { .. }
+                | Self::PausePars { .. }
+                | Self::MoveFiles { .. }
+                | Self::MoveGroups { .. }
+        )
+    }
+}
+
+/// Validate caller-supplied display metadata before storage and projection.
+/// The title is never used to construct a filesystem path.
+fn valid_nzbget_title(title: &str) -> bool {
+    (1..=240).contains(&title.len())
+        && title.trim() == title
+        && !title.starts_with('.')
+        && !title.ends_with('.')
+        && !title.contains(['/', '\\', ':'])
+        && !title.chars().any(char::is_control)
+}
+
+pub fn valid_nzbget_consumer(title: &str, drone: &str, category: &str) -> bool {
+    valid_nzbget_title(title)
+        && drone.len() == 32
+        && drone
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && (1..=32).contains(&category.len())
+        && category
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Leaves room in the 12 MiB transfer envelope for base64 and metadata.
+pub const JSON_NZB_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Reserve the job namespace without capturing existing provider slots such
+/// as `usenet.archive.example.org.password` and `usenet.archive.password`.
+pub fn reserved_usenet_archive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key.starts_with("usenet.archive.") && !key.ends_with(".password")
+}
+
+/// The native NZB digest is the only selector accepted for archive passwords.
+pub fn is_usenet_archive_slot(key: &str) -> bool {
+    key.strip_prefix("usenet.archive.").is_some_and(|id| {
+        id.len() == 40
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
+/// Preserve the original native digest and namespace external jobs by stable instance.
+/// Backend IDs are case insensitive, but remote queue IDs must never be case folded.
+pub fn usenet_job_id(instance: &str, nzb: &[u8]) -> String {
+    let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
+    if !instance.eq_ignore_ascii_case("usenet") {
+        hash.update(b"monarr:usenet:v1\0");
+        hash.update(instance.to_ascii_lowercase().as_bytes());
+        hash.update(b"\0");
+    }
+    hash.update(nzb);
+    hex::encode(&hash.finish().as_ref()[..20])
+}
+
+pub fn is_media_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mkv"
+            | "mp4"
+            | "avi"
+            | "m4v"
+            | "mov"
+            | "wmv"
+            | "ts"
+            | "m2ts"
+            | "webm"
+            | "flv"
+            | "mpg"
+            | "mpeg"
+            | "iso"
+            | "flac"
+            | "mp3"
+            | "m4a"
+            | "ogg"
+            | "opus"
+            | "wav"
+            | "aac"
+            | "wma"
+            | "alac"
+            | "aiff"
+            | "dsf"
+            | "epub"
+            | "pdf"
+            | "mobi"
+            | "azw3"
+            | "m4b"
+            | "cbz"
+            | "cbr"
+            | "djvu"
+            | "fb2"
+    )
+}
+
+pub fn is_media_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_media_extension)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -639,6 +1043,10 @@ pub struct AddTransferRequest {
     pub rename: Option<String>,
     #[serde(default)]
     pub add_to_top_of_queue: Option<bool>,
+    /// Only the catalog dispatcher may supply this reservation. An ordinary
+    /// upload, API credential or watched folder cannot claim a pending grab.
+    #[serde(skip)]
+    pub usenet_binding_id: Option<String>,
     #[serde(default)]
     pub instance_id: Option<String>,
 }
@@ -671,6 +1079,7 @@ impl AddTransferRequest {
             up_limit_bps: None,
             rename: None,
             add_to_top_of_queue: None,
+            usenet_binding_id: None,
             instance_id: None,
         }
     }
@@ -1057,6 +1466,10 @@ pub struct TransferMigrationRequest {
     pub source_backend: TransferBackendKind,
     pub target_backend: TransferBackendKind,
     #[serde(default)]
+    pub source_instance_id: Option<String>,
+    #[serde(default)]
+    pub target_instance_id: Option<String>,
+    #[serde(default)]
     pub tracker_filter: Option<String>,
     #[serde(default)]
     pub info_hashes: Vec<String>,
@@ -1376,5 +1789,224 @@ impl PostProcessJobKind {
             "integrity_check" => Self::IntegrityCheck,
             other => Self::Custom(other.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_catalog_module_identity_and_archetype() {
+        assert!(ModuleId::ALL.contains(&ModuleId::MediaBooks));
+        assert!(ModuleId::ALL.contains(&ModuleId::MediaIllustrated));
+        assert_eq!(ModuleId::MediaBooks.as_str(), "media-books");
+        assert_eq!(ModuleId::MediaIllustrated.as_str(), "media-illustrated");
+        assert_eq!(
+            ModuleId::MediaBooks.archetype(),
+            ArrArchetype::CatalogAcquisition
+        );
+        assert_eq!(
+            ModuleId::MediaIllustrated.archetype(),
+            ArrArchetype::CatalogAcquisition
+        );
+
+        for alias in ["media-books", "media_books", "book_catalog", "book-catalog"] {
+            assert_eq!(ModuleId::parse(alias), Some(ModuleId::MediaBooks));
+        }
+        for alias in [
+            "media-illustrated",
+            "media_illustrated",
+            "illustrated_catalog",
+            "illustrated-catalog",
+        ] {
+            assert_eq!(ModuleId::parse(alias), Some(ModuleId::MediaIllustrated));
+        }
+    }
+
+    #[test]
+    fn reading_catalog_media_kind_mapping_and_forbidden_adult() {
+        assert_eq!(MediaKind::Tv.catalog_module().unwrap(), ModuleId::MediaTv);
+        assert_eq!(
+            MediaKind::Movie.catalog_module().unwrap(),
+            ModuleId::MediaMovies
+        );
+        assert_eq!(
+            MediaKind::Music.catalog_module().unwrap(),
+            ModuleId::MediaMusic
+        );
+        assert_eq!(
+            MediaKind::Subtitle.catalog_module().unwrap(),
+            ModuleId::MediaSubtitles
+        );
+        assert_eq!(
+            MediaKind::ChannelFeed.catalog_module().unwrap(),
+            ModuleId::MediaFeeds
+        );
+        assert_eq!(
+            MediaKind::LiveChannel.catalog_module().unwrap(),
+            ModuleId::LiveTv
+        );
+        assert_eq!(
+            MediaKind::Book.catalog_module().unwrap(),
+            ModuleId::MediaBooks
+        );
+        assert_eq!(
+            MediaKind::Audiobook.catalog_module().unwrap(),
+            ModuleId::MediaBooks
+        );
+        assert_eq!(
+            MediaKind::Comic.catalog_module().unwrap(),
+            ModuleId::MediaIllustrated
+        );
+        assert_eq!(
+            MediaKind::Manga.catalog_module().unwrap(),
+            ModuleId::MediaIllustrated
+        );
+
+        let err = MediaKind::Adult.catalog_module().unwrap_err();
+        assert!(matches!(err, crate::MonarrError::Policy(_)));
+    }
+
+    #[test]
+    fn restricted_catalog_component_matches_padded_aliases_and_rejects_near_names() {
+        for alias in [
+            "adult",
+            "ADULT",
+            " adult ",
+            "\tAdult\n",
+            "xxx",
+            "XXX",
+            " xxx ",
+            "whisparr",
+            "Whisparr",
+            "  whisparr  ",
+        ] {
+            assert!(
+                is_restricted_catalog_component(alias),
+                "expected restricted component for {alias:?}"
+            );
+        }
+
+        for near_name in [
+            "",
+            "   ",
+            "Young Adult",
+            "adulting",
+            "adulthood",
+            "adults",
+            "xxx2",
+            "xxxx",
+            "whisparr-v2",
+            "not_whisparr",
+        ] {
+            assert!(
+                !is_restricted_catalog_component(near_name),
+                "expected non-restricted component for {near_name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restricted_catalog_path_matches_lexical_slashes_padded_aliases_and_rejects_near_names() {
+        for restricted in [
+            "/data/adult/tv",
+            "/data/ Adult /movies",
+            "C:\\media\\XXX\\clips",
+            "media\\ Whisparr \\library",
+            "/data/whisparr",
+        ] {
+            assert!(
+                is_restricted_catalog_path(Path::new(restricted)),
+                "expected restricted path for {restricted:?}"
+            );
+        }
+
+        for normal in [
+            "",
+            "/data/tv/Severance",
+            "/data/movies/Young Adult (2011)",
+            "/data/tv/Adulthood",
+            "C:\\media\\xxx2\\movies",
+            "/data/whisparr-backup/tv",
+        ] {
+            assert!(
+                !is_restricted_catalog_path(Path::new(normal)),
+                "expected non-restricted path for {normal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_usenet_backend_aliases_are_detected_and_rejected_by_serde() {
+        for alias in [
+            "sabnzbd",
+            "SABnzbd",
+            "  sabnzbd \t",
+            "nzbget",
+            "NZBGet",
+            "\n nzbget  ",
+        ] {
+            assert!(
+                TransferBackendKind::is_retired_usenet_alias(alias),
+                "expected retired alias for {alias:?}"
+            );
+            let json = serde_json::to_string(alias).expect("serialize raw alias");
+            let err = serde_json::from_str::<TransferBackendKind>(&json)
+                .expect_err("retired alias must be rejected");
+            let msg = err.to_string();
+            let lower = msg.to_ascii_lowercase();
+            assert!(
+                lower.contains("usenet") && lower.contains("migration"),
+                "expected actionable migration/usenet message, got {msg:?}"
+            );
+            assert!(
+                !lower.contains("sabnzbd") && !lower.contains("nzbget"),
+                "expected redacted error without raw alias, got {msg:?}"
+            );
+        }
+
+        for non_retired in ["", "   ", "usenet", "qbittorrent", "sabnzbd2", "nzb"] {
+            assert!(
+                !TransferBackendKind::is_retired_usenet_alias(non_retired),
+                "expected non-retired for {non_retired:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_usenet_backend_aliases_preserve_canonical_native_and_existing_backends() {
+        let encoded = serde_json::to_string(&TransferBackendKind::Usenet)
+            .expect("serialize canonical usenet");
+        assert_eq!(encoded, "\"usenet\"");
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>(&encoded).unwrap(),
+            TransferBackendKind::Usenet
+        );
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>("\" Usenet \"").unwrap(),
+            TransferBackendKind::Usenet
+        );
+
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>("\"qbittorrent\"").unwrap(),
+            TransferBackendKind::Qbittorrent
+        );
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>("\"qbit\"").unwrap(),
+            TransferBackendKind::Qbittorrent
+        );
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>("\"transmission\"").unwrap(),
+            TransferBackendKind::Transmission
+        );
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>("\"native_bt\"").unwrap(),
+            TransferBackendKind::Qbittorrent
+        );
+        assert_eq!(
+            serde_json::from_str::<TransferBackendKind>("\"monarr-bt\"").unwrap(),
+            TransferBackendKind::Qbittorrent
+        );
     }
 }

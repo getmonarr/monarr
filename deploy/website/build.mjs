@@ -91,7 +91,36 @@ function fail(msg) {
   process.exit(1);
 }
 
+// The landing page remains usable without a build step. Refuse to publish
+// mismatched Cargo aliases or chips when the binary changes.
+async function verifyFeatures() {
+  const [manifest, controller, html, architecture] = await Promise.all([
+    readFile(path.join(repoRoot, 'bin/monarr/Cargo.toml'), 'utf8'),
+    readFile(path.join(siteDir, 'js/main.js'), 'utf8'),
+    readFile(path.join(siteDir, 'index.html'), 'utf8'),
+    readFile(path.join(siteDir, 'architecture.html'), 'utf8'),
+  ]);
+  const list = (text, key) => {
+    const body = text.split(key)[1]?.split(']')[0];
+    if (!body) throw new Error('Missing feature list ' + key);
+    return [...body.matchAll(/['"]([a-z0-9-]+)['"]/g)].map(match => match[1]);
+  };
+  const profile = name => list(manifest, '\n' + name + ' = [')
+    .filter(name => !['archive', 'reader-check'].includes(name));
+  const full = profile('full'), nas = profile('nas-mediacenter');
+  const same = (a, b) => a.slice().sort().join(',') === b.slice().sort().join(',');
+  const chips = [...html.matchAll(/data-feature-chip="([^"]+)"/g)].map(match => match[1]);
+  if (!same(full, chips) || !same(full, list(controller, 'const ALL_FEATURES = [')) ||
+      !same(nas, list(controller, "'nas-mediacenter': [")) ||
+      !html.includes('Full Stack (' + full.length + ')') ||
+      !html.includes('NAS MediaCenter (' + nas.length + ')') ||
+      !architecture.includes(profile('arr-ecosystem').length + ' companion features')) {
+    throw new Error('Public build picker differs from bin/monarr/Cargo.toml');
+  }
+}
+
 async function main() {
+  await verifyFeatures();
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
 

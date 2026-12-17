@@ -736,7 +736,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_excludes_historical_backfill_and_negative_outliers() {
-        let db = Database::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("release_metrics_restart.db");
+        let db = Database::open(&db_path).unwrap();
         let now = Utc::now();
         let created = now - ChronoDuration::days(5);
 
@@ -1009,6 +1011,51 @@ mod tests {
                 w["network"]
             );
         }
+
+        // Reopen persisted database to verify reported totals survive restart unchanged.
+        drop(db);
+        let reopened = Database::open(&db_path).unwrap();
+        let after_restart = summarize_release_metrics(&reopened, &all_items)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_restart["total_observations"],
+            summary["total_observations"]
+        );
+        assert_eq!(
+            after_restart["raw_total_observations"],
+            summary["raw_total_observations"]
+        );
+        assert_eq!(
+            after_restart["backfill_observations_excluded"],
+            summary["backfill_observations_excluded"]
+        );
+        assert_eq!(
+            after_restart["pre_air_observations_count"],
+            summary["pre_air_observations_count"]
+        );
+        assert_eq!(
+            after_restart["pre_air_outlier_observations_excluded"],
+            summary["pre_air_outlier_observations_excluded"]
+        );
+        assert_eq!(after_restart["by_network"], summary["by_network"]);
+        assert_eq!(after_restart["by_series"], summary["by_series"]);
+        assert_eq!(
+            after_restart["pre_air_by_network"],
+            summary["pre_air_by_network"]
+        );
+        assert_eq!(
+            after_restart["recent_observations"],
+            summary["recent_observations"]
+        );
+        assert_eq!(
+            after_restart["excluded_observations"],
+            summary["excluded_observations"]
+        );
+        assert_eq!(
+            after_restart["upcoming_windows"],
+            summary["upcoming_windows"]
+        );
     }
 
     #[tokio::test]

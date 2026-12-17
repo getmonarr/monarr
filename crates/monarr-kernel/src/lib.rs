@@ -38,7 +38,7 @@ use monarr_core::{
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
@@ -363,6 +363,26 @@ impl ModuleRegistry {
 
     pub fn is_enabled_sync(&self, id: ModuleId) -> bool {
         (self.enabled_bits.load(Ordering::Acquire) & module_bit(id)) != 0
+    }
+
+    /// Returns a lightweight, non-owning predicate that reports whether `id` is
+    /// currently enabled and the runtime has not been cancelled.
+    ///
+    /// Captures only a `Weak` handle to `enabled_bits` so modules registered in
+    /// this registry can query module state without forming an `Arc` retention cycle.
+    pub fn enabled_predicate(&self, id: ModuleId) -> impl Fn() -> bool + Send + Sync + 'static {
+        let bits: Weak<AtomicU64> = Arc::downgrade(&self.enabled_bits);
+        let bit = module_bit(id);
+        let cancel = self.root_cancel.clone();
+        move || {
+            if cancel.is_cancelled() {
+                return false;
+            }
+            let Some(bits) = bits.upgrade() else {
+                return false;
+            };
+            (bits.load(Ordering::Acquire) & bit) != 0
+        }
     }
 
     pub fn require_enabled(&self, id: ModuleId) -> Result<()> {
@@ -711,6 +731,8 @@ impl ModuleRegistry {
             .collect()
     }
 
+    /// Terminal shutdown. After the workers join, release the modules as well.
+    /// Web and MCP both own a reference to the runtime that owns this registry.
     pub async fn shutdown_all(&self, timeout: Duration) {
         self.root_cancel.cancel();
         let _toggle_guard = self.toggle_lock.lock().await;
@@ -739,6 +761,15 @@ impl ModuleRegistry {
                 let _ = h.await;
             }
         }
+        // The root token cannot be restarted. Retaining even a disabled
+        // control-plane module here would pin the exclusive SQLite connection.
+        let retired = {
+            let mut map = self.modules.write().await;
+            self.compiled_bits.store(0, Ordering::SeqCst);
+            self.enabled_bits.store(0, Ordering::SeqCst);
+            std::mem::take(&mut *map)
+        };
+        drop(retired);
     }
 
     fn describe_entry(id: ModuleId, entry: &RegisteredModule) -> ModuleDescriptor {
@@ -912,6 +943,7 @@ mod tests {
             max_active: Arc::new(AtomicUsize::new(0)),
             stop_delay: Duration::ZERO,
         });
+        let weak = Arc::downgrade(&web_mod);
         reg.register(web_mod, true).await;
         reg.set_enabled(ModuleId::Web, true).await.unwrap();
 
@@ -922,6 +954,10 @@ mod tests {
         );
         assert!(reg.is_enabled_sync(ModuleId::Web));
         reg.shutdown_all(Duration::from_secs(1)).await;
+        assert!(weak.upgrade().is_none());
+        // list() also reports unavailable compile-time module IDs.
+        assert!(reg.modules.read().await.is_empty());
+        assert!(!reg.is_compiled_sync(ModuleId::Web));
     }
 
     #[tokio::test]
@@ -1286,5 +1322,53 @@ mod tests {
         assert_eq!(final_retry, ModuleState::Failed);
         assert_eq!(runs_retry.load(Ordering::SeqCst), 3);
         reg.shutdown_all(Duration::from_secs(1)).await;
+    }
+
+    #[tokio::test]
+    async fn enabled_predicate_tracks_enable_state_cancellation_and_registry_drop() {
+        let cancel = CancellationToken::new();
+        let reg = ModuleRegistry::new(EventBus::default(), cancel.clone());
+        let pred = reg.enabled_predicate(ModuleId::MediaFeeds);
+        assert!(!pred());
+
+        let m = Arc::new(CountingModule {
+            id: ModuleId::MediaFeeds,
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::new(AtomicUsize::new(0)),
+            stop_delay: Duration::ZERO,
+        });
+        let weak_mod = Arc::downgrade(&m);
+        reg.register(m, false).await;
+        assert!(!pred());
+
+        reg.set_enabled(ModuleId::MediaFeeds, true).await.unwrap();
+        assert!(pred());
+
+        reg.set_enabled(ModuleId::MediaFeeds, false).await.unwrap();
+        assert!(!pred());
+
+        reg.set_enabled(ModuleId::MediaFeeds, true).await.unwrap();
+        assert!(pred());
+
+        cancel.cancel();
+        assert!(!pred());
+
+        reg.shutdown_all(Duration::from_secs(1)).await;
+        drop(reg);
+        assert!(weak_mod.upgrade().is_none());
+
+        let uncancelled = CancellationToken::new();
+        let reg2 = ModuleRegistry::new(EventBus::default(), uncancelled);
+        reg2.register(
+            Arc::new(EarlyExitModule {
+                id: ModuleId::MediaFeeds,
+            }),
+            true,
+        )
+        .await;
+        let pred2 = reg2.enabled_predicate(ModuleId::MediaFeeds);
+        assert!(pred2());
+        drop(reg2);
+        assert!(!pred2());
     }
 }

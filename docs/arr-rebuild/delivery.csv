@@ -1,0 +1,93 @@
+task,milestone,lead,output,requires,if_in_scope,rust,primary_workflows,plan
+P00-A,baseline,verification,Candidate identity,,,R10 R11,,00-scope-and-evidence.md#execution-sequence
+P00-B,baseline,transition,Consumers and obligations,P00-A,,R10 R11,,00-scope-and-evidence.md#execution-sequence
+P00-C,baseline,verification,Reference behavior and invalidation,P00-B,,R10,,00-scope-and-evidence.md#execution-sequence
+P00-D,baseline,transition,Installation scope decision,P00-C,,R11,,00-scope-and-evidence.md#execution-sequence
+P01-A,safety,storage,Write authority inventory,P00-A,,R01 R11,,01-safety.md#execution-sequence
+P01-B,safety,storage,Interruption and restore,P01-A,,R01,maintainerr.retention,01-safety.md#execution-sequence
+P01-C,safety,media,Publication and reader identity,P01-A,,R01 R02,,01-safety.md#execution-sequence
+P01-D,safety,runtime,Honest effects and refusals,P01-A,,R11,,01-safety.md#execution-sequence
+P02-A,safety,media,Foreign lease reproduction,P00-A,,R01,,02-durable-jobs.md#execution-sequence
+P02-B,safety,database,Claim ownership at commit,P01-A P02-A,,R01,,02-durable-jobs.md#execution-sequence
+P02-C,safety,clients,Dispatch recovery and replay,P01-A,,R04 R05,torrent.receipt,02-durable-jobs.md#execution-sequence
+P02-D,safety,media,Publication and delivery receipts,P01-C P02-B P02-C,,R01 R04 R05,usenet.recovery,02-durable-jobs.md#execution-sequence
+P03-A,library,indexers,Configuration and credential scope,P00-C P01-A P02-C,,R10,prowlarr.config,03-indexers-and-policy.md#execution-sequence
+P03-B,library,indexers,Provider search and paging,P03-A,,R10,jackett.search nzbhydra2.group,03-indexers-and-policy.md#execution-sequence
+P03-C,library,indexers,Managed application changes,P03-A,,R10,prowlarr.sync,03-indexers-and-policy.md#execution-sequence
+P03-D,library,policy,Scoring and delayed dispatch,P03-B,P03-C,R10,configarr.policy profilarr.policy recyclarr.policy trash.quality,03-indexers-and-policy.md#execution-sequence
+P04-A,safety,runtime,Transmission reload verdict,P00-A,,R10,transmission.transfer,04-bittorrent.md#execution-sequence
+P04-B,safety,clients,Endpoint and vault identity,P01-A P02-C,P04-A,R05,qbittorrent.transfer,04-bittorrent.md#execution-sequence
+P04-C,library,clients,Stopped handoff receipt,P00-C P04-B,,R05,,04-bittorrent.md#execution-sequence
+P04-D,consumers,guardian,Seeding and guarded operations,P01-B P04-B,P04-C P07-C P07-D,R01 R05 R09 R11,cleanuparr.stalled cross_seed.inject decluttarr.duplicates guardian.cleanup swaparr.queue,04-bittorrent.md#execution-sequence
+P04-E,library,clients,Racer Maker and client policies,P00-C P04-B,,R05,autobrr.announce maker.create qbit_manage.classify,04-bittorrent.md#execution-sequence
+P04-F,baseline,transition,Preserve unsupported client inventory,P00-B,,R11,aria2.transfer deluge.transfer monarr_bt.migrate rtorrent.transfer,04-bittorrent.md#execution-sequence
+P05-A,library,usenet,Native intake and duplicate policy,P00-C P01-A P02-C,,R04,,05-native-usenet.md#execution-sequence
+P05-B,library,usenet,Article recovery and failover,P05-A,,R04,,05-native-usenet.md#execution-sequence
+P05-C,library,kernel,Native scheduling under pressure,P05-A,,R01 R04,,05-native-usenet.md#execution-sequence
+P05-D,library,archive,Repair and quarantine,P05-A,,R01 R03,,05-native-usenet.md#execution-sequence
+P05-E,library,usenet,Native output and replay,P02-D P05-B P05-C P05-D,,R03 R04,nzbget.native sabnzbd.native,05-native-usenet.md#execution-sequence
+P05-F,consumers,usenet,Optional processing and history,P05-E,,R01 R03 R04,,05-native-usenet.md#execution-sequence
+P06-A,library,runtime,Reject retired queue routes,P00-C P01-A P02-C,,R04,,06-remote-usenet.md#execution-sequence
+P06-B,library,recovery,Quarantine retired jobs,P06-A,,R04,,06-remote-usenet.md#execution-sequence
+P06-C,library,transition,Generate native settings offline,P01-C P06-A,,R04,,06-remote-usenet.md#execution-sequence
+P06-D,library,usenet,Protected native delivery without predecessors,P02-D P03-D P05-E P06-B P06-C,,R04,nzbget.transfer sabnzbd.transfer,06-remote-usenet.md#execution-sequence
+P07-A,library,media,Target and variant identity,P00-C P01-C,,R02,,07-tv-and-movies.md#execution-sequence
+P07-B,library,media,Search and backlog decisions,P03-D P07-A,,R10,huntarr.backlog,07-tv-and-movies.md#execution-sequence
+P07-C,library,media,Plain pack and movie on initial routes,P02-D P07-B,P04-B P05-E,R02 R04 R05,sonarr.monitor radarr.upgrade,07-tv-and-movies.md#execution-sequence
+P07-D,library,media,Alternate route and stale ownership with predecessors absent,P02-D P07-B,P04-B P06-D,R02 R04 R05,,07-tv-and-movies.md#execution-sequence
+P07-E,library,media,Command effects and restore,P01-D P07-A,P07-C P07-D,R02 R11,radarr.v3.command.backup radarr.v3.command.renamemovie sonarr.v3.command.backup sonarr.v3.command.renameseries sonarr.v3.command.rescanseries,07-tv-and-movies.md#execution-sequence
+P08-A,safety,requests,Principal and quota decision,P00-A P01-A,,R10,requests.scope,08-requests-and-compatibility.md#execution-sequence
+P08-B,safety,requests,Approval and provisioning replay,P02-B P02-C P08-A,,R01,,08-requests-and-compatibility.md#execution-sequence
+P08-C,consumers,transition,Source request migration,P00-C P08-A,,R11,jellyseerr.migrate overseerr.migrate,08-requests-and-compatibility.md#execution-sequence
+P08-D,consumers,requests,Fulfillment and availability,P01-D P02-D P08-B,P07-C P07-D,R04 R05,seerr.fulfillment,08-requests-and-compatibility.md#execution-sequence
+P08-E,consumers,web,Consumer readback and request identity,P00-C P08-D,P07-E P08-C,R04 R10,bots.actions mobile.compatibility ombi.request,08-requests-and-compatibility.md#execution-sequence
+P08-F,consumers,web,Inbound downloader consumer trials,P00-C P02-D P05-E,,R04 R10,,08-requests-and-compatibility.md#execution-sequence
+P09-A,consumers,postprocess,Acquire one processing claim,P01-C P02-D,P07-C P07-D,R01,,09-post-processing.md#execution-sequence
+P09-B,consumers,archive,Extraction ownership and archive replay,P09-A,P05-D P05-E P06-C P07-C P07-D,R01 R03 R04,unpackerr.extract,09-post-processing.md#execution-sequence
+P09-C,consumers,postprocess,Subtitle alignment and rollback,P09-A,,R02 R06,bazarr.upgrade,09-post-processing.md#execution-sequence
+P09-D,consumers,postprocess,Conversion and integrity recovery,P09-A,,R01 R02,checkrr.inspect fileflows.recipe tdarr.convert unmanic.convert,09-post-processing.md#execution-sequence
+P09-E,consumers,kernel,Concurrent worker cancellation,P09-A,P09-B P09-C P09-D,R01 R02 R03,,09-post-processing.md#execution-sequence
+P10-A,catalog,media,Interrupted occurrence publication,P08-D P09-A,P09-B P09-C P09-D,R02,,10-music.md#execution-sequence
+P10-B,catalog,catalog,Shared domain registration,P10-A,,R02 R10,,10-music.md#execution-sequence
+P10-C,catalog,catalog,Music identity and migration,P00-C P10-B,,R02,,10-music.md#execution-sequence
+P10-D,catalog,media,Album acquisition and upgrade,P03-D P10-C,,R02,catalog.tracks,10-music.md#execution-sequence
+P10-E,catalog,web,Music client and transfer compatibility,P10-D,P08-E,R02 R10,lidarr.album slskd.transfer soularr.match,10-music.md#execution-sequence
+P11-A,catalog,catalog,Edition and root mapping,P00-C,,R10 R11,readarr.migrate,11-books-and-audio.md#execution-sequence
+P11-B,catalog,postprocess,Book content and audio validation,P09-A,P09-B,R02 R03,,11-books-and-audio.md#execution-sequence
+P11-C,catalog,media,Edition and narration recovery,P03-D P10-B P11-A P11-B,,R02 R03,catalog.editions chaptarr.acquire listenarr.narration shelfmark.search,11-books-and-audio.md#execution-sequence
+P11-D,catalog,catalog,Reader delivery and progress,P11-C,,R02 R10,audiobookshelf.playback calibre.handoff,11-books-and-audio.md#execution-sequence
+P12-A,catalog,catalog,Issue and translation identity,P00-C,,R10,catalog.translation,12-comics-and-manga.md#execution-sequence
+P12-B,catalog,archive,Page decoding and sequence,P09-A,P09-B,R03,,12-comics-and-manga.md#execution-sequence
+P12-C,catalog,media,Collection publication and upgrades,P03-D P10-B P12-A P12-B,,R03,catalog.collection kaizoku.chapter kapowarr.coverage mylar3.issue suwayomi.archive,12-comics-and-manga.md#execution-sequence
+P12-D,catalog,catalog,Reader progress and revision,P12-C,,R03 R10,komga.refresh,12-comics-and-manga.md#execution-sequence
+P13-A,safety,runtime,Restricted denial coverage,P00-A,,R01 R10,whisparr.isolate,13-specialized-catalogs.md#execution-sequence
+P13-B,catalog,runtime,Isolated restricted catalog review,P10-B P13-A P15-A,,R01 R02 R09,,13-specialized-catalogs.md#execution-sequence
+P13-C,catalog,catalog,Sports identity and rescheduling,P00-C,,R10,sportarr.calendar,13-specialized-catalogs.md#execution-sequence
+P13-D,catalog,media,Sports replay acquisition,P03-D P10-B P13-C,,R02,,13-specialized-catalogs.md#execution-sequence
+P13-E,catalog,livetv,Sports recorder arbitration,P13-D P15-D,,R01 R09,,13-specialized-catalogs.md#execution-sequence
+P14-A,safety,storage,Feed and channel deletion containment,P01-A,,R01 R07,,14-feeds.md#execution-sequence
+P14-B,safety,storage,Reversible archive retention,P01-B P01-C P02-D P14-A,,R01 R07,,14-feeds.md#execution-sequence
+P14-C,library,feeds,Subscription and occurrence identity,P00-A,,R07,,14-feeds.md#execution-sequence
+P14-D,library,feeds,Podcast acquisition and replay,P00-C P14-B P14-C,,R01 R07,podgrab.archive,14-feeds.md#execution-sequence
+P14-E,library,feeds,Presets and playlist publication,P00-C P14-B P14-C,,R01 R07,pinchflat.archive ytdl_sub.archive,14-feeds.md#execution-sequence
+P15-A,consumers,mediaserver,Source revision and authorization,P08-A P09-A,P09-B P09-C P09-D,R01 R02 R09,,15-playback-and-live-tv.md#execution-sequence
+P15-B,consumers,ui,Player and stream behavior,P15-A,,R01 R09,,15-playback-and-live-tv.md#execution-sequence
+P15-C,consumers,mediaserver,External media visibility,P15-A,,R02 R09,emby.playback jellyfin.playback plex.refresh,15-playback-and-live-tv.md#execution-sequence
+P15-D,consumers,livetv,Recording and VOD recovery,P15-A,,R01 R02 R09,dispatcharr.dvr,15-playback-and-live-tv.md#execution-sequence
+P15-E,consumers,livetv,Guide and scheduled playout,P15-D,,R01 R09,tunarr.playout,15-playback-and-live-tv.md#execution-sequence
+P15-F,consumers,ui,Globe interaction and rendering,P00-C,,R09 R10,,15-playback-and-live-tv.md#execution-sequence
+P16-A,consumers,operations,History and role-filtered dashboards,P02-D P08-A,P15-C,R10,exportarr.metrics homarr.dashboard tautulli.history tracearr.history,16-library-operations.md#execution-sequence
+P16-B,consumers,operations,Remote edits and recommendations,P15-A P16-A,P15-C,R11,kometa.overlay pulsarr.watchlist suggestarr.recommend,16-library-operations.md#execution-sequence
+P16-C,consumers,operations,Recipient and invitation identity,P02-D P08-A,P15-C,R11,notifiarr.delivery wizarr.invitation,16-library-operations.md#execution-sequence
+P16-D,consumers,runtime,Read-only diagnosis and stop rules,P02-D P08-A,,R08,,16-library-operations.md#execution-sequence
+P16-E,qualification,operations,Last-stage reversible cleanup,P01-B P08-D P09-A P15-A P16-A,P04-D P14-B P15-C P16-B P16-C,R01 R11,janitorr.retention,16-library-operations.md#execution-sequence
+P17-A,qualification,runtime,Deployment manifest and budgets,P00-B,,R01 R10 R11,runtime.helpers,17-release-readiness.md#execution-sequence
+P17-B,qualification,runtime,Profile packaging and access,P17-A,P15-B,R09 R10 R11,runtime.credentials runtime.ingress runtime.schedules,17-release-readiness.md#execution-sequence
+P17-C,qualification,storage,Independent restart and restore,P01-B P02-D P17-A,,R01 R11,deployment.restore runtime.storage,17-release-readiness.md#execution-sequence
+P17-D,qualification,kernel,Matched workload measurements,P17-A,P04-D P05-C P09-E P15-B P15-D,R01 R09 R11,,17-release-readiness.md#execution-sequence
+P17-E,qualification,verification,Per-instance release review,P00-D P01-D P17-B P17-C P17-D,P03-D P04-C P04-D P04-E P04-F P05-E P05-F P06-D P07-C P07-D P07-E P08-E P08-F P09-E P10-E P11-D P12-D P13-A P13-B P13-D P13-E P14-D P14-E P15-B P15-C P15-D P15-E P15-F P16-A P16-B P16-C P16-D P16-E,R10 R11,,17-release-readiness.md#execution-sequence
+P18-A,safety,transition,Apply and reversal consistency,P01-A,P04-B P06-A,R04 R05 R11,,18-cutover.md#execution-sequence
+P18-B,qualification,transition,Instance eligibility and blockers,P00-D P01-D,,R11,,18-cutover.md#execution-sequence
+P18-C,qualification,transition,Shadow comparison and writer switch,P17-E P18-A P18-B,,R11,,18-cutover.md#execution-sequence
+P18-D,qualification,transition,Handback under interruption,P18-C,,R11,,18-cutover.md#execution-sequence
+P18-E,qualification,transition,Disposition and retained dependencies,P18-D,,R11,transition.apply,18-cutover.md#execution-sequence

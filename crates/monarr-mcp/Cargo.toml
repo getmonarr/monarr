@@ -23,3 +23,8 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+
+[build-dependencies]
+quote = "1"
+serde_json.workspace = true
+syn = { version = "2", features = ["full", "extra-traits"] }

@@ -720,6 +720,23 @@ impl FilterRateLimiter {
         q.push_back(now);
         Ok(())
     }
+
+    pub(crate) fn record_at(&mut self, filter_id: &str, at: DateTime<Utc>) {
+        let now = Utc::now();
+        let week_cutoff = now - ChronoDuration::days(7);
+        if at < week_cutoff {
+            return;
+        }
+        let q = self.windows.entry(filter_id.to_string()).or_default();
+        while q.front().is_some_and(|t| *t < week_cutoff) {
+            q.pop_front();
+        }
+        let pos = q.partition_point(|t| *t <= at);
+        q.insert(pos, at);
+        while q.len() > MAX_RATE_TIMESTAMPS_PER_FILTER {
+            q.pop_front();
+        }
+    }
 }
 
 /// Bounded in-memory duplicate release detector keyed by `tracker_key:title` / `tracker_key:info_hash`.
@@ -741,6 +758,10 @@ impl DuplicateAnnounceCache {
         }
     }
 
+    pub fn capacity(&self) -> usize {
+        self.seen.capacity()
+    }
+
     pub fn check_and_record(
         &mut self,
         tracker_key: &str,
@@ -748,33 +769,72 @@ impl DuplicateAnnounceCache {
         info_hash: Option<&str>,
         window_hours: u32,
     ) -> bool {
-        let now = Utc::now();
-        let cutoff = now - ChronoDuration::hours(i64::from(window_hours.max(1)));
-        let title_key = format!(
-            "t:{}:{}",
-            tracker_key.trim().to_ascii_lowercase(),
-            title.trim().to_ascii_lowercase()
-        );
-        if let Some(ts) = self.seen.get(&title_key).copied() {
-            if ts >= cutoff {
-                return true;
-            }
-        }
-        if let Some(ih) = info_hash.map(str::trim).filter(|s| !s.is_empty()) {
-            let ih_key = format!(
-                "h:{}:{}",
-                tracker_key.trim().to_ascii_lowercase(),
-                ih.to_ascii_lowercase()
-            );
-            if let Some(ts) = self.seen.get(&ih_key).copied() {
-                if ts >= cutoff {
-                    return true;
-                }
-            }
-            self.seen.insert(ih_key, now);
-        }
-        self.seen.insert(title_key, now);
+        let Some(keys) = self.unseen(tracker_key, title, info_hash, window_hours) else {
+            return true;
+        };
+        self.record(keys);
         false
+    }
+
+    /// Callers hold the same cache lock from lookup through admission. A
+    /// rejected release must not extend a window or displace an accepted key.
+    pub(crate) fn unseen(
+        &self,
+        tracker_key: &str,
+        title: &str,
+        info_hash: Option<&str>,
+        window_hours: u32,
+    ) -> Option<AnnounceKeys> {
+        let cutoff = dedup_cutoff(Utc::now(), window_hours);
+        let keys = AnnounceKeys::new(tracker_key, title, info_hash);
+        let seen = |key: &String| self.seen.peek(key).is_some_and(|ts| *ts >= cutoff);
+        if seen(&keys.title) || keys.hash.as_ref().is_some_and(seen) {
+            return None;
+        }
+        Some(keys)
+    }
+
+    pub(crate) fn record(&mut self, keys: AnnounceKeys) {
+        self.record_at(keys, Utc::now());
+    }
+
+    pub(crate) fn record_at(&mut self, keys: AnnounceKeys, recorded_at: DateTime<Utc>) {
+        if let Some(hash) = keys.hash {
+            self.insert_if_newer(hash, recorded_at);
+        }
+        self.insert_if_newer(keys.title, recorded_at);
+    }
+
+    fn insert_if_newer(&mut self, key: String, recorded_at: DateTime<Utc>) {
+        if self
+            .seen
+            .peek(&key)
+            .is_none_or(|existing| recorded_at > *existing)
+        {
+            self.seen.insert(key, recorded_at);
+        }
+    }
+}
+
+pub(crate) fn dedup_cutoff(now: DateTime<Utc>, window_hours: u32) -> DateTime<Utc> {
+    now.checked_sub_signed(ChronoDuration::hours(i64::from(window_hours.max(1))))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+pub(crate) struct AnnounceKeys {
+    title: String,
+    hash: Option<String>,
+}
+
+impl AnnounceKeys {
+    pub(crate) fn new(tracker_key: &str, title: &str, info_hash: Option<&str>) -> Self {
+        let tracker = tracker_key.trim().to_ascii_lowercase();
+        let title = format!("t:{tracker}:{}", title.trim().to_ascii_lowercase());
+        let hash = info_hash
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|h| format!("h:{tracker}:{}", h.to_ascii_lowercase()));
+        Self { title, hash }
     }
 }
 

@@ -7,22 +7,35 @@ use std::collections::BTreeMap;
 
 pub const MAX_RECYCLARR_YAML_BYTES: usize = 256 * 1024;
 
+/// Never expand an anchored credential into a field shown in the preview.
+/// These profiles need no YAML references. A literal can use Unicode escapes.
+pub(super) fn reject_yaml_aliases(yaml: &str) -> Result<()> {
+    if yaml.contains('&') && yaml.contains('*') {
+        return Err(MonarrError::Parse(
+            "YAML anchors and aliases are unsupported in policy input".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YamlImportResult {
     pub imported_configs: Vec<PolicySyncConfigRow>,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub changed_config_ids: Vec<String>,
     pub preview_diff_ready: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawRecyclarrRoot {
     radarr: BTreeMap<String, RawInstanceConfig>,
     sonarr: BTreeMap<String, RawInstanceConfig>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawInstanceConfig {
     #[allow(dead_code)]
     base_url: Option<String>,
@@ -38,7 +51,7 @@ struct RawInstanceConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum RawIncludeEntry {
     Simple(String),
     Object {
@@ -56,7 +69,7 @@ pub struct ParsedQualityDefinitionSpec {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawQualityDefinition {
     #[serde(rename = "type")]
     def_type: Option<String>,
@@ -71,7 +84,7 @@ pub struct ParsedResetUnmatched {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ParsedUpgradeSpec {
     pub allowed: Option<bool>,
     pub until_quality: Option<String>,
@@ -101,7 +114,7 @@ pub struct ParsedQualityProfileSpec {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawQualityProfile {
     name: Option<String>,
     trash_id: Option<String>,
@@ -115,7 +128,7 @@ struct RawQualityProfile {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum RawResetUnmatched {
     Bool(bool),
     Obj {
@@ -127,7 +140,7 @@ enum RawResetUnmatched {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum RawQualityEntry {
     Name(String),
     Detailed {
@@ -155,14 +168,14 @@ pub struct ParsedCustomFormatBlock {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawCustomFormatBlock {
     trash_ids: Vec<String>,
     assign_scores_to: Vec<RawAssignScoresTo>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum RawAssignScoresTo {
     Name(String),
     Obj {
@@ -173,7 +186,7 @@ enum RawAssignScoresTo {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawMediaNaming {
     folder: Option<String>,
     movie: Option<RawRadarrMovieNaming>,
@@ -183,14 +196,14 @@ struct RawMediaNaming {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawRadarrMovieNaming {
     rename: Option<bool>,
     standard: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct RawSonarrEpisodeNaming {
     rename: Option<bool>,
     standard: Option<String>,
@@ -214,8 +227,14 @@ pub fn parse_recyclarr_yaml(
         return Err(MonarrError::Parse("recyclarr.yml payload is empty".into()));
     }
 
-    let root: RawRecyclarrRoot = serde_yaml_ng::from_str(yaml)
-        .map_err(|e| MonarrError::Parse(format!("invalid recyclarr.yml syntax: {e}")))?;
+    reject_yaml_aliases(yaml)?;
+    let root: RawRecyclarrRoot = serde_yaml_ng::from_str(yaml).map_err(|e| {
+        // Parser diagnostics can quote a secret or endpoint from the input.
+        let line = e.location().map_or(0, |loc| loc.line());
+        MonarrError::Parse(format!(
+            "invalid or unsupported recyclarr.yml field near line {line}"
+        ))
+    })?;
 
     let mut imported_configs = Vec::new();
     let mut warnings = Vec::new();
@@ -226,7 +245,6 @@ pub fn parse_recyclarr_yaml(
             MediaKind::Movie,
             &instance_name,
             inst,
-            yaml,
             source_repo,
             source_branch,
             now,
@@ -240,7 +258,6 @@ pub fn parse_recyclarr_yaml(
             MediaKind::Tv,
             &instance_name,
             inst,
-            yaml,
             source_repo,
             source_branch,
             now,
@@ -256,9 +273,10 @@ pub fn parse_recyclarr_yaml(
     }
 
     Ok(YamlImportResult {
+        changed_config_ids: imported_configs.iter().map(|row| row.id.clone()).collect(),
         imported_configs,
+        preview_diff_ready: warnings.is_empty(),
         warnings,
-        preview_diff_ready: true,
     })
 }
 
@@ -267,12 +285,19 @@ fn build_instance_config(
     kind: MediaKind,
     instance_name: &str,
     inst: RawInstanceConfig,
-    raw_yaml: &str,
     source_repo: &str,
     source_branch: &str,
     now: chrono::DateTime<Utc>,
     warnings: &mut Vec<String>,
 ) -> PolicySyncConfigRow {
+    if instance_name.trim().is_empty()
+        || inst.quality_profiles.iter().any(|p| p.name.as_deref().is_none_or(|v| v.trim().is_empty())
+            && p.trash_id.as_deref().is_none_or(|v| v.trim().is_empty()))
+        || inst.custom_formats.iter().any(|cf| cf.trash_ids.is_empty() || cf.trash_ids.iter().any(|id|id.trim().is_empty()))
+        || inst.include.iter().any(|inc| matches!(inc, RawIncludeEntry::Object {template,config} if template.is_some() == config.is_some()))
+    {
+        warnings.push("unresolved or ambiguous policy inputs".into());
+    }
     let mut def_type = inst
         .quality_definition
         .as_ref()
@@ -446,7 +471,7 @@ fn build_instance_config(
         naming_preset_json,
         quality_profiles_json: serde_json::to_value(&profiles).unwrap_or_else(|_| json!([])),
         custom_formats_json: cf_payload,
-        raw_yaml: Some(raw_yaml.to_string()),
+        raw_yaml: None,
         updated_at: now,
     }
 }
@@ -695,6 +720,13 @@ sonarr:
 "#;
         let parsed = parse_recyclarr_yaml(yaml, "TRaSH-Guides/Guides", "master").unwrap();
         assert!(parsed.preview_diff_ready);
+        assert!(parsed
+            .imported_configs
+            .iter()
+            .all(|row| row.raw_yaml.is_none()));
+        assert!(!serde_json::to_string(&parsed)
+            .unwrap()
+            .contains("secret-ignored"));
         assert_eq!(parsed.imported_configs.len(), 2);
 
         let mv = parsed

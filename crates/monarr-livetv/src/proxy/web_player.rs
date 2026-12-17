@@ -171,6 +171,20 @@ async fn watch_channel_handler(
         Ok(_) => return (StatusCode::NOT_FOUND, "Live TV channel not found").into_response(),
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    let hw_accel = parse_hwaccel_override(None, st.engine.config().hw_accel);
+    if let Some(resp) = crate::playout::try_open_playout_stream_response(
+        &st.engine,
+        &channel,
+        crate::playout::PlayoutStreamOutput::WebFmp4 {
+            mode_transcode: mode == "transcode",
+            hw_accel,
+        },
+        method == Method::HEAD,
+    )
+    .await
+    {
+        return resp;
+    }
     if method == Method::HEAD {
         return fmp4_head_response();
     }

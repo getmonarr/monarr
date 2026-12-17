@@ -3,6 +3,17 @@ use super::*;
 
 impl MonarrRuntime {
     #[cfg(feature = "bt-external")]
+    pub(super) fn configured_transmissions(
+        cfg: &MonarrConfig,
+    ) -> Result<Vec<Arc<TransmissionBackend>>> {
+        cfg.validate_transmission_instances()?;
+        cfg.clients
+            .transmission_configs()
+            .map(|(id, config)| TransmissionBackend::new_named(id, config.clone()).map(Arc::new))
+            .collect()
+    }
+
+    #[cfg(feature = "bt-external")]
     pub(crate) async fn reconcile_external_transfer_backends(
         &self,
         cfg: &MonarrConfig,
@@ -45,22 +56,26 @@ impl MonarrRuntime {
             }
         }
 
-        self.transfers
-            .unregister_backend_kind(monarr_core::TransferBackendKind::Transmission)
-            .await;
+        let transmissions = Self::configured_transmissions(cfg)?;
 
+        // Backend objects update their endpoint in place. Tuner writes take
+        // a shared lease across read/modify/verify, so a reload cannot redirect
+        // the second half of a transaction to a different client.
+        let mut backends = self.bt_external_backends.write().await;
+        let tuner_keys: std::collections::HashSet<_> = qbit_cfgs
+            .iter()
+            .filter(|_| enabled)
+            .map(Self::qbit_tuner_key)
+            .collect();
         let mut next_ext: Vec<Arc<dyn monarr_core::TransferBackend>> = Vec::new();
         if enabled {
             self.transfers.replace_qbit_instances(qbit_cfgs).await?;
             for qb in self.transfers.qbit_backends().await {
                 next_ext.push(qb);
             }
-            if let Some(ref tr_cfg) = cfg.clients.transmission {
-                let tr: Arc<dyn monarr_core::TransferBackend> =
-                    Arc::new(TransmissionBackend::new(tr_cfg.clone())?);
-                self.transfers.register_backend(Arc::clone(&tr)).await;
-                next_ext.push(tr);
-            }
+            self.transfers
+                .replace_transmission_instances(&transmissions)
+                .await;
         } else {
             self.transfers.replace_qbit_instances(Vec::new()).await?;
             for qb_cfg in qbit_cfgs {
@@ -68,13 +83,16 @@ impl MonarrRuntime {
                     next_ext.push(Arc::new(qb));
                 }
             }
-            if let Some(ref tr_cfg) = cfg.clients.transmission {
-                if let Ok(tr) = TransmissionBackend::new(tr_cfg.clone()) {
-                    next_ext.push(Arc::new(tr));
-                }
-            }
+            self.transfers.replace_transmission_instances(&[]).await;
         }
-        *self.bt_external_backends.write().await = next_ext;
+        for client in transmissions {
+            next_ext.push(client);
+        }
+        *backends = next_ext;
+        self.qbit_tuners
+            .lock()
+            .await
+            .retain(|key, _| tuner_keys.contains(key));
         self.globe_inputs_cache.invalidate();
         Ok(())
     }
@@ -435,219 +453,514 @@ impl MonarrRuntime {
         Ok(())
     }
 
-    /// Unified verified `SafeHardlink` removal (supports dry-run preview and live commit):
-    /// 1. Inspects all target transfers and all sibling active transfers across every backend/instance.
-    /// 2. Translates remote paths -> local host paths using each instance's `path_mappings`.
-    /// 3. Protects both library/cross-seed hardlinks (`nlink > 1`) AND same-file cross-seed siblings
-    ///    seeded by any other transfer instance (even when `nlink == 1`).
-    /// 4. On live commit, removes the torrent(s) from the client with `DeletePolicy::TorrentOnly`
-    ///    (`deleteFiles=false`) and unlinks only verified `nlink == 1` unshared files confined inside
-    ///    each transfer's translated save root via `StorageEngine::delete_with_policy_under_root`,
-    ///    followed by best-effort empty subdirectory cleanup.
     #[cfg(any(
         feature = "bt-external",
         feature = "usenet",
         feature = "crossseed",
         feature = "guardian"
     ))]
-    pub(super) async fn execute_safe_hardlink_remove(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn remove_attempts_reviewed(
         &self,
+        instance_id: Option<&str>,
         hashes: &[String],
+        policy: DeletePolicy,
         dry_run: bool,
+        expected: Option<&monarr_core::TransferAttemptRef>,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
     ) -> Result<Value> {
-        use std::collections::HashSet;
-        use std::path::{Path, PathBuf};
-
-        let target_set: HashSet<String> = hashes
-            .iter()
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| !h.is_empty())
-            .collect();
-        if target_set.is_empty() {
-            return Err(MonarrError::Parse("hashes cannot be empty".into()));
-        }
-
-        let all_transfers = self.transfers.list_transfers().await.unwrap_or_default();
-        let mut targets: Vec<TransferInfo> = Vec::new();
-        let mut siblings: Vec<TransferInfo> = Vec::new();
-        for t in all_transfers {
-            if target_set.contains(&t.info_hash.trim().to_ascii_lowercase()) {
-                targets.push(t);
-            } else {
-                siblings.push(t);
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        let _transition = (!dry_run)
+            .then(|| self.try_acquire_transition_read_gate("transfer_remove"))
+            .transpose()?;
+        if expected.is_none() {
+            self.ensure_transfers_visible_for_remove(hashes).await?;
+        } else if let Some(current) = expected {
+            if self.transfer_hash_is_restricted(&current.info_hash).await? {
+                return Err(MonarrError::Policy("unknown removal target".into()));
             }
         }
-
-        // Hydrate target files if empty so SafeHardlink never misses unshared files.
-        for t in &mut targets {
-            if t.files.is_empty() {
-                if let Ok(det) = self.transfers.inspect_transfer(&t.info_hash).await {
-                    t.files = det.info.files;
-                    if t.save_path.as_os_str().is_empty() {
-                        t.save_path = det.info.save_path;
-                    }
-                    if t.instance_id.is_empty() {
-                        t.instance_id = det.info.instance_id;
+        // A successful detach removes the target from the next inventory.
+        // Report replays as spent reviews even then. The router still checks
+        // current evidence and consumes the receipt atomically before apply.
+        if !dry_run {
+            if let Some(digest) = review_digest {
+                self.transfers.review_store.peek_for_apply(
+                    monarr_core::ReviewScopeKind::TransferRemove,
+                    principal,
+                    digest,
+                    chrono::Utc::now(),
+                )?;
+            }
+        }
+        let mut attempts = std::collections::HashMap::new();
+        let mut legacy_hnr_hashes = std::collections::HashSet::new();
+        let mut mixed_binding_hashes = std::collections::HashSet::new();
+        for raw in hashes {
+            let hash = raw.trim().to_ascii_lowercase();
+            if expected.is_none() {
+                if let Some(owner) = self.db.legacy_transfer_write(&hash).await? {
+                    if instance_id.is_some_and(|id| !id.eq_ignore_ascii_case(&owner.instance_id)) {
+                        return Err(MonarrError::Policy("transfer owner mismatch".into()));
                     }
                 }
             }
-        }
-
-        // Build cross-seed sibling protection sets across ALL active transfer instances.
-        let mut sibling_paths: HashSet<PathBuf> = HashSet::new();
-        let mut sibling_inodes: HashSet<(u64, u64)> = HashSet::new();
-        for other in &siblings {
-            let other_inst = (!other.instance_id.is_empty()).then_some(other.instance_id.as_str());
-            for f in &other.files {
-                let other_local = self
-                    .transfers
-                    .translate_remote_to_local_for_instance(other_inst, &f.path)
-                    .await
-                    .unwrap_or_else(|_| f.path.clone());
-                let canon =
-                    std::fs::canonicalize(&other_local).unwrap_or_else(|_| other_local.clone());
-                sibling_paths.insert(canon);
-                if let Ok(id) = StorageEngine::inspect_file(&other_local) {
-                    sibling_inodes.insert((id.dev, id.ino));
-                }
+            let bindings = self.db.find_transfer_bindings_by_hash(&hash).await?;
+            if bindings.iter().any(|b| b.hnr_protected) {
+                legacy_hnr_hashes.insert(hash.clone());
             }
-        }
-
-        let mut unlink_queue: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let mut total_files = 0usize;
-        let mut preserved_hardlinks = 0usize;
-        let mut preserved_siblings = 0usize;
-        let mut missing_or_skipped = 0usize;
-
-        for t in &targets {
-            let inst = (!t.instance_id.is_empty()).then_some(t.instance_id.as_str());
-            let local_save_root = self
-                .transfers
-                .translate_remote_to_local_for_instance(inst, &t.save_path)
-                .await
-                .unwrap_or_else(|_| t.save_path.clone());
-            for f in &t.files {
-                total_files += 1;
-                let local_p = self
-                    .transfers
-                    .translate_remote_to_local_for_instance(inst, &f.path)
-                    .await
-                    .unwrap_or_else(|_| f.path.clone());
-                let canon = std::fs::canonicalize(&local_p).unwrap_or_else(|_| local_p.clone());
-                let shared_with_sibling = sibling_paths.contains(&canon)
-                    || StorageEngine::inspect_file(&local_p)
-                        .ok()
-                        .is_some_and(|id| sibling_inodes.contains(&(id.dev, id.ino)));
-                if shared_with_sibling {
-                    preserved_siblings += 1;
-                    continue;
-                }
-                match self
-                    .storage
-                    .delete_with_policy_under_root(
-                        &local_save_root,
-                        &local_p,
-                        DeletePolicy::SafeHardlink,
-                        true,
-                    )
-                    .await
-                {
-                    Ok(outcome) if outcome.reason.starts_with("dry_run: eligible") => {
-                        unlink_queue.push((local_save_root.clone(), local_p));
-                    }
-                    Ok(outcome)
-                        if outcome.nlink_before > 1 || outcome.reason.starts_with("protected") =>
-                    {
-                        preserved_hardlinks += 1;
-                    }
-                    Ok(_) | Err(_) => {
-                        missing_or_skipped += 1;
-                    }
-                }
-            }
-        }
-
-        if dry_run {
-            return Ok(json!({
-                "ok": true,
-                "dry_run": true,
-                "delete_policy": "safe_hardlink",
-                "affected_transfers": hashes.len(),
-                "hashes": hashes,
-                "total_files_inspected": total_files,
-                "unshared_files_to_delete": unlink_queue.len(),
-                "hardlinks_preserved": preserved_hardlinks,
-                "crossseed_siblings_preserved": preserved_siblings,
-                "missing_or_skipped": missing_or_skipped,
-            }));
-        }
-
-        // Remove each torrent from its transfer backend with TorrentOnly (deleteFiles=false) first.
-        for h in hashes {
-            self.transfers
-                .control_transfer(h, TransferAction::Remove, DeletePolicy::TorrentOnly)
+            let hash_q = hash.clone();
+            let mixed_binding = self
+                .db
+                .with_conn(move |conn| {
+                    let has_imported: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM transfer_file_bindings WHERE lower(info_hash)=?1 AND imported_at IS NOT NULL)",
+                            [&hash_q],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let has_unresolved: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM transfer_file_bindings WHERE lower(info_hash)=?1 AND imported_at IS NULL)",
+                            [&hash_q],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(has_imported && has_unresolved)
+                })
                 .await?;
+            if mixed_binding {
+                mixed_binding_hashes.insert(hash.clone());
+            }
+
+            let mut rows = self
+                .db
+                .torrent_attempts_for_hash(&hash)
+                .await?
+                .into_iter()
+                .filter(|a| instance_id.is_none_or(|id| id.eq_ignore_ascii_case(&a.instance_id)));
+            if let Some(attempt) = rows.next() {
+                if rows.next().is_some()
+                    || attempt.remote_id.is_none()
+                    || (expected.is_none() && attempt.generation > 1)
+                {
+                    return Err(MonarrError::Policy(
+                        "removal requires a current attempt reference".into(),
+                    ));
+                }
+                if let Some(current) = expected {
+                    if attempt.reference()? != *current {
+                        return Err(MonarrError::Policy("stale removal request".into()));
+                    }
+                }
+                attempts.insert(hash, attempt);
+            } else if expected.is_some() {
+                return Err(MonarrError::Policy("unknown removal target".into()));
+            }
         }
 
-        // Now unlink only verified nlink == 1 unshared files strictly under their save root.
-        let mut deleted_files = 0usize;
-        let mut parent_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for (save_root, path) in &unlink_queue {
-            match self
-                .storage
-                .delete_with_policy_under_root(save_root, path, DeletePolicy::SafeHardlink, false)
-                .await
-            {
-                Ok(outcome) if outcome.deleted => {
-                    deleted_files += 1;
-                    if let Some(parent) = path.parent() {
-                        if parent != save_root.as_path() {
-                            parent_dirs.push((save_root.clone(), parent.to_path_buf()));
+        // Collect short-lived SQLite facts BEFORE remote inventory or file operations.
+        let (lib_paths, lib_inodes, claimed_reader_hashes, claimed_reader_inodes) = self
+            .db
+            .with_conn(|conn| {
+                let mut paths = Vec::new();
+                let mut inodes = Vec::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT path, dev, ino FROM media_files WHERE superseded = 0",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for row in rows {
+                        let (p, dev, ino) =
+                            row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        paths.push(std::path::PathBuf::from(p));
+                        if dev >= 0 && ino > 0 {
+                            inodes.push((dev as u64, ino as u64));
                         }
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!(path = %path.display(), error = %e, "safe_hardlink verified unlink skipped");
+                let mut claim_hashes = std::collections::HashSet::new();
+                let mut claim_inodes = std::collections::HashSet::new();
+                {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT COALESCE(lower(m.source_info_hash), ''), m.dev, m.ino
+                             FROM reader_deliveries r
+                             JOIN media_files m ON m.id = r.media_file_id
+                             WHERE r.state = 'claimed'",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    for row in rows {
+                        let (h, dev, ino) =
+                            row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if !h.is_empty() {
+                            claim_hashes.insert(h);
+                        }
+                        if dev >= 0 && ino > 0 {
+                            claim_inodes.insert((dev as u64, ino as u64));
+                        }
+                    }
                 }
+                Ok((paths, inodes, claim_hashes, claim_inodes))
+            })
+            .await?;
+
+        let guardian_enabled = self.registry.enabled_predicate(ModuleId::Guardian);
+        #[cfg(feature = "guardian")]
+        let (g_cfg, g_rules) = (
+            self.guardian.config(),
+            self.guardian.store().load_rule_set().await?,
+        );
+        #[cfg(feature = "guardian")]
+        let guardian_policy = serde_json::to_vec(&(&g_cfg, &g_rules))
+            .map_err(|err| MonarrError::Internal(err.to_string()))?;
+
+        #[cfg_attr(not(any(feature = "mediaserver", feature = "plex")), allow(unused_mut))]
+        let mut active_stream_sources: Vec<String> = Vec::new();
+        #[cfg(feature = "mediaserver")]
+        if self.gate(ModuleId::MediaServer).is_ok() && self.mediaserver.retention_stream_hold() {
+            active_stream_sources.push("mediaserver_stream".to_string());
+        }
+        #[cfg(feature = "plex")]
+        if self.gate(ModuleId::Plex).is_ok() && self.plex.retention_stream_hold() {
+            active_stream_sources.push("plex_stream".to_string());
+        }
+
+        let now = chrono::Utc::now();
+        let mut target_facts: std::collections::HashMap<String, monarr_core::SafetyEvidenceFacts> =
+            std::collections::HashMap::new();
+        let mut observed = std::collections::HashMap::new();
+        {
+            let fresh_inventory = self.transfers.list_transfers_fresh(true).await?;
+            #[cfg(feature = "guardian")]
+            let guardian_healthy = self.removal_guardian_healthy().await;
+            let mut by_hash: std::collections::HashMap<String, Vec<TransferInfo>> =
+                std::collections::HashMap::new();
+            for row in fresh_inventory {
+                if instance_id.is_none_or(|id| row.instance_id.eq_ignore_ascii_case(id.trim())) {
+                    by_hash
+                        .entry(row.info_hash.trim().to_ascii_lowercase())
+                        .or_default()
+                        .push(row);
+                }
+            }
+            for raw in hashes {
+                let key = raw.trim().to_ascii_lowercase();
+                if observed.contains_key(&key) {
+                    continue;
+                }
+                let Some(mut candidates) = by_hash.remove(&key) else {
+                    return Err(MonarrError::NotFound(format!(
+                        "transfer '{key}' not found on selected instance"
+                    )));
+                };
+                if candidates.len() != 1 {
+                    return Err(MonarrError::Policy(format!(
+                        "ambiguous transfer '{key}', specify a unique instance_id"
+                    )));
+                }
+                let mut tr = candidates.remove(0);
+                observed.insert(key.clone(), tr.clone());
+                // Guardian and the router must inspect the same local inodes
+                // when the client sees a different mount prefix.
+                let backend = self
+                    .transfers
+                    .backend_for_instance(&tr.instance_id)
+                    .await
+                    .ok_or_else(|| MonarrError::Policy("transfer owner unavailable".into()))?;
+                for file in &mut tr.files {
+                    file.path = backend.translate_remote_to_local(&file.path)?;
+                }
+                let mut reader_sources = active_stream_sources.clone();
+                let db_claimed = claimed_reader_hashes.contains(&key);
+                if db_claimed {
+                    reader_sources.push("reader_deliveries:claimed".into());
+                }
+                #[cfg(feature = "guardian")]
+                if self.guardian.is_transfer_actively_read(&tr) {
+                    reader_sources.push("guardian_active_reader".into());
+                }
+
+                #[cfg(feature = "guardian")]
+                let facts = {
+                    let mut ctx =
+                        monarr_guardian::TransferSafetyContext::for_guardian(&g_cfg, &g_rules, now);
+                    ctx.instance_id = Some(tr.instance_id.clone());
+                    ctx.attempt_generation = attempts
+                        .get(&key)
+                        .and_then(|a| i64::try_from(a.generation).ok());
+                    ctx.delete_policy = Some(policy);
+                    ctx.legacy_hnr_protected = legacy_hnr_hashes.contains(&key);
+                    ctx.guardian_enabled = guardian_enabled();
+                    ctx.guardian_healthy = guardian_healthy;
+                    ctx.enforce_active_state_guard = false;
+                    ctx.library_owned_paths = lib_paths.clone();
+                    ctx.library_owned_inodes = lib_inodes.clone();
+                    ctx.active_readers = monarr_core::ActiveReaderEvidence {
+                        check_available: true,
+                        active_count: reader_sources.len(),
+                        blocks_detach: db_claimed || !reader_sources.is_empty(),
+                        sources: reader_sources,
+                    };
+                    ctx.writer_lease = monarr_core::WriterLeaseEvidence {
+                        lease_active: mixed_binding_hashes.contains(&key),
+                        locked_publication: false,
+                        owner_job_id: attempts.get(&key).map(|a| a.job_id.clone()),
+                        attempt_generation: ctx.attempt_generation,
+                    };
+                    let (decision, _, _) =
+                        monarr_guardian::evaluate_transfer_decision_with_context(&tr, &ctx, now);
+                    decision.facts
+                };
+                #[cfg(not(feature = "guardian"))]
+                let facts = {
+                    let _ = &lib_paths;
+                    let _ = &lib_inodes;
+                    let mut f = monarr_core::SafetyEvidenceFacts::default();
+                    f.instance_id = Some(tr.instance_id.clone());
+                    f.info_hash = tr.info_hash.clone();
+                    f.attempt_generation = attempts
+                        .get(&key)
+                        .and_then(|a| i64::try_from(a.generation).ok());
+                    f.delete_policy = Some(policy);
+                    f.legacy_hnr_protected = legacy_hnr_hashes.contains(&key);
+                    f.guardian_enabled = false;
+                    f.guardian_healthy = false;
+                    f.target_present = true;
+                    f.evidence_timestamp = Some(now);
+                    f
+                };
+                target_facts.insert(key, facts);
             }
         }
 
-        // Best-effort cleanup of empty subdirectories strictly inside save_root.
-        let canon_roots: HashSet<PathBuf> = parent_dirs
-            .iter()
-            .map(|(r, _)| std::fs::canonicalize(r).unwrap_or_else(|_| r.clone()))
-            .collect();
-        for (save_root, dir) in parent_dirs {
-            let root_canon = std::fs::canonicalize(&save_root).unwrap_or(save_root);
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut cur = Some(dir);
-                while let Some(d) = cur {
-                    let d_canon = std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone());
-                    if d_canon == root_canon || !d_canon.starts_with(&root_canon) {
-                        break;
-                    }
-                    if std::fs::remove_dir(&d).is_err() {
-                        break;
-                    }
-                    cur = d.parent().map(Path::to_path_buf);
+        type ReaderHook = std::sync::Arc<dyn Fn(&std::path::Path, u64, u64) -> bool + Send + Sync>;
+        let reader_hook: ReaderHook = {
+            let claimed_inodes = claimed_reader_inodes.clone();
+            #[cfg(feature = "guardian")]
+            let playback_hold = self.guardian.playback_hold();
+            #[cfg(feature = "plex")]
+            let plex = self.plex.clone();
+            #[cfg(feature = "mediaserver")]
+            let mediaserver = self.mediaserver.clone();
+            let check_plex = {
+                #[cfg(feature = "plex")]
+                {
+                    self.gate(ModuleId::Plex).is_ok()
                 }
+                #[cfg(not(feature = "plex"))]
+                {
+                    false
+                }
+            };
+            let check_ms = {
+                #[cfg(feature = "mediaserver")]
+                {
+                    self.gate(ModuleId::MediaServer).is_ok()
+                }
+                #[cfg(not(feature = "mediaserver"))]
+                {
+                    false
+                }
+            };
+            std::sync::Arc::new(move |_path, dev, ino| {
+                if claimed_inodes.contains(&(dev, ino)) {
+                    return true;
+                }
+                #[cfg(feature = "guardian")]
+                if playback_hold.as_ref().is_some_and(|check| check()) {
+                    return true;
+                }
+                #[cfg(feature = "plex")]
+                if check_plex && plex.retention_stream_hold() {
+                    return true;
+                }
+                #[cfg(feature = "mediaserver")]
+                if check_ms && mediaserver.retention_stream_hold() {
+                    return true;
+                }
+                let _ = (check_plex, check_ms);
+                false
             })
-            .await;
-        }
-        let _ = canon_roots;
+        };
 
-        self.globe_inputs_cache.invalidate();
-        Ok(json!({
-            "ok": true,
-            "dry_run": false,
-            "delete_policy": "safe_hardlink",
-            "affected_transfers": hashes.len(),
-            "hashes": hashes,
-            "deleted_files": deleted_files,
-            "hardlinks_preserved": preserved_hardlinks,
-            "crossseed_siblings_preserved": preserved_siblings,
-        }))
+        let report = self
+            .transfers
+            .remove_transfers_for_principal(
+                &self.storage,
+                instance_id,
+                hashes,
+                policy,
+                dry_run,
+                principal,
+                review_digest,
+                policy_digest,
+                &target_facts,
+                Some(reader_hook),
+                true,
+                None,
+                |t| {
+                    let key = t.info_hash.trim().to_ascii_lowercase();
+                    let old = observed.get(&key).ok_or_else(|| {
+                        MonarrError::Policy("missing verified transfer inventory".into())
+                    })?;
+                    if old.instance_id != t.instance_id
+                        || old.backend != t.backend
+                        || old.id != t.id
+                        || old.added_at != t.added_at
+                        || old.info_hash_v2 != t.info_hash_v2
+                        || old.category != t.category
+                        || old.tags != t.tags
+                        || old.save_path != t.save_path
+                        || old.state != t.state
+                        || old.client_state != t.client_state
+                        || old.tracker_status != t.tracker_status
+                        || !old
+                            .files
+                            .iter()
+                            .map(|f| (f.index, &f.path, f.size_bytes))
+                            .eq(t.files.iter().map(|f| (f.index, &f.path, f.size_bytes)))
+                    {
+                        return Err(MonarrError::Policy(
+                            "transfer changed during safety review; re-preview required".into(),
+                        ));
+                    }
+                    if let Some(job) = attempts.get(&key) {
+                        if !job.owns_live_row(t) {
+                            return Err(MonarrError::Policy("removal target changed".into()));
+                        }
+                    }
+                    self.gate(TransferRouter::module_id_for_backend_kind(t.backend))?;
+                    #[cfg(feature = "guardian")]
+                    if self.gate(ModuleId::Guardian).is_ok()
+                        && !self.guardian.is_hnr_satisfied(t, chrono::Utc::now())
+                    {
+                        return Err(MonarrError::Policy(format!(
+                            "HnR obligation active for '{}' on '{}', refusing removal",
+                            t.info_hash, t.instance_id
+                        )));
+                    }
+                    Ok(())
+                },
+                |t| {
+                    let key = t.info_hash.trim().to_ascii_lowercase();
+                    let expected = attempts.get(&key);
+                    let guardian_enabled = &guardian_enabled;
+                    #[cfg(feature = "guardian")]
+                    let guardian_policy = &guardian_policy;
+                    async move {
+                        self.ensure_mutations_allowed("transfer_remove_authority_recheck")
+                            .await?;
+                        self.gate(TransferRouter::module_id_for_backend_kind(t.backend))?;
+                        if !guardian_enabled() {
+                            return Err(MonarrError::Policy("guardian offline or disabled".into()));
+                        }
+                        #[cfg(feature = "guardian")]
+                        {
+                            let current = serde_json::to_vec(&(
+                                self.guardian.config(),
+                                self.guardian.store().load_rule_set().await?,
+                            ))
+                            .map_err(|err| MonarrError::Internal(err.to_string()))?;
+                            if !self.removal_guardian_healthy().await
+                                || &current != guardian_policy
+                                || !self.guardian.is_hnr_satisfied(&t, chrono::Utc::now())
+                                || self.guardian.is_transfer_actively_read(&t)
+                            {
+                                return Err(MonarrError::Policy(
+                                    "Guardian authority changed during removal".into(),
+                                ));
+                            }
+                        }
+                        let mut rows = self
+                            .db
+                            .torrent_attempts_for_hash(&key)
+                            .await?
+                            .into_iter()
+                            .filter(|a| a.instance_id.eq_ignore_ascii_case(&t.instance_id));
+                        match (expected, rows.next(), rows.next()) {
+                            (None, None, None) => Ok(()),
+                            (Some(expected), Some(current), None)
+                                if current.reference()? == expected.reference()?
+                                    && current.owns_live_row(&t) =>
+                            {
+                                Ok(())
+                            }
+                            _ => Err(MonarrError::Policy(
+                                "transfer generation changed before detach".into(),
+                            )),
+                        }
+                    }
+                },
+            )
+            .await;
+        if !dry_run {
+            self.globe_inputs_cache.invalidate();
+        }
+        let report = report?;
+        if !dry_run {
+            for (_, job) in attempts {
+                let owner = self
+                    .transfers
+                    .backend_for_instance(&job.instance_id)
+                    .await
+                    .ok_or_else(|| {
+                        MonarrError::Policy("removal unconfirmed, inspect transfer owner".into())
+                    })?;
+                let reference = job.reference()?;
+                if !owner.owns_attempt(&reference)
+                    || owner
+                        .removal_inventory(false)
+                        .await?
+                        .iter()
+                        .any(|t| t.info_hash.eq_ignore_ascii_case(&job.info_hash))
+                {
+                    return Err(MonarrError::Policy(
+                        "removal unconfirmed, automatic re-add held".into(),
+                    ));
+                }
+                self.db.confirm_torrent_removal(&reference).await?;
+            }
+        }
+        Ok(json!(report))
+    }
+
+    #[cfg(feature = "guardian")]
+    async fn removal_guardian_healthy(&self) -> bool {
+        // Policy evaluation is synchronous and backed by freshly loaded rules,
+        // including when the scheduler has been registered but not yet started.
+        self.registry.list().await.into_iter().any(|m| {
+            m.id == ModuleId::Guardian
+                && m.enabled
+                && matches!(
+                    m.state,
+                    monarr_core::ModuleState::Starting | monarr_core::ModuleState::Running
+                )
+                && m.last_error.is_none()
+        })
     }
 }
 
@@ -661,22 +974,140 @@ impl MonarrRuntime {
         self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("add_transfer_with_options")
             .await?;
-        let non_qbit = matches!(
-            req.preferred_backend,
-            Some(TransferBackendKind::Transmission | TransferBackendKind::Usenet)
-        );
-        let res = if !non_qbit && opts != monarr_core::QbitAddOptions::default() {
-            let inst = req
-                .instance_id
-                .as_deref()
-                .or(req.preferred_backend_name.as_deref());
-            let qb = self.transfers.qbit_backend(inst).await?;
-            qb.add_transfer_with_options(req, opts).await?
+        if matches!(req.source, monarr_core::TransferSource::NzbBytes(_)) {
+            if opts != monarr_core::QbitAddOptions::default() {
+                return Err(MonarrError::Policy(
+                    "BitTorrent options cannot be used for NZBs".into(),
+                ));
+            }
+            return self.add_transfer(req).await;
+        }
+        self.add_manual_torrent(req, opts).await
+    }
+
+    // Interactive adds stay unbound. An explicit route may select a client,
+    // but cannot adopt, replace or forge a catalog submission.
+    #[cfg(feature = "bt-external")]
+    pub(super) async fn add_manual_torrent(
+        &self,
+        mut req: AddTransferRequest,
+        opts: monarr_core::QbitAddOptions,
+    ) -> Result<TransferInfo> {
+        self.gate(ModuleId::BtExternal)?;
+        Self::validate_manual_tags(&req.tags)?;
+        let hash = TransferRouter::extract_info_hash_from_request(&req).ok_or_else(|| {
+            MonarrError::Policy("manual torrent requires a unique content hash".into())
+        })?;
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        let owner = self.transfers.prepare_transfer(&req).await?;
+        let custom = opts != monarr_core::QbitAddOptions::default();
+        if owner.instance_id().trim().is_empty()
+            || req
+                .preferred_backend
+                .is_some_and(|kind| kind != owner.kind())
+            || (custom && owner.kind() != TransferBackendKind::Qbittorrent)
+            || [&req.instance_id, &req.preferred_backend_name]
+                .into_iter()
+                .flatten()
+                .any(|id| {
+                    !id.trim().is_empty()
+                        && !id.trim().eq_ignore_ascii_case(owner.instance_id())
+                        && !id.trim().eq_ignore_ascii_case(owner.name())
+                })
+        {
+            return Err(MonarrError::Policy(
+                "conflicting torrent route or unsupported client options".into(),
+            ));
+        }
+        // Dashboard lookups may serve stale rows. Check the intended owner
+        // directly before dispatch, including for magnets with extra options.
+        if owner
+            .removal_inventory(false)
+            .await?
+            .iter()
+            .any(|t| t.info_hash.eq_ignore_ascii_case(&hash))
+        {
+            return Err(MonarrError::Policy(
+                "torrent already exists on the selected instance".into(),
+            ));
+        }
+        req.instance_id = Some(owner.instance_id().to_owned());
+        use monarr_core::traits::TransferSubmissionError;
+        let qb = if custom {
+            Some(self.qbit_for_owner(&owner).await?)
         } else {
-            self.transfers.add_transfer(req).await?
+            None
+        };
+        let attempt = self
+            .db
+            .reserve_manual_torrent(
+                owner.kind(),
+                owner.instance_id(),
+                req.category.clone(),
+                &hash,
+            )
+            .await?;
+        req.tags.push(attempt.marker());
+        let submission = match qb {
+            Some(qb) => qb.add_reserved_with_options(req, opts).await,
+            None => owner.add_bound_transfer(req).await,
         };
         self.globe_inputs_cache.invalidate();
-        Ok(res)
+        let mut added = match submission {
+            Ok(info) => info,
+            Err(TransferSubmissionError::Rejected(error)) => {
+                self.db.reject_torrent(&attempt.reference()?).await?;
+                return Err(error);
+            }
+            Err(TransferSubmissionError::Unknown(error)) => return Err(error),
+        };
+        if added.instance_id.is_empty() {
+            added.instance_id = attempt.instance_id.clone();
+        }
+        self.db.accept_torrent(&attempt.job_id, &added).await?;
+        Ok(added)
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    pub(super) fn validate_manual_tags(tags: &[String]) -> Result<()> {
+        if tags
+            .iter()
+            .any(|tag| monarr_core::contains_ownership_tag(tag))
+        {
+            return Err(MonarrError::Policy(
+                "reserved transfer ownership marker".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    pub(super) async fn qbit_for_owner(
+        &self,
+        owner: &Arc<dyn TransferBackend>,
+    ) -> Result<Arc<monarr_clients::QbittorrentBackend>> {
+        let qb = self
+            .transfers
+            .qbit_backend(Some(owner.instance_id()))
+            .await?;
+        let adapter: Arc<dyn TransferBackend> = qb.clone();
+        if !Arc::ptr_eq(owner, &adapter) {
+            return Err(MonarrError::Policy(
+                "qBittorrent instance changed during validation".into(),
+            ));
+        }
+        Ok(qb)
     }
 
     #[cfg(any(
@@ -693,16 +1124,150 @@ impl MonarrRuntime {
     ) -> Result<()> {
         self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("control_transfer").await?;
-        if action == TransferAction::Remove && delete_policy == DeletePolicy::SafeHardlink {
-            self.execute_safe_hardlink_remove(&[info_hash.to_string()], false)
-                .await?;
-            return Ok(());
+        if action == TransferAction::Remove {
+            return Err(MonarrError::Policy(
+                "destructive transfer removal requires a reviewed preview receipt (use control_transfer_reviewed / transfer_batch_control)"
+                    .into(),
+            ));
         }
-        self.transfers
+        self.ensure_transfer_visible(info_hash).await?;
+        #[cfg(feature = "bt-external")]
+        if let Some(attempt) = self.db.legacy_transfer_write(info_hash).await? {
+            if attempt.generation > 1 {
+                return Err(MonarrError::Policy(
+                    "current attempt reference required".into(),
+                ));
+            }
+            return monarr_kernel::ControlPlane::control_transfer_attempt(
+                self,
+                &attempt.reference()?,
+                action,
+                delete_policy,
+            )
+            .await;
+        }
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        self.legacy_write_backend(info_hash)
+            .await?
             .control_transfer(info_hash, action, delete_policy)
             .await?;
         self.globe_inputs_cache.invalidate();
         Ok(())
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    pub(super) async fn legacy_write_backend(
+        &self,
+        hash: &str,
+    ) -> Result<Arc<dyn monarr_core::TransferBackend>> {
+        let attempt = self.db.legacy_transfer_write(hash).await?;
+        let mut found = None;
+        for kind in [
+            TransferBackendKind::Qbittorrent,
+            TransferBackendKind::Transmission,
+            TransferBackendKind::Usenet,
+        ] {
+            for backend in self.transfers.backends_for_kind(kind).await {
+                let mut matching = if kind == TransferBackendKind::Usenet {
+                    backend
+                        .get_transfer(hash)
+                        .await?
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                } else {
+                    backend
+                        .removal_inventory(false)
+                        .await?
+                        .into_iter()
+                        .filter(|row| row.info_hash.eq_ignore_ascii_case(hash))
+                        .collect()
+                };
+                if let Some(info) = matching.pop() {
+                    if found.is_some()
+                        || !matching.is_empty()
+                        || (kind != TransferBackendKind::Usenet
+                            && (info.backend != kind
+                                || !backend
+                                    .instance_id()
+                                    .eq_ignore_ascii_case(&info.instance_id)
+                                || info.id.trim().is_empty()))
+                    {
+                        return Err(MonarrError::Policy(
+                            "ambiguous or stale transfer owner".into(),
+                        ));
+                    }
+                    found = Some((backend, info));
+                }
+            }
+        }
+        let (backend, info) =
+            found.ok_or_else(|| MonarrError::NotFound(format!("transfer '{hash}' not found")))?;
+        if let Some(job) = attempt {
+            if !job.owns_live_row(&info) || !backend.owns_attempt(&job.reference()?) {
+                return Err(MonarrError::Policy("unverified torrent owner".into()));
+            }
+        }
+        Ok(backend)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn checked_qbit_groups(
+        &self,
+        hashes: &[String],
+        instance: Option<&str>,
+        replace_tags: bool,
+    ) -> Result<Vec<(Arc<QbittorrentBackend>, Vec<String>)>> {
+        let instance = instance.map(str::trim).filter(|s| !s.is_empty());
+        let mut jobs = std::collections::BTreeMap::new();
+        for hash in hashes {
+            let job = self.db.legacy_transfer_write(hash).await?;
+            if job.as_ref().is_some_and(|job| {
+                replace_tags
+                    || instance.is_some_and(|name| !name.eq_ignore_ascii_case(&job.instance_id))
+            }) {
+                return Err(MonarrError::Policy(
+                    "cannot change transfer owner or replace managed tags".into(),
+                ));
+            }
+            jobs.insert(hash.to_ascii_lowercase(), job);
+        }
+        // Fetch once per instance. Keep those exact handles through dispatch.
+        let mut seen = std::collections::HashSet::new();
+        let mut groups = Vec::new();
+        for qb in self.transfers.qbit_backends().await {
+            if instance.is_some_and(|name| !name.eq_ignore_ascii_case(qb.instance_id())) {
+                continue;
+            }
+            let mut group = Vec::new();
+            for t in qb.removal_inventory(false).await? {
+                let key = t.info_hash.to_ascii_lowercase();
+                let Some(job) = jobs.get(&key) else { continue };
+                if !seen.insert(key.clone())
+                    || !qb.instance_id().eq_ignore_ascii_case(&t.instance_id)
+                    || t.backend != TransferBackendKind::Qbittorrent
+                    || t.id.trim().is_empty()
+                    || job.as_ref().is_some_and(|j| !j.owns_live_row(&t))
+                {
+                    return Err(MonarrError::Policy(
+                        "ambiguous or changed batch owner".into(),
+                    ));
+                }
+                group.push(key);
+            }
+            if !group.is_empty() {
+                groups.push((qb, group));
+            }
+        }
+        if seen.len() != jobs.len() {
+            return Err(MonarrError::Policy("missing qBittorrent target".into()));
+        }
+        Ok(groups)
     }
 
     #[cfg(any(
@@ -723,24 +1288,20 @@ impl MonarrRuntime {
         if trimmed.is_empty() {
             return Err(MonarrError::Config("location path cannot be empty".into()));
         }
+        self.ensure_transfer_visible(info_hash).await?;
         let download_roots = {
             let cfg = self.config.read().await;
             configured_download_roots_for_config(&cfg)
         };
         let resolved = validate_and_resolve_transfer_location(trimmed, &download_roots)?;
-        let inst = self
-            .transfers
-            .get_transfer(info_hash)
-            .await
-            .ok()
-            .flatten()
-            .map(|t| t.instance_id)
-            .filter(|s| !s.is_empty());
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        let owner = self.legacy_write_backend(info_hash).await?;
         let remote_loc = self
             .transfers
-            .translate_local_to_remote_for_instance(inst.as_deref(), &resolved)
+            .translate_local_to_remote_for_instance(Some(owner.instance_id()), &resolved)
             .await?;
-        self.transfers.set_location(info_hash, &remote_loc).await?;
+        owner.set_location(info_hash, &remote_loc).await?;
         Ok(json!({
             "ok": true,
             "info_hash": info_hash,
@@ -768,7 +1329,11 @@ impl MonarrRuntime {
                 "invalid file priority {priority}; expected 0 (skip), 1 (normal), 6 (high), or 7 (maximal)"
             ))
         })?;
-        self.transfers
+        self.ensure_transfer_visible(info_hash).await?;
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        self.legacy_write_backend(info_hash)
+            .await?
             .set_file_priority(info_hash, &file_ids, prio)
             .await?;
         Ok(
@@ -790,6 +1355,7 @@ impl MonarrRuntime {
         self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("edit_transfer_trackers")
             .await?;
+        self.ensure_transfer_visible(info_hash).await?;
         let add: Vec<String> = req
             .get("add")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -817,24 +1383,22 @@ impl MonarrRuntime {
             .and_then(|obj| obj.get("new").or_else(|| obj.get("new_url")))
             .and_then(Value::as_str);
 
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        let owner = self.legacy_write_backend(info_hash).await?;
         if tier.is_some() {
             let orig = replace_orig.ok_or_else(|| {
                 MonarrError::Parse("tracker tier edit requires 'replace.orig' or 'url'".into())
             })?;
-            if !add.is_empty() || !remove.is_empty() {
-                self.transfers
-                    .edit_trackers(info_hash, &add, &remove, None)
-                    .await?;
-            }
-            let qb = self
-                .transfers
-                .find_qbit_backend_for_transfer(info_hash)
-                .await?;
+            let qb = self.qbit_for_owner(&owner).await?;
             if qb.snapshot().await.read_only {
                 return Err(MonarrError::Policy(format!(
                     "qBittorrent instance '{}' is configured read_only; edit_transfer_trackers refused",
                     qb.instance_id()
                 )));
+            }
+            if !add.is_empty() || !remove.is_empty() {
+                owner.edit_trackers(info_hash, &add, &remove, None).await?;
             }
             qb.edit_tracker_with_tier(info_hash, orig, replace_new, tier)
                 .await?;
@@ -843,7 +1407,7 @@ impl MonarrRuntime {
                 (Some(orig), Some(new_u)) => Some((orig, new_u)),
                 _ => None,
             };
-            self.transfers
+            owner
                 .edit_trackers(info_hash, &add, &remove, replace_pair)
                 .await?;
         }
@@ -869,6 +1433,7 @@ impl MonarrRuntime {
                     .await?
             }
             Some(v) => {
+                let _guard = self.try_acquire_transition_read_gate("transfer_global_limits")?;
                 self.ensure_mutations_allowed("transfer_global_limits")
                     .await?;
                 let dl = v.get("download_limit_bps").and_then(|x| x.as_u64());
@@ -888,18 +1453,106 @@ impl MonarrRuntime {
         feature = "crossseed",
         feature = "guardian"
     ))]
+    pub(super) async fn transfer_hash_is_restricted(&self, info_hash: &str) -> Result<bool> {
+        self.db.transfer_hash_is_restricted(info_hash).await
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    pub(super) async fn ensure_transfer_visible(&self, info_hash: &str) -> Result<()> {
+        if self.transfer_hash_is_restricted(info_hash).await? {
+            return Err(MonarrError::NotFound(format!(
+                "transfer '{info_hash}' not found"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    pub(super) async fn ensure_transfers_visible_for_remove(
+        &self,
+        hashes: &[String],
+    ) -> Result<()> {
+        for raw in hashes {
+            if self.transfer_hash_is_restricted(raw).await? {
+                let key = raw.trim().to_ascii_lowercase();
+                return Err(MonarrError::NotFound(format!(
+                    "transfer '{key}' not found on selected instance"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "bt-external")]
+    pub(super) async fn ensure_qbit_batch_targets_visible(&self, hashes: &[String]) -> Result<()> {
+        for raw in hashes {
+            if self.transfer_hash_is_restricted(raw).await? {
+                return Err(MonarrError::Policy("missing qBittorrent target".into()));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
+    pub(super) async fn restricted_transfer_hashes(
+        &self,
+    ) -> Result<std::collections::HashSet<String>> {
+        self.db.restricted_transfer_hashes().await
+    }
+
+    #[cfg(any(
+        feature = "bt-external",
+        feature = "usenet",
+        feature = "crossseed",
+        feature = "guardian"
+    ))]
     pub(super) async fn cp_diagnose_transfer(&self, info_hash: &str) -> Result<Value> {
         self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         let needle = info_hash.trim();
         if needle.is_empty() {
             return Err(MonarrError::Parse("missing 'info_hash'".into()));
         }
-        let transfers = self.list_transfers().await?;
-        let info = transfers
-            .into_iter()
-            .find(|t| t.info_hash.eq_ignore_ascii_case(needle))
+        if self.transfer_hash_is_restricted(needle).await? {
+            return Err(MonarrError::NotFound(format!(
+                "transfer '{needle}' not found"
+            )));
+        }
+        if let Some(attempt) = self.db.torrent_attempt(needle).await? {
+            if attempt.remote_id.is_none() {
+                return Ok(json!({
+                    "cause": "unconfirmed_submission",
+                    "job_id": attempt.job_id,
+                    "instance_id": attempt.instance_id,
+                    "backend": attempt.driver,
+                    "action": "Inspect the selected client for this job before retrying. Automatic resubmission is disabled."
+                }));
+            }
+        }
+        let (owner, info) = self
+            .transfers
+            .lookup_unique_transfer(needle)
+            .await?
             .ok_or_else(|| MonarrError::NotFound(format!("transfer '{needle}' not found")))?;
-        let detail = self.inspect_transfer(&info.info_hash).await.ok();
+        let detail = owner
+            .inspect_transfer(&info.info_hash)
+            .await
+            .ok()
+            .and_then(|view| serde_json::to_value(view).ok());
         let mut diag = classify_torrent_stall(&info, detail.as_ref());
         #[cfg(feature = "bt-external")]
         if info.backend == TransferBackendKind::Qbittorrent {
@@ -933,27 +1586,80 @@ impl MonarrRuntime {
         self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("update_transfer_route")
             .await?;
-        if let Some(def_val) = req.get("default_backend") {
-            let kind: TransferBackendKind = serde_json::from_value(def_val.clone())
-                .map_err(|e| MonarrError::Parse(format!("invalid default_backend: {e}")))?;
+        let obj = req.as_object().ok_or_else(|| {
+            MonarrError::Parse("transfer route update payload must be a JSON object".into())
+        })?;
+        let default_backend: Option<TransferBackendKind> = match obj.get("default_backend") {
+            Some(def_val) => Some(serde_json::from_value(def_val.clone()).map_err(|e| {
+                MonarrError::Parse(format!(
+                    "invalid default_backend: {}",
+                    monarr_core::redact_embedded_urls(&e.to_string())
+                ))
+            })?),
+            None => None,
+        };
+        let remove_tracker: Option<&str> = match obj.get("remove_tracker") {
+            Some(v) => Some(v.as_str().ok_or_else(|| {
+                MonarrError::Parse("invalid remove_tracker: expected string".into())
+            })?),
+            None => None,
+        };
+        let single_route: Option<(String, TransferBackendKind)> = match obj.get("tracker") {
+            Some(tracker_val) => {
+                let tracker = tracker_val
+                    .as_str()
+                    .ok_or_else(|| MonarrError::Parse("invalid tracker: expected string".into()))?;
+                let backend_val = obj.get("backend").ok_or_else(|| {
+                    MonarrError::Parse("missing 'backend' for tracker route".into())
+                })?;
+                let kind: TransferBackendKind = serde_json::from_value(backend_val.clone())
+                    .map_err(|e| {
+                        MonarrError::Parse(format!(
+                            "invalid backend: {}",
+                            monarr_core::redact_embedded_urls(&e.to_string())
+                        ))
+                    })?;
+                Some((tracker.to_string(), kind))
+            }
+            None => {
+                if let Some(backend_val) = obj.get("backend") {
+                    let _: TransferBackendKind = serde_json::from_value(backend_val.clone())
+                        .map_err(|e| {
+                            MonarrError::Parse(format!(
+                                "invalid backend: {}",
+                                monarr_core::redact_embedded_urls(&e.to_string())
+                            ))
+                        })?;
+                    return Err(MonarrError::Parse(
+                        "missing 'tracker' for 'backend' route".into(),
+                    ));
+                }
+                None
+            }
+        };
+        let tracker_routes: Option<std::collections::BTreeMap<String, TransferBackendKind>> =
+            match obj.get("tracker_routes") {
+                Some(routes_val) => {
+                    Some(serde_json::from_value(routes_val.clone()).map_err(|e| {
+                        MonarrError::Parse(format!(
+                            "invalid tracker_routes: {}",
+                            monarr_core::redact_embedded_urls(&e.to_string())
+                        ))
+                    })?)
+                }
+                None => None,
+            };
+
+        if let Some(kind) = default_backend {
             self.transfers.set_default_backend(kind);
         }
-        if let Some(rm) = req.get("remove_tracker").and_then(|v| v.as_str()) {
+        if let Some(rm) = remove_tracker {
             self.transfers.remove_tracker_route(rm);
         }
-        if let Some(tracker) = req.get("tracker").and_then(|v| v.as_str()) {
-            let backend_val = req
-                .get("backend")
-                .ok_or_else(|| MonarrError::Parse("missing 'backend' for tracker route".into()))?;
-            let kind: TransferBackendKind = serde_json::from_value(backend_val.clone())
-                .map_err(|e| MonarrError::Parse(format!("invalid backend: {e}")))?;
-            self.transfers
-                .try_set_tracker_route(tracker.to_string(), kind)?;
+        if let Some((tracker, kind)) = single_route {
+            self.transfers.try_set_tracker_route(tracker, kind)?;
         }
-        if let Some(routes_val) = req.get("tracker_routes") {
-            let map: std::collections::BTreeMap<String, TransferBackendKind> =
-                serde_json::from_value(routes_val.clone())
-                    .map_err(|e| MonarrError::Parse(format!("invalid tracker_routes: {e}")))?;
+        if let Some(map) = tracker_routes {
             for (k, v) in map {
                 self.transfers.try_set_tracker_route(k, v)?;
             }
@@ -993,25 +1699,39 @@ impl MonarrRuntime {
         self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         let parsed: TransferMigrationRequest = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid migration request: {e}")))?;
+        #[cfg(feature = "media-library")]
+        let _publication = if parsed.dry_run {
+            None
+        } else {
+            Some(self.media.lock_transfer_publication().await)
+        };
         if !parsed.dry_run {
             self.ensure_mutations_allowed("migrate_transfers").await?;
-        }
-        let report = self.transfers.migrate_transfers(&parsed).await?;
-        if !report.flipped_routes.is_empty() {
-            let (default_backend, tracker_routes) = self.transfers.routing_snapshot();
-            {
-                let mut cfg = self.config.write().await;
-                cfg.clients.default_backend = default_backend;
-                cfg.clients.tracker_routes = tracker_routes.clone();
+            if parsed.info_hashes.is_empty() {
+                return Err(MonarrError::Policy(
+                    "explicit handoff hashes required".into(),
+                ));
             }
-            let _ = self
-                .db
-                .set_kv(
-                    "clients:tracker_routes",
-                    &serde_json::to_value(&tracker_routes).unwrap_or_default(),
-                )
-                .await;
+            for hash in &parsed.info_hashes {
+                let hash = hash.to_ascii_lowercase();
+                if self.db.handoff_preflight(&hash).await?.is_some()
+                    || !self
+                        .db
+                        .find_transfer_bindings_by_hash(&hash)
+                        .await?
+                        .is_empty()
+                    || self.db.usenet_job_instance(&hash).await?.is_some()
+                {
+                    return Err(MonarrError::Policy(
+                        "managed transfers require an owner-preserving handoff".into(),
+                    ));
+                }
+            }
         }
+        let report = self
+            .transfers
+            .migrate_transfers_durable(&self.db, &parsed)
+            .await?;
         serde_json::to_value(report).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -1057,13 +1777,17 @@ impl MonarrRuntime {
         self.gate_any(&[ModuleId::BtExternal, ModuleId::Usenet])?;
         self.ensure_mutations_allowed("bt_set_file_priority")
             .await?;
+        self.ensure_transfer_visible(info_hash).await?;
         let mapped = match prio {
             0 => TransferFilePriority::DoNotDownload,
             6 => TransferFilePriority::High,
             7 => TransferFilePriority::Maximal,
             _ => TransferFilePriority::Normal,
         };
-        self.transfers
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        self.legacy_write_backend(info_hash)
+            .await?
             .set_file_priority(info_hash, &file_indices, mapped)
             .await?;
         Ok(
@@ -1096,38 +1820,125 @@ impl MonarrRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
-        let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        let explicit_dry_run = match req.get("dry_run") {
+            None => None,
+            Some(v) => Some(v.as_bool().ok_or_else(|| {
+                MonarrError::Parse(
+                    "invalid 'dry_run' in transfer_batch_control: expected boolean".into(),
+                )
+            })?),
+        };
         let action_val = req.get("action").cloned().ok_or_else(|| {
             MonarrError::Parse("missing 'action' in transfer_batch_control".into())
         })?;
         let mut action: monarr_core::QbitBatchTransferAction =
             serde_json::from_value(action_val)
                 .map_err(|e| MonarrError::Parse(format!("invalid batch transfer action: {e}")))?;
+        let dry_run = explicit_dry_run.unwrap_or(matches!(
+            action,
+            monarr_core::QbitBatchTransferAction::Remove { .. }
+        ));
 
-        if let monarr_core::QbitBatchTransferAction::Remove {
-            delete_policy: DeletePolicy::SafeHardlink,
-        } = &action
-        {
+        if let monarr_core::QbitBatchTransferAction::Remove { delete_policy } = &action {
+            let review_digest = match req.get("review_digest") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Some(_) => {
+                    return Err(MonarrError::Parse(
+                        "invalid 'review_digest' in transfer_batch_control: expected string".into(),
+                    ))
+                }
+            };
+            let policy_digest = match req.get("policy_digest") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let t = s.trim();
+                    (!t.is_empty()).then(|| t.to_string())
+                }
+                Some(_) => {
+                    return Err(MonarrError::Parse(
+                        "invalid 'policy_digest' in transfer_batch_control: expected string".into(),
+                    ))
+                }
+            };
+            let principal = match req.get("principal") {
+                None | Some(Value::Null) => "local-default".to_string(),
+                Some(Value::String(s)) => monarr_core::normalize_principal(s),
+                Some(_) => {
+                    return Err(MonarrError::Parse(
+                        "invalid 'principal' in transfer_batch_control: expected string".into(),
+                    ))
+                }
+            };
+            let attempt: Option<monarr_core::TransferAttemptRef> = match req.get("attempt") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {
+                    MonarrError::Parse(format!("invalid 'attempt' in transfer_batch_control: {e}"))
+                })?),
+            };
             if !dry_run {
                 self.ensure_mutations_allowed("transfer_batch_control")
                     .await?;
             }
-            return self.execute_safe_hardlink_remove(&hashes, dry_run).await;
+            let mut report = self
+                .remove_attempts_reviewed(
+                    instance_id.as_deref(),
+                    &hashes,
+                    *delete_policy,
+                    dry_run,
+                    attempt.as_ref(),
+                    &principal,
+                    review_digest.as_deref(),
+                    policy_digest.as_deref(),
+                )
+                .await?;
+            report["instance_id"] = json!(instance_id);
+            report["action"] = json!(action);
+            return Ok(report);
         }
 
-        if let monarr_core::QbitBatchTransferAction::SetLocation { ref mut location } = action {
+        use monarr_core::QbitBatchTransferAction as Batch;
+        match &action {
+            Batch::AddTags { tags } | Batch::RemoveTags { tags } | Batch::SetTags { tags } => {
+                Self::validate_manual_tags(tags)?
+            }
+            _ => {}
+        }
+        if !dry_run {
+            self.ensure_mutations_allowed("transfer_batch_control")
+                .await?;
+        }
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        self.ensure_qbit_batch_targets_visible(&hashes).await?;
+        let groups = self
+            .checked_qbit_groups(
+                &hashes,
+                instance_id.as_deref(),
+                matches!(action, Batch::SetTags { .. }),
+            )
+            .await?;
+        if let Batch::SetLocation { ref mut location } = action {
             let download_roots = {
                 let cfg = self.config.read().await;
                 configured_download_roots_for_config(&cfg)
             };
             let resolved = validate_and_resolve_transfer_location(location, &download_roots)?;
-            let remote = self
-                .transfers
-                .translate_local_to_remote_for_instance(instance_id.as_deref(), &resolved)
-                .await?;
-            *location = remote.display().to_string();
+            let mut mapped = None;
+            for (qb, _) in &groups {
+                let remote = qb.translate_local_to_remote(&resolved)?;
+                if mapped.as_ref().is_some_and(|path| path != &remote) {
+                    return Err(MonarrError::Policy(
+                        "different client path mappings require separate location requests".into(),
+                    ));
+                }
+                mapped = Some(remote);
+            }
+            *location = mapped.unwrap_or(resolved).display().to_string();
         }
-
         if dry_run {
             return Ok(json!({
                 "ok": true,
@@ -1138,30 +1949,8 @@ impl MonarrRuntime {
                 "action": action,
             }));
         }
-
-        self.ensure_mutations_allowed("transfer_batch_control")
-            .await?;
-
-        if let Some(ref inst) = instance_id {
-            let qb = self.transfers.qbit_backend(Some(inst)).await?;
-            qb.batch_control_impl(&hashes, &action).await?;
-        } else {
-            let mut grouped: std::collections::BTreeMap<
-                String,
-                (Arc<QbittorrentBackend>, Vec<String>),
-            > = std::collections::BTreeMap::new();
-            for h in &hashes {
-                let qb = self.transfers.find_qbit_backend_for_transfer(h).await?;
-                let id_key = qb.instance_id().to_ascii_lowercase();
-                grouped
-                    .entry(id_key)
-                    .or_insert_with(|| (qb, Vec::new()))
-                    .1
-                    .push(h.clone());
-            }
-            for (_, (qb, group_hashes)) in grouped {
-                qb.batch_control_impl(&group_hashes, &action).await?;
-            }
+        for (qb, group_hashes) in groups {
+            qb.batch_control_impl(&group_hashes, &action).await?;
         }
 
         self.globe_inputs_cache.invalidate();
@@ -1174,6 +1963,182 @@ impl MonarrRuntime {
         }))
     }
 
+    #[cfg(any(feature = "bt-external", feature = "guardian"))]
+    async fn staging_receipt_dirs(&self) -> Vec<std::path::PathBuf> {
+        let mut raw_dirs = Vec::new();
+        let download_roots = {
+            let cfg = self.config.read().await;
+            configured_download_roots_for_config(&cfg)
+        };
+        for root in download_roots {
+            if root.as_os_str().is_empty() {
+                continue;
+            }
+            raw_dirs.push(root.join(".RecycleBin/.monarr-receipts"));
+            raw_dirs.push(root.join(".RecycleBin/.monarr-orphans/.receipts"));
+        }
+        #[cfg(feature = "guardian")]
+        {
+            let g_cfg = self.guardian.config();
+            if let Some(q_dir) = g_cfg.cleanuperr.quarantine_dir {
+                raw_dirs.push(q_dir.join(".receipts"));
+            }
+            if let Some(o_dir) = g_cfg.orphan_recycle_dir {
+                raw_dirs.push(o_dir.join(".receipts"));
+            }
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for d in raw_dirs {
+                let Ok(meta) = std::fs::symlink_metadata(&d) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+                if let Ok(canon) = std::fs::canonicalize(&d) {
+                    if seen.insert(canon.clone()) {
+                        out.push(canon);
+                    }
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    #[cfg(any(feature = "bt-external", feature = "guardian"))]
+    pub(super) async fn cp_list_staging_receipts(&self) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Guardian])?;
+        let dirs = self.staging_receipt_dirs().await;
+        let entries = tokio::task::spawn_blocking(
+            move || -> Result<Vec<monarr_core::StagingRestoreReceipt>> {
+                let mut found = Vec::new();
+                for dir in dirs {
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry in rd.flatten() {
+                        let path = entry.path();
+                        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        if name.starts_with('.') || !name.ends_with(".json") {
+                            continue;
+                        }
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            continue;
+                        }
+                        if let Ok(raw) = std::fs::read(&path) {
+                            if let Ok(rec) =
+                                serde_json::from_slice::<monarr_core::StagingRestoreReceipt>(&raw)
+                            {
+                                found.push(rec);
+                            }
+                        }
+                    }
+                }
+                found.sort_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.receipt_id.cmp(&b.receipt_id))
+                });
+                Ok(found)
+            },
+        )
+        .await
+        .map_err(|e| MonarrError::Internal(format!("scan staging receipts failed: {e}")))??;
+        let count = entries.len();
+        Ok(json!({
+            "receipts": entries,
+            "count": count,
+        }))
+    }
+
+    #[cfg(any(feature = "bt-external", feature = "guardian"))]
+    pub(super) async fn cp_restore_staging_receipt(
+        &self,
+        receipt_id: &str,
+        dry_run: bool,
+    ) -> Result<Value> {
+        self.gate_any(&[ModuleId::BtExternal, ModuleId::Guardian])?;
+        if !TransferRouter::is_valid_staging_receipt_id(receipt_id) {
+            return Err(MonarrError::Parse(
+                "invalid receipt_id: expected basename without path traversal".into(),
+            ));
+        }
+        if !dry_run {
+            #[cfg(feature = "media-library")]
+            let _publication = self.media.lock_transfer_publication().await;
+            self.ensure_mutations_allowed("restore_staging_receipt")
+                .await?;
+        }
+        let dirs = self.staging_receipt_dirs().await;
+        let id = receipt_id.to_string();
+        tokio::task::spawn_blocking(move || -> Result<Value> {
+            let filename = format!("{id}.json");
+            let mut located: Option<std::path::PathBuf> = None;
+            for dir in dirs {
+                let candidate = dir.join(&filename);
+                let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                if let Ok(canon) = std::fs::canonicalize(&candidate) {
+                    if canon.parent() == Some(dir.as_path()) {
+                        located = Some(canon);
+                        break;
+                    }
+                }
+            }
+            let receipt_path = located.ok_or_else(|| {
+                MonarrError::NotFound(format!("staging receipt '{id}' not found"))
+            })?;
+            let raw = std::fs::read(&receipt_path)?;
+            let mut receipt: monarr_core::StagingRestoreReceipt = serde_json::from_slice(&raw)
+                .map_err(|e| MonarrError::Parse(format!("invalid staging receipt JSON: {e}")))?;
+            if receipt.receipt_id != id {
+                return Err(MonarrError::Storage(format!(
+                    "staging receipt id '{}' does not match '{id}'",
+                    receipt.receipt_id
+                )));
+            }
+            match TransferRouter::inspect_or_restore_staging_receipt(
+                &mut receipt,
+                Some(&receipt_path),
+                dry_run,
+            ) {
+                Ok(changed) => Ok(json!({
+                    "ok": true,
+                    "dry_run": dry_run,
+                    "would_restore": if dry_run { changed } else { false },
+                    "restored": if !dry_run { changed } else { false },
+                    "eligible": true,
+                    "receipt": receipt,
+                })),
+                Err(err) if dry_run => Ok(json!({
+                    "ok": false,
+                    "dry_run": true,
+                    "would_restore": false,
+                    "restored": false,
+                    "eligible": false,
+                    "hold_reason": err.to_string(),
+                    "receipt": receipt,
+                })),
+                Err(err) => Err(err),
+            }
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("restore staging receipt task failed: {e}")))?
+    }
+
     #[cfg(feature = "bt-external")]
     pub(super) async fn cp_qbit_instance_preferences_patch(
         &self,
@@ -1181,10 +2146,12 @@ impl MonarrRuntime {
         patch: Value,
     ) -> Result<Value> {
         self.gate(ModuleId::BtExternal)?;
-        let dry_run = patch
-            .get("dry_run")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let dry_run = match patch.get("dry_run") {
+            None => false,
+            Some(Value::Bool(v)) => *v,
+            _ => return Err(MonarrError::Parse("'dry_run' must be a boolean".into())),
+        };
+        let expected = patch.get("expected_current").cloned();
         let raw_patch = if let Some(inner) = patch.get("patch") {
             inner.clone()
         } else if let Some(obj) = patch.as_object() {
@@ -1196,31 +2163,75 @@ impl MonarrRuntime {
         };
         let validated = monarr_core::validate_safe_qbit_preferences_json(&raw_patch)?;
         let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
-        if dry_run {
-            let snap = qb.snapshot().await;
-            if snap.read_only {
-                return Err(MonarrError::Policy(
-                    "backend is configured read_only; preferences mutation refused".into(),
-                ));
+        self.ensure_qbit_backend_writable(&qb, "qbit_instance_preferences_patch")
+            .await?;
+        if !dry_run {
+            self.ensure_mutations_allowed("qbit_instance_preferences_patch")
+                .await?;
+        }
+        // Recheck the exact fields from an optional agent preview under the
+        // same per-client lock as web edits, tuner trials and speed changes.
+        let cfg = self.find_qbit_config(qb.instance_id()).await?;
+        let _serial = self.qbit_preference_writer(&cfg).await;
+        let current = json!(qb.get_safe_preferences().await?);
+        let proposed = json!(validated);
+        // A previously configured removal action can turn a seemingly harmless
+        // threshold change into deletion. Make the client acknowledge Stop
+        // separately before changing thresholds, even on the web path.
+        if current["max_ratio_act"] != 0
+            && (validated.max_ratio_enabled == Some(true)
+                || validated.max_seeding_time_enabled == Some(true)
+                || validated.max_inactive_seeding_time_enabled == Some(true)
+                || validated.max_ratio.is_some()
+                || validated.max_seeding_time.is_some()
+                || validated.max_inactive_seeding_time.is_some()
+                || validated.share_limits_mode.is_some())
+        {
+            return Err(MonarrError::Policy(
+                "set and verify max_ratio_act=0 (Stop) before changing share limits".into(),
+            ));
+        }
+        let mut observed = json!({});
+        for key in proposed
+            .as_object()
+            .expect("typed preferences patch")
+            .keys()
+        {
+            let field = if key == "banned_IPs" {
+                "banned_ips"
+            } else {
+                key
+            };
+            if current[field].is_null() {
+                return Err(MonarrError::Policy(format!(
+                    "qBittorrent did not report preference '{key}' on this instance"
+                )));
             }
-            let current = qb.get_safe_preferences().await.ok();
+            observed[key] = current[field].clone();
+        }
+        if expected.as_ref().is_some_and(|prior| prior != &observed) {
+            return Err(MonarrError::Policy(
+                "qBittorrent preferences changed since review, preview again".into(),
+            ));
+        }
+        if dry_run {
             return Ok(json!({
                 "ok": true,
                 "dry_run": true,
                 "instance_id": qb.instance_id(),
-                "patch": validated,
+                "patch": proposed,
                 "current": current,
+                "expected_current": observed,
             }));
         }
-        self.ensure_mutations_allowed("qbit_instance_preferences_patch")
-            .await?;
         let updated = qb.patch_safe_preferences(&raw_patch).await?;
         Ok(json!({
             "ok": true,
             "dry_run": false,
             "instance_id": qb.instance_id(),
-            "applied": validated,
+            "applied": proposed,
             "preferences": updated,
+            "verified": true,
         }))
     }
 
@@ -1236,31 +2247,53 @@ impl MonarrRuntime {
         let qb = self.transfers.qbit_backend(Some(instance_id)).await?;
         let since = last_known_id.unwrap_or(-1);
         let cap = limit.clamp(1, 1000);
-        if kind.trim().eq_ignore_ascii_case("peers") {
+        let is_peers = kind.trim().eq_ignore_ascii_case("peers");
+        let kind_label = if is_peers { "peers" } else { "main" };
+        let empty_response = || {
+            json!({
+                "instance_id": qb.instance_id(),
+                "kind": kind_label,
+                "count": 0,
+                "restricted": true,
+                "entries": [],
+            })
+        };
+
+        // qBittorrent main/peer logs lack reliable per-line info_hash attribution;
+        // fail closed when any restricted transfer bindings exist or DB state is uncertain.
+        if !self.restricted_transfer_hashes().await?.is_empty() {
+            return Ok(empty_response());
+        }
+
+        let entries: Value = if is_peers {
             let mut entries = qb.logs_peers(since).await?;
+            if !self.restricted_transfer_hashes().await?.is_empty() {
+                return Ok(empty_response());
+            }
             if entries.len() > cap {
                 let start = entries.len() - cap;
                 entries.drain(0..start);
             }
-            Ok(json!({
-                "instance_id": qb.instance_id(),
-                "kind": "peers",
-                "count": entries.len(),
-                "entries": entries,
-            }))
+            json!(entries)
         } else {
             let mut entries = qb.logs_main(since, true, true, true, true).await?;
+            if !self.restricted_transfer_hashes().await?.is_empty() {
+                return Ok(empty_response());
+            }
             if entries.len() > cap {
                 let start = entries.len() - cap;
                 entries.drain(0..start);
             }
-            Ok(json!({
-                "instance_id": qb.instance_id(),
-                "kind": "main",
-                "count": entries.len(),
-                "entries": entries,
-            }))
-        }
+            json!(entries)
+        };
+
+        let count = entries.as_array().map_or(0, Vec::len);
+        Ok(json!({
+            "instance_id": qb.instance_id(),
+            "kind": kind_label,
+            "count": count,
+            "entries": entries,
+        }))
     }
 
     #[cfg(feature = "bt-external")]
@@ -1438,6 +2471,15 @@ impl MonarrRuntime {
                     .await?;
                 self.ensure_qbit_backend_writable(&qb, "qbit_speed_limits_v2")
                     .await?;
+                let cfg = self.find_qbit_config(qb.instance_id()).await?;
+                let _serial = self.qbit_preference_writer(&cfg).await;
+                if let Some(prior) = v.get("expected_current") {
+                    if prior != &json!(qb.get_speed_limits_v2().await?) {
+                        return Err(MonarrError::Policy(
+                            "qBittorrent speed limits changed since review, preview again".into(),
+                        ));
+                    }
+                }
                 let obj = v.as_object().ok_or_else(|| {
                     MonarrError::Parse("speed limits update payload must be a JSON object".into())
                 })?;
@@ -1477,7 +2519,23 @@ impl MonarrRuntime {
                         alt_up_limit: alt_ul.unwrap_or(cur.alt_up_limit),
                     }
                 };
-                qb.set_speed_limits_v2(next).await?
+                qb.set_speed_limits_v2(next).await?;
+                let actual = qb
+                    .get_speed_limits_v2()
+                    .await
+                    .map_err(|_| MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message:
+                            "speed limits submitted but readback failed, inspect before retrying"
+                                .into(),
+                    })?;
+                if actual != next {
+                    return Err(MonarrError::Policy(
+                        "qBittorrent speed limits differ after submission, inspect before retrying"
+                            .into(),
+                    ));
+                }
+                actual
             }
         };
         serde_json::to_value(limits).map_err(|e| MonarrError::Internal(e.to_string()))
@@ -2234,6 +3292,171 @@ impl MonarrRuntime {
         }))
     }
 
+    /// Scope both the undo record and live settings to the configured client.
+    /// An instance name can be reused. Never persist its raw URL or profile.
+    #[cfg(feature = "bt-external")]
+    pub(super) fn qbit_tuner_key(cfg: &monarr_core::config::QbittorrentConfig) -> String {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let id = cfg.effective_instance_id().to_ascii_lowercase();
+        for field in [
+            id.as_str(),
+            cfg.url.trim_end_matches('/'),
+            cfg.profile_dir.as_deref().unwrap_or_default(),
+        ] {
+            digest.update(&(field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        format!(
+            "qbit:tuner:undo:v1:{}",
+            hex::encode(digest.finish().as_ref())
+        )
+    }
+
+    /// Called under the instance writer. A cancellation can happen at either
+    /// database or network await. Always reconcile against the committed undo
+    /// before returning status or permitting a new trial.
+    #[cfg(feature = "bt-external")]
+    pub(super) async fn load_qbit_tuner(
+        &self,
+        key: &str,
+    ) -> Result<monarr_clients::qbit_tuner::QbitTuner> {
+        let mut tuner = self
+            .qbit_tuners
+            .lock()
+            .await
+            .get(key)
+            .cloned()
+            .ok_or_else(|| {
+                MonarrError::Policy("qBittorrent instance changed during tuner operation".into())
+            })?;
+        let saved = self
+            .db
+            .get_kv(key)
+            .await?
+            .filter(|value| !value.is_null())
+            .map(serde_json::from_value::<monarr_clients::qbit_tuner::QbitTunerUndo>)
+            .transpose()
+            .map_err(|_| MonarrError::Policy("invalid qBittorrent tuner undo data".into()))?;
+        if saved.as_ref() != tuner.undo_record() {
+            if let Some(record) = saved {
+                tuner.restore_undo(record)?;
+            } else {
+                // Clearing the journal committed just before interruption.
+                let _ = tuner.force_rollback();
+            }
+        }
+        Ok(tuner)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn qbit_tuner_backend(
+        &self,
+        cfg: &monarr_core::config::QbittorrentConfig,
+    ) -> Result<Arc<QbittorrentBackend>> {
+        let qb = self
+            .transfers
+            .qbit_backend(Some(&cfg.effective_instance_id()))
+            .await?;
+        let snapshot = qb.snapshot().await;
+        if snapshot.read_only || snapshot.url != cfg.url {
+            return Err(MonarrError::Policy(
+                "qBittorrent endpoint changed or is read-only, refusing tuner write".into(),
+            ));
+        }
+        Ok(qb)
+    }
+
+    #[cfg(feature = "bt-external")]
+    async fn patch_qbit_tuner(
+        &self,
+        key: &str,
+        qb: &QbittorrentBackend,
+        patch: &Value,
+        prior_undo: Option<&monarr_clients::qbit_tuner::QbitTunerUndo>,
+        apply_undo: Option<&monarr_clients::qbit_tuner::QbitTunerUndo>,
+    ) -> Result<Option<monarr_core::QbitSafePreferences>> {
+        let undo = apply_undo
+            .or(prior_undo)
+            .ok_or_else(|| MonarrError::Internal("missing tuner undo data".into()))?;
+        let mut verifier = self
+            .qbit_tuners
+            .lock()
+            .await
+            .get(key)
+            .cloned()
+            .ok_or_else(|| MonarrError::Policy("qBittorrent instance changed".into()))?;
+        verifier.restore_undo(undo.clone())?;
+        // Telemetry, evaluation and the journal write can outlive our first
+        // preferences read. Compare only the affected dials, including both
+        // coupled watermarks. The WebAPI has no atomic compare-and-set.
+        if apply_undo.is_some() {
+            let original = verifier
+                .force_rollback()
+                .ok_or_else(|| MonarrError::Internal("missing tuner baseline".into()))?;
+            self.db.set_kv(key, &json!(undo)).await?;
+            // Only the exact original values authorize a new trial. Even a
+            // value matching the proposal may be an independent manual edit.
+            let checked = qb.get_safe_preferences().await.and_then(|prefs| {
+                if monarr_clients::qbit_tuner::matches_tuner_patch(&prefs, &original) {
+                    Ok(())
+                } else {
+                    Err(MonarrError::Policy(
+                        "tuned preferences changed before apply".into(),
+                    ))
+                }
+            });
+            if let Err(err) = checked {
+                // No POST was attempted. Retire this intent so a later
+                // recovery cannot undo the administrator's change.
+                self.db.set_kv(key, &json!(prior_undo)).await?;
+                return Err(err);
+            }
+        } else {
+            let prefs = qb.get_safe_preferences().await?;
+            let Some(approved) = verifier.checked_rollback(&prefs)? else {
+                // The original values were restored between the two reads.
+                return Ok(None);
+            };
+            if &approved != patch {
+                return Err(MonarrError::Policy(
+                    "tuner rollback does not match journal".into(),
+                ));
+            }
+        }
+        // The journal alone cannot distinguish a pending rollback from a
+        // confirmed trial in the running process. Suspend that trial before
+        // either POST. Only the caller can publish the staged state after
+        // verification and any required database update have succeeded.
+        self.qbit_tuners
+            .lock()
+            .await
+            .get_mut(key)
+            .ok_or_else(|| MonarrError::Policy("qBittorrent instance changed".into()))?
+            .restore_undo(undo.clone())?;
+        let updated = qb.patch_safe_preferences(patch).await?;
+        if !monarr_clients::qbit_tuner::matches_tuner_patch(&updated, patch) {
+            return Err(MonarrError::Policy(
+                "qBittorrent did not confirm the tuner patch".into(),
+            ));
+        }
+        Ok(Some(updated))
+    }
+
+    #[cfg(feature = "bt-external")]
+    pub(super) async fn qbit_preference_writer(
+        &self,
+        cfg: &monarr_core::config::QbittorrentConfig,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let control = self
+            .qbit_tuners
+            .lock()
+            .await
+            .entry(Self::qbit_tuner_key(cfg))
+            .or_insert_with(|| Self::default_qbit_tuner_for_cfg(cfg))
+            .control_lock();
+        control.lock_owned().await
+    }
+
     #[cfg(feature = "bt-external")]
     pub(super) async fn cp_qbit_tuner_control(
         &self,
@@ -2249,254 +3472,212 @@ impl MonarrRuntime {
             .ok_or_else(|| MonarrError::Parse("missing 'action' in qbit_tuner_control".into()))?;
         let (cfg_snap, qbit_cfg) = self.find_qbit_config_with_root(instance_id).await?;
         Self::ensure_qbit_cfg_writable(&qbit_cfg, "qbit_tuner_control")?;
+        if req.get("dry_run").is_some_and(|v| !v.is_boolean()) {
+            return Err(MonarrError::Parse("dry_run must be a boolean".into()));
+        }
         let req_dry_run = req.get("dry_run").and_then(Value::as_bool);
         if !matches!(
             (action.as_str(), req_dry_run),
-            ("apply" | "rollback", Some(true))
+            ("step" | "apply" | "rollback" | "abandon", Some(true))
         ) {
             self.ensure_mutations_allowed("qbit_tuner_control").await?;
         }
         let canonical_id = qbit_cfg.effective_instance_id();
-        let key = canonical_id.to_ascii_lowercase();
+        let key = Self::qbit_tuner_key(&qbit_cfg);
 
-        match action.as_str() {
-            "enable" => {
-                let status = {
-                    let mut guard = self.qbit_tuners.lock().await;
-                    let tuner = guard
-                        .entry(key)
-                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
-                    let mut next = tuner.config().clone();
-                    next.enabled = true;
-                    if let Some(dr) = req_dry_run {
-                        next.dry_run = dr;
+        use monarr_clients::qbit_tuner::{matches_tuner_patch, QbitTunerTelemetry};
+
+        let _serial = self.qbit_preference_writer(&qbit_cfg).await;
+        let _routes = self.bt_external_backends.read().await;
+        let mut tuner = self.load_qbit_tuner(&key).await?;
+        let prior_undo = tuner.undo_record().cloned();
+        let preview = req_dry_run == Some(true) || tuner.config().dry_run;
+
+        // Stage state changes separately so a failed HTTP call cannot discard
+        // a live rollback. Only this instance is locked during network I/O.
+        let response = match action.as_str() {
+            "enable" | "disable" | "set_dry_run" => {
+                let mut next = tuner.config().clone();
+                match action.as_str() {
+                    "enable" => {
+                        next.enabled = true;
+                        if let Some(dr) = req_dry_run {
+                            next.dry_run = dr;
+                        }
+                        if let Some(g) = req.get("gamma").and_then(Value::as_f64) {
+                            next.gamma = g;
+                        }
+                        if let Some(m) = req.get("keep_margin").and_then(Value::as_f64) {
+                            next.keep_margin = m;
+                        }
+                        if let Some(w) = req.get("trial_window_secs").and_then(Value::as_u64) {
+                            next.trial_window_secs = w;
+                        }
+                        if let Some(rss) = req.get("max_rss_bytes").and_then(Value::as_u64) {
+                            next.max_rss_bytes = Some(rss);
+                        }
                     }
-                    if let Some(g) = req.get("gamma").and_then(Value::as_f64) {
-                        next.gamma = g;
-                    }
-                    if let Some(m) = req.get("keep_margin").and_then(Value::as_f64) {
-                        next.keep_margin = m;
-                    }
-                    if let Some(w) = req.get("trial_window_secs").and_then(Value::as_u64) {
-                        next.trial_window_secs = w;
-                    }
-                    if let Some(rss) = req.get("max_rss_bytes").and_then(Value::as_u64) {
-                        next.max_rss_bytes = Some(rss);
-                    }
-                    tuner.update_config(next);
-                    tuner.status()
-                };
-                Ok(json!({
-                    "ok": true,
-                    "instance_id": canonical_id,
-                    "action": "enable",
-                    "status": status,
-                }))
+                    "disable" => next.enabled = false,
+                    _ => next.dry_run = req_dry_run.ok_or_else(|| {
+                        MonarrError::Parse("set_dry_run requires boolean 'dry_run'".into())
+                    })?,
+                }
+                tuner.update_config(next);
+                json!({
+                    "ok": true, "instance_id": canonical_id, "action": action,
+                    "status": tuner.status(),
+                })
             }
-            "disable" => {
-                let status = {
-                    let mut guard = self.qbit_tuners.lock().await;
-                    let tuner = guard
-                        .entry(key)
-                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
-                    let mut next = tuner.config().clone();
-                    next.enabled = false;
-                    tuner.update_config(next);
-                    tuner.status()
-                };
-                Ok(json!({
-                    "ok": true,
-                    "instance_id": canonical_id,
-                    "action": "disable",
-                    "status": status,
-                }))
-            }
-            "set_dry_run" => {
-                let dr = req_dry_run.ok_or_else(|| {
-                    MonarrError::Parse("set_dry_run requires boolean 'dry_run'".into())
-                })?;
-                let status = {
-                    let mut guard = self.qbit_tuners.lock().await;
-                    let tuner = guard
-                        .entry(key)
-                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
-                    let mut next = tuner.config().clone();
-                    next.dry_run = dr;
-                    tuner.update_config(next);
-                    tuner.status()
-                };
-                Ok(json!({
-                    "ok": true,
-                    "instance_id": canonical_id,
-                    "action": "set_dry_run",
-                    "status": status,
-                }))
-            }
-            "step" => {
-                let qb = self.transfers.qbit_backend(Some(&canonical_id)).await?;
-                self.ensure_qbit_backend_writable(&qb, "qbit_tuner_control")
-                    .await?;
+            "step" | "apply" => {
+                if tuner.status().recovery_required {
+                    return Err(MonarrError::Policy(
+                        "an interrupted tuner trial requires rollback or abandon before further tuning".into(),
+                    ));
+                }
+                if !tuner.config().enabled {
+                    return Ok(json!({
+                        "ok": false, "instance_id": canonical_id, "action": action,
+                        "applied": false, "reason": "tuner disabled", "status": tuner.status(),
+                    }));
+                }
+                let qb = self.qbit_tuner_backend(&qbit_cfg).await?;
                 let prefs = qb.get_safe_preferences().await?;
+                let active = tuner.status().active_trial;
+                if let Some(trial) = active.as_ref() {
+                    if !trial.dry_run && !matches_tuner_patch(&prefs, &trial.patch) {
+                        return Err(MonarrError::Policy(
+                            "tuned preferences changed, refusing to overwrite them".into(),
+                        ));
+                    }
+                    if action == "apply" {
+                        // An existing live proposal has already been sent by step/apply.
+                        return Ok(json!({
+                            "ok": true, "instance_id": canonical_id, "action": action,
+                            "dry_run": preview, "applied": false, "patch": trial.patch,
+                            "already_applied": !trial.dry_run, "status": tuner.status(),
+                        }));
+                    }
+                }
+                let fresh = qb.sync_freshness().await.state == monarr_core::QbitSyncStateKind::Fresh;
                 let srv = qb.cached_server_state().await;
                 let rss = Self::read_managed_rss_for_cfg(&cfg_snap, &qbit_cfg);
-                let telem =
-                    monarr_clients::qbit_tuner::QbitTunerTelemetry::from_server_state(&srv, rss);
-
-                let (proposal, evaluation, patch_to_apply, status) = {
-                    let mut guard = self.qbit_tuners.lock().await;
-                    let tuner = guard
-                        .entry(key)
-                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
-                    let is_dry = tuner.config().dry_run;
-                    if tuner.status().active_trial.is_some() {
-                        let eval = tuner.evaluate_active_trial(&telem);
-                        let rb = if !is_dry {
-                            eval.rollback_patch.clone()
-                        } else {
-                            None
-                        };
-                        (None, Some(eval), rb, tuner.status())
-                    } else {
-                        let prop = tuner.propose_trial(&prefs, &telem)?;
-                        let p = if !is_dry {
-                            prop.as_ref().map(|x| x.patch.clone())
-                        } else {
-                            None
-                        };
-                        (prop, None, p, tuner.status())
+                let mut telem = QbitTunerTelemetry::from_server_state(&srv, rss);
+                telem.stale_or_paused |= !fresh;
+                let (proposal, evaluation, patch) = if active.is_some() {
+                    let evaluation = tuner.evaluate_active_trial(&telem);
+                    let patch = evaluation.rollback_patch.clone();
+                    (None, Some(evaluation), patch)
+                } else {
+                    let proposal = tuner.propose_trial(&prefs, &telem)?;
+                    let patch = proposal.as_ref().map(|p| p.patch.clone());
+                    (proposal, None, patch)
+                };
+                if action == "apply" && !preview {
+                    if let Some(expected) = req.get("expected_patch") {
+                        let expected_current = req.get("expected_current");
+                        let proposed_current = proposal.as_ref().map(|p| json!(p.rollback_snapshot));
+                        if patch.is_none() || expected != &json!(patch)
+                            || proposed_current.is_none()
+                            || expected_current != proposed_current.as_ref()
+                        {
+                            return Err(MonarrError::Policy(
+                                "Tuner proposal changed since review. Preview again.".into(),
+                            ));
+                        }
                     }
-                };
-                let applied = if let Some(ref patch) = patch_to_apply {
-                    qb.patch_safe_preferences(patch).await?;
-                    true
-                } else {
-                    false
-                };
-                Ok(json!({
-                    "ok": true,
-                    "instance_id": canonical_id,
-                    "action": "step",
-                    "applied": applied,
-                    "proposal": proposal,
-                    "evaluation": evaluation,
-                    "status": status,
-                }))
-            }
-            "apply" => {
-                let qb = self.transfers.qbit_backend(Some(&canonical_id)).await?;
-                self.ensure_qbit_backend_writable(&qb, "qbit_tuner_control")
-                    .await?;
-                let preview_only = req_dry_run.unwrap_or(false);
-                let existing_patch = {
-                    let mut guard = self.qbit_tuners.lock().await;
-                    let tuner = guard
-                        .entry(key.clone())
-                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
-                    tuner.status().active_trial.map(|t| t.patch)
-                };
-                let (patch_opt, status) = if let Some(patch) = existing_patch {
-                    let st = self
-                        .qbit_tuners
-                        .lock()
-                        .await
-                        .get(&key)
-                        .map(|t| t.status());
-                    (Some(patch), st)
-                } else {
-                    let prefs = qb.get_safe_preferences().await?;
-                    let srv = qb.cached_server_state().await;
-                    let rss = Self::read_managed_rss_for_cfg(&cfg_snap, &qbit_cfg);
-                    let telem = monarr_clients::qbit_tuner::QbitTunerTelemetry::from_server_state(
-                        &srv, rss,
-                    );
-                    let mut guard = self.qbit_tuners.lock().await;
-                    let tuner = guard
-                        .entry(key)
-                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
-                    let prop = tuner.propose_trial(&prefs, &telem)?;
-                    (prop.map(|p| p.patch), Some(tuner.status()))
-                };
-                let Some(patch) = patch_opt else {
+                }
+                if action == "apply" && patch.is_none() {
                     return Ok(json!({
-                        "ok": false,
-                        "dry_run": preview_only,
-                        "applied": false,
-                        "instance_id": canonical_id,
-                        "action": "apply",
-                        "reason": "no pending tuner proposal (enable tuner or clear RSS pressure first)",
-                        "status": status,
-                    }));
-                };
-                if preview_only {
-                    return Ok(json!({
-                        "ok": true,
-                        "dry_run": true,
-                        "applied": false,
-                        "instance_id": canonical_id,
-                        "action": "apply",
-                        "patch": patch,
-                        "status": status,
+                        "ok": false, "dry_run": preview, "applied": false,
+                        "instance_id": canonical_id, "action": action,
+                        "reason": "no eligible dial or insufficient baseline telemetry",
+                        "status": tuner.status(),
                     }));
                 }
-                let updated = qb.patch_safe_preferences(&patch).await?;
-                Ok(json!({
-                    "ok": true,
-                    "dry_run": false,
-                    "applied": true,
-                    "instance_id": canonical_id,
-                    "action": "apply",
-                    "patch": patch,
-                    "preferences": updated,
-                    "status": status,
-                }))
+                if preview && (action == "apply" || req_dry_run == Some(true)
+                    || active.as_ref().is_some_and(|t| !t.dry_run)) {
+                    // A preview must not consume or create an active live trial.
+                    let status = self.qbit_tuners.lock().await.get(&key).map(|t| t.status());
+                    return Ok(json!({
+                        "ok": true, "instance_id": canonical_id, "action": action,
+                        "dry_run": true, "applied": false, "patch": patch,
+                        "proposal": proposal, "evaluation": evaluation, "status": status,
+                    }));
+                }
+                let updated = if let Some(patch) = patch.as_ref().filter(|_| !preview) {
+                    self.patch_qbit_tuner(&key, &qb, patch, prior_undo.as_ref(), tuner.undo_record())
+                        .await?
+                } else {
+                    None
+                };
+                if action == "apply" {
+                    json!({
+                        "ok": true, "instance_id": canonical_id, "action": action,
+                        "dry_run": false, "applied": updated.is_some(), "patch": patch,
+                        "preferences": updated, "status": tuner.status(),
+                    })
+                } else {
+                    json!({
+                        "ok": true, "instance_id": canonical_id, "action": action,
+                        "dry_run": preview, "applied": updated.is_some(),
+                        "proposal": proposal, "evaluation": evaluation, "status": tuner.status(),
+                    })
+                }
+            }
+            "abandon" => {
+                let status = tuner.status();
+                let pending = status.active_trial.is_some() || status.rollback_available;
+                if !preview && pending {
+                    // Explicitly discard the local trial and its undo record.
+                    // Never send this patch to the client.
+                    let _ = tuner.force_rollback();
+                }
+                json!({
+                    "ok": true, "instance_id": canonical_id, "action": action,
+                    "dry_run": preview, "applied": false, "abandoned": !preview && pending,
+                    "status": tuner.status(),
+                })
             }
             "rollback" => {
-                let preview_only = req_dry_run.unwrap_or(false);
-                if preview_only {
-                    let guard = self.qbit_tuners.lock().await;
-                    let st = guard.get(&key).map(|t| t.status());
-                    let avail = st.as_ref().is_some_and(|s| s.rollback_available);
+                let status = tuner.status();
+                if preview {
                     return Ok(json!({
-                        "ok": avail,
-                        "dry_run": true,
-                        "applied": false,
-                        "instance_id": canonical_id,
-                        "action": "rollback",
-                        "rollback_available": avail,
-                        "status": st,
+                        "ok": status.rollback_available, "dry_run": true, "applied": false,
+                        "instance_id": canonical_id, "action": action,
+                        "rollback_available": status.rollback_available, "status": status,
                     }));
                 }
-                let (rb_patch, status) = {
-                    let mut guard = self.qbit_tuners.lock().await;
-                    let tuner = guard
-                        .entry(key)
-                        .or_insert_with(|| Self::default_qbit_tuner_for_cfg(&qbit_cfg));
-                    let patch = tuner.force_rollback();
-                    (patch, tuner.status())
-                };
-                let applied = if let Some(ref patch) = rb_patch {
-                    let qb = self.transfers.qbit_backend(Some(&canonical_id)).await?;
-                    self.ensure_qbit_backend_writable(&qb, "qbit_tuner_control")
-                        .await?;
-                    qb.patch_safe_preferences(patch).await?;
-                    true
-                } else {
-                    false
-                };
-                Ok(json!({
-                    "ok": true,
-                    "dry_run": false,
-                    "applied": applied,
-                    "instance_id": canonical_id,
-                    "action": "rollback",
-                    "rollback_patch": rb_patch,
-                    "status": status,
-                }))
+                let mut rollback_patch = None;
+                if status.rollback_available {
+                    let qb = self.qbit_tuner_backend(&qbit_cfg).await?;
+                    let prefs = qb.get_safe_preferences().await?;
+                    rollback_patch = tuner.checked_rollback(&prefs)?;
+                    if let Some(patch) = rollback_patch.as_ref() {
+                        if self.patch_qbit_tuner(&key, &qb, patch, prior_undo.as_ref(), None)
+                            .await?
+                            .is_none()
+                        {
+                            rollback_patch = None;
+                        }
+                    }
+                }
+                json!({
+                    "ok": true, "instance_id": canonical_id, "action": action,
+                    "dry_run": false, "applied": rollback_patch.is_some(),
+                    "rollback_patch": rollback_patch, "status": tuner.status(),
+                })
             }
-            other => Err(MonarrError::Parse(format!(
-                "unknown qbit_tuner_control action '{other}'; expected enable, disable, set_dry_run, step, apply, or rollback"
+            other => return Err(MonarrError::Parse(format!(
+                "unknown qbit_tuner_control action '{other}'; expected enable, disable, set_dry_run, step, apply, rollback or abandon"
             ))),
+        };
+        if prior_undo.is_some() && tuner.undo_record().is_none() && !preview {
+            // Only a confirmed restore, an already-restored client or an
+            // explicit abandon can retire the durable rollback.
+            self.db.set_kv(&key, &Value::Null).await?;
         }
+        self.qbit_tuners.lock().await.insert(key, tuner);
+        Ok(response)
     }
 
     #[cfg(feature = "bt-external")]
@@ -2519,29 +3700,19 @@ impl MonarrRuntime {
                 "hashes cannot be empty for transfer_set_comment".into(),
             ));
         }
-        if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let qb = self.transfers.qbit_backend(Some(inst)).await?;
-            self.ensure_qbit_backend_writable(&qb, "transfer_set_comment")
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        self.ensure_qbit_batch_targets_visible(&clean_hashes)
+            .await?;
+        let groups = self
+            .checked_qbit_groups(&clean_hashes, instance_id, false)
+            .await?;
+        for (qb, _) in &groups {
+            self.ensure_qbit_backend_writable(qb, "transfer_set_comment")
                 .await?;
-            qb.set_comment(&clean_hashes, comment).await?;
-        } else {
-            let mut grouped: std::collections::BTreeMap<
-                String,
-                (Arc<QbittorrentBackend>, Vec<String>),
-            > = std::collections::BTreeMap::new();
-            for h in &clean_hashes {
-                let qb = self.transfers.find_qbit_backend_for_transfer(h).await?;
-                self.ensure_qbit_backend_writable(&qb, "transfer_set_comment")
-                    .await?;
-                grouped
-                    .entry(qb.instance_id().to_ascii_lowercase())
-                    .or_insert_with(|| (qb, Vec::new()))
-                    .1
-                    .push(h.clone());
-            }
-            for (_, (qb, group_hashes)) in grouped {
-                qb.set_comment(&group_hashes, comment).await?;
-            }
+        }
+        for (qb, group_hashes) in groups {
+            qb.set_comment(&group_hashes, comment).await?;
         }
         Ok(json!({
             "ok": true,
@@ -2554,6 +3725,11 @@ impl MonarrRuntime {
     #[cfg(feature = "bt-external")]
     pub(super) async fn cp_transfer_piece_availability(&self, info_hash: &str) -> Result<Value> {
         self.gate(ModuleId::BtExternal)?;
+        if self.transfer_hash_is_restricted(info_hash).await? {
+            return Err(MonarrError::NotFound(format!(
+                "transfer '{info_hash}' not found on any active qBittorrent instance"
+            )));
+        }
         let qb = self
             .transfers
             .find_qbit_backend_for_transfer(info_hash)
@@ -2576,10 +3752,11 @@ impl MonarrRuntime {
         self.gate(ModuleId::BtExternal)?;
         self.ensure_mutations_allowed("transfer_webseeds_mutate")
             .await?;
-        let qb = self
-            .transfers
-            .find_qbit_backend_for_transfer(info_hash)
-            .await?;
+        self.ensure_transfer_visible(info_hash).await?;
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        let owner = self.legacy_write_backend(info_hash).await?;
+        let qb = self.qbit_for_owner(&owner).await?;
         self.ensure_qbit_backend_writable(&qb, "transfer_webseeds_mutate")
             .await?;
 
@@ -2663,32 +3840,20 @@ impl MonarrRuntime {
             ));
         }
         let mut results = serde_json::Map::new();
-        if let Some(inst) = instance_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let qb = self.transfers.qbit_backend(Some(inst)).await?;
-            self.ensure_qbit_backend_writable(&qb, "transfer_add_peers")
+        #[cfg(feature = "media-library")]
+        let _publication = self.media.lock_transfer_publication().await;
+        self.ensure_qbit_batch_targets_visible(&clean_hashes)
+            .await?;
+        let groups = self
+            .checked_qbit_groups(&clean_hashes, instance_id, false)
+            .await?;
+        for (qb, _) in &groups {
+            self.ensure_qbit_backend_writable(qb, "transfer_add_peers")
                 .await?;
-            let resp = qb.add_peers(&clean_hashes, &clean_peers).await?;
+        }
+        for (qb, group_hashes) in groups {
+            let resp = qb.add_peers(&group_hashes, &clean_peers).await?;
             results.insert(qb.instance_id().to_string(), resp);
-        } else {
-            let mut grouped: std::collections::BTreeMap<
-                String,
-                (Arc<QbittorrentBackend>, Vec<String>),
-            > = std::collections::BTreeMap::new();
-            for h in &clean_hashes {
-                let qb = self.transfers.find_qbit_backend_for_transfer(h).await?;
-                self.ensure_qbit_backend_writable(&qb, "transfer_add_peers")
-                    .await?;
-                grouped
-                    .entry(qb.instance_id().to_ascii_lowercase())
-                    .or_insert_with(|| (qb, Vec::new()))
-                    .1
-                    .push(h.clone());
-            }
-            for (_, (qb, group_hashes)) in grouped {
-                let id = qb.instance_id().to_string();
-                let resp = qb.add_peers(&group_hashes, &clean_peers).await?;
-                results.insert(id, resp);
-            }
         }
         Ok(json!({
             "ok": true,
@@ -2718,21 +3883,18 @@ impl MonarrRuntime {
                 #[cfg(feature = "maker")]
                 {
                     let dry_run = req.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+                    let action = req
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "create".to_string());
                     let preflight_only = req
                         .get("preflight_only")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if !dry_run && !preflight_only {
+                    if !dry_run && !preflight_only && action != "edit_preview" {
                         self.ensure_mutations_allowed("torrent_create").await?;
                     }
-                    let raw_source = req
-                        .get("source_path")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            MonarrError::Parse("torrent_create requires 'source_path'".into())
-                        })?;
                     let (source_roots, output_roots, default_out_dir) = {
                         let cfg = self.config.read().await;
                         let mut src_roots = configured_download_roots_for_config(&cfg);
@@ -2751,6 +3913,132 @@ impl MonarrRuntime {
                         out_roots.extend(src_roots.iter().cloned());
                         (src_roots, out_roots, torrents_dir)
                     };
+                    if matches!(action.as_str(), "edit" | "edit_preview") {
+                        let raw_torrent_path = req
+                            .get("torrent_path")
+                            .or_else(|| req.get("source_path"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                MonarrError::Parse(
+                                    "local torrent edit requires 'torrent_path' or 'source_path'"
+                                        .into(),
+                                )
+                            })?;
+                        let in_canon = validate_and_resolve_transfer_location(
+                            raw_torrent_path,
+                            &output_roots,
+                        )?;
+                        if !in_canon.is_file() {
+                            return Err(MonarrError::NotFound(format!(
+                                "torrent file '{}' does not exist",
+                                in_canon.display()
+                            )));
+                        }
+                        let raw_bytes = std::fs::read(&in_canon)?;
+                        let trackers_opt: Option<Vec<String>> = req
+                            .get("trackers")
+                            .or_else(|| req.get("announce_urls"))
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let announce_tiers: Option<Vec<Vec<String>>> = req
+                            .get("announce_tiers")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let url_list: Option<Vec<String>> = req
+                            .get("url_list")
+                            .or_else(|| req.get("url_seeds"))
+                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        let edit_opts = monarr_maker::TorrentAnnounceEditOptions {
+                            announce_urls: trackers_opt,
+                            announce_tiers,
+                            comment: req.get("comment").map(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            }),
+                            created_by: req.get("created_by").map(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            }),
+                            url_list,
+                            set_private: req.get("private").and_then(Value::as_bool),
+                            set_source_tag: req.get("source_tag").map(|v| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            }),
+                            set_name: req
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned),
+                            set_entropy: None,
+                            allow_infohash_change: req
+                                .get("allow_infohash_change")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        };
+                        if action == "edit_preview" || dry_run {
+                            let preview =
+                                monarr_maker::inspect_torrent_edit_diff(&raw_bytes, &edit_opts)?;
+                            return Ok(json!({
+                                "ok": true,
+                                "mode": "local",
+                                "action": "edit_preview",
+                                "dry_run": true,
+                                "torrent_path": in_canon,
+                                "preview": preview,
+                            }));
+                        }
+                        let out_path = if let Some(raw_out) = req
+                            .get("output_path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let resolved =
+                                validate_and_resolve_transfer_location(raw_out, &output_roots)?;
+                            if !resolved
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+                            {
+                                return Err(MonarrError::Policy(
+                                    "output_path must end with '.torrent'".into(),
+                                ));
+                            }
+                            resolved
+                        } else {
+                            in_canon.clone()
+                        };
+                        let edited = monarr_maker::edit_torrent_announce(&raw_bytes, &edit_opts)?;
+                        Self::write_private_file_0600(&out_path, &edited.bytes)?;
+                        return Ok(json!({
+                            "ok": true,
+                            "mode": "local",
+                            "action": "edit",
+                            "dry_run": false,
+                            "output_path": out_path,
+                            "info_bytes_preserved": edited.info_bytes_preserved,
+                            "infohash_changed": edited.infohash_changed,
+                            "changed_info_keys": edited.changed_info_keys,
+                            "original_info_hash_v1": edited.original_info_hash_v1_hex,
+                            "new_info_hash_v1": edited.new_info_hash_v1_hex,
+                            "original_info_hash_v2": edited.original_info_hash_v2_hex,
+                            "new_info_hash_v2": edited.new_info_hash_v2_hex,
+                        }));
+                    }
+                    let raw_source = req
+                        .get("source_path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            MonarrError::Parse("torrent_create requires 'source_path'".into())
+                        })?;
                     let src_canon =
                         validate_and_resolve_transfer_location(raw_source, &source_roots)?;
                     if !src_canon.exists() {
@@ -2929,10 +4217,29 @@ impl MonarrRuntime {
                     if comment.is_some() {
                         opts.comment = comment;
                     }
+                    let format_str = req
+                        .get("format")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("v1")
+                        .to_string();
+                    let allow_bep52 = req
+                        .get("allow_bep52_experimental")
+                        .or_else(|| req.get("allow_bep52"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let _ = monarr_maker::parse_torrent_format(&format_str)?;
 
                     let out_c = out_path.clone();
+                    let fmt_c = format_str.clone();
                     let built = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let built = monarr_maker::build_torrent(&opts)?;
+                        let built = monarr_maker::build_torrent_with_format(
+                            opts,
+                            &fmt_c,
+                            allow_bep52,
+                            true,
+                        )?;
                         Self::write_private_file_0600(&out_c, &built.bytes)?;
                         Ok(built)
                     })
@@ -2947,7 +4254,9 @@ impl MonarrRuntime {
                         "dry_run": false,
                         "source_path": src_canon,
                         "output_path": out_path,
+                        "protocol_version": format!("{:?}", built.metainfo.protocol_version).to_ascii_lowercase(),
                         "info_hash_v1": built.metainfo.info_hash_v1_hex,
+                        "info_hash_v2": built.metainfo.info_hash_v2_hex,
                         "piece_length": built.metainfo.piece_length,
                         "pieces": built.metainfo.pieces_v1.len(),
                         "private": built.metainfo.is_private,
@@ -3200,6 +4509,9 @@ impl MonarrRuntime {
         &self,
         kind_filter: Option<MediaKind>,
     ) -> Result<Vec<WantedSubtitleRecord>> {
+        if kind_filter.is_some_and(MediaKind::is_restricted) {
+            return Ok(Vec::new());
+        }
         struct WantedCatalogInfo {
             rank: usize,
             title: String,
@@ -3211,7 +4523,7 @@ impl MonarrRuntime {
             id: String,
             catalog_item_id: String,
             path: String,
-            langs_json: Option<String>,
+            quality_label: String,
             sub_tracks_json: Option<String>,
             audio_langs_json: Option<String>,
             node_ids_json: String,
@@ -3371,16 +4683,20 @@ impl MonarrRuntime {
         if profiles.is_empty() {
             return Ok(Vec::new());
         }
-        let default_profile_idx = 0usize;
+        let default_profile_idx = profiles.iter().position(|p| p.is_default);
 
         let catalog_map = self
             .db
             .with_conn_map(
                 move |conn| {
                     let sql = if kind_filter.is_some() {
-                        "SELECT id, kind, title FROM catalog_items WHERE kind = ?1 ORDER BY title ASC, id ASC"
+                        "SELECT id, kind, title FROM catalog_items
+                         WHERE kind = ?1 AND NOT monarr_restricted_kind(kind)
+                         ORDER BY title ASC, id ASC"
                     } else {
-                        "SELECT id, kind, title FROM catalog_items ORDER BY title ASC, id ASC"
+                        "SELECT id, kind, title FROM catalog_items
+                         WHERE NOT monarr_restricted_kind(kind)
+                         ORDER BY title ASC, id ASC"
                     };
                     let mut stmt = conn
                         .prepare_cached(sql)
@@ -3408,15 +4724,17 @@ impl MonarrRuntime {
                     let mut catalog_map: std::collections::HashMap<String, WantedCatalogInfo> =
                         std::collections::HashMap::with_capacity(raw_catalog.len());
                     for (rank, (cid, kind_s, title)) in raw_catalog.into_iter().enumerate() {
-                        let profile_idx = match bindings.get(&cid) {
+                        let Some(profile_idx) = (match bindings.get(&cid) {
                             Some((_, true)) => continue,
-                            Some((Some(pid), false)) => profiles_by_id
-                                .get(pid)
-                                .copied()
-                                .unwrap_or(default_profile_idx),
+                            Some((Some(pid), false)) => profiles_by_id.get(pid).copied(),
                             _ => default_profile_idx,
+                        }) else {
+                            continue;
                         };
                         let kind = MediaKind::parse(&kind_s).unwrap_or(MediaKind::Movie);
+                        if kind.is_restricted() {
+                            continue;
+                        }
                         catalog_map.insert(
                             cid,
                             WantedCatalogInfo {
@@ -3594,16 +4912,16 @@ impl MonarrRuntime {
             ($tail:literal) => {
                 concat!(
                     "SELECT mf.id, mf.catalog_item_id, mf.path,
-                            NULLIF(NULLIF(mfd.languages_json, ''), '[]'),
+                            mf.quality_label,
                             CASE
                               WHEN mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
                               THEN NULLIF(json_extract(mfd.mediainfo_json, '$.subtitle_tracks'), '[]')
                               ELSE NULL
                             END,
                             CASE
-                              WHEN (mfd.languages_json IS NULL OR mfd.languages_json IN ('', '[]'))
-                                   AND mfd.mediainfo_json IS NOT NULL AND json_valid(mfd.mediainfo_json) = 1
-                              THEN NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]')
+                              WHEN json_valid(mfd.mediainfo_json) = 1 THEN COALESCE(
+                                NULLIF(json_extract(mfd.mediainfo_json, '$.audio_tracks'), '[]'),
+                                NULLIF(json_extract(mfd.mediainfo_json, '$.audio_languages'), '[]'))
                               ELSE NULL
                             END,
                             COALESCE(mfd.node_ids_json, '[]')
@@ -3625,7 +4943,7 @@ impl MonarrRuntime {
                             "FROM media_files mf
                              INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
                              LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                             WHERE mf.superseded = 0 AND ci.kind = ?1 AND mf.id > ?2
+                             WHERE mf.superseded = 0 AND ci.kind = ?1 AND NOT monarr_restricted_kind(ci.kind) AND mf.id > ?2
                              ORDER BY mf.id ASC
                              LIMIT ?3"
                         ),
@@ -3633,21 +4951,23 @@ impl MonarrRuntime {
                             "FROM media_files mf
                              INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
                              LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                             WHERE mf.superseded = 0 AND ci.kind = ?1
+                             WHERE mf.superseded = 0 AND ci.kind = ?1 AND NOT monarr_restricted_kind(ci.kind)
                              ORDER BY mf.id ASC
                              LIMIT ?2"
                         ),
                         (false, true) => wanted_media_files_sql!(
                             "FROM media_files mf
+                             INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
                              LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                             WHERE mf.superseded = 0 AND mf.id > ?1
+                             WHERE mf.superseded = 0 AND NOT monarr_restricted_kind(ci.kind) AND mf.id > ?1
                              ORDER BY mf.id ASC
                              LIMIT ?2"
                         ),
                         (false, false) => wanted_media_files_sql!(
                             "FROM media_files mf
+                             INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
                              LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                             WHERE mf.superseded = 0
+                             WHERE mf.superseded = 0 AND NOT monarr_restricted_kind(ci.kind)
                              ORDER BY mf.id ASC
                              LIMIT ?1"
                         ),
@@ -3660,7 +4980,7 @@ impl MonarrRuntime {
                             id: r.get(0)?,
                             catalog_item_id: r.get(1)?,
                             path: r.get(2)?,
-                            langs_json: r.get(3)?,
+                            quality_label: r.get(3)?,
                             sub_tracks_json: r.get(4)?,
                             audio_langs_json: r.get(5)?,
                             node_ids_json: r.get(6)?,
@@ -3716,8 +5036,8 @@ impl MonarrRuntime {
             let embedded_tracks = monarr_postprocess::subtitles::parse_cached_embedded_tracks_json(
                 mf.sub_tracks_json.as_deref(),
             );
-            let audio_langs = monarr_postprocess::subtitles::parse_cached_audio_languages_json(
-                mf.langs_json.as_deref().or(mf.audio_langs_json.as_deref()),
+            let audio_langs = monarr_postprocess::subtitle_coverage::cached_audio_languages(
+                mf.audio_langs_json.as_deref(),
             );
             let raw_slots: Vec<monarr_postprocess::WantedLanguageSlot> =
                 monarr_postprocess::evaluate_profile_for_file(
@@ -3783,6 +5103,13 @@ impl MonarrRuntime {
                         season,
                         episode,
                         profile_id: profile.id.clone(),
+                        quality_label: mf.quality_label,
+                        language_flags: monarr_postprocess::subtitle_coverage::language_flags(
+                            &audio_langs,
+                            &embedded_tracks,
+                            db_tracks,
+                            &slots,
+                        ),
                         missing_slots: slots,
                         unsynced_track_ids: unsynced_tracks,
                     },
@@ -3791,6 +5118,26 @@ impl MonarrRuntime {
         }
         kept.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.path.cmp(&b.1.path)));
         Ok(kept.into_iter().map(|(_, rec)| rec).collect())
+    }
+
+    async fn restricted_catalog_item_ids(&self) -> Result<std::collections::HashSet<String>> {
+        self.db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id FROM catalog_items WHERE monarr_restricted_kind(kind)",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut ids = std::collections::HashSet::new();
+                for r in rows {
+                    ids.insert(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(ids)
+            })
+            .await
     }
 
     pub(super) async fn compute_wanted_subtitle_slots(&self, spec: &str) -> Result<Value> {
@@ -3821,9 +5168,11 @@ impl MonarrRuntime {
             }
         }
 
-        let all_wanted: Arc<Vec<WantedSubtitleRecord>> = if let Some(cached) =
-            self.wanted_subtitles_cache.get_fresh(kind_filter)
+        let mut all_wanted: Arc<Vec<WantedSubtitleRecord>> = if kind_filter
+            .is_some_and(MediaKind::is_restricted)
         {
+            Arc::new(Vec::new())
+        } else if let Some(cached) = self.wanted_subtitles_cache.get_fresh(kind_filter) {
             cached
         } else {
             let _build_guard = self.wanted_subtitles_cache.build_lock.lock().await;
@@ -3840,6 +5189,25 @@ impl MonarrRuntime {
                 built
             }
         };
+
+        if !all_wanted.is_empty() {
+            let restricted_ids = self.restricted_catalog_item_ids().await?;
+            if all_wanted.iter().any(|rec| {
+                rec.kind.is_restricted() || restricted_ids.contains(&rec.catalog_item_id)
+            }) {
+                all_wanted = Arc::new(
+                    all_wanted
+                        .iter()
+                        .filter(|rec| {
+                            !rec.kind.is_restricted()
+                                && !restricted_ids.contains(&rec.catalog_item_id)
+                        })
+                        .cloned()
+                        .collect(),
+                );
+                self.wanted_subtitles_cache.invalidate();
+            }
+        }
 
         let total = all_wanted.len();
         let is_paginated = req_offset.is_some() || req_limit.is_some();
@@ -3877,6 +5245,7 @@ impl MonarrRuntime {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) async fn subtitles_handle_delete_track(&self, req: &Value) -> Result<Value> {
         let track_id = req
             .get("track_id")
@@ -4295,28 +5664,7 @@ impl MonarrRuntime {
                 )));
             }
         };
-        let query = monarr_postprocess::SubtitleSearchQuery {
-            media_file_id: "probe".into(),
-            catalog_item_id: "probe".into(),
-            media_kind: MediaKind::Movie,
-            title: "The Matrix".into(),
-            year: Some(1999),
-            season: None,
-            episode: None,
-            imdb_id: Some("tt0133093".into()),
-            tmdb_id: Some(603),
-            tvdb_id: None,
-            language: "en".into(),
-            forced: false,
-            hi_policy: monarr_postprocess::HearingImpairedPolicy::Include,
-            moviehash: None,
-            moviebytesize: None,
-            video_path: None,
-            release_name: None,
-            release_group: None,
-            edition: None,
-            quality_label: None,
-        };
+        let query = monarr_postprocess::SubtitleSearchQuery::provider_probe();
         let started = std::time::Instant::now();
         let existing =
             monarr_postprocess::providers::get_subtitle_provider_state(&self.db, prov_arc.id())
@@ -4385,5 +5733,616 @@ impl MonarrRuntime {
                 "latency_ms": started.elapsed().as_millis() as u64,
             })),
         }
+    }
+}
+
+#[cfg(all(test, feature = "bt-external", feature = "media-library"))]
+mod tests {
+    use super::*;
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).expect("create temp dir");
+            Self(p)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_and_batch_mutations_acquire_publication_lock_before_visibility_check() {
+        use std::time::Duration;
+
+        let tmp = TempDirGuard::new("monarr-transfer-pub-lock");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.modules.bt_external = true;
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        let restricted_item_id = "restricted-item-1";
+        let restricted_root = tmp.0.join("restricted-seed");
+        let restricted_root_str = restricted_root.to_string_lossy().to_string();
+
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO catalog_items (
+                        id, kind, title, year, external_id, monitored, quality_profile,
+                        root_path, status, metadata_json, created_at, updated_at
+                     ) VALUES (?1, 'movie', 'Restricted Seed', NULL, NULL, 1, 'default', ?2, 'wanted', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    monarr_db::rusqlite::params![restricted_item_id, restricted_root_str],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO transfer_bindings (
+                        id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                        release_title, grab_score, grab_cf_score, grab_explanation_json, state,
+                        hnr_protected, blocklisted, blocklist_reason, created_at, updated_at, attempt_id
+                     ) VALUES (?1, ?2, ?3, '[]', 'idx-1', 'Test', 0, 0, '{}', 'snatched', 0, 0, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '')",
+                    monarr_db::rusqlite::params!["tb-restricted-1", "deadbeef", restricted_item_id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "UPDATE catalog_items SET kind = 'adult' WHERE id = ?1",
+                    monarr_db::rusqlite::params![restricted_item_id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .expect("insert restricted binding");
+
+        assert!(rt
+            .transfer_hash_is_restricted("DEADBEEF")
+            .await
+            .expect("restricted check"));
+        assert!(rt
+            .restricted_transfer_hashes()
+            .await
+            .expect("restricted set")
+            .contains("deadbeef"));
+
+        let hashes = vec!["deadbeef".to_string()];
+        let peers = vec!["127.0.0.1:6881".to_string()];
+
+        // 1. cp_control_transfer Remove
+        {
+            let pub_guard = rt.media.lock_transfer_publication().await;
+            let mut fut = Box::pin(rt.cp_control_transfer(
+                "deadbeef",
+                TransferAction::Remove,
+                monarr_core::DeletePolicy::TorrentOnly,
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut fut)
+                    .await
+                    .is_err(),
+                "cp_control_transfer Remove must wait for publication lock before visibility check"
+            );
+            drop(pub_guard);
+            let res = tokio::time::timeout(Duration::from_secs(3), fut)
+                .await
+                .expect("completed after lock release");
+            assert!(matches!(res, Err(MonarrError::NotFound(_))), "{res:?}");
+        }
+
+        // 2. cp_transfer_batch_control Remove
+        {
+            let pub_guard = rt.media.lock_transfer_publication().await;
+            let mut fut = Box::pin(rt.cp_transfer_batch_control(json!({
+                "hashes": ["deadbeef"],
+                "action": { "action": "remove", "delete_policy": "torrent_only" },
+                "dry_run": true
+            })));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut fut)
+                    .await
+                    .is_err(),
+                "cp_transfer_batch_control Remove must wait for publication lock before visibility check"
+            );
+            drop(pub_guard);
+            let res = tokio::time::timeout(Duration::from_secs(3), fut)
+                .await
+                .expect("completed after lock release");
+            assert!(matches!(res, Err(MonarrError::NotFound(_))), "{res:?}");
+        }
+
+        // 3. cp_transfer_batch_control non-Remove mutation
+        {
+            let pub_guard = rt.media.lock_transfer_publication().await;
+            let mut fut = Box::pin(rt.cp_transfer_batch_control(json!({
+                "hashes": ["deadbeef"],
+                "action": { "action": "add_tags", "tags": ["t"] },
+                "dry_run": false
+            })));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut fut)
+                    .await
+                    .is_err(),
+                "cp_transfer_batch_control must wait for publication lock before visibility check"
+            );
+            drop(pub_guard);
+            let res = tokio::time::timeout(Duration::from_secs(3), fut)
+                .await
+                .expect("completed after lock release");
+            assert!(matches!(res, Err(MonarrError::Policy(_))), "{res:?}");
+        }
+
+        // 4. cp_transfer_set_comment
+        {
+            let pub_guard = rt.media.lock_transfer_publication().await;
+            let mut fut = Box::pin(rt.cp_transfer_set_comment(&hashes, "note", None));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut fut)
+                    .await
+                    .is_err(),
+                "cp_transfer_set_comment must wait for publication lock before visibility check"
+            );
+            drop(pub_guard);
+            let res = tokio::time::timeout(Duration::from_secs(3), fut)
+                .await
+                .expect("completed after lock release");
+            assert!(matches!(res, Err(MonarrError::Policy(_))), "{res:?}");
+        }
+
+        // 5. cp_transfer_add_peers
+        {
+            let pub_guard = rt.media.lock_transfer_publication().await;
+            let mut fut = Box::pin(rt.cp_transfer_add_peers(&hashes, &peers, None));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), &mut fut)
+                    .await
+                    .is_err(),
+                "cp_transfer_add_peers must wait for publication lock before visibility check"
+            );
+            drop(pub_guard);
+            let res = tokio::time::timeout(Duration::from_secs(3), fut)
+                .await
+                .expect("completed after lock release");
+            assert!(matches!(res, Err(MonarrError::Policy(_))), "{res:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn reclassified_adult_catalog_binding_enforces_visibility_restriction() {
+        let tmp = TempDirGuard::new("monarr-reclassified-adult");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.modules.bt_external = true;
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        let item_id = "legacy-item-1";
+        let root = tmp.0.join("legacy-seed");
+        let root_str = root.to_string_lossy().to_string();
+
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO catalog_items (
+                        id, kind, title, year, external_id, monitored, quality_profile,
+                        root_path, status, metadata_json, created_at, updated_at
+                     ) VALUES (?1, 'movie', 'Legacy Seed', NULL, NULL, 1, 'default', ?2, 'wanted', '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    monarr_db::rusqlite::params![item_id, root_str],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO transfer_bindings (
+                        id, info_hash, catalog_item_id, node_ids_json, indexer_id,
+                        release_title, grab_score, grab_cf_score, grab_explanation_json, state,
+                        hnr_protected, blocklisted, blocklist_reason, created_at, updated_at, attempt_id
+                     ) VALUES (?1, ?2, ?3, '[]', 'idx-1', 'Legacy.Release', 0, 0, '{}', 'snatched', 0, 0, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '')",
+                    monarr_db::rusqlite::params!["tb-legacy-1", "cafebabe", item_id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .expect("seed movie catalog item and binding");
+
+        assert!(!rt
+            .transfer_hash_is_restricted("CAFEBABE")
+            .await
+            .expect("visible before reclassification"));
+        assert!(!rt
+            .restricted_transfer_hashes()
+            .await
+            .expect("restricted set before reclassification")
+            .contains("cafebabe"));
+
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE catalog_items SET kind = 'adult' WHERE id = ?1",
+                    monarr_db::rusqlite::params![item_id],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .expect("reclassify catalog item to adult");
+
+        assert!(rt
+            .transfer_hash_is_restricted("CAFEBABE")
+            .await
+            .expect("restricted after reclassification"));
+        assert!(rt
+            .restricted_transfer_hashes()
+            .await
+            .expect("restricted set after reclassification")
+            .contains("cafebabe"));
+
+        let rm_res = rt
+            .cp_control_transfer(
+                "cafebabe",
+                TransferAction::Remove,
+                monarr_core::DeletePolicy::TorrentOnly,
+            )
+            .await;
+        assert!(
+            matches!(rm_res, Err(MonarrError::NotFound(_))),
+            "{rm_res:?}"
+        );
+
+        let batch_res = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": ["cafebabe"],
+                "action": { "action": "add_tags", "tags": ["t"] },
+                "dry_run": false
+            }))
+            .await;
+        assert!(
+            matches!(batch_res, Err(MonarrError::Policy(_))),
+            "{batch_res:?}"
+        );
+    }
+
+    #[cfg(all(feature = "bt-external", feature = "guardian"))]
+    #[tokio::test]
+    async fn w02_runtime_guardian_disabled_review_digest_and_force_delete_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let dl_root = root.join("downloads");
+        let lib_root = root.join("library");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        std::fs::create_dir_all(&lib_root).unwrap();
+
+        let file_ok = dl_root.join("ok.mkv");
+        let file_claim = dl_root.join("claimed.mkv");
+        std::fs::write(&file_ok, b"ok-bytes").unwrap();
+        std::fs::write(&file_claim, b"claimed-bytes").unwrap();
+
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = root.clone();
+        cfg.general.db_path = Some(root.join("monarr.db"));
+        cfg.storage.download_roots = vec![dl_root.clone()];
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        struct W02MockBackend {
+            next_inventory: tokio::sync::Mutex<Option<Result<Vec<TransferInfo>>>>,
+            transfers: tokio::sync::Mutex<Vec<TransferInfo>>,
+            removed: tokio::sync::Mutex<Vec<(String, DeletePolicy)>>,
+        }
+        #[async_trait]
+        impl monarr_core::TransferBackend for W02MockBackend {
+            fn kind(&self) -> monarr_core::TransferBackendKind {
+                monarr_core::TransferBackendKind::Qbittorrent
+            }
+            fn name(&self) -> &str {
+                "w02-qbit"
+            }
+            async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+                if let Some(next) = self.next_inventory.lock().await.take() {
+                    return next;
+                }
+                Ok(self.transfers.lock().await.clone())
+            }
+            async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+                Ok(self
+                    .transfers
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|t| t.info_hash.eq_ignore_ascii_case(info_hash))
+                    .cloned())
+            }
+            async fn add_transfer(&self, _req: AddTransferRequest) -> Result<TransferInfo> {
+                unreachable!()
+            }
+            async fn control_transfer(
+                &self,
+                info_hash: &str,
+                action: TransferAction,
+                delete_policy: DeletePolicy,
+            ) -> Result<()> {
+                if action == TransferAction::Remove {
+                    self.removed
+                        .lock()
+                        .await
+                        .push((info_hash.to_string(), delete_policy));
+                    self.transfers
+                        .lock()
+                        .await
+                        .retain(|t| !t.info_hash.eq_ignore_ascii_case(info_hash));
+                }
+                Ok(())
+            }
+            async fn health_check(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let h_ok = "a".repeat(40);
+        let h_claim = "b".repeat(40);
+        let backend = Arc::new(W02MockBackend {
+            next_inventory: tokio::sync::Mutex::new(None),
+            transfers: tokio::sync::Mutex::new(vec![
+                TransferInfo {
+                    id: h_ok.clone(),
+                    info_hash: h_ok.clone(),
+                    name: "OK.Movie".into(),
+                    backend: monarr_core::TransferBackendKind::Qbittorrent,
+                    instance_id: "w02-qbit".into(),
+                    state: monarr_core::TransferState::Seeding,
+                    save_path: dl_root.clone(),
+                    files: vec![monarr_core::TransferFile {
+                        index: 0,
+                        path: file_ok.clone(),
+                        size_bytes: 8,
+                        progress: 1.0,
+                        ..Default::default()
+                    }],
+                    ..TransferInfo::default()
+                },
+                TransferInfo {
+                    id: h_claim.clone(),
+                    info_hash: h_claim.clone(),
+                    name: "Claimed.Book".into(),
+                    backend: monarr_core::TransferBackendKind::Qbittorrent,
+                    instance_id: "w02-qbit".into(),
+                    state: monarr_core::TransferState::Seeding,
+                    save_path: dl_root.clone(),
+                    files: vec![monarr_core::TransferFile {
+                        index: 0,
+                        path: file_claim.clone(),
+                        size_bytes: 13,
+                        progress: 1.0,
+                        ..Default::default()
+                    }],
+                    ..TransferInfo::default()
+                },
+            ]),
+            removed: tokio::sync::Mutex::new(Vec::new()),
+        });
+        rt.transfers.register_backend(backend.clone()).await;
+
+        // A successful follow-up inventory must never authorize a failed,
+        // missing or stale initial observation of this same hash.
+        let mut stale = backend.transfers.lock().await.clone();
+        stale[0].added_at -= chrono::Duration::seconds(1);
+        for initial in [
+            Err(MonarrError::Network("inventory unavailable".into())),
+            Ok(Vec::new()),
+            Ok(stale),
+        ] {
+            *backend.next_inventory.lock().await = Some(initial);
+            let result = rt
+                .cp_transfer_batch_control(json!({
+                    "hashes": [&h_ok],
+                    "instance_id": "w02-qbit",
+                    "action": { "action": "remove", "delete_policy": "force_delete" },
+                    "principal": "bearer:alice",
+                }))
+                .await;
+            assert!(
+                result.is_err(),
+                "unverified inventory issued a receipt: {result:?}"
+            );
+            assert!(backend.removed.lock().await.is_empty());
+            assert_eq!(std::fs::read(&file_ok).unwrap(), b"ok-bytes");
+        }
+
+        // 1. Unreviewed apply without receipt fails closed, then omitted dry_run issues principal-bound preview.
+        assert!(rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_ok],
+                "instance_id": "w02-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "dry_run": false,
+                "principal": "bearer:alice",
+            }))
+            .await
+            .is_err());
+        let preview = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_ok],
+                "instance_id": "w02-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "principal": "bearer:alice",
+            }))
+            .await
+            .unwrap();
+        assert_eq!(preview["dry_run"], json!(true));
+        let rd = preview["review_digest"].as_str().unwrap().to_string();
+        let pd = preview["policy_digest"].as_str().unwrap().to_string();
+        assert!(!rd.is_empty() && !pd.is_empty());
+        assert!(backend.removed.lock().await.is_empty());
+
+        // 2. Disabled Guardian module yields Unknown and blocks even ForceDelete before detach.
+        rt.registry
+            .set_enabled(ModuleId::Guardian, false)
+            .await
+            .unwrap();
+        for policy in [DeletePolicy::SafeHardlink, DeletePolicy::ForceDelete] {
+            let preview_off_err = rt
+                .cp_transfer_batch_control(json!({
+                    "hashes": [&h_ok],
+                    "instance_id": "w02-qbit",
+                    "action": { "action": "remove", "delete_policy": policy },
+                    "principal": "bearer:alice",
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                preview_off_err
+                    .to_string()
+                    .contains("guardian offline or disabled"),
+                "{preview_off_err}"
+            );
+            let err = rt
+                .cp_transfer_batch_control(json!({
+                    "hashes": [&h_ok],
+                    "instance_id": "w02-qbit",
+                    "action": { "action": "remove", "delete_policy": policy },
+                    "dry_run": false,
+                    "principal": "bearer:alice",
+                    "review_digest": &rd,
+                    "policy_digest": &pd,
+                }))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("guardian offline or disabled"),
+                "{err}"
+            );
+        }
+        assert!(backend.removed.lock().await.is_empty());
+        rt.registry
+            .set_enabled(ModuleId::Guardian, true)
+            .await
+            .unwrap();
+
+        // 3. Active DB reader claim blocks even ForceDelete before detach.
+        let claim_id = monarr_storage::StorageEngine::inspect_file(&file_claim).unwrap();
+        let claim_path_s = file_claim.to_string_lossy().into_owned();
+        let h_claim_db = h_claim.clone();
+        rt.db
+            .with_conn(move |conn| {
+                conn.execute(
+                    "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+                     VALUES ('cat-claim','book','Claimed','/books','now','now')",
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO media_files(id,catalog_item_id,path,size_bytes,dev,ino,source_info_hash,imported_at)
+                     VALUES ('mf-claim','cat-claim',?1,?2,?3,?4,?5,'now')",
+                    monarr_db::rusqlite::params![
+                        claim_path_s,
+                        claim_id.size_bytes as i64,
+                        claim_id.dev as i64,
+                        claim_id.ino as i64,
+                        h_claim_db
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rev = [0x33u8; 32];
+                let tgt = [0x44u8; 32];
+                conn.execute(
+                    "INSERT INTO import_effects(media_file_id,catalog_item_id,kind,revision,imported_at,state)
+                     VALUES ('mf-claim','cat-claim','book',?1,'now','done')",
+                    monarr_db::rusqlite::params![rev.as_slice()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO reader_deliveries(media_file_id,target,revision,state)
+                     VALUES ('mf-claim',?1,?2,'claimed')",
+                    monarr_db::rusqlite::params![tgt.as_slice(), rev.as_slice()],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let claim_err = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_ok, &h_claim],
+                "instance_id": "w02-qbit",
+                "action": { "action": "remove", "delete_policy": "force_delete" },
+                "dry_run": true,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            claim_err.to_string().contains("active reader"),
+            "{claim_err}"
+        );
+        assert!(backend.removed.lock().await.is_empty());
+
+        // 4. Wrong principal & stale review_digest reject WITHOUT consuming alice's receipt;
+        //    valid apply succeeds once, then replay rejects as consumed.
+        let bob_err = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_ok],
+                "instance_id": "w02-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "dry_run": false,
+                "principal": "bearer:bob",
+                "review_digest": &rd,
+                "policy_digest": &pd,
+            }))
+            .await
+            .unwrap_err();
+        assert!(bob_err.to_string().contains("principal"), "{bob_err}");
+        let stale_err = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_ok],
+                "instance_id": "w02-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "dry_run": false,
+                "principal": "bearer:alice",
+                "review_digest": "wrong-digest",
+                "policy_digest": &pd,
+            }))
+            .await
+            .unwrap_err();
+        assert!(
+            stale_err.to_string().contains("unknown")
+                || stale_err.to_string().contains("review_digest"),
+            "{stale_err}"
+        );
+        assert!(backend.removed.lock().await.is_empty());
+
+        let applied = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_ok],
+                "instance_id": "w02-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "dry_run": false,
+                "principal": "bearer:alice",
+                "review_digest": &rd,
+                "policy_digest": &pd,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(applied["deleted_files"], json!(1));
+        assert!(!file_ok.exists());
+        assert_eq!(backend.removed.lock().await.len(), 1);
+        let replay_err = rt
+            .cp_transfer_batch_control(json!({
+                "hashes": [&h_ok],
+                "instance_id": "w02-qbit",
+                "action": { "action": "remove", "delete_policy": "safe_hardlink" },
+                "dry_run": false,
+                "principal": "bearer:alice",
+                "review_digest": &rd,
+                "policy_digest": &pd,
+            }))
+            .await
+            .unwrap_err();
+        assert!(replay_err.to_string().contains("consumed"), "{replay_err}");
+        assert_eq!(backend.removed.lock().await.len(), 1);
+        let _ = rt.shutdown(std::time::Duration::from_secs(2)).await;
     }
 }

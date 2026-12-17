@@ -1,4 +1,5 @@
 //! Monarr assistant and TV gateway sidecar HTTP proxies and alert/incident endpoints.
+pub(crate) mod diagnostics;
 
 use crate::handlers_core::validate_config_patch_urls;
 use crate::middleware::{check_auth, json_err};
@@ -14,6 +15,7 @@ use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::Json;
 use monarr_core::config::WebConfig;
+use monarr_kernel::control::IncidentCommand;
 use monarr_kernel::read_bounded_json;
 use monarr_kernel::validate_http_url_with_policy;
 use monarr_kernel::HttpClientPool;
@@ -214,6 +216,8 @@ pub(crate) async fn api_assistant_status(
         "degraded": degraded,
         "all_ok": assistant_ok && tv_alerts_ok,
         "assistant_ok": assistant_ok,
+        "native_diagnosis_configured": st.cfg.assistant_ollama.is_some(),
+        "native_incidents":st.cfg.assistant_native_incidents,
         "tv_alerts_ok": tv_alerts_ok,
         "assistant": assistant,
         "tv_alerts": tv_alerts,
@@ -231,6 +235,9 @@ pub(crate) async fn api_assistant_diagnose(
     }
     if let Some(obj) = body.as_object_mut() {
         obj.insert("recent_events".to_string(), json!(st.events.recent(15)));
+    }
+    if let Some(cfg) = st.cfg.assistant_ollama.as_ref() {
+        return diagnostics::diagnose(cfg, &body).await;
     }
     monarr_core::secret::redact_json_secrets(&mut body);
     let url = format!("{}/v1/diagnose", resolved_assistant_url(&st.cfg));
@@ -366,6 +373,49 @@ fn valid_incident_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+pub(crate) async fn local_command(
+    control: &dyn monarr_kernel::ControlPlane,
+    command: IncidentCommand,
+) -> (StatusCode, Value) {
+    match control.assistant_incident(command).await {
+        Ok(payload) => {
+            let status = if payload["conflict"] == true {
+                StatusCode::CONFLICT
+            } else if payload["queued"] == true {
+                StatusCode::ACCEPTED
+            } else {
+                StatusCode::OK
+            };
+            (status, payload)
+        }
+        Err(e) => {
+            let status = crate::middleware::err_status(&e);
+            let reason = match &e {
+                monarr_core::MonarrError::Parse(msg) | monarr_core::MonarrError::Policy(msg) => {
+                    msg.as_str()
+                }
+                monarr_core::MonarrError::NotFound(_) => "incident not found",
+                monarr_core::MonarrError::RateLimited { .. } => "local incident limit reached",
+                _ => "local incident state unavailable",
+            };
+            (status, json!({"ok":false,"error":reason}))
+        }
+    }
+}
+
+async fn local_response(st: &WebAppState, command: IncidentCommand) -> Response {
+    let (status, payload) = local_command(st.control.as_ref(), command).await;
+    (status, Json(payload)).into_response()
+}
+
+fn incident_id(body: &Value) -> Option<String> {
+    body.get("incident_id")
+        .or_else(|| body.get("id"))?
+        .as_str()
+        .filter(|id| valid_incident_id(id))
+        .map(str::to_owned)
+}
+
 pub(crate) async fn api_assistant_incidents(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -373,6 +423,15 @@ pub(crate) async fn api_assistant_incidents(
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if st.cfg.assistant_native_incidents {
+        return local_response(
+            &st,
+            IncidentCommand::List {
+                include_dismissed: q.include_dismissed.unwrap_or(false),
+            },
+        )
+        .await;
     }
     let path = if q.include_dismissed.unwrap_or(false) {
         "/v1/incidents?include_dismissed=1"
@@ -398,6 +457,9 @@ pub(crate) async fn api_assistant_auto_remediate(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
+    if st.cfg.assistant_native_incidents {
+        return local_response(&st, IncidentCommand::Submit(body)).await;
+    }
     if let Some(obj) = body.as_object_mut() {
         obj.entry("recent_events".to_string())
             .or_insert_with(|| json!(st.events.recent(15)));
@@ -415,6 +477,19 @@ pub(crate) async fn api_assistant_incidents_dismiss(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if st.cfg.assistant_native_incidents {
+        if !check_auth(&st.cfg, &headers) {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let id = if body["all"] == true {
+            None
+        } else if let Some(id) = incident_id(&body) {
+            Some(id)
+        } else {
+            return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
+        };
+        return local_response(&st, IncidentCommand::Dismiss(id)).await;
+    }
     assistant_proxy_post(&st, &headers, "/v1/incidents/dismiss", body, 15).await
 }
 
@@ -423,6 +498,15 @@ pub(crate) async fn api_assistant_incidents_retry(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
+    if st.cfg.assistant_native_incidents {
+        if !check_auth(&st.cfg, &headers) {
+            return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+        let Some(id) = incident_id(&body) else {
+            return json_err(StatusCode::BAD_REQUEST, "missing or invalid incident id");
+        };
+        return local_response(&st, IncidentCommand::Retry(id)).await;
+    }
     assistant_proxy_post(&st, &headers, "/v1/incidents/retry", body, 15).await
 }
 
@@ -434,6 +518,12 @@ pub(crate) async fn api_assistant_incidents_verification(
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if st.cfg.assistant_native_incidents {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "local incidents have no repository operations",
+        );
     }
     if !valid_incident_id(&id) {
         return json_err(StatusCode::BAD_REQUEST, "invalid incident id");
@@ -455,6 +545,12 @@ pub(crate) async fn api_assistant_incidents_merge(
         return json_err(
             StatusCode::FORBIDDEN,
             "UI PR merge is disabled (set web.assistant_allow_ui_merge = true to enable)",
+        );
+    }
+    if st.cfg.assistant_native_incidents {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "local incidents have no repository operations",
         );
     }
     if !valid_incident_id(&id) {

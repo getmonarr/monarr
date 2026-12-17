@@ -2,6 +2,7 @@ use crate::actor::{setup_inode_stats_cache_triggers, DbActor, ManagedConn};
 use crate::{Database, DatabaseOpenOptions};
 use chrono::Utc;
 use monarr_core::{MonarrError, Result};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::sync::Arc;
@@ -43,6 +44,45 @@ const MIGRATION_0032: &str =
     include_str!("../migrations/0032_audit_timing_bindings_and_indexes.sql");
 const MIGRATION_0033: &str = include_str!("../migrations/0033_library_buckets.sql");
 const MIGRATION_0034: &str = include_str!("../migrations/0034_livetv_dvr_vod_onboarding.sql");
+
+const MIGRATION_0035: &str = include_str!("../migrations/0035_usenet_jobs.sql");
+const MIGRATION_0036: &str = include_str!("../migrations/0036_torrent_attempts.sql");
+const MIGRATION_0037: &str = include_str!("../migrations/0037_usenet_queue_ids.sql");
+const MIGRATION_0038: &str = include_str!("../migrations/0038_usenet_file_ids.sql");
+const MIGRATION_0039: &str = include_str!("../migrations/0039_usenet_file_holds.sql");
+const MIGRATION_0040: &str = include_str!("../migrations/0040_usenet_file_order.sql");
+const MIGRATION_0041: &str = include_str!("../migrations/0041_pending_imports.sql");
+const MIGRATION_0042: &str = include_str!("../migrations/0042_media_file_revisions.sql");
+const MIGRATION_0043: &str = include_str!("../migrations/0043_transfer_ownership.sql");
+const MIGRATION_0044: &str = include_str!("../migrations/0044_import_effects.sql");
+const MIGRATION_0045: &str = include_str!("../migrations/0045_transfer_recovery.sql");
+const MIGRATION_0046: &str = include_str!("../migrations/0046_external_submissions.sql");
+const MIGRATION_0047: &str = include_str!("../migrations/0047_usenet_article_progress.sql");
+const MIGRATION_0048: &str = include_str!("../migrations/0048_usenet_native_revisions.sql");
+const MIGRATION_0049: &str = include_str!("../migrations/0049_usenet_group_order.sql");
+const MIGRATION_0050: &str = include_str!("../migrations/0050_indexer_history.sql");
+const MIGRATION_0051: &str = include_str!("../migrations/0051_recovery_claims.sql");
+const MIGRATION_0052: &str = include_str!("../migrations/0052_playlist_occurrences.sql");
+const MIGRATION_0053: &str = include_str!("../migrations/0053_request_reservations.sql");
+const MIGRATION_0054: &str = include_str!("../migrations/0054_request_approvals.sql");
+const MIGRATION_0055: &str = include_str!("../migrations/0055_request_provision_receipts.sql");
+const MIGRATION_0056: &str = include_str!("../migrations/0056_request_provision_jobs.sql");
+const MIGRATION_0057: &str = include_str!("../migrations/0057_reader_deliveries.sql");
+const MIGRATION_0058: &str = include_str!("../migrations/0058_request_availability_effects.sql");
+const MIGRATION_0059: &str = include_str!("../migrations/0059_music_compat_ids.sql");
+const MIGRATION_0060: &str = include_str!("../migrations/0060_invitation_grants.sql");
+const MIGRATION_0061: &str = include_str!("../migrations/0061_seerr_request_ids.sql");
+const MIGRATION_0062: &str = include_str!("../migrations/0062_reader_pages.sql");
+const MIGRATION_0063: &str = include_str!("../migrations/0063_requester_suggestions.sql");
+const MIGRATION_0064: &str = include_str!("../migrations/0064_local_playback_stops.sql");
+const MIGRATION_0065: &str = include_str!("../migrations/0065_seerr_user_ids.sql");
+const MIGRATION_0066: &str = include_str!("../migrations/0066_reader_progress.sql");
+const MIGRATION_0067: &str = include_str!("../migrations/0067_p07_repair_and_migration.sql");
+const MIGRATION_0068: &str = include_str!("../migrations/0068_w06_acquisition_ownership.sql");
+const MIGRATION_0069: &str = include_str!("../migrations/0069_w08_policy_atomic.sql");
+const MIGRATION_0070: &str = include_str!("../migrations/0070_queue_read_indexes.sql");
+const MIGRATION_0072: &str = include_str!("../migrations/0072_crossseed_preview.sql");
+const MIGRATION_0071: &str = include_str!("../migrations/0071_queue_lookup_indexes.sql");
 
 fn validate_sqlite_table_ident(table: &str) -> Result<()> {
     if table.is_empty()
@@ -227,12 +267,57 @@ impl Database {
         Ok(())
     }
 
+    fn register_policy_functions(conn: &Connection) -> Result<()> {
+        conn.create_scalar_function(
+            "monarr_restricted_kind",
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            |ctx| {
+                let Some(raw) = ctx.get::<Option<String>>(0)? else {
+                    return Ok(None::<bool>);
+                };
+                let restricted = monarr_core::MediaKind::parse(&raw)
+                    .is_some_and(monarr_core::MediaKind::is_restricted);
+                Ok(Some(restricted))
+            },
+        )
+        .map_err(|e| {
+            MonarrError::Database(format!("failed to register monarr_restricted_kind: {e}"))
+        })?;
+
+        conn.create_scalar_function(
+            "monarr_restricted_path",
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_DIRECTONLY,
+            |ctx| {
+                let Some(raw) = ctx.get::<Option<String>>(0)? else {
+                    return Ok(None::<bool>);
+                };
+                if raw.trim().is_empty() || raw.contains('\0') {
+                    return Err(rusqlite::Error::UserFunctionError(
+                        "malformed catalog path".into(),
+                    ));
+                }
+                let restricted = monarr_core::types::is_restricted_catalog_path(Path::new(&raw));
+                Ok(Some(restricted))
+            },
+        )
+        .map_err(|e| {
+            MonarrError::Database(format!("failed to register monarr_restricted_path: {e}"))
+        })
+    }
+
     fn configure_and_migrate(
         mut conn: Connection,
         is_file_backed: bool,
         opts: DatabaseOpenOptions,
     ) -> Result<Self> {
         conn.set_prepared_statement_cache_capacity(128);
+        Self::register_policy_functions(&conn)?;
 
         if opts.read_only {
             conn.execute_batch(
@@ -262,12 +347,14 @@ impl Database {
                     })?;
             }
 
+            // Limit the long-lived writer's page cache to a 2 MiB target.
+            // SQLite interprets a negative cache_size in KiB, independent of page size.
             conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = FULL;
                  PRAGMA foreign_keys = ON;
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA cache_size = -12000;
+                 PRAGMA cache_size = -2048;
                  PRAGMA mmap_size = 0;
                  PRAGMA wal_autocheckpoint = 256;
                  PRAGMA journal_size_limit = 8388608;",
@@ -283,6 +370,9 @@ impl Database {
                 "PRAGMA analysis_limit = 0; PRAGMA optimize(0x10002); ANALYZE postprocess_jobs;",
             );
             setup_inode_stats_cache_triggers(&conn)?;
+            if is_file_backed {
+                Self::reconcile_orphaned_arr_backup_commands(&conn)?;
+            }
         }
 
         let actor = DbActor::spawn(ManagedConn {
@@ -295,6 +385,9 @@ impl Database {
         })?;
         Ok(Self {
             actor: Arc::new(actor),
+            recovery_claim: None,
+            request_scope: None,
+            provision_session: uuid::Uuid::new_v4(),
         })
     }
 
@@ -1089,6 +1182,738 @@ impl Database {
             )?;
             Ok(())
         })?;
+        if max_version >= 35 {
+            apply_migration_tx(conn, 35, "migration 0035", |tx| {
+                tx.execute_batch(MIGRATION_0035)
+                    .map_err(|e| MonarrError::Database(format!("migration 0035 failed: {e}")))
+            })?;
+        }
+        if max_version >= 36 {
+            apply_migration_tx(conn, 36, "migration 0036", |tx| {
+                tx.execute_batch(MIGRATION_0036)
+                    .map_err(|e| MonarrError::Database(format!("migration 0036 failed: {e}")))
+            })?;
+        }
+        if max_version >= 37 {
+            apply_migration_tx(conn, 37, "migration 0037", |tx| {
+                tx.execute_batch(MIGRATION_0037)
+                    .map_err(|e| MonarrError::Database(format!("migration 0037 failed: {e}")))
+            })?;
+        }
+        if max_version >= 38 {
+            apply_migration_tx(conn, 38, "migration 0038", |tx| {
+                tx.execute_batch(MIGRATION_0038)
+                    .map_err(|e| MonarrError::Database(format!("migration 0038 failed: {e}")))
+            })?;
+        }
+        if max_version >= 39 {
+            apply_migration_tx(conn, 39, "migration 0039", |tx| {
+                tx.execute_batch(MIGRATION_0039)
+                    .map_err(|e| MonarrError::Database(format!("migration 0039 failed: {e}")))
+            })?;
+        }
+        if max_version >= 40 {
+            apply_sql_migration_tx(conn, 40, "migration 0040", MIGRATION_0040)?;
+        }
+        if max_version >= 41 {
+            apply_sql_migration_tx(conn, 41, "migration 0041", MIGRATION_0041)?;
+        }
+        if max_version >= 42 {
+            apply_sql_migration_tx(conn, 42, "migration 0042", MIGRATION_0042)?;
+        }
+        if max_version >= 43 {
+            apply_migration_tx(conn, 43, "migration 0043", |tx| {
+                tx.execute_batch(MIGRATION_0043)
+                    .map_err(|e| MonarrError::Database(format!("migration 0043: {e}")))?;
+                crate::torrent_attempts::validate_migrated_targets(tx)
+            })?;
+        }
+        if max_version >= 44 {
+            apply_sql_migration_tx(conn, 44, "migration 0044", MIGRATION_0044)?;
+        }
+        if max_version >= 45 {
+            apply_sql_migration_tx(conn, 45, "migration 0045", MIGRATION_0045)?;
+        }
+        if max_version >= 46 {
+            apply_sql_migration_tx(conn, 46, "migration 0046", MIGRATION_0046)?;
+        }
+        if max_version >= 47 {
+            apply_sql_migration_tx(conn, 47, "migration 0047", MIGRATION_0047)?;
+        }
+        if max_version >= 48 {
+            apply_sql_migration_tx(conn, 48, "migration 0048", MIGRATION_0048)?;
+        }
+        if max_version >= 49 {
+            apply_sql_migration_tx(conn, 49, "migration 0049", MIGRATION_0049)?;
+        }
+        if max_version >= 50 {
+            apply_sql_migration_tx(conn, 50, "migration 0050", MIGRATION_0050)?;
+        }
+        if max_version >= 51 {
+            apply_sql_migration_tx(conn, 51, "migration 0051", MIGRATION_0051)?;
+        }
+        if max_version >= 52 {
+            apply_sql_migration_tx(conn, 52, "migration 0052", MIGRATION_0052)?;
+        }
+        if max_version >= 53 {
+            apply_sql_migration_tx(conn, 53, "migration 0053", MIGRATION_0053)?;
+        }
+        if max_version >= 54 {
+            apply_sql_migration_tx(conn, 54, "migration 0054", MIGRATION_0054)?;
+        }
+        if max_version >= 55 {
+            apply_sql_migration_tx(conn, 55, "migration 0055", MIGRATION_0055)?;
+        }
+        if max_version >= 56 {
+            apply_sql_migration_tx(conn, 56, "migration 0056", MIGRATION_0056)?;
+        }
+        if max_version >= 57 {
+            apply_sql_migration_tx(conn, 57, "migration 0057", MIGRATION_0057)?;
+        }
+        if max_version >= 58 {
+            apply_sql_migration_tx(conn, 58, "migration 0058", MIGRATION_0058)?;
+        }
+        if max_version >= 59 {
+            apply_sql_migration_tx(conn, 59, "migration 0059", MIGRATION_0059)?;
+        }
+        if max_version >= 60 {
+            apply_sql_migration_tx(conn, 60, "migration 0060", MIGRATION_0060)?;
+        }
+        if max_version >= 61 {
+            apply_sql_migration_tx(conn, 61, "migration 0061", MIGRATION_0061)?;
+        }
+        if max_version >= 62 {
+            apply_sql_migration_tx(conn, 62, "migration 0062", MIGRATION_0062)?;
+        }
+        if max_version >= 63 {
+            apply_sql_migration_tx(conn, 63, "migration 0063", MIGRATION_0063)?;
+        }
+        if max_version >= 64 {
+            apply_sql_migration_tx(conn, 64, "migration 0064", MIGRATION_0064)?;
+        }
+        if max_version >= 65 {
+            apply_sql_migration_tx(conn, 65, "migration 0065", MIGRATION_0065)?;
+        }
+        if max_version >= 66 {
+            apply_sql_migration_tx(conn, 66, "migration 0066", MIGRATION_0066)?;
+        }
+        if max_version >= 67 {
+            apply_sql_migration_tx(conn, 67, "migration 0067", MIGRATION_0067)?;
+        }
+        if max_version >= 68 {
+            apply_sql_migration_tx(conn, 68, "migration 0068", MIGRATION_0068)?;
+        }
+        if max_version >= 69 {
+            apply_sql_migration_tx(conn, 69, "migration 0069", MIGRATION_0069)?;
+        }
+        if max_version >= 70 {
+            apply_sql_migration_tx(conn, 70, "migration 0070", MIGRATION_0070)?;
+        }
+        if max_version >= 71 {
+            apply_sql_migration_tx(conn, 71, "migration 0071", MIGRATION_0071)?;
+        }
+        if max_version >= 72 {
+            apply_sql_migration_tx(conn, 72, "migration 0072", MIGRATION_0072)?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn db_err(err: rusqlite::Error) -> MonarrError {
+        MonarrError::Database(err.to_string())
+    }
+
+    #[tokio::test]
+    async fn monarr_restricted_kind_in_memory_handles_restricted_benign_unknown_null_and_invalid() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            let restricted_mixed: Option<bool> = conn
+                .query_row(
+                    "SELECT monarr_restricted_kind(?1)",
+                    params!["\u{2003} AdUlT \u{00A0}"],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            assert_eq!(restricted_mixed, Some(true));
+
+            let restricted_alias: Option<bool> = conn
+                .query_row(
+                    "SELECT monarr_restricted_kind(?1)",
+                    params!["\t\n XxX \u{2003}"],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            assert_eq!(restricted_alias, Some(true));
+
+            for benign in ["movie", "  TV\t", "channel_feed", "live-channel"] {
+                let res: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_kind(?1)",
+                        params![benign],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(
+                    res,
+                    Some(false),
+                    "expected false for benign kind {benign:?}"
+                );
+            }
+
+            for unknown in ["unrelated_kind", "", "   "] {
+                let res: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_kind(?1)",
+                        params![unknown],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(
+                    res,
+                    Some(false),
+                    "expected false for unknown text {unknown:?}"
+                );
+            }
+
+            let null_res: Option<bool> = conn
+                .query_row("SELECT monarr_restricted_kind(NULL)", [], |row| row.get(0))
+                .map_err(db_err)?;
+            assert_eq!(null_res, None);
+
+            assert!(conn
+                .query_row("SELECT monarr_restricted_kind(123)", [], |row| row
+                    .get::<_, Option<bool>>(0))
+                .is_err());
+            assert!(conn
+                .query_row("SELECT monarr_restricted_kind(1.5)", [], |row| row
+                    .get::<_, Option<bool>>(0))
+                .is_err());
+            assert!(conn
+                .query_row("SELECT monarr_restricted_kind(X'DEAD')", [], |row| row
+                    .get::<_, Option<
+                    bool,
+                >>(
+                    0
+                ))
+                .is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monarr_restricted_kind_persistent_and_reopened_readonly() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("kind-policy.db");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.with_conn(|conn| {
+                let restricted: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_kind(?1)",
+                        params!["\u{00A0}AdUlT\u{2003}"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(restricted, Some(true));
+
+                let benign: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_kind(?1)",
+                        params!["movie"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(benign, Some(false));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let ro_db = Database::open_with_options(
+            &db_path,
+            DatabaseOpenOptions {
+                read_only: true,
+                allow_corrupt_readonly: false,
+            },
+        )
+        .unwrap();
+        ro_db
+            .with_conn(|conn| {
+                let restricted: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_kind(?1)",
+                        params!["\u{00A0}AdUlT\u{2003}"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(restricted, Some(true));
+
+                let benign: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_kind(?1)",
+                        params!["movie"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(benign, Some(false));
+
+                let null_res: Option<bool> = conn
+                    .query_row("SELECT monarr_restricted_kind(NULL)", [], |row| row.get(0))
+                    .map_err(db_err)?;
+                assert_eq!(null_res, None);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monarr_restricted_kind_directonly_blocks_views_and_triggers() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE t_kind_policy (kind TEXT);
+                 CREATE TABLE t_kind_audit (restricted INTEGER);
+                 CREATE VIEW v_kind_policy AS
+                     SELECT monarr_restricted_kind(kind) AS restricted FROM t_kind_policy;
+                 CREATE TRIGGER trg_kind_policy AFTER INSERT ON t_kind_policy
+                 BEGIN
+                     INSERT INTO t_kind_audit(restricted)
+                     VALUES (monarr_restricted_kind(NEW.kind));
+                 END;",
+            )
+            .map_err(db_err)?;
+
+            assert!(conn
+                .query_row("SELECT restricted FROM v_kind_policy", [], |row| row
+                    .get::<_, Option<bool>>(0))
+                .is_err());
+
+            assert!(conn
+                .execute(
+                    "INSERT INTO t_kind_policy(kind) VALUES (?1)",
+                    params!["adult"],
+                )
+                .is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monarr_restricted_path_in_memory_handles_restricted_benign_null_and_malformed() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            for restricted in [
+                "/media/adult/scene.mp4",
+                "/library/XXX/video.mkv",
+                "C:\\media\\Whisparr\\clip.mp4",
+                "  /data/  AdUlT /item",
+            ] {
+                let res: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_path(?1)",
+                        params![restricted],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(
+                    res,
+                    Some(true),
+                    "expected true for restricted path {restricted:?}"
+                );
+            }
+
+            for benign in [
+                "/media/movies/Inception (2010)/Inception.mkv",
+                "C:\\TV\\Show\\S01E01.mkv",
+                "/media/adults_only/movie.mkv",
+            ] {
+                let res: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_path(?1)",
+                        params![benign],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(
+                    res,
+                    Some(false),
+                    "expected false for benign path {benign:?}"
+                );
+            }
+
+            let null_res: Option<bool> = conn
+                .query_row("SELECT monarr_restricted_path(NULL)", [], |row| row.get(0))
+                .map_err(db_err)?;
+            assert_eq!(null_res, None);
+
+            for malformed_text in ["", "   ", "\t\n", "/media/\0bad"] {
+                assert!(
+                    conn.query_row(
+                        "SELECT monarr_restricted_path(?1)",
+                        params![malformed_text],
+                        |row| row.get::<_, Option<bool>>(0),
+                    )
+                    .is_err(),
+                    "expected error for malformed path {malformed_text:?}"
+                );
+            }
+
+            assert!(conn
+                .query_row("SELECT monarr_restricted_path(123)", [], |row| row
+                    .get::<_, Option<bool>>(0))
+                .is_err());
+            assert!(conn
+                .query_row("SELECT monarr_restricted_path(1.5)", [], |row| row
+                    .get::<_, Option<bool>>(0))
+                .is_err());
+            assert!(conn
+                .query_row("SELECT monarr_restricted_path(X'DEAD')", [], |row| row
+                    .get::<_, Option<
+                    bool,
+                >>(
+                    0
+                ))
+                .is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monarr_restricted_path_persistent_and_reopened_readonly() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("path-policy.db");
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            db.with_conn(|conn| {
+                let restricted: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_path(?1)",
+                        params!["/media/whisparr/item.mkv"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(restricted, Some(true));
+
+                let benign: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_path(?1)",
+                        params!["/media/movies/item.mkv"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(benign, Some(false));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        let ro_db = Database::open_with_options(
+            &db_path,
+            DatabaseOpenOptions {
+                read_only: true,
+                allow_corrupt_readonly: false,
+            },
+        )
+        .unwrap();
+        ro_db
+            .with_conn(|conn| {
+                let restricted: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_path(?1)",
+                        params!["/media/whisparr/item.mkv"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(restricted, Some(true));
+
+                let benign: Option<bool> = conn
+                    .query_row(
+                        "SELECT monarr_restricted_path(?1)",
+                        params!["/media/movies/item.mkv"],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                assert_eq!(benign, Some(false));
+
+                let null_res: Option<bool> = conn
+                    .query_row("SELECT monarr_restricted_path(NULL)", [], |row| row.get(0))
+                    .map_err(db_err)?;
+                assert_eq!(null_res, None);
+
+                assert!(conn
+                    .query_row("SELECT monarr_restricted_path('')", [], |row| row
+                        .get::<_, Option<bool>>(0))
+                    .is_err());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn monarr_restricted_path_directonly_blocks_views_and_triggers() {
+        let db = Database::open_in_memory().unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE t_path_policy (path TEXT);
+                 CREATE TABLE t_path_audit (restricted INTEGER);
+                 CREATE VIEW v_path_policy AS
+                     SELECT monarr_restricted_path(path) AS restricted FROM t_path_policy;
+                 CREATE TRIGGER trg_path_policy AFTER INSERT ON t_path_policy
+                 BEGIN
+                     INSERT INTO t_path_audit(restricted)
+                     VALUES (monarr_restricted_path(NEW.path));
+                 END;",
+            )
+            .map_err(db_err)?;
+
+            assert!(conn
+                .query_row("SELECT restricted FROM v_path_policy", [], |row| row
+                    .get::<_, Option<bool>>(0))
+                .is_err());
+
+            assert!(conn
+                .execute(
+                    "INSERT INTO t_path_policy(path) VALUES (?1)",
+                    params!["/media/adult/clip.mp4"],
+                )
+                .is_err());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn populated_upgrade_0067_to_0068_preserves_attempts_and_seeds_reservations() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("upgrade_67_68.db");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            Database::run_migrations_up_to(&mut conn, 67).unwrap();
+            let now = Utc::now().to_rfc3339();
+            let accepted_hash = "11".repeat(20);
+            let pending_hash = "22".repeat(20);
+            let mirror_hash = "33".repeat(20);
+            conn.execute(
+                "INSERT INTO catalog_items(id, kind, title, status, root_path, created_at, updated_at)
+                 VALUES('item-1', 'movie', 'Movie One', 'wanted', '/media/movies/Movie One', ?1, ?1)",
+                params![now],
+            )
+            .unwrap();
+            let target_ok = serde_json::json!({
+                "id": "job-accepted",
+                "info_hash": accepted_hash,
+                "catalog_item_id": "item-1",
+                "node_ids": [],
+                "indexer_id": "ptp",
+                "release_title": "Movie.One.2024.1080p",
+                "grab_score": 100,
+                "grab_cf_score": 0,
+                "grab_explanation": {},
+                "state": "snatched",
+                "hnr_protected": false,
+                "blocklisted": false,
+                "blocklist_reason": null,
+                "created_at": now,
+                "updated_at": now
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO torrent_attempts(job_id, driver, instance_id, info_hash, category, target_json, remote_id, created_at, accepted_at, generation, explicit_owner)
+                 VALUES('job-accepted', 'qbittorrent', 'qb-1', ?1, 'movies', ?2, ?1, ?3, ?3, 1, 0)",
+                params![accepted_hash, target_ok, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO torrent_attempts(job_id, driver, instance_id, info_hash, category, target_json, remote_id, created_at, accepted_at, generation, explicit_owner)
+                 VALUES('job-pending', 'transmission', 'tr-1', ?1, NULL, 'null', NULL, ?2, NULL, 1, 0)",
+                params![pending_hash, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO torrent_attempts(job_id, driver, instance_id, info_hash, category, target_json, remote_id, created_at, accepted_at, generation, explicit_owner)
+                 VALUES('job-mirror-a', 'qbittorrent', 'qb-1', ?1, NULL, 'null', ?1, ?2, ?2, 1, 1)",
+                params![mirror_hash, now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO torrent_attempts(job_id, driver, instance_id, info_hash, category, target_json, remote_id, created_at, accepted_at, generation, explicit_owner)
+                 VALUES('job-mirror-b', 'qbittorrent', 'qb-2', ?1, NULL, 'null', ?1, ?2, ?2, 1, 1)",
+                params![mirror_hash, now],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        db.with_conn(|conn| {
+            let max_v: i64 = conn
+                .query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0))
+                .map_err(db_err)?;
+            assert!(max_v >= 68);
+            assert!(migration_applied(conn, 68)?);
+
+            let (state_accepted, rev_accepted): (String, i64) = conn
+                .query_row(
+                    "SELECT submission_state, claim_revision FROM torrent_attempts WHERE job_id = 'job-accepted'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(db_err)?;
+            assert_eq!(state_accepted, "accepted");
+            assert_eq!(rev_accepted, 0);
+
+            let state_pending: String = conn
+                .query_row(
+                    "SELECT submission_state FROM torrent_attempts WHERE job_id = 'job-pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            assert_eq!(state_pending, "unknown");
+
+            let res_count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM release_reservations WHERE ended_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            assert_eq!(res_count, 4);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn preview_cursor_upgrade_preserves_existing_live_cooldowns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Database::run_migrations_up_to(&mut conn, 71).unwrap();
+        conn.execute("INSERT INTO crossseed_search_state(subject_key,subject_kind,display_name,first_seen_at,last_searched_at)
+            VALUES ('tx:a','transfer','A','2026-12-05','2026-12-10')", []).unwrap();
+        for _ in 0..2 {
+            Database::run_migrations_up_to(&mut conn, 72).unwrap();
+            let result: (String, Option<String>) = conn.query_row(
+                "SELECT last_searched_at,checked_at FROM crossseed_search_state LEFT JOIN crossseed_preview_state USING(subject_key)",
+                [],|r| Ok((r.get(0)?,r.get(1)?))).unwrap();
+            assert_eq!(result, ("2026-12-10".into(), None));
+        }
+    }
+
+    #[test]
+    fn populated_upgrade_0069_to_0071_preserves_jobs_and_receipts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Database::run_migrations_up_to(&mut conn, 69).unwrap();
+        conn.execute_batch(
+            "INSERT INTO postprocess_jobs
+                 (id, module_id, job_kind, status, dry_run, created_at, updated_at)
+             VALUES ('a', 'subtitles', 'subtitle_sync', ' BLOCKED ', 0, 'now', 'now'),
+                    ('b', 'subtitles', 'subtitle_sync', 'queued', 0, 'now', 'now'),
+                    ('c', 'subtitles', 'subtitle_sync', 'succeeded', 0, 'now', 'now');
+             INSERT INTO kv_settings(key, value_json, updated_at)
+             VALUES ('bt.crossseed.v1.a', '{}', 'now'), ('BT.CROSSSEED.v1.a', '{}', 'now');",
+        )
+        .unwrap();
+        Database::run_migrations_up_to(&mut conn, 70).unwrap();
+        Database::run_migrations_up_to(&mut conn, 70).unwrap();
+        assert!(migration_applied(&conn, 70).unwrap());
+        Database::run_migrations_up_to(&mut conn, 71).unwrap();
+        assert!(migration_applied(&conn, 71).unwrap());
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        let ready = "SELECT count(*) FROM postprocess_jobs INDEXED BY idx_postprocess_jobs_ready_module
+                     WHERE module_id='subtitles' AND status IN ('queued','retry_wait') AND dry_run=0";
+        assert_eq!(count(ready), 1);
+        let visible =
+            "SELECT count(*) FROM postprocess_jobs INDEXED BY idx_postprocess_jobs_metric_refs
+                       WHERE lower(trim(status)) IN ('queued', 'running', 'retry_wait', 'blocked')";
+        assert_eq!(count("SELECT count(*) FROM postprocess_jobs"), 3);
+        assert_eq!(count(visible), 2);
+        conn.execute(
+            "UPDATE postprocess_jobs SET status='succeeded' WHERE id='b'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count(visible), 1);
+        assert_eq!(count(ready), 0);
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM kv_settings INDEXED BY idx_kv_settings_key_nocase
+                 WHERE key LIKE 'bt.crossseed.v1.%'"
+            ),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn populated_upgrade_0068_to_0069_creates_policy_pin_and_history_tables() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("upgrade_68_69.db");
+        {
+            let mut conn = Connection::open(&db_path).unwrap();
+            Database::run_migrations_up_to(&mut conn, 68).unwrap();
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO policy_sync_state (bundle_id, etag, upstream_sha, last_checked_at, last_diff_json)
+                 VALUES ('trash-uhd-remux', '\"v1\"', 'sha1', ?1, '{}')",
+                params![now],
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).unwrap();
+        db.with_conn(|conn| {
+            let max_v: i64 = conn
+                .query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0))
+                .map_err(db_err)?;
+            assert_eq!(max_v, 72);
+            assert!(migration_applied(conn, 69)?);
+
+            let pins_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'policy_sync_pins'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            assert_eq!(pins_exists, 1);
+
+            let hist_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'policy_revision_history'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            assert_eq!(hist_exists, 1);
+
+            let etag: Option<String> = conn
+                .query_row(
+                    "SELECT etag FROM policy_sync_state WHERE bundle_id = 'trash-uhd-remux'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            assert_eq!(etag.as_deref(), Some("\"v1\""));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 }

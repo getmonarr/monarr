@@ -1,4 +1,5 @@
 use crate::ArrEcosystemRegistry;
+mod availability;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use monarr_core::config::NotificationsModuleConfig;
@@ -9,7 +10,7 @@ use monarr_core::{
     NotificationChannelRecord, NotificationDeliveryRecord, NotificationPayload,
     NotificationSeverity, Result, SecretString, SecretVault, UiSurfaceSpec,
 };
-use monarr_db::rusqlite::{params, OptionalExtension};
+use monarr_db::rusqlite::{params, OptionalExtension, TransactionBehavior};
 use monarr_db::Database;
 use monarr_kernel::{
     read_bounded_bytes, send_with_ssrf_redirects_with_policy, validate_http_url_with_policy,
@@ -18,6 +19,7 @@ use monarr_kernel::{
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -35,6 +37,13 @@ const MAX_CONCURRENT_DELIVERIES: usize = 4;
 const MAX_PAYLOAD_OVERRIDE_BYTES: usize = 64 * 1024;
 const MAX_DELIVERY_HISTORY_ROWS: usize = 500;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
+// In-flight, ambiguous and recently confirmed deliveries still guard against replay.
+const PRUNE_DELIVERIES_SQL: &str = "DELETE FROM notification_deliveries
+    WHERE status NOT IN ('uncertain','retrying')
+      AND id NOT IN (SELECT delivery_id FROM import_notification_claims)
+      AND id NOT IN (SELECT delivery_id FROM request_availability_notification_claims)
+      AND (status <> 'sent' OR unixepoch(COALESCE(delivered_at, created_at)) < unixepoch('now') - ?2)
+      AND id NOT IN (SELECT id FROM notification_deliveries ORDER BY created_at DESC LIMIT ?1)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationField {
@@ -147,6 +156,11 @@ pub trait EmailDeliveryAdapter: Send + Sync {
         req: &EmailNotificationRequest,
     ) -> std::result::Result<(), String>;
 
+    /// Pin auto-selected recipients across partial fanout and restart.
+    async fn default_recipients(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// When true, `NotificationsEngine` auto-dispatches EventBus alerts to the configured
     /// email transport whenever no explicit DB or config email channel overrides it.
     async fn auto_email_enabled(&self) -> bool {
@@ -206,6 +220,18 @@ struct ResolvedChannel {
     from_db: bool,
 }
 
+impl ResolvedChannel {
+    // Authorization and SMTP must agree on the final recipient list, including overrides.
+    fn email_recipients(&self) -> Option<&str> {
+        self.config_json
+            .get("to")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.target.contains('@').then(|| self.target.trim()))
+    }
+}
+
 enum SendOutcome {
     Success {
         status_code: Option<u16>,
@@ -219,6 +245,18 @@ enum SendOutcome {
         status_code: Option<u16>,
         detail: String,
     },
+    Uncertain(Option<u16>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum DurableEffectClaim<'a> {
+    Import(&'a str, &'a str),
+    Availability(&'a str, &'a str),
+}
+
+enum OwnedEffectClaim {
+    Import(String, String),
+    Availability(String, String),
 }
 
 /// Unified multi-provider outbound notification & webhook dispatcher (Notifiarr / *arr Connect).
@@ -315,7 +353,7 @@ impl NotificationsEngine {
         let effective_dry = dry_run.unwrap_or(self.cfg.dry_run);
         let now = Utc::now();
         let dedup_key = format!("{channel}:{event_kind}:{title}");
-        if self.is_deduped(&dedup_key, now) {
+        if effective_dry && self.is_deduped(&dedup_key, now) {
             self.stats.deduped.fetch_add(1, Ordering::Relaxed);
             return Ok(None);
         }
@@ -327,27 +365,28 @@ impl NotificationsEngine {
         }
 
         let (delivered, delivery_error) = if effective_dry {
-            let _ = self
-                .record_delivery(
-                    None,
-                    if channel.is_empty() {
-                        "default"
-                    } else {
-                        channel
-                    },
-                    "dry_run",
-                    event_kind,
-                    NotificationSeverity::Info,
-                    title,
-                    message,
-                    "dry_run",
-                    0,
-                    None,
-                    None,
-                    now,
-                    None,
-                )
-                .await;
+            self.record_delivery(
+                None,
+                None,
+                None,
+                if channel.is_empty() {
+                    "default"
+                } else {
+                    channel
+                },
+                "dry_run",
+                event_kind,
+                NotificationSeverity::Info,
+                title,
+                message,
+                "dry_run",
+                0,
+                None,
+                None,
+                now,
+                None,
+            )
+            .await?;
             (None, None)
         } else {
             let records = self.deliver_to_matching_channels(&notif, false).await?;
@@ -421,7 +460,7 @@ impl NotificationsEngine {
             .dedup_key
             .clone()
             .unwrap_or_else(|| format!("{}:{}:{}", notif.event_kind, notif.title, notif.message));
-        if self.is_deduped(&dedup_key, now) {
+        if effective_dry && self.is_deduped(&dedup_key, now) {
             self.stats.deduped.fetch_add(1, Ordering::Relaxed);
             return Ok(Vec::new());
         }
@@ -462,31 +501,19 @@ impl NotificationsEngine {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-        let existing = self.get_db_channel(&id).await?;
         let now = Utc::now();
-        let created_at = existing.as_ref().map(|c| c.created_at).unwrap_or(now);
-
         let secret_key = format!("notif.{id}.secret");
-        let mut vault_secret_key = existing.as_ref().and_then(|c| c.vault_secret_key.clone());
 
         // If target URL contains an embedded secret/passkey/token, or caller passed explicit secret,
         // seal secret material into SecretVault and store masked URL/hint in `notification_channels.target`.
         let mut stored_target = input.target.trim().to_string();
+        let mut sealed_secret = None;
         if let Some(ref raw_sec) = input.secret {
             let trimmed_sec = raw_sec.expose_secret().trim();
             if !trimmed_sec.is_empty() && trimmed_sec != "[REDACTED]" {
                 let (ct, nonce) = self.vault.seal(&secret_key, trimmed_sec)?;
                 let hint = mask_secret_hint(trimmed_sec);
-                self.db
-                    .upsert_vault_secret(
-                        &secret_key,
-                        &ct,
-                        &nonce,
-                        &format!("Notification secret ({name})"),
-                        &hint,
-                    )
-                    .await?;
-                vault_secret_key = Some(secret_key.clone());
+                sealed_secret = Some((ct, nonce, format!("Notification secret ({name})"), hint));
             }
         } else if (kind == "discord" || kind == "slack" || kind == "webhook")
             && (stored_target.starts_with("http://") || stored_target.starts_with("https://"))
@@ -495,58 +522,76 @@ impl NotificationsEngine {
             // Seal full webhook URL in Vault so webhook token never sits in plaintext SQLite!
             let (ct, nonce) = self.vault.seal(&secret_key, &stored_target)?;
             let hint = mask_secret_hint(&stored_target);
-            self.db
-                .upsert_vault_secret(
-                    &secret_key,
-                    &ct,
-                    &nonce,
-                    &format!("Notification webhook ({name})"),
-                    &hint,
-                )
-                .await?;
-            vault_secret_key = Some(secret_key.clone());
+            sealed_secret = Some((ct, nonce, format!("Notification webhook ({name})"), hint));
             stored_target = redact_url_secrets(&stored_target);
         }
 
-        if stored_target.starts_with("http://") || stored_target.starts_with("https://") {
-            let redacted = redact_url_secrets(&stored_target);
-            if redacted != stored_target && vault_secret_key.is_some() {
-                stored_target = redacted;
-            }
-        }
+        let name_owned = name.to_string();
+        let events = input.events;
+        let config_json = input.config_json;
+        let rate_limit_rpm = input.rate_limit_rpm.max(1);
+        let min_severity = input.min_severity;
+        let include_tags = input.include_tags;
+        let enabled = input.enabled;
 
-        let rec = NotificationChannelRecord {
-            id: id.clone(),
-            name: name.to_string(),
-            kind,
-            target: stored_target,
-            enabled: input.enabled,
-            events: input.events,
-            vault_secret_key,
-            config_json: input.config_json,
-            rate_limit_rpm: input.rate_limit_rpm.max(1),
-            min_severity: input.min_severity,
-            include_tags: input.include_tags,
-            last_success_at: existing.as_ref().and_then(|c| c.last_success_at),
-            last_error: existing.as_ref().and_then(|c| c.last_error.clone()),
-            consecutive_failures: existing
-                .as_ref()
-                .map(|c| c.consecutive_failures)
-                .unwrap_or(0),
-            created_at,
-            updated_at: now,
-        };
-
-        let r = rec.clone();
         self.db
             .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                let existing = tx
+                    .query_row(
+                        &format!("{CHANNEL_SELECT_SQL} WHERE id = ?1"),
+                        params![&id],
+                        map_channel_row,
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                let created_at = existing.as_ref().map(|c| c.created_at).unwrap_or(now);
+                let vault_secret_key = if sealed_secret.is_some() {
+                    Some(secret_key.clone())
+                } else {
+                    existing.as_ref().and_then(|c| c.vault_secret_key.clone())
+                };
+
+                if stored_target.starts_with("http://") || stored_target.starts_with("https://") {
+                    let redacted = redact_url_secrets(&stored_target);
+                    if redacted != stored_target && vault_secret_key.is_some() {
+                        stored_target = redacted;
+                    }
+                }
+
+                let rec = NotificationChannelRecord {
+                    id,
+                    name: name_owned,
+                    kind,
+                    target: stored_target,
+                    enabled,
+                    events,
+                    vault_secret_key,
+                    config_json,
+                    rate_limit_rpm,
+                    min_severity,
+                    include_tags,
+                    last_success_at: existing.as_ref().and_then(|c| c.last_success_at),
+                    last_error: existing.as_ref().and_then(|c| c.last_error.clone()),
+                    consecutive_failures: existing
+                        .as_ref()
+                        .map(|c| c.consecutive_failures)
+                        .unwrap_or(0),
+                    created_at,
+                    updated_at: now,
+                };
+
                 let events_s =
-                    serde_json::to_string(&r.events).unwrap_or_else(|_| "[]".to_string());
+                    serde_json::to_string(&rec.events).unwrap_or_else(|_| "[]".to_string());
                 let cfg_s =
-                    serde_json::to_string(&r.config_json).unwrap_or_else(|_| "{}".to_string());
+                    serde_json::to_string(&rec.config_json).unwrap_or_else(|_| "{}".to_string());
                 let tags_s =
-                    serde_json::to_string(&r.include_tags).unwrap_or_else(|_| "[]".to_string());
-                conn.execute(
+                    serde_json::to_string(&rec.include_tags).unwrap_or_else(|_| "[]".to_string());
+                tx.execute(
                     "INSERT INTO notification_channels (
                         id, name, kind, target, enabled, events_json, updated_at,
                         vault_secret_key, config_json, rate_limit_rpm, min_severity,
@@ -569,30 +614,42 @@ impl NotificationsEngine {
                         min_severity = excluded.min_severity,
                         include_tags_json = excluded.include_tags_json",
                     params![
-                        r.id,
-                        r.name,
-                        r.kind,
-                        r.target,
-                        i64::from(r.enabled),
+                        rec.id,
+                        rec.name,
+                        rec.kind,
+                        rec.target,
+                        i64::from(rec.enabled),
                         events_s,
-                        r.updated_at.to_rfc3339(),
-                        r.vault_secret_key,
+                        rec.updated_at.to_rfc3339(),
+                        rec.vault_secret_key,
                         cfg_s,
-                        i64::from(r.rate_limit_rpm),
-                        r.min_severity.as_str(),
+                        i64::from(rec.rate_limit_rpm),
+                        rec.min_severity.as_str(),
                         tags_s,
-                        r.last_success_at.map(|d| d.to_rfc3339()),
-                        r.last_error,
-                        i64::from(r.consecutive_failures),
-                        r.created_at.to_rfc3339(),
+                        rec.last_success_at.map(|d| d.to_rfc3339()),
+                        rec.last_error,
+                        i64::from(rec.consecutive_failures),
+                        rec.created_at.to_rfc3339(),
                     ],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-                Ok(())
-            })
-            .await?;
 
-        Ok(rec)
+                if let Some((ct, nonce, label, hint)) = sealed_secret {
+                    Database::upsert_vault_secret_on_conn(
+                        &tx,
+                        &secret_key,
+                        &ct,
+                        &nonce,
+                        &label,
+                        &hint,
+                    )?;
+                }
+
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(rec)
+            })
+            .await
     }
 
     pub async fn get_db_channel(&self, id: &str) -> Result<Option<NotificationChannelRecord>> {
@@ -629,19 +686,51 @@ impl NotificationsEngine {
     }
 
     pub async fn delete_db_channel(&self, id: &str) -> Result<bool> {
-        if let Some(ch) = self.get_db_channel(id).await? {
-            if let Some(ref vk) = ch.vault_secret_key {
-                let _ = self.db.delete_vault_secret(vk).await;
-            }
-        }
         let cid = id.to_string();
         self.db
             .with_conn(move |conn| {
-                let n = conn
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                let vault_key: Option<String> = tx
+                    .query_row(
+                        "SELECT vault_secret_key FROM notification_channels WHERE id = ?1",
+                        params![&cid],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?
+                    .flatten();
+
+                let n = tx
                     .execute(
                         "DELETE FROM notification_channels WHERE id = ?1",
-                        params![cid],
+                        params![&cid],
                     )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                if n > 0 {
+                    if let Some(ref vk) = vault_key {
+                        let owned_key = format!("notif.{cid}.secret");
+                        if vk == &owned_key {
+                            let still_referenced: bool = tx
+                                .query_row(
+                                    "SELECT EXISTS(SELECT 1 FROM notification_channels WHERE vault_secret_key = ?1)
+                                     OR EXISTS(SELECT 1 FROM racer_networks WHERE vault_secret_key = ?1)",
+                                    params![vk],
+                                    |row| row.get(0),
+                                )
+                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            if !still_referenced {
+                                tx.execute("DELETE FROM secrets_vault WHERE key = ?1", params![vk])
+                                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                            }
+                        }
+                    }
+                }
+
+                tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(n > 0)
             })
@@ -679,7 +768,9 @@ impl NotificationsEngine {
             payload_override: None,
             source_event: None,
         };
-        Ok(self.deliver_one_channel(&resolved, &notif, false).await)
+        let dry_run = self.cfg.dry_run && !is_loopback_webhook_target(&resolved.target);
+        self.deliver_one_channel(&resolved, &notif, dry_run, None)
+            .await
     }
 
     pub async fn list_deliveries(
@@ -724,17 +815,11 @@ impl NotificationsEngine {
 
     pub async fn prune_deliveries(&self, keep_max: usize) -> Result<usize> {
         let keep = i64::try_from(keep_max.max(1)).unwrap_or(500);
+        let window = self.cfg.dedup_window_secs as f64;
         self.db
             .with_conn(move |conn| {
                 let n = conn
-                    .execute(
-                        "DELETE FROM notification_deliveries
-                         WHERE id NOT IN (
-                             SELECT id FROM notification_deliveries
-                             ORDER BY created_at DESC LIMIT ?1
-                         )",
-                        params![keep],
-                    )
+                    .execute(PRUNE_DELIVERIES_SQL, params![keep, window])
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(n)
             })
@@ -764,7 +849,7 @@ impl NotificationsEngine {
         notif: &OutboundNotification,
     ) -> Result<Vec<ResolvedChannel>> {
         let mut resolved = Vec::new();
-        let db_channels = self.list_db_channels().await.unwrap_or_default();
+        let db_channels = self.list_db_channels().await?;
         for ch in db_channels {
             if !ch.enabled {
                 continue;
@@ -874,6 +959,264 @@ impl NotificationsEngine {
         }
     }
 
+    // The broadcast is a wakeup. A full outbound queue or a dead consumer
+    // cannot lose committed imports. Cancellation drops this future with run().
+    async fn import_worker(&self, wake: &tokio::sync::Notify, permits: &Semaphore) {
+        let mut poll = tokio::time::interval(Duration::from_secs(5));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            let _ = self.reconcile_held_import_effects().await;
+            let ids = match self.db.due_import_effects().await {
+                Ok(ids) => ids,
+                Err(_) => {
+                    warn!("could not load pending import notifications");
+                    tokio::select! {
+                        _ = wake.notified() => {},
+                        _ = poll.tick() => {},
+                    }
+                    continue;
+                }
+            };
+            if ids.len() == 16 {
+                wake.notify_one();
+            }
+            for id in &ids {
+                let Ok(_permit) = permits.acquire().await else {
+                    return;
+                };
+                if self.dispatch_import(id).await.is_err() {
+                    warn!("import notification deferred");
+                    if self.db.defer_import_effect(id).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            if ids.is_empty() {
+                tokio::select! {
+                    _ = wake.notified() => {},
+                    _ = poll.tick() => {},
+                }
+            }
+        }
+    }
+
+    /// Reconciles held/uncertain import effects via per-recipient delivery state:
+    /// advances confirmed recipients to `sent`/`done`, re-arms explicit retries
+    /// only for unconfirmed targets, and leaves uncertain recipients visibly `held`.
+    pub async fn reconcile_held_import_effects(&self) -> Result<usize> {
+        let held = self.db.reconcilable_import_effects().await?;
+        let mut updated = 0usize;
+        for (id, reason, unresolved) in held {
+            if reason == "smtp_unconfirmed" || unresolved.is_empty() {
+                continue;
+            }
+            for rkey in unresolved {
+                let id_owned = id.clone();
+                let rkey_owned = rkey.clone();
+                let delivery_row: Option<(String, String, Option<String>)> = self
+                    .db
+                    .with_conn(move |conn| {
+                        conn.query_row(
+                            "SELECT d.id, d.status, d.error_detail
+                             FROM import_notification_claims c
+                             JOIN notification_deliveries d ON d.id = c.delivery_id
+                             WHERE c.media_file_id = ?1 AND c.channel_digest = ?2",
+                            params![id_owned, rkey_owned],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
+                if let Some((did, status, err_detail)) = delivery_row {
+                    match status.as_str() {
+                        "sent" => {
+                            let _ = self
+                                .db
+                                .reconcile_import_recipient(&id, &rkey, "sent", Some(&did), None)
+                                .await?;
+                            updated += 1;
+                        }
+                        "retrying" => {
+                            let _ = self
+                                .db
+                                .reconcile_import_recipient(
+                                    &id,
+                                    &rkey,
+                                    "retrying",
+                                    Some(&did),
+                                    err_detail.as_deref(),
+                                )
+                                .await?;
+                            updated += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(updated)
+    }
+
+    async fn dispatch_import(&self, id: &str) -> Result<()> {
+        let Some(event) = self.db.load_import_event(id).await? else {
+            self.db
+                .finish_import_effect(id, "held", Some("owner_changed"))
+                .await?;
+            return Ok(());
+        };
+        let Some(mut notif) = Self::format_structured_event(&event) else {
+            self.db
+                .finish_import_effect(id, "held", Some("unsupported"))
+                .await?;
+            return Ok(());
+        };
+        // Delivery history need not contain a source URL or a local mount path.
+        notif.message = "Media file available".into();
+        notif.dedup_key = Some(format!("import:{id}"));
+        let (channels, routes, policy_digest) = self.resolve_routes_and_policy(&notif).await?;
+        if !self
+            .db
+            .register_import_recipients(id, policy_digest, &routes)
+            .await?
+        {
+            self.db
+                .finish_import_effect(id, "held", Some("policy_changed"))
+                .await?;
+            return Ok(());
+        }
+        let prior_states: HashMap<String, String> = self
+            .db
+            .import_recipient_states(id)
+            .await?
+            .into_iter()
+            .collect();
+
+        let mut deliveries = Vec::with_capacity(channels.len());
+        let mut newly_sent = Vec::with_capacity(channels.len());
+        for (ch, route) in channels.iter().zip(&routes) {
+            if prior_states.get(route).map(String::as_str) == Some("sent") {
+                continue;
+            }
+            let delivery = self
+                .deliver_one_channel(
+                    ch,
+                    &notif,
+                    self.cfg.dry_run,
+                    Some(DurableEffectClaim::Import(id, route)),
+                )
+                .await?;
+            newly_sent.push((route.clone(), delivery.clone()));
+            deliveries.push(delivery);
+        }
+        if channels.is_empty() {
+            let _ = self
+                .db
+                .finish_import_effect(id, "suppressed", Some("no_matching_channel"))
+                .await?;
+            return Ok(());
+        }
+        if self.cfg.dry_run {
+            if self.db.finish_import_effect(id, "preview", None).await? {
+                self.publish_dispatched_deliveries(deliveries);
+            }
+            return Ok(());
+        }
+        if deliveries
+            .iter()
+            .any(|r| r.attempts == 0 && matches!(r.status.as_str(), "rate_limited" | "failed"))
+        {
+            return self.db.defer_import_effect(id).await;
+        }
+        let mut to_publish = Vec::new();
+        for (route, delivery) in newly_sent {
+            let recipient_state = match delivery.status.as_str() {
+                "sent" => "sent",
+                "uncertain" => "uncertain",
+                "retrying" => "retrying",
+                _ => "failed",
+            };
+            let was_sent = prior_states.get(&route).map(String::as_str) == Some("sent");
+            self.db
+                .record_import_recipient_outcome(
+                    id,
+                    &route,
+                    recipient_state,
+                    Some(&delivery.id),
+                    delivery.error_detail.as_deref(),
+                )
+                .await?;
+            if !was_sent && recipient_state == "sent" {
+                to_publish.push(delivery);
+            }
+        }
+        self.publish_dispatched_deliveries(to_publish);
+        Ok(())
+    }
+
+    async fn resolve_routes_and_policy(
+        &self,
+        notif: &OutboundNotification,
+    ) -> Result<(Vec<ResolvedChannel>, Vec<String>, [u8; 32])> {
+        let mut channels = self.resolve_matching_channels(notif).await?;
+        let mut routes = Vec::with_capacity(channels.len());
+        for ch in &mut channels {
+            if ch.kind == "email" && !ch.target.contains('@') {
+                if let Some(adapter) = &self.email_adapter {
+                    ch.target = adapter.default_recipients().await.join(",");
+                }
+            }
+            let key =
+                serde_json::to_vec(&(&ch.id, &ch.kind, &ch.target, &ch.config_json, ch.from_db))
+                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
+            routes.push(hex::encode(Sha256::digest(key)));
+        }
+        let mut sorted = routes.clone();
+        sorted.sort_unstable();
+        let mut hash = Sha256::new();
+        hash.update([u8::from(self.cfg.dry_run)]);
+        for route in sorted {
+            hash.update(route.as_bytes());
+        }
+        Ok((channels, routes, hash.finalize().into()))
+    }
+
+    #[allow(dead_code)]
+    fn classify_durable_deliveries(
+        &self,
+        deliveries: &[NotificationDeliveryRecord],
+    ) -> Option<(&'static str, Option<&'static str>)> {
+        if deliveries
+            .iter()
+            .any(|r| r.attempts == 0 && matches!(r.status.as_str(), "rate_limited" | "failed"))
+        {
+            return None;
+        }
+        let res = if deliveries.is_empty() {
+            ("suppressed", Some("no_matching_channel"))
+        } else if self.cfg.dry_run {
+            ("preview", None)
+        } else if deliveries.iter().any(|r| r.status != "sent") {
+            ("held", Some("check_delivery_history"))
+        } else {
+            ("done", None)
+        };
+        Some(res)
+    }
+
+    fn publish_dispatched_deliveries(&self, deliveries: Vec<NotificationDeliveryRecord>) {
+        for delivery in deliveries {
+            if self.cfg.dry_run || delivery.status == "sent" {
+                self.events.publish(MonarrEvent::NotificationDispatched {
+                    channel: delivery.channel_name,
+                    event_kind: delivery.event_kind,
+                    dry_run: self.cfg.dry_run,
+                    at: Utc::now(),
+                });
+            }
+        }
+    }
+
     async fn deliver_to_matching_channels(
         &self,
         notif: &OutboundNotification,
@@ -882,7 +1225,7 @@ impl NotificationsEngine {
         let channels = self.resolve_matching_channels(notif).await?;
         let mut out = Vec::with_capacity(channels.len());
         for ch in channels {
-            out.push(self.deliver_one_channel(&ch, notif, dry_run).await);
+            out.push(self.deliver_one_channel(&ch, notif, dry_run, None).await?);
         }
         Ok(out)
     }
@@ -892,13 +1235,18 @@ impl NotificationsEngine {
         ch: &ResolvedChannel,
         notif: &OutboundNotification,
         dry_run: bool,
-    ) -> NotificationDeliveryRecord {
+        effect_claim: Option<DurableEffectClaim<'_>>,
+    ) -> Result<NotificationDeliveryRecord> {
+        let sanitized = sanitize_outbound_notification(notif);
+        let notif = &sanitized;
         let now = Utc::now();
         let db_channel_id = ch.from_db.then_some(ch.id.as_str());
 
         if dry_run {
             return self
                 .record_delivery(
+                    None,
+                    effect_claim,
                     db_channel_id,
                     &ch.name,
                     &ch.kind,
@@ -916,55 +1264,34 @@ impl NotificationsEngine {
                 .await;
         }
 
-        // Rate limit & Circuit Breaker check.
-        let (bucket, breaker) = self.guard_for_channel(&ch.id, ch.rate_limit_rpm);
-        if let Err(until) = breaker.check_ready() {
-            self.stats.circuit_open.fetch_add(1, Ordering::Relaxed);
-            return self
-                .record_delivery(
-                    db_channel_id,
-                    &ch.name,
-                    &ch.kind,
-                    &notif.event_kind,
-                    notif.severity,
-                    &notif.title,
-                    &notif.message,
-                    "failed",
-                    0,
-                    None,
-                    Some(&format!(
-                        "circuit breaker open until {}",
-                        until.to_rfc3339()
-                    )),
-                    now,
-                    None,
-                )
-                .await;
-        }
-        if bucket.try_acquire().is_err() {
-            self.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
-            return self
-                .record_delivery(
-                    db_channel_id,
-                    &ch.name,
-                    &ch.kind,
-                    &notif.event_kind,
-                    notif.severity,
-                    &notif.title,
-                    &notif.message,
-                    "rate_limited",
-                    0,
-                    None,
-                    Some("per-channel rate limit exceeded"),
-                    now,
-                    None,
-                )
-                .await;
-        }
-
         let max_attempts = u32::from(self.cfg.max_retries.max(1));
+        // Hash the effective destination and rendered notification, never
+        // store endpoint secrets in the delivery key. A separate UUID makes
+        // each intentionally repeated delivery unique after the dedup window.
+        let key = serde_json::to_vec(&(
+            "notification-v1",
+            &ch.id,
+            &ch.kind,
+            &ch.target,
+            &ch.config_json,
+            &notif.event_kind,
+            &notif.dedup_key,
+            &notif.title,
+            &notif.message,
+            notif.severity,
+            &notif.fields,
+            &notif.mentions,
+            &notif.poster_url,
+            &notif.target_url,
+            &notif.payload_override,
+        ))
+        .map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let scope = hex::encode(Sha256::digest(key));
+        let claim_id = format!("{scope}-{}", Uuid::new_v4());
         let mut delivery = self
             .record_delivery(
+                Some((&scope, &claim_id)),
+                effect_claim,
                 db_channel_id,
                 &ch.name,
                 &ch.kind,
@@ -972,20 +1299,58 @@ impl NotificationsEngine {
                 notif.severity,
                 &notif.title,
                 &notif.message,
-                "retrying",
+                "uncertain",
                 0,
                 None,
-                None,
+                Some("delivery reserved, confirmation pending"),
                 now,
                 None,
             )
-            .await;
+            .await?;
+        if delivery.id != claim_id {
+            self.stats.deduped.fetch_add(1, Ordering::Relaxed);
+            return Ok(delivery);
+        }
+
+        // A replay must not spend rate budget or consume a circuit probe.
+        let (bucket, breaker) = self.guard_for_channel(&ch.id, ch.rate_limit_rpm);
+        if let Err(until) = breaker.check_ready() {
+            self.stats.circuit_open.fetch_add(1, Ordering::Relaxed);
+            delivery.status = "failed".into();
+            delivery.error_detail =
+                Some(format!("circuit breaker open until {}", until.to_rfc3339()));
+            self.update_delivery_row(&delivery).await?;
+            return Ok(delivery);
+        }
+        if bucket.try_acquire().is_err() {
+            self.stats.rate_limited.fetch_add(1, Ordering::Relaxed);
+            delivery.status = "rate_limited".into();
+            delivery.error_detail = Some("per-channel rate limit exceeded".into());
+            self.update_delivery_row(&delivery).await?;
+            return Ok(delivery);
+        }
 
         let mut last_http_status: Option<u16> = None;
         let mut last_err: Option<String> = None;
 
         for attempt in 1..=max_attempts {
+            if let Some(DurableEffectClaim::Availability(id, route)) = effect_claim {
+                if let Some((status, reason)) =
+                    self.availability_send_hold(id, route, ch, notif).await?
+                {
+                    // Count only actual sends. In particular a 429/503 followed by revocation
+                    // leaves the prior attempt and its response available for reconciliation.
+                    delivery.status = status.into();
+                    delivery.error_detail = Some(reason.into());
+                    self.update_delivery_row(&delivery).await?;
+                    return Ok(delivery);
+                }
+            }
             delivery.attempts = attempt;
+            delivery.status = "uncertain".into();
+            delivery.error_detail = Some("dispatch started, confirmation pending".into());
+            delivery.http_status = None;
+            self.update_delivery_row(&delivery).await?;
             match self.send_single_attempt(ch, notif, &delivery.id).await {
                 SendOutcome::Success { status_code } => {
                     breaker.record_success();
@@ -995,12 +1360,28 @@ impl NotificationsEngine {
                     delivery.http_status = status_code;
                     delivery.error_detail = None;
                     delivery.delivered_at = Some(done_at);
-                    self.update_delivery_row(&delivery).await;
+                    self.update_delivery_row(&delivery).await?;
                     if ch.from_db {
                         self.update_channel_health(&ch.id, true, None, done_at)
                             .await;
                     }
-                    return delivery;
+                    return Ok(delivery);
+                }
+                SendOutcome::Uncertain(status) => {
+                    let prefix = status
+                        .map(|code| format!("HTTP {code}, "))
+                        .unwrap_or_default();
+                    let reason = format!("{prefix}delivery unconfirmed, reconcile with the receiver before resending");
+                    breaker.record_failure(&reason);
+                    self.stats.failed.fetch_add(1, Ordering::Relaxed);
+                    delivery.http_status = status;
+                    delivery.error_detail = Some(reason.clone());
+                    self.update_delivery_row(&delivery).await?;
+                    if ch.from_db {
+                        self.update_channel_health(&ch.id, false, Some(&reason), Utc::now())
+                            .await;
+                    }
+                    return Ok(delivery);
                 }
                 SendOutcome::PermanentError {
                     status_code,
@@ -1012,12 +1393,12 @@ impl NotificationsEngine {
                     delivery.status = "failed".to_string();
                     delivery.http_status = status_code;
                     delivery.error_detail = Some(clean.clone());
-                    self.update_delivery_row(&delivery).await;
+                    self.update_delivery_row(&delivery).await?;
                     if ch.from_db {
                         self.update_channel_health(&ch.id, false, Some(&clean), Utc::now())
                             .await;
                     }
-                    return delivery;
+                    return Ok(delivery);
                 }
                 SendOutcome::RetryableError {
                     status_code,
@@ -1032,7 +1413,7 @@ impl NotificationsEngine {
                     if attempt < max_attempts {
                         self.stats.retried.fetch_add(1, Ordering::Relaxed);
                         delivery.status = "retrying".to_string();
-                        self.update_delivery_row(&delivery).await;
+                        self.update_delivery_row(&delivery).await?;
                         let shift = (attempt - 1).min(4);
                         let exp_backoff = self.retry_base_delay.saturating_mul(1u32 << (shift * 2));
                         let capped_exp = exp_backoff.min(Duration::from_secs(30));
@@ -1051,12 +1432,12 @@ impl NotificationsEngine {
         delivery.status = "failed".to_string();
         delivery.http_status = last_http_status;
         delivery.error_detail = Some(clean_err.clone());
-        self.update_delivery_row(&delivery).await;
+        self.update_delivery_row(&delivery).await?;
         if ch.from_db {
             self.update_channel_health(&ch.id, false, Some(&clean_err), Utc::now())
                 .await;
         }
-        delivery
+        Ok(delivery)
     }
 
     async fn send_single_attempt(
@@ -1072,21 +1453,7 @@ impl NotificationsEngine {
                     detail: "email delivery adapter not configured".to_string(),
                 };
             };
-            let recipient_override = ch
-                .config_json
-                .get("to")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    let t = ch.target.trim();
-                    if t.contains('@') {
-                        Some(t.to_string())
-                    } else {
-                        None
-                    }
-                });
+            let recipient_override = ch.email_recipients().map(ToOwned::to_owned);
             let req = EmailNotificationRequest {
                 event_kind: notif.event_kind.clone(),
                 severity: notif.severity,
@@ -1102,11 +1469,8 @@ impl NotificationsEngine {
                 Ok(()) => SendOutcome::Success {
                     status_code: Some(250),
                 },
-                Err(e) => SendOutcome::RetryableError {
-                    status_code: None,
-                    retry_after: None,
-                    detail: e,
-                },
+                // An adapter error can occur after SMTP has accepted the message.
+                Err(_) => SendOutcome::Uncertain(None),
             };
         }
 
@@ -1160,11 +1524,9 @@ impl NotificationsEngine {
                         detail,
                     };
                 }
-                return SendOutcome::RetryableError {
-                    status_code: None,
-                    retry_after: None,
-                    detail,
-                };
+                // A timeout or lost response does not prove the receiver
+                // rejected the POST. Preserve the original claim for review.
+                return SendOutcome::Uncertain(None);
             }
         };
 
@@ -1194,7 +1556,9 @@ impl NotificationsEngine {
             format!("HTTP {code}: {trimmed}")
         };
 
-        if code == 429 || status.is_server_error() {
+        if code == 408 || (status.is_server_error() && code != 503) {
+            SendOutcome::Uncertain(Some(code))
+        } else if matches!(code, 429 | 503) {
             SendOutcome::RetryableError {
                 status_code: Some(code),
                 retry_after,
@@ -1231,6 +1595,8 @@ impl NotificationsEngine {
     #[allow(clippy::too_many_arguments)]
     async fn record_delivery(
         &self,
+        claim: Option<(&str, &str)>,
+        effect_claim: Option<DurableEffectClaim<'_>>,
         channel_id: Option<&str>,
         channel_name: &str,
         channel_kind: &str,
@@ -1244,9 +1610,11 @@ impl NotificationsEngine {
         error_detail: Option<&str>,
         created_at: DateTime<Utc>,
         delivered_at: Option<DateTime<Utc>>,
-    ) -> NotificationDeliveryRecord {
+    ) -> Result<NotificationDeliveryRecord> {
         let rec = NotificationDeliveryRecord {
-            id: Uuid::new_v4().to_string(),
+            id: claim
+                .map(|(_, id)| id.to_owned())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
             channel_id: channel_id.map(ToOwned::to_owned),
             channel_name: channel_name.to_string(),
             channel_kind: channel_kind.to_string(),
@@ -1261,11 +1629,107 @@ impl NotificationsEngine {
             created_at,
             delivered_at,
         };
-        let r = rec.clone();
-        let _ = self
-            .db
+        let scope = claim.map(|(scope, _)| format!("{scope}-*"));
+        let effect_claim = effect_claim.map(|c| match c {
+            DurableEffectClaim::Import(id, channel) => {
+                OwnedEffectClaim::Import(id.to_owned(), channel.to_owned())
+            }
+            DurableEffectClaim::Availability(id, channel) => {
+                OwnedEffectClaim::Availability(id.to_owned(), channel.to_owned())
+            }
+        });
+        let window = self.cfg.dedup_window_secs;
+        self.db
             .with_conn(move |conn| {
-                conn.execute(
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if let Some(OwnedEffectClaim::Import(file, channel)) = effect_claim {
+                    // Claim the durable destination in the same transaction as its
+                    // delivery. A crash after remote acceptance leaves it uncertain.
+                    let authorized: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM import_effects e
+                         JOIN media_files f ON f.id=e.media_file_id AND f.superseded=0
+                            AND e.catalog_item_id=f.catalog_item_id AND e.imported_at=f.imported_at
+                         JOIN media_file_revisions r ON r.media_file_id=f.id AND r.sha256=e.revision
+                         JOIN catalog_items c ON c.id=e.catalog_item_id AND c.kind=e.kind
+                         WHERE e.media_file_id=?1 AND e.state='pending' AND e.policy_digest IS NOT NULL
+                           AND NOT monarr_restricted_kind(c.kind))",
+                        [&file], |r| r.get(0),
+                    ).map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if !authorized {
+                        return Err(MonarrError::Policy("import no longer eligible".into()));
+                    }
+                    let sql = format!(
+                        "{DELIVERY_SELECT_SQL} WHERE id=(SELECT delivery_id FROM import_notification_claims
+                         WHERE media_file_id=?1 AND channel_digest=?2)"
+                    );
+                    let previous = tx.query_row(&sql, params![file,channel], map_delivery_row)
+                        .optional().map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Some(previous) = previous {
+                        // Only local gates with no network attempt can be retried.
+                        if previous.attempts != 0 || !matches!(previous.status.as_str(), "failed" | "rate_limited") {
+                            return Ok(previous);
+                        }
+                        tx.execute("DELETE FROM import_notification_claims WHERE delivery_id=?1", [previous.id])
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                    tx.execute(
+                        "INSERT INTO import_notification_claims(media_file_id,channel_digest,delivery_id)
+                         VALUES (?1,?2,?3)", params![file,channel,rec.id],
+                    ).map_err(|e| MonarrError::Database(e.to_string()))?;
+                } else if let Some(OwnedEffectClaim::Availability(effect_id, channel)) = effect_claim {
+                    let authorized =
+                        availability::query_eligible_availability_event(&tx, &effect_id, true)?
+                            .is_some();
+                    if !authorized {
+                        return Err(MonarrError::Policy("availability notification no longer eligible".into()));
+                    }
+                    let sql = format!(
+                        "{DELIVERY_SELECT_SQL} WHERE id=(SELECT delivery_id FROM request_availability_notification_claims
+                         WHERE effect_id=?1 AND channel_digest=?2)"
+                    );
+                    let previous = tx.query_row(&sql, params![effect_id, channel], map_delivery_row)
+                        .optional().map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Some(previous) = previous {
+                        // Only local gates with no network attempt can be retried.
+                        if previous.attempts != 0 || !matches!(previous.status.as_str(), "failed" | "rate_limited") {
+                            return Ok(previous);
+                        }
+                        tx.execute(
+                            "DELETE FROM request_availability_notification_claims WHERE delivery_id=?1",
+                            [previous.id],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                    tx.execute(
+                        "INSERT INTO request_availability_notification_claims(effect_id,channel_digest,delivery_id)
+                         VALUES (?1,?2,?3)",
+                        params![effect_id, channel, rec.id],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                } else if let Some(scope) = scope {
+                    let sql = format!(
+                        "{DELIVERY_SELECT_SQL} WHERE id GLOB ?1
+                        AND status IN ('uncertain','retrying','sent')
+                        ORDER BY (status='sent') ASC, created_at DESC LIMIT 1"
+                    );
+                    let previous = tx
+                        .query_row(&sql, [scope], map_delivery_row)
+                        .optional()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Some(previous) = previous {
+                        let elapsed = (created_at
+                            - previous.delivered_at.unwrap_or(previous.created_at))
+                        .num_seconds()
+                        .max(0) as u64;
+                        if previous.status != "sent" || elapsed < window {
+                            return Ok(previous);
+                        }
+                    }
+                }
+                let r = rec;
+                tx.execute(
                     "INSERT INTO notification_deliveries (
                         id, channel_id, channel_name, channel_kind, event_kind, severity,
                         title, message, status, attempts, http_status, error_detail,
@@ -1289,28 +1753,24 @@ impl NotificationsEngine {
                     ],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-                // Keep audit ledger bounded to newest 500 rows.
-                conn.execute(
-                    "DELETE FROM notification_deliveries
-                     WHERE id NOT IN (
-                         SELECT id FROM notification_deliveries
-                         ORDER BY created_at DESC LIMIT ?1
-                     )",
-                    params![i64::try_from(MAX_DELIVERY_HISTORY_ROWS).unwrap_or(500)],
+                // Never evict an unresolved send while pruning normal history.
+                tx.execute(
+                    PRUNE_DELIVERIES_SQL,
+                    params![MAX_DELIVERY_HISTORY_ROWS as i64, window as f64],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-                Ok(())
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(r)
             })
-            .await;
-        rec
+            .await
     }
 
-    async fn update_delivery_row(&self, rec: &NotificationDeliveryRecord) {
+    async fn update_delivery_row(&self, rec: &NotificationDeliveryRecord) -> Result<()> {
         let r = rec.clone();
-        let _ = self
-            .db
+        self.db
             .with_conn(move |conn| {
-                conn.execute(
+                let changed = conn.execute(
                     "UPDATE notification_deliveries
                      SET status = ?2, attempts = ?3, http_status = ?4, error_detail = ?5, delivered_at = ?6
                      WHERE id = ?1",
@@ -1324,9 +1784,12 @@ impl NotificationsEngine {
                     ],
                 )
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if changed != 1 {
+                    return Err(MonarrError::Database("notification claim missing".into()));
+                }
                 Ok(())
             })
-            .await;
+            .await
     }
 
     async fn update_channel_health(
@@ -1366,6 +1829,23 @@ impl NotificationsEngine {
 
     /// Map any operational `MonarrEvent` into a rich structured notification.
     pub fn format_structured_event(ev: &MonarrEvent) -> Option<OutboundNotification> {
+        if matches!(
+            ev,
+            MonarrEvent::FileImported { kind, .. }
+                | MonarrEvent::MediaRequested { kind, .. }
+                | MonarrEvent::MediaRequestUpdated { kind, .. }
+                | MonarrEvent::MediaIssueReported { kind, .. }
+                | MonarrEvent::MediaIssueResolved { kind, .. }
+                | MonarrEvent::CatalogItemAdded { kind, .. }
+                | MonarrEvent::CatalogItemDeleted { kind, .. }
+                | MonarrEvent::TransferFailed {
+                    kind: Some(kind),
+                    ..
+                }
+                if kind.is_restricted()
+        ) {
+            return None;
+        }
         let mut notif = match ev {
             MonarrEvent::TransferBound {
                 info_hash,
@@ -1404,6 +1884,9 @@ impl NotificationsEngine {
                 episode,
                 ..
             } => {
+                if kind.is_restricted() {
+                    return None;
+                }
                 let event_kind = if *is_upgrade {
                     "media_upgraded"
                 } else {
@@ -1442,6 +1925,11 @@ impl NotificationsEngine {
                         inline: true,
                     });
                 }
+                let file_label = dest_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("media");
                 OutboundNotification {
                     event_kind: event_kind.into(),
                     severity: NotificationSeverity::Info,
@@ -1450,7 +1938,7 @@ impl NotificationsEngine {
                     } else {
                         format!("Imported {catalog_item_id}")
                     },
-                    message: format!("{} (hardlinked={hardlinked})", dest_path.display()),
+                    message: format!("{file_label} (hardlinked={hardlinked})"),
                     fields,
                     ..OutboundNotification::simple("", "", "")
                 }
@@ -1487,18 +1975,23 @@ impl NotificationsEngine {
                 kind,
                 requested_by,
                 ..
-            } => OutboundNotification {
-                event_kind: "media_requested".into(),
-                severity: NotificationSeverity::Info,
-                title: format!("Requested: {title}"),
-                message: format!("{} requested by {requested_by}", kind.as_str()),
-                fields: vec![NotificationField {
-                    name: "Requested By".into(),
-                    value: requested_by.clone(),
-                    inline: true,
-                }],
-                ..OutboundNotification::simple("", "", "")
-            },
+            } => {
+                if kind.is_restricted() {
+                    return None;
+                }
+                OutboundNotification {
+                    event_kind: "media_requested".into(),
+                    severity: NotificationSeverity::Info,
+                    title: format!("Requested: {title}"),
+                    message: format!("{} requested by {requested_by}", kind.as_str()),
+                    fields: vec![NotificationField {
+                        name: "Requested By".into(),
+                        value: requested_by.clone(),
+                        inline: true,
+                    }],
+                    ..OutboundNotification::simple("", "", "")
+                }
+            }
             MonarrEvent::MediaRequestUpdated {
                 title,
                 status,
@@ -1677,21 +2170,31 @@ impl NotificationsEngine {
                 message: format!("{info_hash}: {reason}"),
                 ..OutboundNotification::simple("", "", "")
             },
-            MonarrEvent::CatalogItemAdded { kind, title, .. } => OutboundNotification::simple(
-                "media_added",
-                format!("Added {}: {title}", kind.as_str()),
-                format!("Catalog item added: {title}"),
-            ),
+            MonarrEvent::CatalogItemAdded { kind, title, .. } => {
+                if kind.is_restricted() {
+                    return None;
+                }
+                OutboundNotification::simple(
+                    "media_added",
+                    format!("Added {}: {title}", kind.as_str()),
+                    format!("Catalog item added: {title}"),
+                )
+            }
             MonarrEvent::CatalogItemDeleted {
                 kind,
                 title,
                 deleted_files,
                 ..
-            } => OutboundNotification::simple(
-                "media_deleted",
-                format!("Deleted {}: {title}", kind.as_str()),
-                format!("Removed from catalog (deleted_files={deleted_files})"),
-            ),
+            } => {
+                if kind.is_restricted() {
+                    return None;
+                }
+                OutboundNotification::simple(
+                    "media_deleted",
+                    format!("Deleted {}: {title}", kind.as_str()),
+                    format!("Removed from catalog (deleted_files={deleted_files})"),
+                )
+            }
             MonarrEvent::PostProcessCompleted {
                 module,
                 catalog_item_id,
@@ -2299,7 +2802,7 @@ impl LifecycleCoordinator for NotificationsEngine {
     }
 
     async fn evaluate_dry_run(&self) -> Result<Value> {
-        let db_channels = self.list_db_channels().await.unwrap_or_default();
+        let db_channels = self.list_db_channels().await?;
         let deliveries = self.list_deliveries(None, 25).await.unwrap_or_default();
         Ok(json!({
             "dry_run": self.cfg.dry_run,
@@ -2328,10 +2831,18 @@ impl Module for NotificationsEngine {
         let mut rx = self.events.subscribe();
         let mut qrx_guard = self.queue_rx.lock().await;
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DELIVERIES));
+        let wake = tokio::sync::Notify::new();
+        let avail_wake = tokio::sync::Notify::new();
+        let imports = self.import_worker(&wake, &sem);
+        let avail = self.availability_worker(&avail_wake, &sem);
+        tokio::pin!(imports);
+        tokio::pin!(avail);
 
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
+                _ = &mut imports => break,
+                _ = &mut avail => break,
                 maybe_notif = async {
                     match qrx_guard.as_mut() {
                         Some(qrx) => qrx.recv().await,
@@ -2347,18 +2858,26 @@ impl Module for NotificationsEngine {
                         let eng = self.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let _ = eng.dispatch_structured(notif, None).await;
+                            if let Err(err) = eng.dispatch_structured(notif, None).await {
+                                warn!(error = %err, "notification dispatch held");
+                            }
                         });
                     }
                 }
                 recv = rx.recv() => {
                     match recv {
+                        Ok(MonarrEvent::FileImported { media_file_id: Some(_), .. }) => wake.notify_one(),
+                        Ok(MonarrEvent::MediaRequestUpdated { actor: Some(ref actor), .. })
+                            if actor == "availability_sync" => avail_wake.notify_one(),
                         Ok(ev) => {
                             if let Some(notif) = Self::format_structured_event(&ev) {
                                 self.enqueue_structured(notif);
                             }
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            wake.notify_one();
+                            avail_wake.notify_one();
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
@@ -2452,7 +2971,144 @@ fn map_delivery_row(
     })
 }
 
-// ---- SSRF Validation ----
+// ---- SSRF Validation & Redaction ----
+
+fn is_loopback_webhook_target(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean = host.trim_start_matches('[').trim_end_matches(']');
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn redact_kv_secrets_in_text(raw: &str) -> String {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "passkey",
+        "apikey",
+        "api_key",
+        "token",
+        "access_token",
+        "refresh_token",
+        "secret",
+        "webhook_secret",
+        "password",
+        "passwd",
+        "authkey",
+    ];
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        let rest = &raw[i..];
+        // Redact `Bearer <secret>` / `Basic <secret>`
+        let lower_prefix: String = rest
+            .chars()
+            .take(7)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let auth_prefix_len = if lower_prefix.starts_with("bearer ") {
+            Some(7)
+        } else if lower_prefix.starts_with("basic ") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(plen) = auth_prefix_len {
+            let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if boundary {
+                out.push_str(&rest[..plen]);
+                let val_start = i + plen;
+                let mut val_end = val_start;
+                while val_end < bytes.len()
+                    && !bytes[val_end].is_ascii_whitespace()
+                    && !matches!(bytes[val_end], b',' | b';' | b')' | b'"' | b'\'')
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    out.push_str("[REDACTED]");
+                    i = val_end;
+                    continue;
+                }
+            }
+        }
+        // Redact `key=value` / `key: value` for sensitive keys
+        let mut matched = false;
+        if i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            for key in SENSITIVE_KEYS {
+                let klen = key.len();
+                if rest.len() > klen
+                    && rest.is_char_boundary(klen)
+                    && rest[..klen].eq_ignore_ascii_case(key)
+                {
+                    let sep = bytes[i + klen];
+                    if sep == b'=' || sep == b':' {
+                        let mut val_start = i + klen + 1;
+                        while val_start < bytes.len() && bytes[val_start] == b' ' {
+                            val_start += 1;
+                        }
+                        let mut val_end = val_start;
+                        while val_end < bytes.len()
+                            && !bytes[val_end].is_ascii_whitespace()
+                            && !matches!(
+                                bytes[val_end],
+                                b'&' | b',' | b';' | b')' | b']' | b'}' | b'"' | b'\''
+                            )
+                        {
+                            val_end += 1;
+                        }
+                        if val_end > val_start {
+                            out.push_str(&raw[i..val_start]);
+                            out.push_str("[REDACTED]");
+                            i = val_end;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            let ch = rest.chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn sanitize_notification_text(raw: &str) -> String {
+    let urls_redacted = redact_embedded_urls(raw);
+    let json_redacted = monarr_core::redact_audit_detail(&urls_redacted);
+    redact_kv_secrets_in_text(&json_redacted)
+}
+
+fn sanitize_outbound_notification(notif: &OutboundNotification) -> OutboundNotification {
+    let mut clean = notif.clone();
+    clean.title = sanitize_notification_text(&clean.title);
+    clean.message = sanitize_notification_text(&clean.message);
+    for field in &mut clean.fields {
+        field.value = sanitize_notification_text(&field.value);
+    }
+    if let Some(ref mut u) = clean.poster_url {
+        *u = redact_url_secrets(u);
+    }
+    if let Some(ref mut u) = clean.target_url {
+        *u = redact_url_secrets(u);
+    }
+    clean
+}
 
 async fn validate_webhook_target(raw: &str, allow_local: bool) -> std::result::Result<Url, String> {
     let trimmed = raw.trim();
@@ -2468,7 +3124,10 @@ async fn validate_webhook_target(raw: &str, allow_local: bool) -> std::result::R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) use tests::{import_channels, spawn_mock_receiver, CapturedRequests};
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use monarr_core::config::NotificationChannelConfig;
     use monarr_core::SecretString;
@@ -2478,9 +3137,11 @@ mod tests {
     use tokio::sync::Mutex as AsyncMutex;
 
     /// `(request_path, headers, body)` captured by the mock receiver.
-    type CapturedRequests = Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>>;
+    pub(crate) type CapturedRequests =
+        Arc<AsyncMutex<Vec<(String, HashMap<String, String>, Vec<u8>)>>>;
 
-    async fn spawn_mock_receiver() -> (std::net::SocketAddr, CapturedRequests, Arc<AtomicUsize>) {
+    pub(crate) async fn spawn_mock_receiver(
+    ) -> (std::net::SocketAddr, CapturedRequests, Arc<AtomicUsize>) {
         let captured: CapturedRequests = Arc::new(AsyncMutex::new(Vec::new()));
         let cap_clone = Arc::clone(&captured);
         let flaky_attempts = Arc::new(AtomicUsize::new(0));
@@ -2532,7 +3193,14 @@ mod tests {
                         let _ = reader.read_exact(&mut body).await;
                     }
                     let mut stream = reader.into_inner();
-                    if path == "fail" {
+                    if path == "lost-import" {
+                        // Accept the complete POST, then lose its HTTP response.
+                        cap.lock().await.push((path, headers, body));
+                        drop(stream);
+                    } else if path == "timeout" {
+                        cap.lock().await.push((path, headers, body));
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    } else if path == "fail" {
                         let _ = stream
                             .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom")
                             .await;
@@ -2558,6 +3226,502 @@ mod tests {
             }
         });
         (addr, captured, flaky_attempts)
+    }
+
+    async fn import_fixture(db: &Database, dir: &std::path::Path, id: &str) -> MonarrEvent {
+        let now = Utc::now();
+        db.upsert_catalog_item(&monarr_core::CatalogItem {
+            id: "series".into(),
+            kind: monarr_core::MediaKind::Tv,
+            title: "Series".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.into(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        let path = dir.join(format!("{id}.mkv"));
+        std::fs::write(&path, b"video").unwrap();
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(&path).unwrap();
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino) = (0, 0);
+        let id = db
+            .insert_media_file(&monarr_db::MediaFileEntry {
+                id: id.to_string(),
+                catalog_item_id: "series".into(),
+                path: path.clone(),
+                size_bytes: 5,
+                dev,
+                ino,
+                quality_label: "web".into(),
+                score: 1,
+                source_info_hash: None,
+                imported_at: now,
+            })
+            .await
+            .unwrap();
+        MonarrEvent::FileImported {
+            catalog_item_id: "series".into(),
+            kind: monarr_core::MediaKind::Tv,
+            source_path: "https://private.invalid/?token=never-save-this".into(),
+            dest_path: path,
+            media_file_id: Some(id),
+            hardlinked: false,
+            is_upgrade: false,
+            quality_label: None,
+            release_group: None,
+            custom_format_score: None,
+            season: Some(1),
+            episode: Some(2),
+            at: now,
+        }
+    }
+
+    pub(crate) fn import_channels(addr: std::net::SocketAddr) -> NotificationsModuleConfig {
+        NotificationsModuleConfig {
+            dry_run: false,
+            dedup_window_secs: 0,
+            max_retries: 1,
+            channels: ["first", "second"]
+                .into_iter()
+                .map(|name| NotificationChannelConfig {
+                    name: name.into(),
+                    kind: "webhook".into(),
+                    enabled: true,
+                    allow_local: true,
+                    target: format!("http://{addr}/{name}"),
+                    webhook_secret: None,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    async fn import_state(db: &Database, id: &'static str) -> String {
+        db.with_conn(move |c| {
+            c.query_row(
+                "SELECT state FROM import_effects WHERE media_file_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn import_effect_recovers_lost_broadcast_lag_and_independent_sibling_files() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("imports.db");
+        let db = Database::open(&path).unwrap();
+        let event = import_fixture(&db, dir.path(), "one").await;
+        db.with_conn(|conn| Database::reserve_import_effect(conn, "one"))
+            .await
+            .unwrap();
+        assert!(db
+            .reserved_import_events("series")
+            .await
+            .unwrap()
+            .contains("one"));
+        assert!(db.due_import_effects().await.unwrap().is_empty());
+        db.record_import_event(&event).await.unwrap();
+        assert!(db
+            .reserved_import_events("series")
+            .await
+            .unwrap()
+            .is_empty());
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        let bus = EventBus::new(64);
+        let engine = NotificationsEngine::new(import_channels(addr), db.clone(), bus.clone());
+        let cancel = CancellationToken::new();
+        let worker = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move { engine.run(cancel).await })
+        };
+        let wait = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    while import_state(&db, id).await != "done" {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        wait("one").await;
+        assert_eq!(received.lock().await.len(), 2);
+        db.record_import_event(&event).await.unwrap();
+        bus.publish(event.clone());
+        bus.publish(event);
+        let sibling = import_fixture(&db, dir.path(), "two").await;
+        db.record_import_event(&sibling).await.unwrap();
+        // Flood a current-thread broadcast before the consumer next polls.
+        bus.publish(sibling);
+        for _ in 0..130 {
+            bus.publish(MonarrEvent::NotificationDispatched {
+                channel: "ignored".into(),
+                event_kind: "fixture".into(),
+                dry_run: true,
+                at: Utc::now(),
+            });
+        }
+        wait("two").await;
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        let captures = received.lock().await;
+        assert_eq!(captures.len(), 4);
+        assert!(captures
+            .iter()
+            .all(|(_, _, body)| !String::from_utf8_lossy(body).contains("never-save-this")));
+    }
+
+    #[tokio::test]
+    async fn import_effect_lost_webhook_response_is_held_after_worker_restart() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lost-import.db");
+        let db = Database::open(&path).unwrap();
+        let event = import_fixture(&db, dir.path(), "private-file").await;
+        db.record_import_event(&event).await.unwrap();
+        let mut cfg = import_channels(addr);
+        cfg.channels.truncate(1);
+        cfg.channels[0].target = format!("http://{addr}/lost-import");
+        cfg.max_retries = 3;
+        cfg.request_timeout_secs = 2;
+        let engine = NotificationsEngine::new(cfg.clone(), db.clone(), EventBus::default());
+        // Interrupt after persisting the ambiguous delivery, before the parent
+        // import leaves the runnable queue. The temporary trigger dies on close.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER interrupt_hold BEFORE UPDATE OF state ON import_effects
+                 WHEN NEW.state='held' BEGIN SELECT RAISE(ABORT, 'lost finalization'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            engine.dispatch_import("private-file").await,
+            Err(MonarrError::Database(e)) if e.contains("lost finalization")
+        ));
+        assert_eq!(import_state(&db, "private-file").await, "pending");
+        let first = engine.list_deliveries(None, 5).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].status, "uncertain");
+        assert_eq!(first[0].attempts, 1);
+        assert_eq!(received.lock().await.len(), 1);
+        drop((engine, db));
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.due_import_effects().await.unwrap(), ["private-file"]);
+        let bus = EventBus::default();
+        let engine = NotificationsEngine::new(cfg, db.clone(), bus.clone());
+        let cancel = CancellationToken::new();
+        let worker = {
+            let cancel = cancel.clone();
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.run(cancel).await })
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while import_state(&db, "private-file").await != "held" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        db.record_import_event(&event).await.unwrap();
+        bus.publish(event);
+        assert!(db.due_import_effects().await.unwrap().is_empty());
+        cancel.cancel();
+        worker.await.unwrap().unwrap();
+        let history = engine.list_deliveries(None, 5).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, first[0].id);
+        assert_eq!(history[0].status, "uncertain");
+        assert_eq!(history[0].attempts, 1);
+        let captures = received.lock().await;
+        assert_eq!(captures.len(), 1);
+        let (route, headers, bytes) = &captures[0];
+        assert_eq!(route, "lost-import");
+        assert_eq!(headers["x-monarr-delivery-id"], history[0].id);
+        let body: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(body["event_kind"], "file_imported");
+        assert_eq!(body["message"], "Media file available");
+        assert_eq!(body["delivery_id"], history[0].id);
+        let recorded = json!([headers, body, history]).to_string();
+        for private in ["private-file.mkv", "private.invalid", "never-save-this"] {
+            assert!(!recorded.contains(private));
+        }
+        assert!(!recorded.contains(&dir.path().to_string_lossy().to_string()));
+    }
+
+    #[tokio::test]
+    async fn import_effect_two_recipient_held_preserves_both_receipts_across_prune_and_replay() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two-recipient.db");
+        let db = Database::open(&path).unwrap();
+        let event = import_fixture(&db, dir.path(), "two-recipient").await;
+        db.record_import_event(&event).await.unwrap();
+        let mut cfg = import_channels(addr);
+        cfg.channels[1].name = "lost-import".into();
+        cfg.channels[1].target = format!("http://{addr}/lost-import");
+        cfg.max_retries = 3;
+        cfg.request_timeout_secs = 2;
+        let engine = NotificationsEngine::new(cfg.clone(), db.clone(), EventBus::default());
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER interrupt_hold BEFORE UPDATE OF state ON import_effects
+                 WHEN NEW.state='held' BEGIN SELECT RAISE(ABORT, 'lost finalization'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            engine.dispatch_import("two-recipient").await,
+            Err(MonarrError::Database(e)) if e.contains("lost finalization")
+        ));
+        assert_eq!(import_state(&db, "two-recipient").await, "pending");
+        assert_eq!(received.lock().await.len(), 2);
+        let initial = engine.list_deliveries(None, 10).await.unwrap();
+        let sent_receipt = initial
+            .iter()
+            .find(|d| d.channel_name == "first")
+            .unwrap()
+            .clone();
+        let lost_receipt = initial
+            .iter()
+            .find(|d| d.channel_name == "lost-import")
+            .unwrap()
+            .clone();
+        assert_eq!(sent_receipt.status, "sent");
+        assert_eq!(sent_receipt.attempts, 1);
+        assert_eq!(lost_receipt.status, "uncertain");
+        assert_eq!(lost_receipt.attempts, 1);
+        drop((engine, db));
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.due_import_effects().await.unwrap(), ["two-recipient"]);
+        let bus = EventBus::default();
+        let mut rx = bus.subscribe();
+        let engine = NotificationsEngine::new(cfg, db.clone(), bus);
+        engine.dispatch_import("two-recipient").await.unwrap();
+        assert_eq!(import_state(&db, "two-recipient").await, "held");
+        assert_eq!(received.lock().await.len(), 2);
+        while let Ok(ev) = rx.try_recv() {
+            if let MonarrEvent::NotificationDispatched { channel, .. } = ev {
+                assert_ne!(channel, "lost-import");
+            }
+        }
+
+        db.with_conn(|c| {
+            c.execute_batch(
+                "UPDATE notification_deliveries SET created_at='2001-01-01T00:00:00Z',
+                    delivered_at='2001-01-01T00:00:00Z';",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        engine
+            .dispatch("default", "fixture", "newer", "prune", Some(true))
+            .await
+            .unwrap();
+        engine.prune_deliveries(1).await.unwrap();
+
+        let after_prune = engine.list_deliveries(None, 10).await.unwrap();
+        assert!(after_prune
+            .iter()
+            .any(|d| d.id == sent_receipt.id && d.status == "sent" && d.attempts == 1));
+        assert!(after_prune
+            .iter()
+            .any(|d| d.id == lost_receipt.id && d.status == "uncertain" && d.attempts == 1));
+
+        db.record_import_event(&event).await.unwrap();
+        assert!(db.due_import_effects().await.unwrap().is_empty());
+        engine.dispatch_import("two-recipient").await.unwrap();
+        assert_eq!(import_state(&db, "two-recipient").await, "held");
+        assert_eq!(received.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn import_effect_partial_fanout_survives_restart_and_history_pruning() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fanout.db");
+        let db = Database::open(&path).unwrap();
+        let event = import_fixture(&db, dir.path(), "one").await;
+        db.record_import_event(&event).await.unwrap();
+        let engine =
+            NotificationsEngine::new(import_channels(addr), db.clone(), EventBus::default());
+        db.with_conn(|c| {
+            c.execute_batch(
+                "CREATE TEMP TRIGGER interrupt_import BEFORE INSERT ON notification_deliveries
+             WHEN NEW.channel_name='second' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(engine.dispatch_import("one").await.is_err());
+        assert_eq!(import_state(&db, "one").await, "pending");
+        assert_eq!(received.lock().await.len(), 1);
+        db.with_conn(|c| {
+            c.execute_batch(
+                "UPDATE notification_deliveries SET created_at='2001-01-01T00:00:00Z',
+                    delivered_at='2001-01-01T00:00:00Z';",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        engine
+            .dispatch("default", "fixture", "newer", "prune", Some(true))
+            .await
+            .unwrap();
+        assert_eq!(engine.prune_deliveries(1).await.unwrap(), 0);
+        drop(engine);
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let engine =
+            NotificationsEngine::new(import_channels(addr), db.clone(), EventBus::default());
+        engine.dispatch_import("one").await.unwrap();
+        assert_eq!(import_state(&db, "one").await, "done");
+        assert!(engine.prune_deliveries(1).await.unwrap() >= 1);
+        db.record_import_event(&event).await.unwrap();
+        assert!(db.due_import_effects().await.unwrap().is_empty());
+        let captures = received.lock().await;
+        assert_eq!(
+            captures.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+
+    #[tokio::test]
+    async fn import_effect_respects_preview_restricted_scope_and_stale_revision() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = import_channels(addr);
+        cfg.dry_run = true;
+        let engine = NotificationsEngine::new(cfg, db.clone(), EventBus::default());
+        let event = import_fixture(&db, dir.path(), "preview").await;
+        db.record_import_event(&event).await.unwrap();
+        engine.dispatch_import("preview").await.unwrap();
+        assert_eq!(import_state(&db, "preview").await, "preview");
+        let engine =
+            NotificationsEngine::new(import_channels(addr), db.clone(), EventBus::default());
+        db.record_import_event(&event).await.unwrap();
+        engine.dispatch_import("preview").await.unwrap();
+        let mut invalid = import_fixture(&db, dir.path(), "invalid").await;
+        if let MonarrEvent::FileImported { kind, .. } = &mut invalid {
+            *kind = monarr_core::MediaKind::Adult;
+        }
+        assert!(db.record_import_event(&invalid).await.is_err());
+        let changed = import_fixture(&db, dir.path(), "changed").await;
+        db.record_import_event(&changed).await.unwrap();
+        std::fs::write(dir.path().join("changed.mkv"), b"other").unwrap();
+        engine.dispatch_import("changed").await.unwrap();
+        assert_eq!(import_state(&db, "changed").await, "held");
+        let redirected = import_fixture(&db, dir.path(), "redirected").await;
+        db.record_import_event(&redirected).await.unwrap();
+        assert!(db.bind_import_policy("redirected", [7; 32]).await.unwrap());
+        engine.dispatch_import("redirected").await.unwrap();
+        assert_eq!(import_state(&db, "redirected").await, "held");
+        assert!(received.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delivery_claim_survives_timeout_restart_and_history_pruning() {
+        let (addr, received, _) = spawn_mock_receiver().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.db");
+        let db = Database::open(&path).unwrap();
+        let cfg = NotificationsModuleConfig {
+            dry_run: false,
+            dedup_window_secs: 60,
+            request_timeout_secs: 2,
+            max_retries: 3,
+            channels: ["timeout", "confirmed"]
+                .into_iter()
+                .map(|name| NotificationChannelConfig {
+                    name: name.into(),
+                    kind: "webhook".into(),
+                    target: format!("http://{addr}/{name}"),
+                    webhook_secret: None,
+                    enabled: true,
+                    allow_local: true,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let engine = NotificationsEngine::new(cfg.clone(), db.clone(), EventBus::default())
+            .with_retry_base_delay(Duration::from_millis(5));
+        let mut note = OutboundNotification::simple("file_imported", "Movie", "Available");
+        note.dedup_key = Some("import-1".into());
+        note.channel_ids = Some(vec!["timeout".into()]);
+        engine
+            .dispatch_structured(note.clone(), Some(true))
+            .await
+            .unwrap();
+        assert!(received.lock().await.is_empty());
+        let pending = engine
+            .dispatch_structured(note.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(pending[0].status, "uncertain");
+        assert_eq!(pending[0].attempts, 1);
+        assert_eq!(received.lock().await.len(), 1);
+        note.channel_ids = Some(vec!["confirmed".into()]);
+        let sent = engine
+            .dispatch_structured(note.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(sent[0].status, "sent");
+        engine.prune_deliveries(1).await.unwrap();
+        drop(engine);
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        let engine = NotificationsEngine::new(cfg, db.clone(), EventBus::default());
+        note.channel_ids = None;
+        let replay = engine
+            .dispatch_structured(note.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(replay[0].id, pending[0].id);
+        assert_eq!(replay[0].status, "uncertain");
+        assert_eq!(replay[1].id, sent[0].id);
+        assert_eq!(received.lock().await.len(), 2);
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_claim BEFORE INSERT ON notification_deliveries
+                BEGIN SELECT RAISE(ABORT, 'cannot persist'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        note.dedup_key = Some("import-2".into());
+        assert!(engine.dispatch_structured(note, None).await.is_err());
+        assert_eq!(received.lock().await.len(), 2);
     }
 
     #[tokio::test]
@@ -3143,5 +4307,432 @@ mod tests {
         assert_eq!(res.delivered, Some(false));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn db_channel_upsert_and_delete_are_atomic_and_preserve_shared_or_unowned_secrets() {
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+        let engine = NotificationsEngine::new(
+            NotificationsModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        )
+        .with_vault(vault.clone());
+
+        let base_input =
+            |id: &str, name: &str, secret: Option<&str>| UpsertNotificationChannelInput {
+                id: Some(id.to_string()),
+                name: name.to_string(),
+                kind: "webhook".to_string(),
+                target: "https://hooks.example.test/notify".to_string(),
+                enabled: true,
+                events: Vec::new(),
+                secret: secret.map(SecretString::new),
+                config_json: json!({}),
+                rate_limit_rpm: 30,
+                min_severity: NotificationSeverity::Info,
+                include_tags: Vec::new(),
+            };
+
+        let ch1 = engine
+            .upsert_db_channel(base_input("ch-1", "primary", Some("initial-secret")))
+            .await
+            .unwrap();
+        assert_eq!(ch1.vault_secret_key.as_deref(), Some("notif.ch-1.secret"));
+        let blob1 = db
+            .get_vault_secret_blob("notif.ch-1.secret")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vault
+                .open("notif.ch-1.secret", &blob1.ciphertext, &blob1.nonce)
+                .unwrap()
+                .expose_secret(),
+            "initial-secret"
+        );
+
+        // Duplicate-name new channel with explicit secret must fail and never leave a new secret.
+        assert!(engine
+            .upsert_db_channel(base_input("ch-dup", "primary", Some("dup-secret")))
+            .await
+            .is_err());
+        assert!(db
+            .get_vault_secret_blob("notif.ch-dup.secret")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Duplicate-name new channel with webhook URL secret must also fail without leaving a secret.
+        assert!(engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-dup-wh".to_string()),
+                name: "primary".to_string(),
+                kind: "discord".to_string(),
+                target: "https://discord.com/api/webhooks/12345/super-secret-token".to_string(),
+                enabled: true,
+                events: Vec::new(),
+                secret: None,
+                config_json: json!({}),
+                rate_limit_rpm: 30,
+                min_severity: NotificationSeverity::Info,
+                include_tags: Vec::new(),
+            })
+            .await
+            .is_err());
+        assert!(db
+            .get_vault_secret_blob("notif.ch-dup-wh.secret")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Failed update must never leave a changed secret.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_channel_update BEFORE UPDATE ON notification_channels
+                 BEGIN SELECT RAISE(ABORT, 'update aborted'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(engine
+            .upsert_db_channel(base_input("ch-1", "primary", Some("changed-secret")))
+            .await
+            .is_err());
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_channel_update;")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let blob1_after = db
+            .get_vault_secret_blob("notif.ch-1.secret")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            vault
+                .open(
+                    "notif.ch-1.secret",
+                    &blob1_after.ciphertext,
+                    &blob1_after.nonce
+                )
+                .unwrap()
+                .expose_secret(),
+            "initial-secret"
+        );
+
+        // Failed delete on notification_channels retains both row and secret.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_channel_delete BEFORE DELETE ON notification_channels
+                 BEGIN SELECT RAISE(ABORT, 'delete aborted'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(engine.delete_db_channel("ch-1").await.is_err());
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_channel_delete;")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(engine.get_db_channel("ch-1").await.unwrap().is_some());
+        assert!(db
+            .get_vault_secret_blob("notif.ch-1.secret")
+            .await
+            .unwrap()
+            .is_some());
+
+        // Failed delete on secrets_vault also rolls back channel delete and retains both.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_vault_delete BEFORE DELETE ON secrets_vault
+                 BEGIN SELECT RAISE(ABORT, 'vault delete aborted'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(engine.delete_db_channel("ch-1").await.is_err());
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_vault_delete;")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(engine.get_db_channel("ch-1").await.unwrap().is_some());
+        assert!(db
+            .get_vault_secret_blob("notif.ch-1.secret")
+            .await
+            .unwrap()
+            .is_some());
+
+        // Unshared delete removes both channel and owned notif.<id>.secret.
+        assert!(engine.delete_db_channel("ch-1").await.unwrap());
+        assert!(engine.get_db_channel("ch-1").await.unwrap().is_none());
+        assert!(db
+            .get_vault_secret_blob("notif.ch-1.secret")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Shared reference in racer_networks preserves notif.<id>.secret.
+        engine
+            .upsert_db_channel(base_input("ch-racer", "racer-shared", Some("racer-secret")))
+            .await
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO racer_networks (id, name, server, nick, vault_secret_key, updated_at)
+                 VALUES ('rn-1', 'irc-shared', 'irc.example.test', 'monarr', 'notif.ch-racer.secret', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(engine.delete_db_channel("ch-racer").await.unwrap());
+        assert!(engine.get_db_channel("ch-racer").await.unwrap().is_none());
+        assert!(db
+            .get_vault_secret_blob("notif.ch-racer.secret")
+            .await
+            .unwrap()
+            .is_some());
+
+        // Shared reference in notification_channels preserves notif.<id>.secret.
+        engine
+            .upsert_db_channel(base_input("ch-s1", "shared-1", Some("shared-secret")))
+            .await
+            .unwrap();
+        engine
+            .upsert_db_channel(base_input("ch-s2", "shared-2", None))
+            .await
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE notification_channels SET vault_secret_key = 'notif.ch-s1.secret' WHERE id = 'ch-s2'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(engine.delete_db_channel("ch-s1").await.unwrap());
+        assert!(engine.get_db_channel("ch-s1").await.unwrap().is_none());
+        assert!(db
+            .get_vault_secret_blob("notif.ch-s1.secret")
+            .await
+            .unwrap()
+            .is_some());
+
+        // Unowned vault_secret_key is never deleted when removing a channel.
+        let (ct, nonce) = vault.seal("unowned.custom.secret", "keep-me").unwrap();
+        db.upsert_vault_secret(
+            "unowned.custom.secret",
+            &ct,
+            &nonce,
+            "Custom external secret",
+            "keep...",
+        )
+        .await
+        .unwrap();
+        engine
+            .upsert_db_channel(base_input("ch-unowned", "unowned", None))
+            .await
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE notification_channels SET vault_secret_key = 'unowned.custom.secret' WHERE id = 'ch-unowned'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(engine.delete_db_channel("ch-unowned").await.unwrap());
+        assert!(engine.get_db_channel("ch-unowned").await.unwrap().is_none());
+        assert!(db
+            .get_vault_secret_blob("unowned.custom.secret")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn notifiarr_redacts_passkeys_secrets_and_paths_drops_restricted_and_keeps_dry_run_test_loopback_only(
+    ) {
+        let db = Database::open_in_memory().unwrap();
+        let events = EventBus::default();
+        let (addr, captured, _hits) = spawn_mock_receiver().await;
+
+        // 1. Restricted events return None from format_structured_event (fail-closed).
+        let now = Utc::now();
+        assert!(
+            NotificationsEngine::format_structured_event(&MonarrEvent::FileImported {
+                catalog_item_id: "adult-1".into(),
+                kind: monarr_core::MediaKind::Adult,
+                source_path: std::path::PathBuf::from("/mnt/secret/private.mkv"),
+                dest_path: std::path::PathBuf::from("/mnt/adult/private.mkv"),
+                hardlinked: false,
+                media_file_id: None,
+                is_upgrade: false,
+                quality_label: None,
+                release_group: None,
+                custom_format_score: None,
+                season: None,
+                episode: None,
+                at: now,
+            })
+            .is_none()
+        );
+        assert!(
+            NotificationsEngine::format_structured_event(&MonarrEvent::MediaRequested {
+                request_id: "req-adult-1".into(),
+                title: "Hidden".into(),
+                kind: monarr_core::MediaKind::Adult,
+                requested_by: "alice".into(),
+                at: now,
+            })
+            .is_none()
+        );
+        assert!(
+            NotificationsEngine::format_structured_event(&MonarrEvent::CatalogItemAdded {
+                catalog_item_id: "adult-2".into(),
+                kind: monarr_core::MediaKind::Adult,
+                title: "Hidden".into(),
+                external_id: None,
+                at: now,
+            })
+            .is_none()
+        );
+
+        // 2. Non-durable FileImported never exposes full local mount directory path.
+        let ordinary_import =
+            NotificationsEngine::format_structured_event(&MonarrEvent::FileImported {
+                catalog_item_id: "movie-1".into(),
+                kind: monarr_core::MediaKind::Movie,
+                source_path: std::path::PathBuf::from("/downloads/secret/Dune.mkv"),
+                dest_path: std::path::PathBuf::from("/mnt/storage/Media/Movies/Dune.mkv"),
+                hardlinked: true,
+                media_file_id: None,
+                is_upgrade: false,
+                quality_label: Some("Bluray-2160p".into()),
+                release_group: None,
+                custom_format_score: None,
+                season: None,
+                episode: None,
+                at: now,
+            })
+            .expect("ordinary movie import formats");
+        assert!(!ordinary_import.message.contains("/mnt/storage"));
+        assert!(ordinary_import.message.contains("Dune.mkv"));
+
+        // 3. Passkey, API key, Bearer token, and embedded URL secrets are redacted before storage/send.
+        let cfg = NotificationsModuleConfig {
+            dry_run: true,
+            allow_private_targets: true,
+            channels: vec![],
+            ..Default::default()
+        };
+        let engine = NotificationsEngine::new(cfg, db.clone(), events);
+        let loop_ch = engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-loop-test".into()),
+                name: "Loopback Test".into(),
+                kind: "generic".into(),
+                target: format!("http://{addr}/redacted"),
+                enabled: true,
+                events: vec!["all".into()],
+                secret: None,
+                config_json: json!({ "allow_local": true }),
+                rate_limit_rpm: 60,
+                min_severity: NotificationSeverity::Info,
+                include_tags: vec![],
+            })
+            .await
+            .unwrap();
+        let ext_ch = engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-ext-dry".into()),
+                name: "External Dry".into(),
+                kind: "generic".into(),
+                target: "https://hooks.example.com/webhook".into(),
+                enabled: true,
+                events: vec!["all".into()],
+                secret: None,
+                config_json: json!({}),
+                rate_limit_rpm: 60,
+                min_severity: NotificationSeverity::Info,
+                include_tags: vec![],
+            })
+            .await
+            .unwrap();
+
+        // In dry_run mode, external test_db_channel stays dry_run (zero external egress),
+        // while loopback test_db_channel can exercise the local mock receiver.
+        let ext_res = engine.test_db_channel(&ext_ch.id).await.unwrap();
+        assert_eq!(ext_res.status, "dry_run");
+        assert_eq!(ext_res.attempts, 0);
+
+        let loop_res = engine.test_db_channel(&loop_ch.id).await.unwrap();
+        assert_eq!(loop_res.status, "sent");
+
+        let deliveries = engine
+            .dispatch_structured(
+                OutboundNotification {
+                    event_kind: "transfer_failed".into(),
+                    severity: NotificationSeverity::Warning,
+                    title: "Failed passkey=SUPERSECRET99".into(),
+                    message: "Tracker https://tracker.example/announce?passkey=TOPSECRET123 failed with Bearer eyJSECRET and apikey=KEY999".into(),
+                    fields: vec![NotificationField {
+                        name: "Detail".into(),
+                        value: "token=TOK888".into(),
+                        inline: true,
+                    }],
+                    channel_ids: Some(vec![loop_ch.id.clone()]),
+                    ..OutboundNotification::simple("", "", "")
+                },
+                Some(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].status, "sent");
+        for secret in [
+            "SUPERSECRET99",
+            "TOPSECRET123",
+            "eyJSECRET",
+            "KEY999",
+            "TOK888",
+        ] {
+            assert!(!deliveries[0].title.contains(secret));
+            assert!(!deliveries[0].message.contains(secret));
+        }
+        let got = captured.lock().await;
+        let payload_body = got
+            .iter()
+            .find(|(p, _, _)| p == "redacted")
+            .map(|(_, _, b)| String::from_utf8_lossy(b).to_string())
+            .expect("captured redacted payload");
+        for secret in [
+            "SUPERSECRET99",
+            "TOPSECRET123",
+            "eyJSECRET",
+            "KEY999",
+            "TOK888",
+        ] {
+            assert!(
+                !payload_body.contains(secret),
+                "webhook payload leaked secret '{secret}': {payload_body}"
+            );
+        }
     }
 }

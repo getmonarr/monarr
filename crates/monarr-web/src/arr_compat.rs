@@ -1,5 +1,7 @@
 //! Shared helpers and DB-backed endpoints for Sonarr/Radarr v3 REST shims.
 
+pub(crate) mod video_history;
+
 use crate::{check_auth, json_err, monarr_err_response, WebAppState, WebReadCache};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -16,6 +18,19 @@ use monarr_scoring::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+
+/// Validate the whole list before dispatch. Ignoring malformed entries or
+/// truncating a request would give callers a misleading success response.
+pub(crate) fn queue_delete_ids(body: &Value) -> Option<Vec<u64>> {
+    let ids = body.get("ids")?.as_array()?;
+    if ids.is_empty() || ids.len() > 200 {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    ids.iter()
+        .map(|id| id.as_u64().filter(|n| *n != 0 && seen.insert(*n)))
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArrCompatDomain {
@@ -1363,7 +1378,10 @@ pub async fn system_backup_list(
     if !check_arr_auth(&st.cfg, domain, &headers, q.apikey.as_deref()) {
         return unauth_response();
     }
-    Json(json!([])).into_response()
+    match st.control.arr_compat_backups_list(domain.as_str()).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => monarr_err_response(&e),
+    }
 }
 
 pub(crate) async fn queue_details_list(
@@ -1448,26 +1466,29 @@ pub(crate) async fn queue_grab_by_id(
         }
     }
 
-    let queue_val = match domain {
-        ArrCompatDomain::Sonarr => cache.get_sonarr_queue(&st).await,
-        ArrCompatDomain::Radarr => cache.get_radarr_queue(&st).await,
+    // A UI cache is suitable for display only. A row may have been
+    // removed or reassigned since the last details request.
+    let queue = match domain {
+        ArrCompatDomain::Sonarr => st.control.sonarr_compat_queue().await,
+        ArrCompatDomain::Radarr => st.control.radarr_compat_queue().await,
     };
-    let queue_val = match queue_val {
-        Ok(v) => v,
-        Err(e) => return monarr_err_response(&e),
+    let queue = match queue {
+        Ok(value) => value,
+        Err(error) => return monarr_err_response(&error),
     };
-    let records = queue_val
+    let mut records = queue
         .get("records")
-        .and_then(Value::as_array)
-        .or_else(|| queue_val.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let Some(matched) = records
+        .unwrap_or(&queue)
+        .as_array()
         .into_iter()
-        .find(|rec| rec.get("id").and_then(Value::as_u64) == Some(id))
-    else {
+        .flatten()
+        .filter(|row| row.get("id").and_then(Value::as_u64) == Some(id));
+    let Some(matched) = records.next() else {
         return json_err(StatusCode::NOT_FOUND, format!("queue item {id} not found"));
     };
+    if records.next().is_some() {
+        return json_err(StatusCode::CONFLICT, "queue ID is ambiguous");
+    }
 
     if let Some(hash) = matched
         .get("downloadId")

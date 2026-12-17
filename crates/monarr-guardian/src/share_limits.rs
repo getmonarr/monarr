@@ -3,11 +3,14 @@ use crate::{infer_btn_torrent_kind, is_btn_tracker_domain};
 use chrono::{DateTime, Utc};
 use monarr_core::config::{GuardianConfig, MutationPolicy};
 use monarr_core::{
-    DeletePolicy, GuardianAuditEntry, GuardianClassification, MediaKind, SafetyVerdict,
-    TransferInfo, TransferState, TransferTuningPatch,
+    ActiveReaderEvidence, DeletePolicy, GuardianAuditEntry, GuardianClassification, MediaKind,
+    ObservedFileIdentity, ObservedMountInfo, SafetyDecision, SafetyEvidenceFacts, SafetyVerdict,
+    SiblingObservation, TrackerRuleEvidence, TransferInfo, TransferState, TransferTuningPatch,
+    WriterLeaseEvidence,
 };
 use monarr_storage::StorageEngine;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 pub use monarr_core::TransferSafetyAssessment;
 
@@ -311,6 +314,321 @@ pub fn has_protected_tag_or_category(t: &TransferInfo, cfg: &GuardianConfig) -> 
     None
 }
 
+/// Context supplied by owning services when building a unified `SafetyDecision`.
+#[derive(Debug, Clone)]
+pub struct TransferSafetyContext<'a> {
+    pub cfg: &'a GuardianConfig,
+    pub rules: &'a GuardianRuleSet,
+    pub guardian_enabled: bool,
+    pub guardian_healthy: bool,
+    pub instance_id: Option<String>,
+    pub attempt_generation: Option<i64>,
+    pub delete_policy: Option<DeletePolicy>,
+    pub policy_revision: Option<String>,
+    pub legacy_hnr_protected: bool,
+    pub caller_owns_catalog_item: bool,
+    pub target_present: bool,
+    pub mirrored_instance_ambiguous: bool,
+    pub offline_siblings: usize,
+    pub siblings: Vec<SiblingObservation>,
+    pub active_readers: ActiveReaderEvidence,
+    pub writer_lease: WriterLeaseEvidence,
+    pub library_owned_paths: Vec<PathBuf>,
+    pub library_owned_inodes: Vec<(u64, u64)>,
+    pub staging_dir: Option<PathBuf>,
+    pub evidence_timestamp: Option<DateTime<Utc>>,
+    pub observation_max_age_secs: i64,
+    pub tracker_rule_verified_override: Option<bool>,
+    pub enforce_active_state_guard: bool,
+}
+
+impl<'a> TransferSafetyContext<'a> {
+    #[must_use]
+    pub fn for_guardian(
+        cfg: &'a GuardianConfig,
+        rules: &'a GuardianRuleSet,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            cfg,
+            rules,
+            guardian_enabled: true,
+            guardian_healthy: true,
+            instance_id: None,
+            attempt_generation: None,
+            delete_policy: None,
+            policy_revision: None,
+            legacy_hnr_protected: false,
+            caller_owns_catalog_item: false,
+            target_present: true,
+            mirrored_instance_ambiguous: false,
+            offline_siblings: 0,
+            siblings: Vec::new(),
+            active_readers: ActiveReaderEvidence {
+                check_available: true,
+                active_count: 0,
+                blocks_detach: false,
+                sources: Vec::new(),
+            },
+            writer_lease: WriterLeaseEvidence::default(),
+            library_owned_paths: Vec::new(),
+            library_owned_inodes: Vec::new(),
+            staging_dir: cfg.orphan_recycle_dir.clone(),
+            evidence_timestamp: Some(now),
+            observation_max_age_secs: 300,
+            tracker_rule_verified_override: None,
+            enforce_active_state_guard: true,
+        }
+    }
+}
+
+type DevAndOwnership = (u64, Option<u32>, Option<u32>, Option<u32>);
+
+fn stat_dev_and_ids(path: &Path) -> Option<DevAndOwnership> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((
+            meta.dev(),
+            Some(meta.uid()),
+            Some(meta.gid()),
+            Some(meta.mode()),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some((0, None, None, None))
+    }
+}
+
+fn nearest_existing_dir_dev(path: &Path) -> Option<u64> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                return Some(meta.dev());
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = meta;
+                return Some(0);
+            }
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn build_mount_info(
+    t: &TransferInfo,
+    files: &[ObservedFileIdentity],
+    staging_dir: Option<&Path>,
+) -> ObservedMountInfo {
+    let root = if !t.save_path.as_os_str().is_empty() {
+        Some(t.save_path.as_path())
+    } else {
+        t.files.first().and_then(|f| f.path.parent())
+    };
+    let Some(root_path) = root else {
+        return ObservedMountInfo::default();
+    };
+    let root_dev = stat_dev_and_ids(root_path).map(|(d, _, _, _)| d);
+    let exists = root_dev.is_some();
+    let same_mount_for_all_files = match root_dev {
+        Some(mdev) => files.iter().filter(|f| f.stat_ok).all(|f| f.dev == mdev),
+        None => false,
+    };
+    let staging_same_mount = match (root_dev, staging_dir) {
+        (Some(mdev), Some(sd)) => nearest_existing_dir_dev(sd) == Some(mdev),
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    ObservedMountInfo {
+        root_path: root_path.to_string_lossy().into_owned(),
+        exists,
+        dev: root_dev,
+        same_mount_for_all_files,
+        staging_same_mount,
+    }
+}
+
+/// Evaluates unified `SafetyDecision` + legacy `TransferSafetyAssessment` from live context.
+#[must_use]
+pub fn evaluate_transfer_decision_with_context(
+    t: &TransferInfo,
+    ctx: &TransferSafetyContext<'_>,
+    now: DateTime<Utc>,
+) -> (SafetyDecision, TransferSafetyAssessment, usize) {
+    let mut observed_files = Vec::with_capacity(t.files.len());
+    let mut shared_hardlinks = 0u32;
+    let mut max_nlink = 1u64;
+    let mut missing_files = 0usize;
+
+    for f in &t.files {
+        match StorageEngine::inspect_file(&f.path) {
+            Ok(id) => {
+                max_nlink = max_nlink.max(id.nlink);
+                if id.nlink > 1 {
+                    shared_hardlinks = shared_hardlinks.saturating_add(1);
+                }
+                let ownership = stat_dev_and_ids(&f.path);
+                let library_owned = ctx.library_owned_paths.iter().any(|p| p == &f.path)
+                    || ctx
+                        .library_owned_inodes
+                        .iter()
+                        .any(|&(dev, ino)| dev == id.dev && ino == id.ino);
+                observed_files.push(ObservedFileIdentity {
+                    path: f.path.to_string_lossy().into_owned(),
+                    dev: id.dev,
+                    ino: id.ino,
+                    nlink: id.nlink,
+                    size_bytes: id.size_bytes,
+                    revision: None,
+                    stat_ok: true,
+                    library_owned,
+                    uid: ownership.and_then(|o| o.1),
+                    gid: ownership.and_then(|o| o.2),
+                    mode: ownership.and_then(|o| o.3),
+                });
+            }
+            Err(_) => {
+                missing_files += 1;
+                observed_files.push(ObservedFileIdentity {
+                    path: f.path.to_string_lossy().into_owned(),
+                    dev: 0,
+                    ino: 0,
+                    nlink: 0,
+                    size_bytes: f.size_bytes,
+                    revision: None,
+                    stat_ok: false,
+                    library_owned: false,
+                    uid: None,
+                    gid: None,
+                    mode: None,
+                });
+            }
+        }
+    }
+
+    let links = (shared_hardlinks, max_nlink, missing_files);
+    let classified = classify_transfer_with_links(t, ctx.cfg, ctx.rules, None, now, links);
+    let policy = resolve_tracker_policy(t, ctx.cfg, ctx.rules);
+    let (hnr_satisfied, remaining_seed_secs) = evaluate_hnr_obligation(t, &policy, now);
+    let mount = build_mount_info(t, &observed_files, ctx.staging_dir.as_deref());
+
+    let transient_outage = t
+        .tracker_status
+        .as_deref()
+        .is_some_and(is_transient_tracker_outage_status);
+    let rule_verified = ctx.tracker_rule_verified_override.unwrap_or_else(|| {
+        (!t.is_private || policy.rule_name.is_some() || ctx.cfg.enforce_hnr)
+            && (!transient_outage || hnr_satisfied)
+    });
+
+    let protected_tag_or_category = has_protected_tag_or_category(t, ctx.cfg).is_some()
+        || classified.entry.classification == GuardianClassification::ProtectedTag;
+    let client_moving = t
+        .client_state
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("moving"));
+    let active_transfer_busy = (ctx.enforce_active_state_guard
+        && (matches!(
+            classified.entry.classification,
+            GuardianClassification::ActiveDownloading | GuardianClassification::PendingReannounce
+        ) || matches!(
+            t.state,
+            TransferState::Downloading
+                | TransferState::Checking
+                | TransferState::FetchingMetadata
+                | TransferState::Queued
+        )))
+        || client_moving;
+
+    let tracker_rule = TrackerRuleEvidence {
+        tracker_domain: t.tracker_domain.clone(),
+        matched_rule: classified
+            .matched_rule
+            .clone()
+            .or_else(|| policy.rule_name.clone()),
+        rule_verified,
+        duty_satisfied: hnr_satisfied,
+        remaining_seed_secs,
+        bonus_point_keep: policy.protect_bonus_points
+            || classified.entry.classification == GuardianClassification::ProtectedBonus,
+        min_seed_hours: policy.min_seed_hours,
+        min_ratio: policy.min_ratio,
+        max_seed_days: policy.max_seed_days,
+    };
+
+    let policy_context = format!(
+        "enforce_hnr={};default_h={};default_r={};default_dp={:?};dp={:?};tags={};cats={};rule={:?};rev={:?}",
+        ctx.cfg.enforce_hnr,
+        ctx.cfg.default_min_seed_hours,
+        ctx.cfg.default_min_ratio,
+        ctx.cfg.default_delete_policy,
+        ctx.delete_policy,
+        ctx.cfg.protected_tags.join(","),
+        ctx.cfg.protected_categories.join(","),
+        policy.rule_name,
+        ctx.policy_revision,
+    );
+
+    let facts = SafetyEvidenceFacts {
+        instance_id: ctx
+            .instance_id
+            .clone()
+            .or_else(|| (!t.instance_id.is_empty()).then(|| t.instance_id.clone())),
+        info_hash: t.info_hash.clone(),
+        attempt_generation: ctx.attempt_generation,
+        delete_policy: ctx.delete_policy,
+        policy_revision: ctx.policy_revision.clone(),
+        files: observed_files,
+        file_list_present: !t.files.is_empty(),
+        total_bytes: t.total_bytes,
+        is_private_metainfo: Some(t.is_private),
+        legacy_hnr_protected: ctx.legacy_hnr_protected,
+        tracker_rule: Some(tracker_rule),
+        protected_tag_or_category,
+        active_transfer_busy,
+        siblings: ctx.siblings.clone(),
+        offline_siblings: ctx.offline_siblings,
+        mirrored_instance_ambiguous: ctx.mirrored_instance_ambiguous,
+        mount,
+        active_readers: ctx.active_readers.clone(),
+        writer_lease: ctx.writer_lease.clone(),
+        guardian_enabled: ctx.guardian_enabled,
+        guardian_healthy: ctx.guardian_healthy,
+        caller_owns_catalog_item: ctx.caller_owns_catalog_item,
+        target_present: ctx.target_present,
+        evidence_timestamp: ctx.evidence_timestamp,
+        observation_max_age_secs: ctx.observation_max_age_secs,
+        policy_context,
+    };
+
+    let mut decision = SafetyDecision::evaluate(facts, now);
+    if missing_files > 0 {
+        decision.reasons.push(format!(
+            "{missing_files} transfer file(s) missing or failed stat inspection; failing closed"
+        ));
+        decision.reasons.sort();
+        decision.reasons.dedup();
+    }
+
+    let assessment = TransferSafetyAssessment {
+        classification: classified.entry.classification,
+        safety: decision.to_legacy_verdict(),
+        hnr_satisfied,
+        remaining_seed_secs,
+        shared_hardlinks,
+        matched_rule: classified.matched_rule.or(policy.rule_name),
+    };
+    (decision, assessment, missing_files)
+}
+
 /// Single-source transfer safety & HnR assessment shared by Guardian, Cross-Seed, Cleanuperr, and Maintainerr.
 pub fn evaluate_transfer_safety_with_rules(
     t: &TransferInfo,
@@ -327,46 +645,23 @@ fn evaluate_transfer_safety_with_missing(
     rules: &GuardianRuleSet,
     now: DateTime<Utc>,
 ) -> (TransferSafetyAssessment, usize) {
-    let links = inspect_transfer_links(t);
-    let (shared_hardlinks, max_nlink, missing_files) = links;
-    let classified = classify_transfer_with_links(t, cfg, rules, None, now, links);
-    let policy = resolve_tracker_policy(t, cfg, rules);
-    let (hnr_satisfied, remaining_seed_secs) = evaluate_hnr_obligation(t, &policy, now);
+    let ctx = TransferSafetyContext::for_guardian(cfg, rules, now);
+    let (_decision, assessment, missing_files) =
+        evaluate_transfer_decision_with_context(t, &ctx, now);
+    (assessment, missing_files)
+}
 
-    let hnr_locked = !hnr_satisfied;
-    let effective_nlink = if shared_hardlinks > 0 {
-        max_nlink.max(2)
-    } else {
-        max_nlink
-    };
-    let mut safety = compute_safety_verdict(effective_nlink, hnr_locked);
-    if missing_files > 0 {
-        safety.safe_to_delete_file = false;
-        safety.safe_to_transcode_in_place = false;
-        safety.reasons.push(format!(
-            "{missing_files} transfer file(s) missing or failed stat inspection; failing closed"
-        ));
-    }
-    if classified.entry.classification == GuardianClassification::ProtectedTag {
-        safety.safe_to_delete_file = false;
-        safety.reasons.push(classified.entry.reason.clone());
-    }
-    if classified.entry.classification == GuardianClassification::ProtectedBonus {
-        safety.safe_to_delete_file = false;
-        safety.reasons.push(classified.entry.reason.clone());
-    }
-
-    (
-        TransferSafetyAssessment {
-            classification: classified.entry.classification,
-            safety,
-            hnr_satisfied,
-            remaining_seed_secs,
-            shared_hardlinks,
-            matched_rule: classified.matched_rule.or(policy.rule_name),
-        },
-        missing_files,
-    )
+/// Returns `true` when `action` delegates torrent or content deletion directly to the
+/// torrent client (e.g. qBittorrent `Remove` / `RemoveWithContent`), bypassing Monarr's
+/// library hardlink, active-reader, and multi-binding verification at deletion time.
+pub fn is_unsafe_client_share_limit_action(action: Option<&str>) -> bool {
+    action.is_some_and(|raw| {
+        let low = raw.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "remove" | "removewithcontent" | "remove_with_content"
+        )
+    })
 }
 
 /// Returns `true` when `status` reflects a dormant/retrying tracker status
@@ -379,8 +674,51 @@ pub fn is_dormant_tracker_status(status: &str) -> bool {
         .starts_with("dormant (")
 }
 
-pub fn matches_unregistered_status(status: &str, cfg: &GuardianConfig) -> bool {
+/// Returns `true` when `status` reflects either a dormant/retrying status or a transient
+/// tracker/network outage (HTTP 5xx/429, timeout, connection refusal, maintenance) that must
+/// neither trigger `Unregistered` removal nor burn Cleanuperr strikes.
+/// Explicit permanent refusals (`"stopped (permanent)"`) always return `false`.
+pub fn is_transient_tracker_outage_status(status: &str) -> bool {
     if is_dormant_tracker_status(status) {
+        return true;
+    }
+    let low = status.trim().to_ascii_lowercase();
+    if low.is_empty() || low.starts_with("stopped (permanent)") {
+        return false;
+    }
+    [
+        "tracker outage",
+        "temporarily unavailable",
+        "temporary failure",
+        "service unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "too many requests",
+        "rate limit",
+        "timed out",
+        "timeout",
+        "connection refused",
+        "connection reset",
+        "could not connect",
+        "host not found",
+        "maintenance",
+        "tracker is down",
+        "502 ",
+        "503 ",
+        "504 ",
+        "520 ",
+        "521 ",
+        "522 ",
+        "523 ",
+        "524 ",
+        "429 ",
+    ]
+    .iter()
+    .any(|pat| low.contains(pat))
+}
+
+pub fn matches_unregistered_status(status: &str, cfg: &GuardianConfig) -> bool {
+    if is_transient_tracker_outage_status(status) {
         return false;
     }
     let s_low = status.to_ascii_lowercase();
@@ -455,7 +793,7 @@ fn classify_transfer_with_links(
     }
 
     if let Some(ref status) = t.tracker_status {
-        if is_dormant_tracker_status(status) {
+        if is_transient_tracker_outage_status(status) {
             return make_entry(
                 GuardianClassification::PendingReannounce,
                 format!(
@@ -467,6 +805,8 @@ fn classify_transfer_with_links(
         }
     }
 
+    // Preserve the grace window but never let a tracker message override a keep rule.
+    let mut unregistered = None;
     if cfg.prune_unregistered {
         if let Some(ref status) = t.tracker_status {
             if matches_unregistered_status(status, cfg) {
@@ -490,12 +830,7 @@ fn classify_transfer_with_links(
                         true,
                     );
                 }
-                return make_entry(
-                    GuardianClassification::Unregistered,
-                    format!("tracker reported unregistered/trumped status: '{status}'"),
-                    "remove_unregistered",
-                    true,
-                );
+                unregistered = Some(status);
             }
         }
     }
@@ -528,6 +863,15 @@ fn classify_transfer_with_links(
             "tracker rule marks torrent as bonus-point permaseed".into(),
             "keep_bonus",
             false,
+        );
+    }
+
+    if let Some(status) = unregistered {
+        return make_entry(
+            GuardianClassification::Unregistered,
+            format!("tracker reported unregistered/trumped status: '{status}'"),
+            "remove_unregistered",
+            true,
         );
     }
 
@@ -719,10 +1063,18 @@ pub fn evaluate_share_limit_for_transfer(
     now: DateTime<Utc>,
 ) -> ShareLimitEvaluation {
     let Some(rule) = match_share_limit_rule(t, effective_tags, &rules.share_limit_rules) else {
+        // Even when no share-limit rule matches, neutralize client-delegated
+        // Remove / RemoveWithContent actions so qBittorrent cannot delete files
+        // behind Guardian's library-hardlink, active-reader, and multi-binding checks.
+        let defensive_patch = is_unsafe_client_share_limit_action(t.share_limit_action.as_deref())
+            .then(|| TransferTuningPatch {
+                share_limit_action: Some("Stop".to_string()),
+                ..Default::default()
+            });
         return ShareLimitEvaluation {
             info_hash: t.info_hash.clone(),
             matched_rule: None,
-            patch: None,
+            patch: defensive_patch,
             limit_reached: false,
             cleanup_disposition: CleanupDisposition::None,
             cleanup_reason: None,
@@ -773,10 +1125,14 @@ pub fn evaluate_share_limit_for_transfer(
     let (cleanup_disposition, cleanup_reason) = if rule.cleanup && limit_reached {
         let mut t_with_eff_tags = t.clone();
         t_with_eff_tags.tags = effective_tags.to_vec();
-        let (assessment, missing_files) =
-            evaluate_transfer_safety_with_missing(&t_with_eff_tags, cfg, rules, now);
+        let mut ctx = TransferSafetyContext::for_guardian(cfg, rules, now);
+        ctx.policy_revision = Some(rule.id.clone());
+        let (decision, assessment, missing_files) =
+            evaluate_transfer_decision_with_context(&t_with_eff_tags, &ctx, now);
 
-        if has_protected_tag_or_category(&t_with_eff_tags, cfg).is_some() {
+        if has_protected_tag_or_category(&t_with_eff_tags, cfg).is_some()
+            || assessment.classification == GuardianClassification::ProtectedBonus
+        {
             (
                 CleanupDisposition::BlockedByProtectedTag,
                 Some("protected tag/category vetoes cleanup".into()),
@@ -789,27 +1145,35 @@ pub fn evaluate_share_limit_for_transfer(
                     assessment.remaining_seed_secs
                 )),
             )
-        } else if missing_files > 0 {
+        } else if missing_files > 0 || !decision.permissions.detach.is_known_safe() {
             (
                 CleanupDisposition::None,
-                Some(format!(
-                    "{missing_files} transfer file(s) missing or failed stat inspection; refusing cleanup fail-closed"
-                )),
+                Some(if decision.reasons.is_empty() {
+                    format!(
+                        "{missing_files} transfer file(s) missing or failed stat inspection; refusing cleanup fail-closed"
+                    )
+                } else {
+                    decision.reasons.join("; ")
+                }),
             )
         } else {
             let media_kind = category_to_media_kind(t.category.as_deref());
             let allowed_by_shadow = !mutation_policy.lock_runtime_mutations
                 && mutation_policy.allows_destructive_delete(media_kind, true);
-            if dry_run || cfg.lock_dry_run || !allowed_by_shadow {
+            if dry_run || cfg.general_cleanup_locked() || !allowed_by_shadow {
                 (
                     CleanupDisposition::BlockedByShadowLock,
                     Some("dry_run or runtime mutation lock active".into()),
                 )
-            } else if assessment.shared_hardlinks > 0 && !rule.delete_hardlinked {
+            } else if assessment.shared_hardlinks > 0
+                || !decision.permissions.stage.is_known_safe()
+                || !decision.permissions.unlink.is_known_safe()
+            {
+                let _ = rule.delete_hardlinked;
                 (
                     CleanupDisposition::DeleteTorrentOnly,
                     Some(format!(
-                        "{} shared hardlink(s) preserved via torrent-only removal",
+                        "{} shared hardlink(s) or protected payload preserved via torrent-only removal",
                         assessment.shared_hardlinks
                     )),
                 )
@@ -874,12 +1238,13 @@ fn build_share_limit_diff_patch(
     }
 
     // On qBittorrent 5.x (WebAPI >= 2.11), always set share_limit_action = "Stop" when share
-    // limits are configured so qBit stops seeding at the limit without blindly deleting files
-    // before Monarr Guardian's hardlink/cross-seed safety gate runs.
+    // limits are configured OR when an unsafe Remove/RemoveWithContent action is present so qBit
+    // never blindly deletes files behind Guardian's hardlink/active-reader/multi-binding gates.
     let has_share_limit = rule.max_ratio.is_some()
         || rule.max_seeding_time_mins.is_some()
         || rule.max_inactive_time_mins.is_some();
-    if has_share_limit
+    let unsafe_client_action = is_unsafe_client_share_limit_action(t.share_limit_action.as_deref());
+    if (has_share_limit || unsafe_client_action)
         && t.share_limit_action
             .as_deref()
             .is_none_or(|a| !a.eq_ignore_ascii_case("stop"))
@@ -1176,5 +1541,240 @@ mod tests {
         }];
         assert!(match_share_limit_rule(&spoofed, &[], &sl_rules).is_none());
         assert!(match_share_limit_rule(&real_btn, &[], &sl_rules).is_some());
+    }
+
+    #[test]
+    fn share_limit_neutralizes_remove_with_content_and_transient_outage_never_classifies_unregistered(
+    ) {
+        let now = Utc::now();
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+        let mut_policy = MutationPolicy::default();
+
+        assert!(is_unsafe_client_share_limit_action(Some(
+            "RemoveWithContent"
+        )));
+        assert!(is_unsafe_client_share_limit_action(Some(" remove ")));
+        assert!(!is_unsafe_client_share_limit_action(Some("Stop")));
+        assert!(!is_unsafe_client_share_limit_action(None));
+
+        // Even with zero matching share-limit rules, an inherited RemoveWithContent action
+        // must be neutralized to Stop so qBittorrent never bypasses Guardian verification.
+        let mut t = sample_transfer_with_status(None, 5, now);
+        t.share_limit_action = Some("RemoveWithContent".into());
+        let eval_unmatched =
+            evaluate_share_limit_for_transfer(&t, &[], &cfg, &rules, &mut_policy, true, now);
+        assert_eq!(
+            eval_unmatched
+                .patch
+                .as_ref()
+                .and_then(|p| p.share_limit_action.as_deref()),
+            Some("Stop")
+        );
+
+        // Matched rule with upload speed only (no ratio/seed bounds) still neutralizes RemoveWithContent.
+        let mut rules_with_speed = GuardianRuleSet::default();
+        rules_with_speed
+            .share_limit_rules
+            .push(ShareLimitRuleRecord {
+                id: "sl-speed".into(),
+                name: "speed-only".into(),
+                priority: 1,
+                enabled: true,
+                include_categories: vec!["tv-sonarr".into()],
+                exclude_categories: vec![],
+                include_all_tags: vec![],
+                include_any_tags: vec![],
+                exclude_tags: vec![],
+                tracker_domains: vec![],
+                max_ratio: None,
+                max_seeding_time_mins: None,
+                max_inactive_time_mins: None,
+                min_seeding_time_mins: 0,
+                limit_upload_speed_kib: Some(512),
+                cleanup: false,
+                delete_hardlinked: false,
+                resume_torrent_after_change: false,
+                add_group_to_tag: false,
+                updated_at: now,
+            });
+        let eval_matched = evaluate_share_limit_for_transfer(
+            &t,
+            &[],
+            &cfg,
+            &rules_with_speed,
+            &mut_policy,
+            true,
+            now,
+        );
+        assert_eq!(
+            eval_matched
+                .patch
+                .as_ref()
+                .and_then(|p| p.share_limit_action.as_deref()),
+            Some("Stop")
+        );
+
+        // Transient outage statuses (503 / timeout / maintenance / dormant) never classify as Unregistered.
+        for outage in [
+            "dormant (tracker outage suspected, retrying): Unregistered torrent",
+            "503 Service Unavailable: Unregistered torrent",
+            "Connection timed out while announcing",
+            "Tracker is down for maintenance",
+        ] {
+            assert!(is_transient_tracker_outage_status(outage), "{outage}");
+            assert!(!matches_unregistered_status(outage, &cfg), "{outage}");
+            let tr_outage = sample_transfer_with_status(Some(outage), 10, now);
+            let cls = classify_transfer_with_rules(
+                &tr_outage,
+                &cfg,
+                &rules,
+                Some(now - ChronoDuration::days(10)),
+                now,
+            );
+            assert_eq!(
+                cls.entry.classification,
+                GuardianClassification::PendingReannounce
+            );
+            assert_eq!(cls.entry.recommended_action, "wait_tracker_outage");
+            assert!(!cls.is_unregistered);
+        }
+        assert!(!is_transient_tracker_outage_status(
+            "stopped (permanent): Unregistered torrent"
+        ));
+    }
+
+    #[test]
+    fn unified_safety_decision_covers_guardian_offline_stale_missing_offline_sibling_and_completed_duty(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("verified.mkv");
+        std::fs::write(&file, b"verified-bytes").unwrap();
+
+        let now = Utc::now();
+        let mut t = sample_transfer_with_status(None, 5, now);
+        t.tracker_domain = Some("broadcasthe.net".into());
+        t.instance_id = "qbit-1".into();
+        t.is_private = true;
+        t.ratio = 2.0;
+        t.save_path = dir.path().to_path_buf();
+        t.files = vec![monarr_core::TransferFile {
+            index: 0,
+            path: file.clone(),
+            size_bytes: 14,
+            verified_bytes: 14,
+            progress: 1.0,
+            priority: monarr_core::TransferFilePriority::Normal,
+        }];
+        let cfg = GuardianConfig::default();
+        let rules = GuardianRuleSet::default();
+
+        // 1. Verified completed duty on private tracker -> KnownSafe across permissions.
+        let mut ctx = TransferSafetyContext::for_guardian(&cfg, &rules, now);
+        ctx.enforce_active_state_guard = false;
+        let (ok_dec, ok_assess, missing) = evaluate_transfer_decision_with_context(&t, &ctx, now);
+        assert_eq!(missing, 0);
+        assert_eq!(
+            ok_dec.disposition,
+            monarr_core::SafetyDisposition::KnownSafe
+        );
+        assert!(ok_dec.permissions.detach.is_known_safe());
+        assert!(ok_dec.permissions.unlink.is_known_safe());
+        assert!(ok_dec.permissions.stage.is_known_safe());
+        assert!(ok_dec.permissions.replace.is_known_safe());
+        assert!(ok_dec.permissions.in_place_conversion.is_known_safe());
+        assert!(ok_assess.safety.safe_to_delete_file);
+
+        // 2. Guardian disabled/offline -> Unknown (never KnownSafe).
+        let mut off = ctx.clone();
+        off.guardian_enabled = false;
+        let (off_dec, off_assess, _) = evaluate_transfer_decision_with_context(&t, &off, now);
+        assert_eq!(off_dec.disposition, monarr_core::SafetyDisposition::Unknown);
+        assert!(!off_dec.permissions.detach.is_known_safe());
+        assert!(!off_assess.safety.safe_to_delete_file);
+
+        // 3. Stale observation -> Unknown.
+        let mut stale = ctx.clone();
+        stale.evidence_timestamp = Some(now - chrono::Duration::seconds(900));
+        stale.observation_max_age_secs = 300;
+        let (stale_dec, _, _) = evaluate_transfer_decision_with_context(&t, &stale, now);
+        assert_eq!(
+            stale_dec.disposition,
+            monarr_core::SafetyDisposition::Unknown
+        );
+        assert!(!stale_dec.permissions.detach.is_known_safe());
+
+        // 4. Offline sibling instance -> Unknown.
+        let mut offline_sib = ctx.clone();
+        offline_sib.offline_siblings = 1;
+        let (sib_dec, _, _) = evaluate_transfer_decision_with_context(&t, &offline_sib, now);
+        assert_eq!(sib_dec.disposition, monarr_core::SafetyDisposition::Unknown);
+        assert!(!sib_dec.permissions.detach.is_known_safe());
+
+        // 5. Missing file list -> file ops Unknown while private metainfo duty remains tracked separately.
+        let mut missing_list = t.clone();
+        missing_list.files.clear();
+        missing_list.total_bytes = 14;
+        let (ml_dec, ml_assess, _) =
+            evaluate_transfer_decision_with_context(&missing_list, &ctx, now);
+        assert_eq!(ml_dec.disposition, monarr_core::SafetyDisposition::Unknown);
+        assert!(!ml_assess.safety.safe_to_delete_file);
+        assert!(!ml_assess.safety.safe_to_transcode_in_place);
+
+        // 6. Legacy ambiguous hnr_protected flag without verified clearance -> Protected.
+        let mut legacy = ctx.clone();
+        legacy.legacy_hnr_protected = true;
+        legacy.tracker_rule_verified_override = Some(false);
+        let (leg_dec, _, _) = evaluate_transfer_decision_with_context(&t, &legacy, now);
+        assert_eq!(
+            leg_dec.disposition,
+            monarr_core::SafetyDisposition::Protected
+        );
+        assert!(!leg_dec.permissions.detach.is_known_safe());
+
+        // 7. Share-limit cleanup never produces DeleteWithFiles on hardlinked payload even when delete_hardlinked=true.
+        let link = dir.path().join("lib-link.mkv");
+        std::fs::hard_link(&file, &link).unwrap();
+        let sl_rule = ShareLimitRuleRecord {
+            id: "sl-hl".into(),
+            name: "hl-test".into(),
+            priority: 1,
+            enabled: true,
+            include_categories: vec![],
+            exclude_categories: vec![],
+            include_all_tags: vec![],
+            include_any_tags: vec![],
+            exclude_tags: vec![],
+            tracker_domains: vec![],
+            max_ratio: Some(1.0),
+            max_seeding_time_mins: None,
+            max_inactive_time_mins: None,
+            min_seeding_time_mins: 0,
+            limit_upload_speed_kib: None,
+            cleanup: true,
+            delete_hardlinked: true,
+            resume_torrent_after_change: false,
+            add_group_to_tag: false,
+            updated_at: now,
+        };
+        let mut sl_rules = GuardianRuleSet::default();
+        sl_rules.share_limit_rules.push(sl_rule);
+        let sl_cfg = GuardianConfig {
+            dry_run: false,
+            lock_dry_run: false,
+            ..Default::default()
+        };
+        let mut_pol = MutationPolicy {
+            allow_tv_in_shadow: true,
+            allow_movies_in_shadow: true,
+            ..MutationPolicy::default()
+        };
+        t.state = TransferState::Seeding;
+        let eval =
+            evaluate_share_limit_for_transfer(&t, &[], &sl_cfg, &sl_rules, &mut_pol, false, now);
+        assert_eq!(
+            eval.cleanup_disposition,
+            CleanupDisposition::DeleteTorrentOnly
+        );
     }
 }

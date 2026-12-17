@@ -130,8 +130,13 @@ QBIT_CLIENT_CHECKS = (
         ["cargo", "test", "-p", "monarr-clients"],
     ),
 )
+# A source checkout can measure the versioned assets with the exact same
+# compressor as monarr-web. Retain a conservative check for standalone dist
+# directories, where the Rust renderer and its other input files are absent.
+_WASM_BUNDLE_CMD = ["cargo", "run", "--locked", "--quiet", "-p", "xtask", "--", "bundle"]
+_WASM_BUNDLE_SRC = os.path.join("bin", "xtask", "src", "bundle.rs")
 _WASM_CAP_CHECK_PY = (
-    "import gzip, os, sys; "
+    "import gzip, os, sys, subprocess, json; "
     f"d = {WASM_DIST_DIR_REL!r}; "
     f"names = {WASM_DIST_ASSET_NAMES!r}; "
     f"globe = {WASM_GLOBE_JS_REL!r}; "
@@ -140,7 +145,10 @@ _WASM_CAP_CHECK_PY = (
     "assets = [(n, os.path.join(d, n)) for n in names] + [(globe_name, globe)]; "
     "missing = [p for _, p in assets if not os.path.isfile(p)]; "
     "assert not missing, f'missing dist/ui files: {missing}'; "
-    "sizes = {n: len(gzip.compress(open(p, 'rb').read(), 9)) for n, p in assets}; "
+    f"sizes = (json.loads(subprocess.check_output({_WASM_BUNDLE_CMD!r}))['gzip_bytes'] "
+    f"if os.path.isfile({_WASM_BUNDLE_SRC!r}) else "
+    "{n: len(gzip.compress(open(p, 'rb').read(), 9)) for n, p in assets}); "
+    "assert set(sizes) == {n for n, _ in assets}, 'incomplete WASM bundle report'; "
     "total = sum(sizes.values()); "
     "print('WASM_GZ_TOTAL', total, sizes); "
     "sys.exit(0 if total <= limit else 1)"
@@ -264,19 +272,26 @@ def check_wasm_dist_gzip_cap(
     asset_paths = [(name, os.path.join(dist_dir, name)) for name in WASM_DIST_ASSET_NAMES]
     asset_paths.append((WASM_GLOBE_ASSET_NAME, globe_js_path))
 
-    missing = []
-    breakdown = {}
-    total = 0
-    for name, path in asset_paths:
-        if not os.path.isfile(path):
-            missing.append(path)
-            continue
-        with open(path, "rb") as fh:
-            gz_size = len(gzip.compress(fh.read(), compresslevel=9))
-        breakdown[name] = gz_size
-        total += gz_size
+    missing = [path for _, path in asset_paths if not os.path.isfile(path)]
     if missing:
         raise RuntimeError(f"Missing WASM UI asset file(s): {', '.join(missing)}")
+
+    root = os.path.abspath(dist_dir)
+    for _ in WASM_DIST_DIR_REL.split(os.sep):
+        root = os.path.dirname(root)
+    if (os.path.abspath(dist_dir) == os.path.join(root, WASM_DIST_DIR_REL)
+            and os.path.abspath(globe_js_path) == os.path.join(root, WASM_GLOBE_JS_REL)
+            and os.path.isfile(os.path.join(root, _WASM_BUNDLE_SRC))):
+        report = json.loads(subprocess.check_output(_WASM_BUNDLE_CMD, cwd=root))
+        breakdown = report["gzip_bytes"]
+        if set(breakdown) != {name for name, _ in asset_paths}:
+            raise RuntimeError("Incomplete WASM bundle report")
+    else:
+        breakdown = {}
+        for name, path in asset_paths:
+            with open(path, "rb") as fh:
+                breakdown[name] = len(gzip.compress(fh.read(), compresslevel=9))
+    total = sum(breakdown.values())
     if total > limit_bytes:
         raise RuntimeError(
             f"WASM UI gzipped bundle {total} B exceeds {limit_bytes} B limit ({breakdown})"
@@ -306,7 +321,8 @@ def determine_checks(changed_files):
             root_touched = True
             run_nas_feature_check = True
             run_qbit_client_checks = True
-        elif p == "scripts/build_ui_wasm.sh":
+        elif p in ("scripts/build_ui_wasm.sh", "scripts/monarr_css.rs",
+                   "scripts/monarr_js.rs", "scripts/monarr_wasm.rs"):
             run_ui_wasm_build = True
             run_ui_dist_checks = True
         elif p in ("scripts/monarr_pr_verifier.py", "scripts/test_monarr_pr_verifier.py"):

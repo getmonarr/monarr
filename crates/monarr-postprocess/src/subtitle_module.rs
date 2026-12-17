@@ -4,22 +4,24 @@ use crate::providers::{
     LanguageProfileItem, SubtitleLanguageProfile, SubtitleTrackRow, WantedLanguageSlot,
 };
 use crate::subtitles::{
-    discover_all_sidecars, normalize_lang_code, probe_embedded_tracks_cached, ParsedSidecarMetadata,
+    cached_embedded_tracks, discover_all_sidecars, normalize_lang_code,
+    probe_embedded_tracks_cached, ParsedSidecarMetadata,
 };
 use crate::worker::{
-    enqueue_or_requeue_postprocess_job, EnqueuePostprocessJob, PostProcessJobStatus,
+    enqueue_or_requeue_postprocess_job, get_postprocess_job, EnqueuePostprocessJob,
+    PostProcessJobStatus,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use monarr_core::config::SubtitlesModuleConfig;
 use monarr_core::{
-    EventBus, MediaInfoSummary, MediaKind, Module, ModuleId, MonarrError, MonarrEvent,
-    PostProcessJobKind, Result, SubtitleTrackState,
+    EventBus, MediaKind, Module, ModuleId, MonarrError, MonarrEvent, PostProcessJobKind, Result,
+    SubtitleTrackState,
 };
 use monarr_db::rusqlite::{params, OptionalExtension};
-use monarr_db::Database;
+use monarr_db::{Database, MediaFileEntry};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -29,20 +31,128 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+const MAX_UPGRADE_JOBS_PER_SCAN: usize = 32;
 const SCAN_CACHE_TTL: Duration = Duration::from_secs(60);
 const SCAN_EMBEDDED_BUDGET_MS: u64 = 2_500;
 const DEFAULT_SWEEP_STARTUP_DELAY: Duration = Duration::from_secs(90);
 
 type MutationLockCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
+fn same_scan_target(file: &MediaFileEntry, active: &MediaFileEntry) -> bool {
+    file.id == active.id
+        && file.catalog_item_id == active.catalog_item_id
+        && file.path == active.path
+        && file.dev == active.dev
+        && file.ino == active.ino
+        && file.size_bytes == active.size_bytes
+}
+
+/// Display data for one video. Absence of a probe means coverage is unknown.
+pub struct FileTrackListing {
+    pub file: MediaFileEntry,
+    pub tracks: Vec<SubtitleTrackRow>,
+    pub sidecars: Vec<ParsedSidecarMetadata>,
+    pub probe: Option<crate::subtitles::EmbeddedProbeResult>,
+}
+
+#[derive(Default)]
+struct StoredTracks {
+    tracks: HashMap<String, Vec<SubtitleTrackRow>>,
+    probes: HashMap<String, (String, String)>,
+}
+
+fn read_item_tracks(
+    conn: &monarr_db::rusqlite::Connection,
+    item: &str,
+) -> monarr_db::rusqlite::Result<StoredTracks> {
+    let mut stored = StoredTracks::default();
+    let mut summaries = conn.prepare_cached(
+        "SELECT f.id,d.mediainfo_json,d.mediainfo_fingerprint FROM media_files f
+         JOIN catalog_items c ON c.id=f.catalog_item_id
+         JOIN media_file_details d ON d.media_file_id=f.id
+         WHERE f.catalog_item_id=?1 AND f.superseded=0 AND NOT monarr_restricted_kind(c.kind)
+           AND d.mediainfo_json IS NOT NULL AND d.mediainfo_fingerprint IS NOT NULL",
+    )?;
+    let mut rows = summaries.query([item])?;
+    while let Some(row) = rows.next()? {
+        stored
+            .probes
+            .insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.id,t.media_file_id,t.catalog_item_id,t.path,t.language,t.format,
+                t.forced,t.hearing_impaired,t.provider,t.provider_sub_id,t.release_name,
+                t.score,t.hash_matched,t.synced,t.sync_engine,t.sync_offset_ms,t.sync_error,
+                t.size_bytes,t.sha256,t.created_at,t.updated_at
+         FROM subtitle_tracks t JOIN media_files f ON f.id=t.media_file_id
+         JOIN catalog_items c ON c.id=f.catalog_item_id
+         WHERE f.catalog_item_id=?1 AND t.catalog_item_id=?1 AND f.superseded=0
+           AND NOT monarr_restricted_kind(c.kind)
+         ORDER BY t.language,t.forced,t.hearing_impaired",
+    )?;
+    for track in stmt.query_map([item], crate::providers::map_subtitle_track_row)? {
+        let track = track?;
+        stored
+            .tracks
+            .entry(track.media_file_id.clone())
+            .or_default()
+            .push(track);
+    }
+    Ok(stored)
+}
+
+/// Passive listing must never hash or probe every video when a user opens a
+/// show. Use persisted revision + fingerprint evidence, never a scan permit
+/// for actions. Search and publication still perform their own verification.
+pub async fn list_item_tracks(db: &Database, item: &str) -> Result<Vec<FileTrackListing>> {
+    let files = db.list_media_files(Some(item.to_owned())).await?;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let item = item.to_owned();
+    let mut stored = db
+        .with_conn(move |conn| {
+            read_item_tracks(conn, &item).map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
+    let ids: Vec<_> = stored.probes.keys().cloned().collect();
+    let current = db.monarr_revision_badges(&ids).await?;
+    tokio::task::spawn_blocking(move || {
+        let mut directory = crate::subtitles::SidecarListing::default();
+        files
+            .into_iter()
+            .map(|file| {
+                let probe = current
+                    .get(&file.id)
+                    .filter(|active| same_scan_target(&file, active))
+                    .and_then(|_| stored.probes.remove(&file.id))
+                    .and_then(|(raw, fingerprint)| {
+                        let observed = crate::subtitles::file_mediainfo_fingerprint(&file.path)?;
+                        crate::subtitles::cached_probe(&raw, &fingerprint, &observed)
+                    });
+                FileTrackListing {
+                    tracks: stored.tracks.remove(&file.id).unwrap_or_default(),
+                    sidecars: directory.discover(&file.path),
+                    file,
+                    probe,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| MonarrError::Internal(format!("subtitle listing failed: {e}")))
+}
+
 fn fmt_utc(dt: DateTime<Utc>) -> String {
     dt.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SubtitleScanReport {
     pub scanned_files: usize,
     pub missing_count: usize,
+    #[serde(default)]
+    pub upgrade_count: usize,
     #[serde(default)]
     pub queued_count: usize,
     pub items: Vec<SubtitleFileStatus>,
@@ -65,6 +175,35 @@ pub struct SubtitleFileStatus {
     pub missing_languages: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_slots: Vec<WantedLanguageSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upgrade_slots: Vec<WantedLanguageSlot>,
+}
+
+pub(crate) fn subtitle_file_revision(path: &Path) -> Option<String> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    };
+    #[cfg(not(unix))]
+    let identity = "0:0";
+    Some(format!("{identity}:{}:{modified}", metadata.len()))
 }
 
 /// Deduplicate evaluated subtitle profile slots per normalized `(lang, forced, hi)` key.
@@ -201,10 +340,16 @@ impl SubtitleModule {
     }
 
     pub fn with_subtitles_config(self, cfg: SubtitlesModuleConfig) -> Self {
-        if let Ok(mut guard) = self.subtitles_cfg.write() {
-            *guard = cfg;
-        }
+        self.update_subtitles_config(cfg);
         self
+    }
+
+    pub fn update_subtitles_config(&self, cfg: SubtitlesModuleConfig) {
+        let mut guard = self
+            .subtitles_cfg
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = cfg;
     }
 
     pub fn with_wakeup_notify(self, notify: Arc<Notify>) -> Self {
@@ -353,15 +498,16 @@ impl SubtitleModule {
             debug!("skipping periodic subtitle sweep: runtime mutations locked");
             return;
         }
-        if !self.has_enabled_provider().await {
-            debug!("skipping periodic subtitle sweep: no enabled subtitle providers");
+        if !self.current_subtitles_cfg().live_enabled || !self.has_enabled_provider().await {
+            debug!("skipping periodic subtitle sweep: live polling or providers disabled");
             return;
         }
-        match self.scan_library(false).await {
+        match self.scan_library_with_live_guard(false, true).await {
             Ok(rep) => {
                 debug!(
                     scanned = rep.scanned_files,
                     missing = rep.missing_count,
+                    upgrades = rep.upgrade_count,
                     queued = rep.queued_count,
                     "periodic subtitle library sweep complete"
                 );
@@ -403,29 +549,15 @@ impl SubtitleModule {
             }
         }
 
-        // Only auto-apply a DB default profile when the user customized it (not the untouched
-        // seeded `default-en` row when configured `languages` overrides it).
-        let custom_default_id: Option<String> = self
-            .db
-            .with_conn(|conn| {
-                conn.query_row(
-                    "SELECT id FROM subtitle_language_profiles
-                     WHERE id != 'default-en' OR updated_at != created_at
-                     ORDER BY is_default DESC, created_at ASC LIMIT 1",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| MonarrError::Database(e.to_string()))
-            })
-            .await?;
-
-        if let Some(pid) = custom_default_id {
-            if let Some(prof) = get_subtitle_language_profile(&self.db, &pid).await? {
-                if !prof.items.is_empty() {
-                    return Ok(Some(prof));
-                }
-            }
+        // A saved alternative only applies when assigned. The legacy runtime
+        // languages take precedence solely over the untouched seed profile.
+        let Some(default) =
+            crate::providers::get_default_subtitle_language_profile(&self.db).await?
+        else {
+            return Ok(None);
+        };
+        if default.id != "default-en" || default.updated_at != default.created_at {
+            return Ok(Some(default));
         }
 
         let now = Utc::now();
@@ -462,6 +594,35 @@ impl SubtitleModule {
     /// Scan all video library files for missing subtitle languages and enqueue `bazarr:fetch:{mf}`
     /// post-processing jobs (planned when `dry_run = true`, queued when `dry_run = false`).
     pub async fn scan_library(&self, dry_run: bool) -> Result<SubtitleScanReport> {
+        self.scan_library_with_live_guard(dry_run, false).await
+    }
+
+    /// A scan can outlive a replacement. Bind each actual job (including
+    /// planned jobs) to the owner, bytes and file stamp used in its payload.
+    async fn verify_scan_job(
+        &self,
+        file: &MediaFileEntry,
+        spec: &EnqueuePostprocessJob,
+        require_live_enabled: bool,
+    ) -> Result<bool> {
+        let Some(stamp) = spec.detail_json["file_revision"].as_str() else {
+            return Ok(false);
+        };
+        let Some((active, revision)) = self.db.verified_media_file_revision(&file.id).await? else {
+            return Ok(false);
+        };
+        Ok(same_scan_target(file, &active)
+            && spec.detail_json["media_fingerprint"]["sha256"] == revision.sha256()
+            && subtitle_file_revision(&active.path).as_deref() == Some(stamp)
+            && !self.is_mutations_locked()
+            && (!require_live_enabled || self.current_subtitles_cfg().live_enabled))
+    }
+
+    async fn scan_library_with_live_guard(
+        &self,
+        dry_run: bool,
+        require_live_enabled: bool,
+    ) -> Result<SubtitleScanReport> {
         let started = Instant::now();
         if dry_run {
             if let Ok(guard) = self.scan_cache.lock() {
@@ -471,6 +632,41 @@ impl SubtitleModule {
                     }
                 }
             }
+        }
+
+        // An upgrade may have thousands of legacy files without any trusted
+        // revisions. Skip that work before reading the catalog or probe cache.
+        // Candidates still need full verification immediately before use.
+        let media_revision_sha_map: HashMap<String, String> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT media_file_id, lower(hex(sha256))
+                         FROM media_file_revisions
+                         WHERE sha256 IS NOT NULL",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut map = HashMap::new();
+                for r in rows {
+                    let (id, sha) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    map.insert(id, sha);
+                }
+                Ok(map)
+            })
+            .await?;
+
+        if media_revision_sha_map.is_empty() {
+            if let Ok(mut cache) = self.scan_cache.lock() {
+                *cache = None;
+            }
+            return Ok(SubtitleScanReport {
+                duration_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            });
         }
 
         let files = self.db.list_media_files(None).await?;
@@ -507,44 +703,39 @@ impl SubtitleModule {
 
         let video_files: Vec<_> = files
             .into_iter()
-            .filter(|f| item_kinds.contains_key(&f.catalog_item_id))
+            .filter(|f| {
+                item_kinds.contains_key(&f.catalog_item_id)
+                    && media_revision_sha_map.contains_key(&f.id)
+            })
             .collect();
 
-        // Batch-load audio languages & presence of 0020 MediaInfo cache for budget decisions.
-        let mediainfo_audio_map: HashMap<String, (Vec<String>, bool)> = self
-            .db
-            .with_conn(|conn| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT media_file_id, mediainfo_json
-                         FROM media_file_details
-                         WHERE mediainfo_json IS NOT NULL",
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let rows = stmt
-                    .query_map([], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-                    })
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                let mut map = HashMap::new();
-                for r in rows {
-                    let (id, raw) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                    if let Some(js) = raw {
-                        let audio = serde_json::from_str::<MediaInfoSummary>(&js)
-                            .map(|s| {
-                                s.audio_languages
-                                    .into_iter()
-                                    .map(|l| normalize_lang_code(&l))
-                                    .collect::<Vec<_>>()
-                            })
-                            .unwrap_or_default();
-                        map.insert(id, (audio, true));
-                    }
-                }
-                Ok(map)
-            })
-            .await
-            .unwrap_or_default();
+        // Listing, sidecar discovery and cache lookups need a current scoped
+        // mapping. Only actual probes and selected jobs need to read the video.
+        let ids: Vec<_> = video_files.iter().map(|mf| mf.id.clone()).collect();
+        let indexed = self.db.indexed_media_files(&ids).await?;
+
+        let held_media_files: HashSet<String> = if dry_run {
+            HashSet::new()
+        } else {
+            self.db
+                .with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT json_extract(value_json, '$.media_file_id')
+                             FROM kv_settings
+                             WHERE key GLOB 'publication.subtitle.v1.*'
+                               AND json_extract(value_json, '$.state') = 'held'
+                               AND json_extract(value_json, '$.media_file_id') IS NOT NULL",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(rows.filter_map(std::result::Result::ok).collect())
+                })
+                .await
+                .unwrap_or_default()
+        };
 
         let now = Utc::now();
         let probe_started = Instant::now();
@@ -552,6 +743,12 @@ impl SubtitleModule {
         let mut scanned = Vec::with_capacity(video_files.len());
 
         for mf in video_files {
+            if !indexed
+                .get(&mf.id)
+                .is_some_and(|active| same_scan_target(&mf, active))
+            {
+                continue;
+            }
             let sidecars = discover_all_sidecars(&mf.path);
             let mut present: Vec<SubtitleTrackState> = sidecars
                 .iter()
@@ -559,13 +756,11 @@ impl SubtitleModule {
                 .collect();
 
             let Some(profile) = self.resolve_scan_profile(&mf.catalog_item_id).await? else {
-                scanned.push((mf, present, Vec::new(), Vec::new()));
+                scanned.push((mf, present, Vec::new(), Vec::new(), HashMap::new()));
                 continue;
             };
 
-            let db_tracks = list_subtitle_tracks_for_file(&self.db, &mf.id)
-                .await
-                .unwrap_or_default();
+            let db_tracks = list_subtitle_tracks_for_file(&self.db, &mf.id).await?;
             let merged_sidecars =
                 merge_sidecar_rows(&mf.id, &mf.catalog_item_id, &sidecars, &db_tracks, now);
             let is_movie = item_kinds.get(&mf.catalog_item_id) == Some(&MediaKind::Movie);
@@ -574,27 +769,38 @@ impl SubtitleModule {
             // embedded header probing completely.
             let pre_missing =
                 evaluate_profile_for_file(&profile, &[], &[], &merged_sidecars, is_movie, now);
-            let sidecars_cover_all = pre_missing
-                .iter()
-                .all(|s| !s.needs_download || s.is_upgrade);
+            let sidecars_cover_all = pre_missing.iter().all(|s| !s.needs_download);
 
+            let mut deferred_probe = false;
             let (embedded_tracks, audio_langs) = if sidecars_cover_all {
                 (Vec::new(), Vec::new())
+            } else if let Ok((_, Some(cached))) =
+                cached_embedded_tracks(&self.db, &mf.id, &mf.path).await
+            {
+                (cached.tracks, cached.audio_languages)
             } else {
-                let cached_meta = mediainfo_audio_map.get(&mf.id);
-                let has_cached_mediainfo = cached_meta.is_some_and(|(_, has)| *has);
-                if !has_cached_mediainfo
-                    && probe_started.elapsed().as_millis() as u64 >= SCAN_EMBEDDED_BUDGET_MS
-                {
-                    truncated_embedded_probes = true;
+                let over_budget =
+                    probe_started.elapsed().as_millis() as u64 >= SCAN_EMBEDDED_BUDGET_MS;
+                let skip_probe = over_budget
+                    || held_media_files.contains(&mf.id)
+                    || (!dry_run
+                        && get_postprocess_job(&self.db, &format!("bazarr:fetch:{}", mf.id))
+                            .await?
+                            .is_some_and(|job| {
+                                job.status.is_active()
+                                    || (job.status == PostProcessJobStatus::RetryWait
+                                        && job.detail_json["file_revision"].as_str()
+                                            == subtitle_file_revision(&mf.path).as_deref())
+                            }));
+                if skip_probe {
+                    truncated_embedded_probes |= over_budget;
+                    deferred_probe = true;
                     (Vec::new(), Vec::new())
                 } else {
-                    let probe = probe_embedded_tracks_cached(&self.db, &mf.id, &mf.path)
+                    probe_embedded_tracks_cached(&self.db, &mf.id, &mf.path)
                         .await
-                        .ok();
-                    let tracks = probe.map(|p| p.tracks).unwrap_or_default();
-                    let audio = cached_meta.map(|(a, _)| a.clone()).unwrap_or_default();
-                    (tracks, audio)
+                        .map(|p| (p.tracks, p.audio_languages))
+                        .unwrap_or_default()
                 }
             };
 
@@ -630,21 +836,38 @@ impl SubtitleModule {
                 now,
             )
             .into_iter()
-            .filter(|s| s.needs_download && !s.is_upgrade)
+            .filter(|s| s.needs_download && (!s.is_upgrade || !deferred_probe))
             .collect();
             let missing_slots = dedupe_wanted_slots(raw_slots);
             let mut missing_languages = Vec::new();
             for slot in &missing_slots {
-                if !missing_languages.contains(&slot.lang) {
+                if !slot.is_upgrade && !missing_languages.contains(&slot.lang) {
                     missing_languages.push(slot.lang.clone());
                 }
             }
-            scanned.push((mf, present, missing_languages, missing_slots));
+            let mut track_revisions = HashMap::new();
+            for slot in missing_slots.iter().filter(|slot| slot.is_upgrade) {
+                if let Some(track) = db_tracks
+                    .iter()
+                    .find(|track| slot.existing_track_id.as_ref() == Some(&track.id))
+                {
+                    if let Some(revision) = subtitle_file_revision(Path::new(&track.path)) {
+                        track_revisions.insert(track.id.clone(), revision);
+                    }
+                }
+            }
+            scanned.push((
+                mf,
+                present,
+                missing_languages,
+                missing_slots,
+                track_revisions,
+            ));
         }
 
         let ep_coords_by_mf: HashMap<String, (Option<i32>, Option<i32>)> = if scanned
             .iter()
-            .any(|(_, _, missing, _)| !missing.is_empty())
+            .any(|(_, _, _, slots, _)| !slots.is_empty())
         {
             self.db
                 .with_conn(|conn| {
@@ -689,8 +912,14 @@ impl SubtitleModule {
         let mut missing_count = 0usize;
         let mut queued_count = 0usize;
         let mut enqueued_any = false;
+        let mut upgrade_count = 0usize;
+        let mut upgrade_jobs = Vec::new();
+        let interval_hours = self.current_subtitles_cfg().upgrade_interval_hours.max(1);
 
-        for (mf, present, missing_languages, missing_slots) in scanned {
+        for (mf, present, missing_languages, slots, track_revisions) in scanned {
+            let (upgrade_slots, missing_slots): (Vec<_>, Vec<_>) =
+                slots.into_iter().partition(|s| s.is_upgrade);
+            upgrade_count += usize::from(!upgrade_slots.is_empty());
             let (db_season, db_episode) =
                 ep_coords_by_mf.get(&mf.id).copied().unwrap_or((None, None));
             let (fn_season, fn_episode) = if db_season.is_none() || db_episode.is_none() {
@@ -703,32 +932,162 @@ impl SubtitleModule {
             let episode_code = format_episode_code(season, episode, &mf.path);
             let file_name = Some(basename_str(&mf.path));
 
-            if !missing_languages.is_empty() {
+            let file_revision = subtitle_file_revision(&mf.path);
+            let media_sha256 = media_revision_sha_map.get(&mf.id).cloned();
+            let media_fingerprint = json!({
+                "dev": mf.dev,
+                "ino": mf.ino,
+                "size_bytes": mf.size_bytes,
+                "sha256": media_sha256,
+            });
+            let fetch_job_id = format!("bazarr:fetch:{}", mf.id);
+
+            let is_held = held_media_files.contains(&mf.id);
+            if !missing_languages.is_empty() && (dry_run || !is_held) {
                 missing_count += 1;
-                let mut spec = EnqueuePostprocessJob::new(
-                    format!("bazarr:fetch:{}", mf.id),
-                    "subtitles",
-                    PostProcessJobKind::SubtitleFetch,
-                    dry_run,
-                );
-                spec.catalog_item_id = Some(mf.catalog_item_id.clone());
-                spec.media_file_id = Some(mf.id.clone());
-                spec.priority = 70;
-                spec.max_attempts = 5;
-                spec.inode_lock_checked = true;
-                spec.force_requeue = !dry_run;
-                spec.detail_json = json!({
-                    "missing_languages": missing_languages,
-                    "missing_slots": missing_slots,
-                    "season": season,
-                    "episode": episode,
-                    "episode_code": episode_code,
-                    "file_name": file_name,
-                });
-                if let Ok(rec) = enqueue_or_requeue_postprocess_job(&self.db, &spec).await {
-                    enqueued_any = true;
-                    if !dry_run && rec.status == PostProcessJobStatus::Queued {
-                        queued_count += 1;
+                if !require_live_enabled || self.current_subtitles_cfg().live_enabled {
+                    let previous = get_postprocess_job(&self.db, &fetch_job_id).await?;
+                    let (should_enqueue, force_requeue) = if dry_run {
+                        (previous.is_none(), false)
+                    } else if file_revision.is_none() {
+                        (false, false)
+                    } else {
+                        match previous.as_ref() {
+                            None => (true, false),
+                            Some(prev) if prev.status == PostProcessJobStatus::Planned => {
+                                (true, false)
+                            }
+                            Some(prev) if prev.status.is_active() => (false, false),
+                            Some(prev) if prev.status == PostProcessJobStatus::RetryWait => {
+                                let same_rev = prev
+                                    .detail_json
+                                    .get("file_revision")
+                                    .and_then(Value::as_str)
+                                    == file_revision.as_deref();
+                                if same_rev {
+                                    (false, false)
+                                } else {
+                                    (true, true)
+                                }
+                            }
+                            Some(prev) => {
+                                let same_rev = prev
+                                    .detail_json
+                                    .get("file_revision")
+                                    .and_then(Value::as_str)
+                                    == file_revision.as_deref();
+                                let same_slots = prev
+                                    .detail_json
+                                    .get("missing_slots")
+                                    .is_some_and(|v| *v == json!(missing_slots));
+                                let event_only_same_rev =
+                                    prev.detail_json.get("missing_slots").is_none() && same_rev;
+                                // A successful search can leave a language missing.
+                                // Retry an unchanged gap at most daily on an automated
+                                // sweep. Leave held, cancelled and active jobs alone.
+                                let retry_gap = require_live_enabled
+                                    && queued_count < 100
+                                    && prev.status == PostProcessJobStatus::Succeeded
+                                    && prev.result_json["evaluated_languages"].is_array()
+                                    && prev.finished_at.is_some_and(|ended| {
+                                        now - ended >= chrono::Duration::days(1)
+                                    });
+                                if same_rev && (same_slots || event_only_same_rev) {
+                                    (retry_gap, retry_gap)
+                                } else {
+                                    (true, true)
+                                }
+                            }
+                        }
+                    };
+                    if should_enqueue {
+                        let mut spec = EnqueuePostprocessJob::new(
+                            fetch_job_id.clone(),
+                            "subtitles",
+                            PostProcessJobKind::SubtitleFetch,
+                            dry_run,
+                        );
+                        spec.catalog_item_id = Some(mf.catalog_item_id.clone());
+                        spec.media_file_id = Some(mf.id.clone());
+                        spec.priority = 70;
+                        spec.max_attempts = 5;
+                        spec.inode_lock_checked = true;
+                        spec.force_requeue = force_requeue;
+                        spec.detail_json = json!({
+                            "file_revision": file_revision,
+                            "media_fingerprint": media_fingerprint,
+                            "missing_languages": missing_languages,
+                            "missing_slots": missing_slots,
+                            "upgrade_slots": upgrade_slots,
+                            "season": season,
+                            "episode": episode,
+                            "episode_code": episode_code,
+                            "file_name": file_name,
+                        });
+                        if self
+                            .verify_scan_job(&mf, &spec, require_live_enabled)
+                            .await?
+                        {
+                            if let Ok(rec) =
+                                enqueue_or_requeue_postprocess_job(&self.db, &spec).await
+                            {
+                                enqueued_any = true;
+                                if !dry_run && rec.status == PostProcessJobStatus::Queued {
+                                    queued_count += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // A missing-slot fetch already reevaluates the whole profile. Only
+            // schedule separate lower-priority work for upgrade-only files.
+            if !dry_run
+                && !is_held
+                && missing_slots.is_empty()
+                && !track_revisions.is_empty()
+                && (!require_live_enabled || self.current_subtitles_cfg().live_enabled)
+            {
+                let id = format!("bazarr:upgrade:{}", mf.id);
+                let previous = get_postprocess_job(&self.db, &id).await?;
+                if let Some(revision) = file_revision.clone() {
+                    let recent_or_pending = previous.as_ref().is_some_and(|job| {
+                        let same_rev = job.detail_json.get("file_revision").and_then(Value::as_str)
+                            == Some(revision.as_str());
+                        job.status != PostProcessJobStatus::Succeeded
+                            || (same_rev
+                                && ((now - job.updated_at).num_hours().max(0) as u64)
+                                    < interval_hours)
+                    });
+                    if !recent_or_pending
+                        && !get_postprocess_job(&self.db, &fetch_job_id)
+                            .await?
+                            .is_some_and(|job| {
+                                job.status.is_active()
+                                    || job.status == PostProcessJobStatus::RetryWait
+                            })
+                    {
+                        let mut spec = EnqueuePostprocessJob::new(
+                            id,
+                            "subtitles",
+                            PostProcessJobKind::SubtitleUpgradeSweep,
+                            false,
+                        );
+                        spec.catalog_item_id = Some(mf.catalog_item_id.clone());
+                        spec.media_file_id = Some(mf.id.clone());
+                        spec.priority = 30;
+                        spec.force_requeue = previous.is_some();
+                        spec.detail_json = json!({
+                            "upgrade_slots": upgrade_slots,
+                            "file_revision": revision,
+                            "media_fingerprint": media_fingerprint,
+                            "track_revisions": track_revisions,
+                            "season": season,
+                            "episode": episode,
+                            "episode_code": episode_code,
+                            "file_name": file_name,
+                        });
+                        upgrade_jobs.push((previous.map(|p| p.updated_at), spec, mf.clone()));
                     }
                 }
             }
@@ -741,16 +1100,41 @@ impl SubtitleModule {
                 present,
                 missing_languages,
                 missing_slots,
+                upgrade_slots,
             });
         }
+        // Serve never-attempted files first, then the oldest completed attempts.
+        upgrade_jobs.sort_by_key(|(last, _, _)| *last);
+        for (_, spec, file) in upgrade_jobs.into_iter().take(MAX_UPGRADE_JOBS_PER_SCAN) {
+            if self.is_mutations_locked()
+                || (require_live_enabled && !self.current_subtitles_cfg().live_enabled)
+            {
+                break;
+            }
+            if !self
+                .verify_scan_job(&file, &spec, require_live_enabled)
+                .await?
+            {
+                continue;
+            }
+            let rec = enqueue_or_requeue_postprocess_job(&self.db, &spec).await?;
+            if rec.status == PostProcessJobStatus::Queued {
+                enqueued_any = true;
+                queued_count += 1;
+            }
+        }
 
-        if enqueued_any && !dry_run {
+        if enqueued_any
+            && !dry_run
+            && (!require_live_enabled || self.current_subtitles_cfg().live_enabled)
+        {
             self.notify_wakeup();
         }
 
         let report = SubtitleScanReport {
             scanned_files: items.len(),
             missing_count,
+            upgrade_count,
             queued_count,
             items,
             truncated_embedded_probes,
@@ -773,8 +1157,29 @@ impl SubtitleModule {
         season: Option<i32>,
         episode: Option<i32>,
     ) {
-        let cfg = self.current_subtitles_cfg();
-        let dry_run = !cfg.live_enabled;
+        let job_id = format!("bazarr:fetch:{media_file_id}");
+        // Probed and imported events can refer to the same file. An active
+        // job already owns the work, regardless of the event's source.
+        let target = media_file_id.to_owned();
+        let pending = self
+            .db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM postprocess_jobs
+                               WHERE id = 'bazarr:fetch:' || ?1 AND status IN ('queued','running'))
+                     OR EXISTS(SELECT 1 FROM kv_settings
+                               WHERE key GLOB 'publication.subtitle.v1.*'
+                                 AND json_extract(value_json,'$.state') = 'held'
+                                 AND json_extract(value_json,'$.media_file_id') = ?1)",
+                    params![target],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await;
+        if self.is_mutations_locked() || !matches!(pending, Ok(false)) {
+            return;
+        }
         let cid = catalog_item_id.to_string();
         let mfid = media_file_id.to_string();
 
@@ -811,8 +1216,57 @@ impl SubtitleModule {
                 .unwrap_or((season, episode))
         };
 
+        // An event can outlive its owner, including legacy path-only imports.
+        // Wait for the next sweep if verification is unavailable.
+        let Ok(Some((mf, revision))) = self.db.verified_media_file_revision(media_file_id).await
+        else {
+            return;
+        };
+        // Re-read after verification so a concurrent claim or cooldown wins.
+        let Ok(previous) = get_postprocess_job(&self.db, &job_id).await else {
+            return;
+        };
+        if mf.catalog_item_id != catalog_item_id
+            || self.is_mutations_locked()
+            || previous.as_ref().is_some_and(|job| job.status.is_active())
+        {
+            return;
+        }
+        let Some(file_revision) = subtitle_file_revision(&mf.path) else {
+            return;
+        };
+        let media_fingerprint = json!({
+            "dev": mf.dev,
+            "ino": mf.ino,
+            "size_bytes": mf.size_bytes,
+            "sha256": revision.sha256(),
+        });
+        let dry_run = !self.current_subtitles_cfg().live_enabled;
+        let mut force_requeue = false;
+        if let Some(ref prev) = previous {
+            let same_rev = prev
+                .detail_json
+                .get("file_revision")
+                .and_then(Value::as_str)
+                == Some(file_revision.as_str());
+            if prev.status == PostProcessJobStatus::Planned && !dry_run {
+                // Promote planned job to queued while updating revision metadata.
+            } else if same_rev
+                && matches!(
+                    prev.status,
+                    PostProcessJobStatus::RetryWait
+                        | PostProcessJobStatus::Succeeded
+                        | PostProcessJobStatus::Blocked
+                )
+            {
+                return;
+            } else if !same_rev && !dry_run {
+                force_requeue = true;
+            }
+        }
+
         let mut spec = EnqueuePostprocessJob::new(
-            format!("bazarr:fetch:{media_file_id}"),
+            job_id,
             "subtitles",
             PostProcessJobKind::SubtitleFetch,
             dry_run,
@@ -822,11 +1276,17 @@ impl SubtitleModule {
         spec.priority = 70;
         spec.max_attempts = 5;
         spec.inode_lock_checked = true;
-        spec.detail_json = json!({ "season": eff_s, "episode": eff_e });
+        spec.force_requeue = force_requeue;
+        spec.detail_json = json!({
+            "season": eff_s,
+            "episode": eff_e,
+            "file_revision": file_revision,
+            "media_fingerprint": media_fingerprint,
+        });
 
         match enqueue_or_requeue_postprocess_job(&self.db, &spec).await {
-            Ok(_) => {
-                if !dry_run {
+            Ok(rec) => {
+                if !dry_run && rec.status == PostProcessJobStatus::Queued {
                     self.notify_wakeup();
                 }
             }
@@ -1103,7 +1563,7 @@ fn sidecar_to_track_state(media_file_id: &str, sc: &ParsedSidecarMetadata) -> Su
     }
 }
 
-fn merge_sidecar_rows(
+pub fn merge_sidecar_rows(
     media_file_id: &str,
     catalog_item_id: &str,
     disk_sidecars: &[ParsedSidecarMetadata],
@@ -1153,11 +1613,180 @@ mod tests {
     use super::*;
     use crate::providers::OpenSubtitlesV1Provider;
     use crate::subtitles::probe_container_embedded_subtitles;
-    use crate::worker::get_postprocess_job;
-    use monarr_core::{mediainfo_fingerprint, CatalogItem, MediaSubtitleTrack};
+    use monarr_core::{mediainfo_fingerprint, CatalogItem, MediaInfoSummary, MediaSubtitleTrack};
     use monarr_db::MediaFileEntry;
     use monarr_kernel::HttpClientPool;
     use tempfile::tempdir;
+
+    async fn cached_movie(db: &Database, root: &Path) -> Result<MediaFileEntry> {
+        let path = root.join("Cached.mkv");
+        std::fs::write(&path, b"cached-movie")?;
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "cached".into(),
+            kind: MediaKind::Movie,
+            title: "Cached".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: root.to_owned(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let file = MediaFileEntry::discovered("cached", path.clone(), &std::fs::metadata(&path)?);
+        db.register_discovered_media(&[item], vec![file.clone()])
+            .await?;
+        db.save_verified_mediainfo(
+            &file.id,
+            &MediaInfoSummary {
+                subtitle_tracks: vec![MediaSubtitleTrack {
+                    stream_index: 2,
+                    codec: "subrip".into(),
+                    language: Some("en".into()),
+                    title: None,
+                    default: true,
+                    forced: false,
+                    hearing_impaired: false,
+                }],
+                ..Default::default()
+            },
+            &crate::subtitles::file_mediainfo_fingerprint(&path).unwrap(),
+        )
+        .await?;
+        Ok(file)
+    }
+
+    struct IndividualChecks {
+        deny: bool,
+    }
+    #[async_trait]
+    impl monarr_core::ByteVerificationAdmission for IndividualChecks {
+        async fn acquire_byte_verify(
+            &self,
+            interactive: bool,
+        ) -> Result<monarr_core::ByteVerifyPermit> {
+            if interactive && self.deny {
+                return Err(MonarrError::RateLimited {
+                    retry_after_ms: 100,
+                });
+            }
+            Ok(Box::new(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn item_track_listing_uses_passive_evidence_and_ignores_drift() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let file = cached_movie(&db, dir.path()).await?;
+        let path = dir.path().join("Cached.es.srt");
+        std::fs::write(&path, b"subtitles")?;
+        let id = file.id.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO subtitle_tracks (id, media_file_id, catalog_item_id, path, language,
+                     format, hearing_impaired, created_at, updated_at)
+                 VALUES ('valid',?1,'cached',?2,'es','srt',0,'now','now')",
+                params![id, path.to_string_lossy()],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: true }));
+        let listing = list_item_tracks(&db, &file.catalog_item_id).await?;
+        assert_eq!(listing.len(), 1);
+        let probe = listing[0].probe.as_ref().unwrap();
+        assert_eq!(probe.tracks[0].language.as_deref(), Some("en"));
+        assert_eq!(listing[0].sidecars[0].language.as_deref(), Some("es"));
+        assert_eq!(listing[0].tracks[0].id, "valid");
+        assert!(db.verified_media_file(&file.id).await.is_err());
+
+        std::fs::write(&file.path, b"changed file")?;
+        let listing = list_item_tracks(&db, &file.catalog_item_id).await?;
+        assert!(listing[0].probe.is_none());
+        assert_eq!(listing[0].sidecars.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn import_event_requires_verified_owner_and_no_held_publication() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let file = cached_movie(&db, dir.path()).await?;
+        let module = SubtitleModule::new(db.clone(), vec!["es".into()]).with_subtitles_config(
+            SubtitlesModuleConfig {
+                live_enabled: true,
+                ..Default::default()
+            },
+        );
+        let job_id = format!("bazarr:fetch:{}", file.id);
+        module
+            .enqueue_fetch_job_for_media_file("old-owner", &file.id, None, None)
+            .await;
+        assert!(get_postprocess_job(&db, &job_id).await?.is_none());
+
+        let hold = "publication.subtitle.v1.test";
+        db.set_kv(hold, &json!({"media_file_id":file.id, "state":"held"}))
+            .await?;
+        module
+            .enqueue_fetch_job_for_media_file(&file.catalog_item_id, &file.id, None, None)
+            .await;
+        assert!(get_postprocess_job(&db, &job_id).await?.is_none());
+
+        db.set_kv(hold, &json!({"media_file_id":file.id, "state":"done"}))
+            .await?;
+        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: true }));
+        module
+            .enqueue_fetch_job_for_media_file(&file.catalog_item_id, &file.id, None, None)
+            .await;
+        assert!(get_postprocess_job(&db, &job_id).await?.is_none());
+        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: false }));
+        module
+            .enqueue_fetch_job_for_media_file(&file.catalog_item_id, &file.id, None, None)
+            .await;
+        let job = get_postprocess_job(&db, &job_id).await?.unwrap();
+        assert_eq!(job.status, PostProcessJobStatus::Queued);
+        assert_eq!(
+            job.detail_json["media_fingerprint"]["sha256"],
+            Database::capture_media_revision(&file).await?.sha256()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scan_library_uses_index_for_cached_coverage_but_verifies_before_any_job() -> Result<()>
+    {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let file = cached_movie(&db, dir.path()).await?;
+        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: true }));
+
+        let module = SubtitleModule::new(db.clone(), vec!["en".into()]);
+        let covered = module.scan_library(false).await?;
+        assert_eq!(covered.scanned_files, 1);
+        assert_eq!(covered.missing_count, 0);
+        assert_eq!(
+            covered.items[0].present[0].provider.as_deref(),
+            Some("embedded")
+        );
+        module.update_config(vec!["es".into()], None);
+        for dry_run in [true, false] {
+            assert!(matches!(
+                module.scan_library(dry_run).await,
+                Err(MonarrError::RateLimited { .. })
+            ));
+            assert!(
+                get_postprocess_job(&db, &format!("bazarr:fetch:{}", file.id))
+                    .await?
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn scan_library_caches_dry_run_and_skips_embedded_probe_when_sidecars_cover_langs() {
@@ -1191,19 +1820,32 @@ mod tests {
         .unwrap();
         db.insert_media_file(&MediaFileEntry {
             id: "mf-1".into(),
-            catalog_item_id: "tv-1".into(),
-            path: mkv_path.clone(),
-            size_bytes: 8,
-            dev: 1,
-            ino: 1,
             quality_label: "WEB-1080p".into(),
             score: 100,
-            source_info_hash: None,
-            imported_at: now,
+            ..MediaFileEntry::discovered(
+                "tv-1",
+                mkv_path.clone(),
+                &std::fs::metadata(&mkv_path).unwrap(),
+            )
         })
         .await
         .unwrap();
 
+        // A saved non-default profile must not replace either the default
+        // English seed or this installation's configured languages.
+        let alternative = SubtitleLanguageProfile {
+            id: "alt".into(),
+            name: "Japanese".into(),
+            is_default: false,
+            items: vec![LanguageProfileItem {
+                lang: "ja".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::providers::upsert_subtitle_language_profile(&db, &alternative)
+            .await
+            .unwrap();
         let module = SubtitleModule::new(db.clone(), vec!["en".into()]);
         let rep1 = module.scan_library(true).await.unwrap();
         assert_eq!(rep1.scanned_files, 1);
@@ -1220,14 +1862,36 @@ mod tests {
             vec!["en".to_string(), "es".to_string()]
         );
 
-        // Repeated dry_run scan hits 60s scan_cache even if DB changes.
-        db.delete_catalog_item("tv-1").await.unwrap();
+        crate::providers::set_item_subtitle_profile(&db, "tv-1", Some("alt"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            module
+                .resolve_scan_profile("tv-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .items[0]
+                .lang,
+            "ja"
+        );
+        // A legacy mapping without independent evidence must not enqueue a
+        // download even if a cached preview reported missing subtitles.
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM media_file_revisions", [])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
         let rep3 = module.scan_library(true).await.unwrap();
         assert_eq!(rep3.scanned_files, 1);
 
         // Non-dry-run bypasses and clears scan_cache.
         let rep4 = module.scan_library(false).await.unwrap();
         assert_eq!(rep4.scanned_files, 0);
+        assert_eq!(rep4.queued_count, 0);
+        assert_eq!(module.scan_library(true).await.unwrap().scanned_files, 0);
     }
 
     #[tokio::test]
@@ -1275,15 +1939,13 @@ mod tests {
         .unwrap();
         db.insert_media_file(&MediaFileEntry {
             id: "mf-mov".into(),
-            catalog_item_id: "mov-1".into(),
-            path: movie_path.clone(),
-            size_bytes: 29,
-            dev: 1,
-            ino: 1,
             quality_label: "1080p".into(),
             score: 100,
-            source_info_hash: None,
-            imported_at: now,
+            ..MediaFileEntry::discovered(
+                "mov-1",
+                movie_path.clone(),
+                &std::fs::metadata(&movie_path).unwrap(),
+            )
         })
         .await
         .unwrap();
@@ -1309,15 +1971,13 @@ mod tests {
         .unwrap();
         db.insert_media_file(&MediaFileEntry {
             id: "mf-feed".into(),
-            catalog_item_id: "feed-1".into(),
-            path: feed_path,
-            size_bytes: 8,
-            dev: 1,
-            ino: 2,
             quality_label: "1080p".into(),
             score: 100,
-            source_info_hash: None,
-            imported_at: now,
+            ..MediaFileEntry::discovered(
+                "feed-1",
+                feed_path.clone(),
+                &std::fs::metadata(&feed_path).unwrap(),
+            )
         })
         .await
         .unwrap();
@@ -1403,15 +2063,13 @@ mod tests {
         .unwrap();
         db.insert_media_file(&MediaFileEntry {
             id: "mf-9".into(),
-            catalog_item_id: "mov-9".into(),
-            path: movie_path,
-            size_bytes: 11,
-            dev: 1,
-            ino: 9,
             quality_label: "1080p".into(),
             score: 100,
-            source_info_hash: None,
-            imported_at: now,
+            ..MediaFileEntry::discovered(
+                "mov-9",
+                movie_path.clone(),
+                &std::fs::metadata(&movie_path).unwrap(),
+            )
         })
         .await
         .unwrap();
@@ -1561,15 +2219,13 @@ mod tests {
         .unwrap();
         db.insert_media_file(&MediaFileEntry {
             id: "mf-ep3".into(),
-            catalog_item_id: "tv-1883".into(),
-            path: mkv_path,
-            size_bytes: 7,
-            dev: 1,
-            ino: 3,
             quality_label: "1080p".into(),
             score: 100,
-            source_info_hash: None,
-            imported_at: now,
+            ..MediaFileEntry::discovered(
+                "tv-1883",
+                mkv_path.clone(),
+                &std::fs::metadata(&mkv_path).unwrap(),
+            )
         })
         .await
         .unwrap();
@@ -1629,6 +2285,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scan_library_schedules_upgrade_only_once_and_preserves_manual_evidence() {
+        use crate::providers::upsert_subtitle_track;
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let video = dir.path().join("Movie.mkv");
+        let subtitle = dir.path().join("Movie.en.srt");
+        std::fs::write(&video, b"sample").unwrap();
+        std::fs::write(&subtitle, b"1\n00:00:00,500 --> 00:00:01,000\nHi\n").unwrap();
+        let file =
+            MediaFileEntry::discovered("movie", video.clone(), &std::fs::metadata(&video).unwrap());
+        let revision = Database::capture_media_revision(&file).await.unwrap();
+        let path = subtitle.clone();
+        db.with_conn(move |conn| {
+            let stamp = fmt_utc(Utc::now());
+            conn.execute(
+                "INSERT INTO catalog_items(id,kind,title,root_path,status,created_at,updated_at)
+                 VALUES ('movie','movie','Movie',?1,'available',?2,?2)",
+                params![video.parent().unwrap().to_string_lossy(), stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_files(id,catalog_item_id,path,size_bytes,imported_at,dev,ino)
+                 VALUES ('video','movie',?1,6,?2,?3,?4)",
+                params![
+                    video.to_string_lossy(),
+                    stamp,
+                    file.dev as i64,
+                    file.ino as i64
+                ],
+            )
+            .unwrap();
+            revision.record(conn, "video")?;
+            conn.execute(
+                "INSERT INTO item_subtitle_profiles(catalog_item_id,profile_id,updated_at)
+                 VALUES ('movie','default-en',?1)",
+                params![stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO subtitle_tracks(id,media_file_id,catalog_item_id,path,language,
+                 format,provider,score,created_at,updated_at)
+                 VALUES ('en','video','movie',?1,'en','srt','podnapisi',81,?2,?2)",
+                params![path.to_string_lossy(), stamp],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let module = SubtitleModule::new(db.clone(), vec!["en".into()]);
+        let job_id = "bazarr:upgrade:video";
+        let preview = module.scan_library(true).await.unwrap();
+        assert_eq!(
+            (
+                preview.missing_count,
+                preview.upgrade_count,
+                preview.queued_count
+            ),
+            (0, 1, 0)
+        );
+        module.run_periodic_sweep().await;
+        assert!(get_postprocess_job(&db, job_id).await.unwrap().is_none());
+        let module = module.with_subtitles_config(SubtitlesModuleConfig {
+            live_enabled: true,
+            ..Default::default()
+        });
+        module.run_periodic_sweep().await;
+        let job = get_postprocess_job(&db, job_id).await.unwrap().unwrap();
+        assert_eq!(job.status, PostProcessJobStatus::Queued);
+        assert_eq!(job.job_kind, "subtitle_upgrade_sweep");
+        assert_eq!(job.detail_json["upgrade_slots"][0]["existing_score"], 81);
+        assert_eq!(
+            job.detail_json["track_revisions"]["en"],
+            json!(subtitle_file_revision(&subtitle))
+        );
+        assert_eq!(module.scan_library(false).await.unwrap().queued_count, 0);
+        let mut track = list_subtitle_tracks_for_file(&db, "video")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        track.provider = Some("manual_upload".into());
+        upsert_subtitle_track(&db, &track).await.unwrap();
+        track.provider = Some("disk".into());
+        track.score = None;
+        upsert_subtitle_track(&db, &track).await.unwrap();
+        let tracked = list_subtitle_tracks_for_file(&db, "video")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(tracked.provider.as_deref(), Some("manual_upload"));
+        assert_eq!(tracked.score, Some(81));
+        assert_eq!(module.scan_library(false).await.unwrap().upgrade_count, 0);
+        assert_eq!(
+            std::fs::read(&subtitle).unwrap(),
+            b"1\n00:00:00,500 --> 00:00:01,000\nHi\n"
+        );
+    }
+
+    #[tokio::test]
     async fn periodic_sweep_runs_when_provider_enabled_and_skips_when_locked_or_disabled() {
         let dir = tempdir().unwrap();
         let db = Database::open(&dir.path().join("sweep.db")).unwrap();
@@ -1653,21 +2410,19 @@ mod tests {
         .unwrap();
         db.insert_media_file(&MediaFileEntry {
             id: "mf-s".into(),
-            catalog_item_id: "mov-s".into(),
-            path: mv,
-            size_bytes: 2,
-            dev: 1,
-            ino: 1,
             quality_label: "1080p".into(),
             score: 100,
-            source_info_hash: None,
-            imported_at: now,
+            ..MediaFileEntry::discovered("mov-s", mv.clone(), &std::fs::metadata(&mv).unwrap())
         })
         .await
         .unwrap();
 
         // 1. Mutation lock active -> sweep must skip cleanly.
         let locked_mod = SubtitleModule::new(db.clone(), vec!["en".into()])
+            .with_subtitles_config(SubtitlesModuleConfig {
+                live_enabled: true,
+                ..Default::default()
+            })
             .with_mutation_lock_check(Arc::new(|| true))
             .with_sweep_schedule(Duration::from_millis(15), Duration::from_secs(60));
         let c1 = CancellationToken::new();
@@ -1700,6 +2455,10 @@ mod tests {
         .await
         .unwrap();
         let no_prov_mod = SubtitleModule::new(db.clone(), vec!["en".into()])
+            .with_subtitles_config(SubtitlesModuleConfig {
+                live_enabled: true,
+                ..Default::default()
+            })
             .with_sweep_schedule(Duration::from_millis(15), Duration::from_secs(60));
         let c2 = CancellationToken::new();
         let h2 = tokio::spawn({
@@ -1735,6 +2494,10 @@ mod tests {
             w_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         let live_mod = SubtitleModule::new(db.clone(), vec!["en".into()])
+            .with_subtitles_config(SubtitlesModuleConfig {
+                live_enabled: true,
+                ..Default::default()
+            })
             .with_wakeup_notify(notify)
             .with_sweep_schedule(Duration::from_millis(15), Duration::from_secs(60));
         let c3 = CancellationToken::new();
@@ -1755,5 +2518,466 @@ mod tests {
         assert_eq!(job.status, PostProcessJobStatus::Queued);
         c3.cancel();
         h3.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_library_holds_new_claims_when_subtitle_publication_is_held() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("held_scan.db")).unwrap();
+        let now = Utc::now();
+        let mv = dir.path().join("Held.2025.mkv");
+        std::fs::write(&mv, b"held-video").unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "mov-held".into(),
+            kind: MediaKind::Movie,
+            title: "Held".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&MediaFileEntry {
+            id: "mf-held".into(),
+            quality_label: "1080p".into(),
+            score: 100,
+            ..MediaFileEntry::discovered("mov-held", mv.clone(), &std::fs::metadata(&mv).unwrap())
+        })
+        .await
+        .unwrap();
+        db.set_kv(
+            "publication.subtitle.v1.held_test",
+            &json!({
+                "media_file_id": "mf-held",
+                "state": "held",
+                "hold_reason": "missing subtitle publication receipt identity"
+            }),
+        )
+        .await
+        .unwrap();
+
+        let module = SubtitleModule::new(db.clone(), vec!["en".into()]);
+        let rep1 = module.scan_library(false).await.unwrap();
+        let rep2 = module.scan_library(false).await.unwrap();
+        assert_eq!(rep1.queued_count, 0);
+        assert_eq!(rep2.queued_count, 0);
+        assert!(get_postprocess_job(&db, "bazarr:fetch:mf-held")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn update_subtitles_config_reloads_live_policy_on_running_module_and_preserves_settings()
+    {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("live_policy_reload.db")).unwrap();
+        let now = Utc::now();
+        let now_s = fmt_utc(now);
+
+        let insert_movie = |id: &str, mf_id: &str, path: &PathBuf| {
+            let id = id.to_string();
+            let mf_id = mf_id.to_string();
+            let path = path.clone();
+            let db = db.clone();
+            async move {
+                db.upsert_catalog_item(&CatalogItem {
+                    id: id.clone(),
+                    kind: MediaKind::Movie,
+                    title: id.clone(),
+                    year: Some(2025),
+                    external_id: None,
+                    monitored: true,
+                    quality_profile: "default".into(),
+                    root_path: path.parent().unwrap().to_path_buf(),
+                    status: "available".into(),
+                    metadata_json: json!({}),
+                    created_at: now,
+                    updated_at: now,
+                })
+                .await
+                .unwrap();
+                db.insert_media_file(&MediaFileEntry {
+                    id: mf_id,
+                    quality_label: "1080p".into(),
+                    score: 100,
+                    ..MediaFileEntry::discovered(
+                        &id,
+                        path.clone(),
+                        &std::fs::metadata(&path).unwrap(),
+                    )
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        // Phase 1 files: mf-live-1 (missing sub) and mf-upg-1 (upgrade candidate).
+        let mv1 = dir.path().join("Movie1.mkv");
+        let upg1 = dir.path().join("Upgrade1.mkv");
+        let upg1_srt = dir.path().join("Upgrade1.en.srt");
+        std::fs::write(&mv1, b"mv1").unwrap();
+        std::fs::write(&upg1, b"upg1").unwrap();
+        std::fs::write(&upg1_srt, b"1\n00:00:00,500 --> 00:00:01,000\nHi\n").unwrap();
+        insert_movie("mov-live-1", "mf-live-1", &mv1).await;
+        insert_movie("mov-upg-1", "mf-upg-1", &upg1).await;
+        let upg1_srt_s = upg1_srt.to_string_lossy().to_string();
+        let stamp = now_s.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO item_subtitle_profiles(catalog_item_id,profile_id,updated_at)
+                 VALUES ('mov-upg-1','default-en',?1)",
+                params![stamp],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO subtitle_tracks(id,media_file_id,catalog_item_id,path,language,
+                 format,provider,score,created_at,updated_at)
+                 VALUES ('trk-upg-1','mf-upg-1','mov-upg-1',?1,'en','srt','podnapisi',81,?2,?2)",
+                params![upg1_srt_s, stamp],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let events = EventBus::default();
+        let notify = Arc::new(Notify::new());
+        let module = SubtitleModule::new(db.clone(), vec!["en".into(), "es".into()])
+            .with_api_key(Some("os-key-keep".into()))
+            .with_events(events.clone())
+            .with_wakeup_notify(Arc::clone(&notify))
+            .with_subtitles_config(SubtitlesModuleConfig {
+                live_enabled: true,
+                ..Default::default()
+            })
+            .with_sweep_schedule(Duration::from_millis(15), Duration::from_millis(30));
+
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn({
+            let m = module.clone();
+            let c = cancel.child_token();
+            async move { m.run(c).await }
+        });
+
+        // 1. Enabled pass: periodic sweep queues fetch + upgrade and wakes worker.
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .expect("initial live sweep notified worker");
+        assert_eq!(
+            get_postprocess_job(&db, "bazarr:fetch:mf-live-1")
+                .await
+                .unwrap()
+                .expect("fetch job queued")
+                .status,
+            PostProcessJobStatus::Queued
+        );
+        assert_eq!(
+            get_postprocess_job(&db, "bazarr:upgrade:mf-upg-1")
+                .await
+                .unwrap()
+                .expect("upgrade job queued")
+                .status,
+            PostProcessJobStatus::Queued
+        );
+
+        // 2. Reload to live_enabled = false on the same instance while run() is active.
+        module.update_subtitles_config(SubtitlesModuleConfig {
+            live_enabled: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            module.current_opensubtitles_api_key().as_deref(),
+            Some("os-key-keep")
+        );
+        assert_eq!(
+            module.current_languages(),
+            vec!["en".to_string(), "es".to_string()]
+        );
+
+        let mv2 = dir.path().join("Movie2.mkv");
+        let upg2 = dir.path().join("Upgrade2.mkv");
+        let upg2_srt = dir.path().join("Upgrade2.en.srt");
+        std::fs::write(&mv2, b"mv2").unwrap();
+        std::fs::write(&upg2, b"upg2").unwrap();
+        std::fs::write(&upg2_srt, b"1\n00:00:00,500 --> 00:00:01,000\nHi\n").unwrap();
+        insert_movie("mov-live-2", "mf-live-2", &mv2).await;
+        insert_movie("mov-upg-2", "mf-upg-2", &upg2).await;
+        let upg2_srt_s = upg2_srt.to_string_lossy().to_string();
+        let stamp2 = now_s.clone();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO item_subtitle_profiles(catalog_item_id,profile_id,updated_at)
+                 VALUES ('mov-upg-2','default-en',?1)",
+                params![stamp2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO subtitle_tracks(id,media_file_id,catalog_item_id,path,language,
+                 format,provider,score,created_at,updated_at)
+                 VALUES ('trk-upg-2','mf-upg-2','mov-upg-2',?1,'en','srt','podnapisi',81,?2,?2)",
+                params![upg2_srt_s, stamp2],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        events.publish(MonarrEvent::MediaProbed {
+            catalog_item_id: "mov-live-2".into(),
+            media_file_id: "mf-live-2".into(),
+            kind: MediaKind::Movie,
+            at: Utc::now(),
+        });
+
+        // No wakeup should occur across multiple sweep intervals while disabled.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(90), notify.notified())
+                .await
+                .is_err(),
+            "disabled pass must not wake worker"
+        );
+        let fetch2 = get_postprocess_job(&db, "bazarr:fetch:mf-live-2")
+            .await
+            .unwrap()
+            .expect("event enqueue creates Planned job when live_enabled=false");
+        assert_eq!(fetch2.status, PostProcessJobStatus::Planned);
+        assert!(fetch2.dry_run);
+        assert!(get_postprocess_job(&db, "bazarr:upgrade:mf-upg-2")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Explicit planning remains Planned.
+        let planned_scan = module.scan_library(true).await.unwrap();
+        assert_eq!(planned_scan.queued_count, 0);
+        assert_eq!(
+            get_postprocess_job(&db, "bazarr:fetch:mf-live-2")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            PostProcessJobStatus::Planned
+        );
+
+        // 3. Reload back to live_enabled = true on the same instance.
+        module.update_subtitles_config(SubtitlesModuleConfig {
+            live_enabled: true,
+            ..Default::default()
+        });
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .expect("re-enabled live sweep notified worker");
+        let fetch2_live = get_postprocess_job(&db, "bazarr:fetch:mf-live-2")
+            .await
+            .unwrap()
+            .expect("fetch job queued after re-enable");
+        assert_eq!(fetch2_live.status, PostProcessJobStatus::Queued);
+        assert!(!fetch2_live.dry_run);
+        let upg2_live = get_postprocess_job(&db, "bazarr:upgrade:mf-upg-2")
+            .await
+            .unwrap()
+            .expect("upgrade job queued after re-enable");
+        assert_eq!(upg2_live.status, PostProcessJobStatus::Queued);
+
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_library_second_sweep_unchanged_revision_or_cooldown_schedules_zero_duplicates() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("subtitles_dedup.db")).unwrap();
+        let now = Utc::now();
+        let movie_path = dir.path().join("Dedup.2026.mkv");
+        std::fs::write(&movie_path, b"video-revision-v1").unwrap();
+
+        db.upsert_catalog_item(&CatalogItem {
+            id: "mov-dedup".into(),
+            kind: MediaKind::Movie,
+            title: "Dedup".into(),
+            year: Some(2026),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        let mf = MediaFileEntry {
+            id: "mf-dedup".into(),
+            quality_label: "1080p".into(),
+            score: 100,
+            ..MediaFileEntry::discovered(
+                "mov-dedup",
+                movie_path.clone(),
+                &std::fs::metadata(&movie_path).unwrap(),
+            )
+        };
+        db.insert_media_file(&mf).await.unwrap();
+        let rev_db = Database::capture_media_revision(&mf).await.unwrap();
+        let expected_sha = rev_db.sha256();
+        db.with_conn(move |conn| rev_db.record(conn, "mf-dedup"))
+            .await
+            .unwrap();
+
+        let module = SubtitleModule::new(db.clone(), vec!["en".into()]);
+        let expected_rev = subtitle_file_revision(&movie_path).unwrap();
+
+        // 1. First live sweep enqueues 1 job bound to file_revision and media_fingerprint.
+        let rep1 = module.scan_library(false).await.unwrap();
+        assert_eq!(rep1.missing_count, 1);
+        assert_eq!(rep1.queued_count, 1);
+        let job = get_postprocess_job(&db, "bazarr:fetch:mf-dedup")
+            .await
+            .unwrap()
+            .expect("fetch job enqueued");
+        assert_eq!(job.detail_json["file_revision"], json!(expected_rev));
+        assert_eq!(
+            job.detail_json["media_fingerprint"]["sha256"],
+            json!(expected_sha)
+        );
+
+        // 2. Second sweep while queued schedules zero duplicate jobs.
+        let rep2 = module.scan_library(false).await.unwrap();
+        assert_eq!(rep2.queued_count, 0);
+
+        // 3. Second sweep while in RetryWait (cooldown) preserves cooldown and schedules zero jobs.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE postprocess_jobs
+                 SET status = 'retry_wait', attempts = 2, next_run_at = '2099-01-01T00:00:00Z'
+                 WHERE id = 'bazarr:fetch:mf-dedup'",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let rep3 = module.scan_library(false).await.unwrap();
+        assert_eq!(rep3.queued_count, 0);
+        let cooldown_job = get_postprocess_job(&db, "bazarr:fetch:mf-dedup")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cooldown_job.status, PostProcessJobStatus::RetryWait);
+        assert_eq!(cooldown_job.attempts, 2);
+
+        // 4. Second sweep after Succeeded with unchanged file_revision schedules zero duplicates.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE postprocess_jobs SET status = 'succeeded' WHERE id = 'bazarr:fetch:mf-dedup'",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let rep4 = module.scan_library(false).await.unwrap();
+        assert_eq!(rep4.queued_count, 0);
+
+        // 5. Also verify event helper enqueue_fetch_job_for_media_file does not duplicate on unchanged revision.
+        module
+            .enqueue_fetch_job_for_media_file("mov-dedup", "mf-dedup", None, None)
+            .await;
+        let still_done = get_postprocess_job(&db, "bazarr:fetch:mf-dedup")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_done.status, PostProcessJobStatus::Succeeded);
+
+        // A normal sweep may revisit yesterday's still missing slot once,
+        // while a repeated same-day sweep leaves the job alone.
+        module.update_subtitles_config(SubtitlesModuleConfig {
+            live_enabled: true,
+            ..Default::default()
+        });
+        db.with_conn(|conn| {
+            conn.execute(r#"UPDATE postprocess_jobs SET result_json='{"evaluated_languages":["en"]}', finished_at='2020-01-01T00:00:00Z' WHERE id='bazarr:fetch:mf-dedup'"#, []).unwrap();
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(
+            module
+                .scan_library_with_live_guard(false, true)
+                .await
+                .unwrap()
+                .queued_count,
+            1
+        );
+        assert_eq!(
+            module
+                .scan_library_with_live_guard(false, true)
+                .await
+                .unwrap()
+                .queued_count,
+            0
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE postprocess_jobs SET status='succeeded' WHERE id='bazarr:fetch:mf-dedup'",
+                [],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 6. Changing the verified file revision (disk + registered media revision) allows a new sweep to schedule cleanly.
+        std::fs::write(&movie_path, b"video-revision-v2-different-bytes").unwrap();
+        let mf_v2 = MediaFileEntry {
+            id: "mf-dedup".into(),
+            quality_label: "1080p".into(),
+            score: 100,
+            ..MediaFileEntry::discovered(
+                "mov-dedup",
+                movie_path.clone(),
+                &std::fs::metadata(&movie_path).unwrap(),
+            )
+        };
+        let rev_v2 = Database::capture_media_revision(&mf_v2).await.unwrap();
+        let (v2_size, v2_dev, v2_ino) =
+            (mf_v2.size_bytes as i64, mf_v2.dev as i64, mf_v2.ino as i64);
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE media_files SET size_bytes = ?1, dev = ?2, ino = ?3 WHERE id = 'mf-dedup'",
+                monarr_db::rusqlite::params![v2_size, v2_dev, v2_ino],
+            )
+            .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM media_file_revisions WHERE media_file_id = 'mf-dedup'",
+                [],
+            )
+            .map_err(|e| monarr_core::MonarrError::Database(e.to_string()))?;
+            rev_v2.record(conn, "mf-dedup")
+        })
+        .await
+        .unwrap();
+        let rep5 = module.scan_library(false).await.unwrap();
+        assert_eq!(rep5.queued_count, 1);
+        let updated_job = get_postprocess_job(&db, "bazarr:fetch:mf-dedup")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_job.status, PostProcessJobStatus::Queued);
+        assert_ne!(
+            updated_job.detail_json["file_revision"],
+            json!(expected_rev)
+        );
     }
 }

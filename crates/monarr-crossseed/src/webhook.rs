@@ -359,10 +359,11 @@ pub async fn dispatch_webhook(
                     continue;
                 }
                 if let Ok(bytes) = indexer_source
-                    .download_torrent_bytes(
+                    .download_torrent_bytes_with_intent(
                         Some(&cand.indexer_id),
                         &cand.download_url,
                         DEFAULT_MAX_TORRENT_BYTES,
+                        IndexerSearchIntent::CrossSeed,
                     )
                     .await
                 {

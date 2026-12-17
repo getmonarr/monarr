@@ -1,9 +1,38 @@
 mod auto_triage;
 mod email;
 mod email_template;
+#[cfg(feature = "mediaserver")]
+mod external_library;
 mod globe;
+mod helper_check;
+#[cfg(feature = "media-music")]
+mod lidarr_preview;
+mod local_status;
+#[cfg(feature = "mcp")]
+mod mcp_remote;
+#[cfg(any(
+    feature = "mediaserver",
+    feature = "media-books",
+    feature = "media-illustrated"
+))]
+mod offline_input;
+#[cfg(feature = "media-books")]
+mod readarr_preview;
+#[cfg(all(unix, feature = "reader-check"))]
+mod reader_check;
+#[cfg(any(feature = "media-books", feature = "media-illustrated"))]
+mod reader_delivery;
 mod runtime;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod snapshot;
+#[cfg(feature = "bt-external")]
+mod transfer_check;
 mod transition;
+#[cfg(all(
+    feature = "bt-external",
+    any(feature = "media-tv", feature = "media-movies")
+))]
+mod tv_check;
 
 #[cfg(target_env = "musl")]
 #[global_allocator]
@@ -39,6 +68,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[cfg(all(unix, feature = "usenet"))]
+    #[command(hide = true)]
+    UsenetWorker,
+    #[cfg(all(unix, feature = "archive"))]
+    #[command(hide = true)]
+    UsenetArchive {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+        args: Vec<String>,
+    },
+    #[cfg(all(unix, feature = "usenet"))]
+    #[command(hide = true)]
+    UsenetPar2 {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
+        args: Vec<String>,
+    },
     /// Run the unified Monarr daemon (enabled modules + Web UI/API + HTTP MCP + MediaServer)
     Serve {
         /// Optional override for web server bind address (e.g. 0.0.0.0:8787)
@@ -47,6 +91,17 @@ enum Commands {
     },
     /// Run native Model Context Protocol (MCP) server over stdio for agentic control
     Mcp,
+    /// Connect a local stdio MCP observer to an existing daemon without opening its database
+    #[cfg(feature = "mcp")]
+    McpRemote {
+        #[arg(long)]
+        endpoint: url::Url,
+        #[arg(long)]
+        credential_file: PathBuf,
+        /// For old private LAN installations only. Check the grant locally and never send the token.
+        #[arg(long)]
+        legacy_lan: bool,
+    },
     /// Generate a documented safe-by-default monarr.toml configuration file
     InitConfig {
         #[arg(short, long, default_value = "monarr.toml")]
@@ -58,6 +113,17 @@ enum Commands {
     Check,
     /// Print compiled and enabled module status as JSON
     Status,
+    /// Read-only SABnzbd or NZBGet views of native jobs via local IPC or a transfers snapshot
+    #[cfg(feature = "usenet")]
+    UsenetCompat {
+        #[arg(long, value_parser = ["sabnzbd", "nzbget"])]
+        client: String,
+        #[arg(long, value_parser = ["queue", "listgroups", "history"])]
+        view: String,
+        /// Read the JSON output of monarr transfers from stdin, without loading config
+        #[arg(long)]
+        stdin: bool,
+    },
     /// List active transfers as JSON (CLI parity with MCP monarr_transfers_list)
     Transfers {
         #[arg(long)]
@@ -69,20 +135,34 @@ enum Commands {
     GuardianAudit,
     /// List compiled and enabled modules as JSON (CLI parity with MCP monarr_modules_list)
     Modules,
-    /// Non-destructively import catalog items or indexers from Sonarr, Radarr, or Prowlarr
+    /// Non-destructively import catalog items or redacted indexers from a detached Sonarr, Radarr, or Prowlarr JSON snapshot
     ImportArr {
         /// Source app kind: sonarr | radarr | prowlarr
         #[arg(long)]
         kind: String,
-        /// Base URL of the upstream *arr instance (e.g. http://127.0.0.1:8989)
+        /// Path to a detached local JSON array snapshot (bounded 16 MiB regular file, no live HTTP)
         #[arg(long)]
-        url: String,
-        /// Upstream API key (or ARR_API_KEY env var)
-        #[arg(long, env = "ARR_API_KEY")]
-        api_key: String,
+        snapshot: PathBuf,
         /// Persist imported catalog items into Monarr's DB (omit for safe dry-run)
         #[arg(long)]
         apply: bool,
+    },
+    /// Strictly offline, in-memory Sonarr or Radarr library review under an explicit local library root
+    ReviewVideo {
+        /// Source app kind: sonarr | radarr
+        #[arg(long, value_parser = ["sonarr", "radarr"])]
+        kind: String,
+        /// Path to a detached local JSON snapshot file
+        #[arg(long)]
+        snapshot: PathBuf,
+        /// Existing local library root directory
+        #[arg(long)]
+        root: PathBuf,
+    },
+    /// Durable, digest-bound detached Sonarr or Radarr library migration (review, apply, reverse)
+    MigrateVideo {
+        #[command(subcommand)]
+        action: MigrateVideoCommands,
     },
     /// Parse and score a release title against a quality profile
     ExplainRelease {
@@ -101,6 +181,42 @@ enum Commands {
         source: Option<String>,
         #[arg(long)]
         public: bool,
+        #[arg(long, default_value = "v1")]
+        format: String,
+        #[arg(long)]
+        allow_bep52: bool,
+        #[arg(long)]
+        piece_length: Option<u64>,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        randomize_entropy: bool,
+    },
+    /// Preview or edit .torrent metadata without altering infohash unless confirmed (requires 'maker' Cargo feature)
+    EditTorrent {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(short, long)]
+        announce: Vec<String>,
+        #[arg(long)]
+        clear_announces: bool,
+        #[arg(long)]
+        comment: Option<String>,
+        #[arg(long)]
+        clear_comment: bool,
+        #[arg(long)]
+        url_list: Vec<String>,
+        #[arg(long)]
+        created_by: Option<String>,
+        #[arg(long)]
+        private: Option<bool>,
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        allow_infohash_change: bool,
     },
     /// Horizon multi-source TV & Movie schedule radar and bounded LLM curator
     Horizon {
@@ -132,7 +248,7 @@ enum Commands {
         #[arg(long)]
         default: Option<String>,
     },
-    /// Losslessly migrate transfers between backends (dry-run by default; pass --execute to apply)
+    /// Preview a torrent handoff or stage a checked, stopped copy with --execute
     BtMigrate {
         /// Source backend (qbittorrent | transmission)
         #[arg(long, default_value = "transmission")]
@@ -140,7 +256,13 @@ enum Commands {
         /// Target backend (qbittorrent | transmission)
         #[arg(long, default_value = "qbittorrent")]
         to: String,
-        /// Filter by tracker domain substring (e.g. passthepopcorn.me)
+        /// Exact client to copy from (required with --execute)
+        #[arg(long, required_if_eq("execute", "true"))]
+        source_instance_id: Option<String>,
+        /// Exact client to stage on (required with --execute)
+        #[arg(long, required_if_eq("execute", "true"))]
+        target_instance_id: Option<String>,
+        /// Filter by exact tracker domain (e.g. passthepopcorn.me)
         #[arg(long)]
         tracker: Option<String>,
         /// Restrict to specific info_hash(es), repeatable
@@ -149,13 +271,13 @@ enum Commands {
         /// Apply migration (omit for safe dry-run)
         #[arg(long)]
         execute: bool,
-        /// Remove migrated transfers from source client (torrent-only; never deletes files)
+        /// Unsupported during staging. The source is retained.
         #[arg(long)]
         remove_source: bool,
-        /// Skip piece re-hash check on target when files are verified on disk
+        /// Unsupported during staging. Target verification is mandatory.
         #[arg(long)]
         skip_hash_check: bool,
-        /// Flip tracker_routes to target backend if all migrated transfers succeed
+        /// Unsupported during staging. Routing is unchanged.
         #[arg(long)]
         flip_route: bool,
     },
@@ -228,8 +350,8 @@ enum Commands {
         /// Path to the 0600 HMAC secret file (never pass secrets as CLI flags)
         #[arg(long)]
         secret_file: Option<PathBuf>,
-        /// Monarr base URL (default: http://127.0.0.1:7878)
-        #[arg(long, default_value = "http://127.0.0.1:7878")]
+        /// Monarr base URL (default: http://127.0.0.1:8787)
+        #[arg(long, default_value = "http://127.0.0.1:8787")]
         url: String,
     },
     /// Manage pinned bare-metal qBittorrent v5.3.1 provisioning, lifecycle, upgrades, and torrents.db backups
@@ -237,9 +359,123 @@ enum Commands {
         #[command(subcommand)]
         action: QbitCommands,
     },
+    /// Read-only connectivity and storage readiness check for an existing external qBittorrent TV profile
+    #[cfg(all(feature = "bt-external", feature = "media-tv"))]
+    TvCheck {
+        /// Exact qBittorrent instance ID configured in the profile
+        #[arg(long)]
+        instance: String,
+        /// Read qBittorrent password override from stdin (bounded length, no echo)
+        #[arg(long)]
+        password_stdin: bool,
+        /// Also verify TV category save path mapping and enabled Torznab TV capabilities
+        #[arg(long)]
+        check_sources: bool,
+    },
+    /// Read-only connectivity and storage readiness check for an existing external qBittorrent Movie profile
+    #[cfg(all(feature = "bt-external", feature = "media-movies"))]
+    MovieCheck {
+        /// Exact qBittorrent instance ID configured in the profile
+        #[arg(long)]
+        instance: String,
+        /// Read qBittorrent password override from stdin (bounded length, no echo)
+        #[arg(long)]
+        password_stdin: bool,
+        /// Also verify Movie category save path mapping and enabled Torznab Movie capabilities
+        #[arg(long)]
+        check_sources: bool,
+    },
+    /// Optional read-only transfer qualification from one stdin JSON target (no config or writes)
+    #[cfg(feature = "bt-external")]
+    TransferCheck,
+    /// Resolve and invoke configured enabled ffmpeg, ffprobe, and par2 version checks (explicit, read-only)
+    HelperCheck,
+    /// Strictly offline, read-only preview of a bounded Lidarr JSON export (no network, DB, or writes)
+    #[cfg(feature = "media-music")]
+    MusicPreview {
+        /// Path to a local bounded Lidarr library JSON export file
+        #[arg(long)]
+        input: PathBuf,
+    },
+    /// Strictly offline Readarr SQLite snapshot preview or private native catalog staging (no running Readarr, no live DB/config)
+    #[cfg(feature = "media-books")]
+    ReadarrPreview {
+        /// Path to a detached Readarr SQLite snapshot file
+        #[arg(long)]
+        snapshot: PathBuf,
+        /// Stable ASCII source instance identifier
+        #[arg(long)]
+        source_instance: String,
+        /// Optional new private directory to stage monarr.db (omit for read-only dry-run)
+        #[arg(long)]
+        stage_dir: Option<PathBuf>,
+    },
+    /// Strictly offline, read-only EPUB or CBZ validation via an isolated worker
+    #[cfg(all(unix, feature = "reader-check"))]
+    ReaderCheck {
+        /// Path to a local bounded EPUB or CBZ file
+        #[arg(long)]
+        input: PathBuf,
+    },
+    #[cfg(all(unix, feature = "reader-check"))]
+    #[command(hide = true)]
+    ReaderWorker {
+        /// Archive kind: epub | cbz
+        #[arg(long, value_enum)]
+        kind: reader_check::ReaderKind,
+        /// Optional 1-based CBZ page index to extract into private scratch
+        #[arg(long)]
+        extract_page: Option<u32>,
+    },
+    /// Inspect, scan, or refresh an opt-in external Jellyfin/Emby library scope
+    #[cfg(feature = "mediaserver")]
+    ExternalLibrary {
+        #[command(subcommand)]
+        action: external_library::ExternalLibraryCommands,
+    },
+    /// Inspect or deliver reading progress to an opt-in external Komga or Audiobookshelf reader
+    #[cfg(any(feature = "media-books", feature = "media-illustrated"))]
+    ReaderDelivery(reader_delivery::ReaderDeliveryArgs),
     /// Internal isolated overlay renderer worker (reads JSON from stdin, writes JSON to stdout)
     #[command(hide = true)]
     WorkerRenderOverlay,
+}
+
+#[derive(Subcommand)]
+enum MigrateVideoCommands {
+    /// Validate a detached snapshot against the target DB and persist a digest-bound migration plan
+    Review {
+        /// Source app kind: sonarr | radarr
+        #[arg(long, value_parser = ["sonarr", "radarr"])]
+        kind: String,
+        /// Existing local library root directory
+        #[arg(long)]
+        root: PathBuf,
+        /// Path to a detached local JSON snapshot file
+        #[arg(long)]
+        snapshot: PathBuf,
+    },
+    /// Idempotently apply a reviewed migration plan bound to snapshot digest, root, and DB revision
+    Apply {
+        /// Reviewed plan identifier returned by `migrate-video review`
+        #[arg(long)]
+        plan: String,
+        /// Source app kind: sonarr | radarr
+        #[arg(long, value_parser = ["sonarr", "radarr"])]
+        kind: String,
+        /// Existing local library root directory
+        #[arg(long)]
+        root: PathBuf,
+        /// Path to the detached local JSON snapshot file
+        #[arg(long)]
+        snapshot: PathBuf,
+    },
+    /// Reverse only unmodified migration-created rows owned by the given plan
+    Reverse {
+        /// Applied plan identifier to reverse
+        #[arg(long)]
+        plan: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -599,6 +835,29 @@ enum DbCommands {
         #[arg(long)]
         force: bool,
     },
+    /// Create an offline snapshot (plaintext DB with sealed configuration) in a fresh output directory
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Snapshot {
+        /// Fresh destination directory for the snapshot (monarr.db + config.sealed.json)
+        #[arg(long)]
+        output: PathBuf,
+        /// Path to the external vault key file
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// Restore an offline snapshot (plaintext DB with sealed configuration) into a fresh output directory without activating it
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    RestoreSnapshot {
+        /// Source snapshot directory containing monarr.db and config.sealed.json
+        #[arg(long)]
+        input: PathBuf,
+        /// Fresh destination directory for restored files (monarr.db + monarr.toml.recovered)
+        #[arg(long)]
+        output: PathBuf,
+        /// Path to the external vault key file
+        #[arg(long)]
+        key_file: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -621,9 +880,12 @@ enum SecretsCommands {
     },
     /// Delete a stored secret from the vault
     Delete { key: String },
-    /// Extract BTN API key from configured Prowlarr and seal into vault as btn.api_key
+    /// Extract BTN API key from a detached Prowlarr indexer export JSON file and seal into vault as btn.api_key (live Prowlarr HTTP scraping is retired)
     ImportBtnFromProwlarr {
-        /// Probe Prowlarr and report masked hint without writing to the vault
+        /// Path to a detached Prowlarr /api/v1/indexer JSON export file (<= 16 MiB regular file, never a URL)
+        #[arg(long)]
+        from_file: Option<PathBuf>,
+        /// Parse export and report masked hint without writing to the vault
         #[arg(long)]
         dry_run: bool,
         /// Verify the imported BTN key live against BTN JSON-RPC v1 userInfo
@@ -830,6 +1092,111 @@ fn configured_worker_threads(constrained_256m: bool) -> usize {
 }
 
 fn main() -> Result<()> {
+    let cli = Cli::parse();
+    // Keep confined codecs out of the Tokio runtime, settings, vault and DB.
+    #[cfg(all(unix, feature = "archive"))]
+    if let Commands::UsenetArchive { args } = &cli.command {
+        return monarr_archive::archive_worker(args);
+    }
+    #[cfg(all(unix, feature = "usenet"))]
+    match &cli.command {
+        Commands::UsenetPar2 { args } => {
+            // Exit code 1 is reserved for repairable damage. Fatal errors must
+            // never trigger the parent's write-enabled repair pass.
+            std::process::exit(monarr_archive::parity_worker(args).unwrap_or(3).into())
+        }
+        Commands::UsenetWorker => {
+            return Ok(tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(monarr_usenet::serve_worker())?);
+        }
+        _ => {}
+    }
+    // Dispatch offline snapshot commands before Tokio bootstrap or config loading.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Commands::Db {
+        action: action @ (DbCommands::Snapshot { .. } | DbCommands::RestoreSnapshot { .. }),
+    } = &cli.command
+    {
+        match action {
+            DbCommands::Snapshot { output, key_file } => {
+                snapshot::create(&cli.config, output, key_file)?;
+            }
+            DbCommands::RestoreSnapshot {
+                input,
+                output,
+                key_file,
+            } => {
+                snapshot::restore(input, output, key_file)?;
+            }
+            _ => unreachable!(),
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "scope": "database_and_configuration",
+                "activated": false,
+            }))?
+        );
+        return Ok(());
+    }
+    #[cfg(feature = "media-music")]
+    if let Commands::MusicPreview { input } = &cli.command {
+        let out = lidarr_preview::run(input)?;
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    #[cfg(feature = "media-books")]
+    if let Commands::ReadarrPreview {
+        snapshot,
+        source_instance,
+        stage_dir,
+    } = &cli.command
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| anyhow::anyhow!("readarr-preview failed"))?;
+        let out = rt.block_on(readarr_preview::run(
+            snapshot,
+            source_instance,
+            stage_dir.as_deref(),
+        ))?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out)
+                .map_err(|_| anyhow::anyhow!("readarr-preview failed"))?
+        );
+        return Ok(());
+    }
+    #[cfg(all(unix, feature = "reader-check"))]
+    match &cli.command {
+        Commands::ReaderWorker { kind, extract_page } => {
+            return reader_check::run_worker(*kind, *extract_page)
+        }
+        Commands::ReaderCheck { input } => {
+            let out = reader_check::run(input)?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        _ => {}
+    }
+    #[cfg(feature = "bt-external")]
+    if matches!(&cli.command, Commands::TransferCheck) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| anyhow::anyhow!("transfer-check failed"))?;
+        let out = rt.block_on(transfer_check::run())?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out)
+                .map_err(|_| anyhow::anyhow!("transfer-check failed"))?
+        );
+        return Ok(());
+    }
     let budget = monarr_kernel::ContainerMemoryBudget::detect();
     let workers = configured_worker_threads(budget.constrained_256m);
     let max_blocking = if budget.constrained_256m { 6 } else { 8 };
@@ -838,13 +1205,113 @@ fn main() -> Result<()> {
         .max_blocking_threads(max_blocking)
         .enable_all()
         .build()?;
-    rt.block_on(async_main())
+    rt.block_on(async_main(cli))
 }
 
-async fn async_main() -> Result<()> {
-    let cli = Cli::parse();
+#[cfg(feature = "media-library")]
+fn sanitize_arr_import_summary(
+    summary: &monarr_media::import_arr::ArrImportSummary,
+) -> serde_json::Value {
+    serde_json::json!({
+        "source": summary.source,
+        "dry_run": summary.dry_run,
+        "discovered": summary.discovered,
+        "imported": summary.imported,
+        "items": summary.items.len(),
+        "indexers": summary.indexers.len(),
+    })
+}
 
+#[cfg(feature = "media-library")]
+fn sanitize_video_review_summary(
+    kind: monarr_media::import_arr::ArrSourceKind,
+    titles: usize,
+    files: usize,
+    quality_profiles: usize,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": kind.as_str(),
+        "titles": titles,
+        "files": files,
+        "quality_profiles": quality_profiles,
+        "dry_run": true,
+    })
+}
+
+#[cfg(feature = "media-library")]
+fn sanitize_video_migration_review_summary(
+    summary: &monarr_media::import_arr::video_migration::DetachedVideoReviewSummary,
+) -> serde_json::Value {
+    serde_json::json!({
+        "plan_id": summary.plan_id,
+        "kind": summary.kind,
+        "state": summary.state,
+        "source_digest": summary.source_digest,
+        "local_revision_before": summary.local_revision_before,
+        "planned_items": summary.planned_items,
+        "skipped_existing_items": summary.skipped_existing_items,
+        "planned_nodes": summary.planned_nodes,
+        "planned_files": summary.planned_files,
+        "planned_rules": summary.planned_rules,
+        "dry_run": summary.dry_run,
+    })
+}
+
+#[cfg(feature = "media-library")]
+fn sanitize_video_migration_apply_summary(
+    summary: &monarr_media::import_arr::video_migration::DetachedVideoApplySummary,
+) -> serde_json::Value {
+    serde_json::json!({
+        "plan_id": summary.plan_id,
+        "kind": summary.kind,
+        "state": summary.state,
+        "source_digest": summary.source_digest,
+        "local_revision_before": summary.local_revision_before,
+        "local_revision_after": summary.local_revision_after,
+        "idempotent_replay": summary.idempotent_replay,
+        "applied_items": summary.applied_items,
+        "skipped_existing_items": summary.skipped_existing_items,
+        "applied_nodes": summary.applied_nodes,
+        "applied_files": summary.applied_files,
+        "applied_rules": summary.applied_rules,
+        "dry_run": summary.dry_run,
+    })
+}
+
+#[cfg(feature = "media-library")]
+fn sanitize_video_migration_reverse_summary(
+    summary: &monarr_media::import_arr::video_migration::DetachedVideoReverseSummary,
+) -> serde_json::Value {
+    serde_json::json!({
+        "plan_id": summary.plan_id,
+        "kind": summary.kind,
+        "state": summary.state,
+        "already_reversed": summary.already_reversed,
+        "reversed_count": summary.reversed_count,
+        "preserved_modified": summary.preserved_modified,
+        "preserved_in_use": summary.preserved_in_use,
+        "local_revision_after": summary.local_revision_after,
+    })
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(all(unix, feature = "archive"))]
+        Commands::UsenetArchive { .. } => {
+            unreachable!("worker modes are dispatched before bootstrap")
+        }
+        #[cfg(all(unix, feature = "usenet"))]
+        Commands::UsenetWorker | Commands::UsenetPar2 { .. } => {
+            unreachable!("worker modes are dispatched before bootstrap")
+        }
+        #[cfg(all(unix, feature = "reader-check"))]
+        Commands::ReaderCheck { .. } | Commands::ReaderWorker { .. } => {
+            unreachable!("reader-check modes are dispatched before bootstrap")
+        }
+        #[cfg(feature = "media-books")]
+        Commands::ReadarrPreview { .. } => {
+            unreachable!("readarr-preview mode is dispatched before bootstrap")
+        }
         Commands::WorkerRenderOverlay => {
             #[cfg(feature = "collections")]
             {
@@ -879,6 +1346,11 @@ async fn async_main() -> Result<()> {
             announce,
             source,
             public,
+            format,
+            allow_bep52,
+            piece_length,
+            comment,
+            randomize_entropy,
         } => {
             #[cfg(feature = "maker")]
             {
@@ -890,7 +1362,7 @@ async fn async_main() -> Result<()> {
                         u.to_ascii_lowercase().contains("landof.tv")
                             || u.to_ascii_lowercase().contains("broadcasthe.net")
                     });
-                let opts = if is_btn && !public {
+                let mut opts = if is_btn && !public {
                     monarr_maker::MakeTorrentOptions::btn_preset(
                         input.clone(),
                         announce,
@@ -901,15 +1373,25 @@ async fn async_main() -> Result<()> {
                         input_path: input.clone(),
                         announce_urls: announce,
                         private: !public,
-                        piece_length: None,
+                        piece_length,
                         source_tag: source,
                         entropy: None,
-                        randomize_entropy: false,
-                        comment: None,
+                        randomize_entropy,
+                        comment: comment.clone(),
                         created_by: format!("Monarr/{}", env!("CARGO_PKG_VERSION")),
                     }
                 };
-                let built = monarr_maker::build_torrent(&opts)?;
+                if piece_length.is_some() {
+                    opts.piece_length = piece_length;
+                }
+                if comment.is_some() {
+                    opts.comment = comment;
+                }
+                if randomize_entropy {
+                    opts.randomize_entropy = true;
+                }
+                let built =
+                    monarr_maker::build_torrent_with_format(opts, &format, allow_bep52, true)?;
                 let out_path = output.unwrap_or_else(|| {
                     let name = input
                         .file_name()
@@ -922,7 +1404,9 @@ async fn async_main() -> Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "output": out_path,
+                        "protocol_version": format!("{:?}", built.metainfo.protocol_version).to_ascii_lowercase(),
                         "info_hash_v1": built.metainfo.info_hash_v1_hex,
+                        "info_hash_v2": built.metainfo.info_hash_v2_hex,
                         "piece_length": built.metainfo.piece_length,
                         "pieces": built.metainfo.pieces_v1.len(),
                         "private": built.metainfo.is_private,
@@ -933,15 +1417,115 @@ async fn async_main() -> Result<()> {
             }
             #[cfg(not(feature = "maker"))]
             {
-                let _ = (input, output, announce, source, public);
+                let _ = (
+                    input,
+                    output,
+                    announce,
+                    source,
+                    public,
+                    format,
+                    allow_bep52,
+                    piece_length,
+                    comment,
+                    randomize_entropy,
+                );
                 anyhow::bail!("'maker' Cargo feature is not compiled in this binary");
             }
+        }
+        Commands::EditTorrent {
+            input,
+            output,
+            announce,
+            clear_announces,
+            comment,
+            clear_comment,
+            url_list,
+            created_by,
+            private,
+            source,
+            preview,
+            allow_infohash_change,
+        } => {
+            #[cfg(feature = "maker")]
+            {
+                let raw = std::fs::read(&input)?;
+                let opts = monarr_maker::TorrentAnnounceEditOptions {
+                    announce_urls: if clear_announces {
+                        Some(Vec::new())
+                    } else if !announce.is_empty() {
+                        Some(announce)
+                    } else {
+                        None
+                    },
+                    announce_tiers: None,
+                    comment: if clear_comment {
+                        Some(None)
+                    } else {
+                        comment.map(Some)
+                    },
+                    created_by: created_by.map(Some),
+                    url_list: (!url_list.is_empty()).then_some(url_list),
+                    set_private: private,
+                    set_source_tag: source.map(Some),
+                    set_name: None,
+                    set_entropy: None,
+                    allow_infohash_change,
+                };
+                if preview {
+                    let diff = monarr_maker::inspect_torrent_edit_diff(&raw, &opts)?;
+                    println!("{}", serde_json::to_string_pretty(&diff)?);
+                    return Ok(());
+                }
+                let edited = monarr_maker::edit_torrent_announce(&raw, &opts)?;
+                let out_path = output.unwrap_or_else(|| input.clone());
+                std::fs::write(&out_path, &edited.bytes)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "output": out_path,
+                        "info_bytes_preserved": edited.info_bytes_preserved,
+                        "infohash_changed": edited.infohash_changed,
+                        "changed_info_keys": edited.changed_info_keys,
+                        "original_info_hash_v1": edited.original_info_hash_v1_hex,
+                        "new_info_hash_v1": edited.new_info_hash_v1_hex,
+                        "original_info_hash_v2": edited.original_info_hash_v2_hex,
+                        "new_info_hash_v2": edited.new_info_hash_v2_hex,
+                    }))?
+                );
+                Ok(())
+            }
+            #[cfg(not(feature = "maker"))]
+            {
+                let _ = (
+                    input,
+                    output,
+                    announce,
+                    clear_announces,
+                    comment,
+                    clear_comment,
+                    url_list,
+                    created_by,
+                    private,
+                    source,
+                    preview,
+                    allow_infohash_change,
+                );
+                anyhow::bail!("'maker' Cargo feature is not compiled in this binary");
+            }
+        }
+        Commands::HelperCheck => {
+            let cfg = MonarrConfig::load_or_default(&cli.config)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&helper_check::run(&cfg).await?)?
+            );
+            Ok(())
         }
         Commands::Check => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             let dl_roots = cfg.storage.download_roots.clone();
             let media_roots = cfg.storage.media_roots.clone();
-            let rt = MonarrRuntime::build(cfg).await?;
+            let rt = MonarrRuntime::build_for_inspection(cfg).await?;
             let quick_check = rt.db.quick_check().await?;
             let db_healthy = quick_check.len() == 1 && quick_check[0].eq_ignore_ascii_case("ok");
             let mut status = rt.status_json().await?;
@@ -980,7 +1564,11 @@ async fn async_main() -> Result<()> {
         }
         Commands::Status => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
-            let rt = MonarrRuntime::build(cfg).await?;
+            if let Some(result) = local_status::query(&cfg, local_status::Query::Status).await? {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let rt = MonarrRuntime::build_for_inspection(cfg).await?;
             let status = rt.status_json().await?;
             let modules = rt.list_modules().await;
             println!(
@@ -992,10 +1580,61 @@ async fn async_main() -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(feature = "usenet")]
+        Commands::UsenetCompat {
+            client,
+            view,
+            stdin,
+        } => {
+            use monarr_core::config::UsenetQueueDriver;
+            use std::io::Read;
+            let jobs: Vec<monarr_core::TransferInfo> = if stdin {
+                let mut input = Vec::new();
+                const MAX_SNAPSHOT: u64 = 16 << 20;
+                std::io::stdin()
+                    .lock()
+                    .take(MAX_SNAPSHOT + 1)
+                    .read_to_end(&mut input)?;
+                anyhow::ensure!(
+                    input.len() <= MAX_SNAPSHOT as usize,
+                    "snapshot exceeds 16 MiB"
+                );
+                let mut snapshot: serde_json::Value = serde_json::from_slice(&input)?;
+                let rows = snapshot
+                    .get_mut("transfers")
+                    .ok_or_else(|| anyhow::anyhow!("missing transfers"))?
+                    .take();
+                serde_json::from_value(rows)?
+            } else {
+                let cfg = MonarrConfig::load_or_default(&cli.config)?;
+                let snapshot = local_status::query(&cfg, local_status::Query::Transfers)
+                    .await?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("no running daemon, use --stdin for an offline snapshot")
+                    })?;
+                serde_json::from_value(snapshot)?
+            };
+            let driver = match client.as_str() {
+                "sabnzbd" => UsenetQueueDriver::Sabnzbd,
+                "nzbget" => UsenetQueueDriver::Nzbget,
+                _ => anyhow::bail!("unsupported queue client"),
+            };
+            let view = monarr_usenet::compat::project(driver, &view, &jobs)?;
+            println!("{}", serde_json::to_string_pretty(&view)?);
+            Ok(())
+        }
         Commands::Transfers { q, limit } => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
-            let rt = MonarrRuntime::build(cfg).await?;
-            let mut transfers = rt.list_transfers().await?;
+            let mut transfers =
+                match local_status::query(&cfg, local_status::Query::Transfers).await? {
+                    Some(result) => serde_json::from_value(result)?,
+                    None => {
+                        MonarrRuntime::build_for_inspection(cfg)
+                            .await?
+                            .list_transfers()
+                            .await?
+                    }
+                };
             if let Some(ref needle) = q {
                 let n = needle.to_ascii_lowercase();
                 transfers.retain(|t| {
@@ -1019,14 +1658,24 @@ async fn async_main() -> Result<()> {
         }
         Commands::GuardianAudit => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
-            let rt = MonarrRuntime::build(cfg).await?;
+            if let Some(result) =
+                local_status::query(&cfg, local_status::Query::GuardianAudit).await?
+            {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let rt = MonarrRuntime::build_for_inspection(cfg).await?;
             let audit = rt.guardian_audit().await?;
             println!("{}", serde_json::to_string_pretty(&audit)?);
             Ok(())
         }
         Commands::Modules => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
-            let rt = MonarrRuntime::build(cfg).await?;
+            if let Some(result) = local_status::query(&cfg, local_status::Query::Modules).await? {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+                return Ok(());
+            }
+            let rt = MonarrRuntime::build_for_inspection(cfg).await?;
             let modules = rt.list_modules().await;
             println!(
                 "{}",
@@ -1036,11 +1685,10 @@ async fn async_main() -> Result<()> {
         }
         Commands::ImportArr {
             kind,
-            url,
-            api_key,
+            snapshot,
             apply,
         } => {
-            #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+            #[cfg(feature = "media-library")]
             {
                 let src =
                     monarr_media::import_arr::ArrSourceKind::parse(&kind).ok_or_else(|| {
@@ -1048,18 +1696,169 @@ async fn async_main() -> Result<()> {
                             "unknown --kind '{kind}' (expected sonarr, radarr, or prowlarr)"
                         )
                     })?;
-                let cfg = MonarrConfig::load_or_default(&cli.config)?;
-                let db = monarr_db::Database::open(&cfg.resolved_db_path())?;
+                let db = if apply {
+                    monarr_media::import_arr::validate_arr_snapshot_file(&snapshot)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("import-arr snapshot failed"))?;
+                    let cfg = MonarrConfig::load_or_default(&cli.config)
+                        .map_err(|_| anyhow::anyhow!("import-arr failed loading configuration"))?;
+                    monarr_db::Database::open(&cfg.resolved_db_path())
+                        .map_err(|_| anyhow::anyhow!("import-arr failed opening database"))?
+                } else {
+                    monarr_db::Database::open_in_memory()
+                        .map_err(|_| anyhow::anyhow!("import-arr failed opening database"))?
+                };
                 let summary =
-                    monarr_media::import_arr::import_from_arr(src, &url, &api_key, &db, !apply)
-                        .await?;
-                println!("{}", serde_json::to_string_pretty(&summary)?);
+                    monarr_media::import_arr::import_arr_snapshot(src, &snapshot, &db, !apply)
+                        .await
+                        .map_err(|_| anyhow::anyhow!("import-arr snapshot failed"))?;
+                let sanitized = sanitize_arr_import_summary(&summary);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&sanitized)
+                        .map_err(|_| anyhow::anyhow!("import-arr failed formatting summary"))?
+                );
                 Ok(())
             }
-            #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
+            #[cfg(not(feature = "media-library"))]
             {
-                let _ = (kind, url, api_key, apply);
+                let _ = (kind, snapshot, apply);
                 anyhow::bail!("at least one 'media-*' Cargo feature is required for import-arr");
+            }
+        }
+        Commands::ReviewVideo {
+            kind,
+            snapshot,
+            root,
+        } => {
+            #[cfg(feature = "media-library")]
+            {
+                use monarr_core::MediaKind;
+                use monarr_media::import_arr::{video_review::VideoSnapshotReview, ArrSourceKind};
+
+                let (src, media_kind, tv_root, movie_root) = match kind.as_str() {
+                    "sonarr" => (
+                        ArrSourceKind::Sonarr,
+                        MediaKind::Tv,
+                        Some(root.as_path()),
+                        None,
+                    ),
+                    "radarr" => (
+                        ArrSourceKind::Radarr,
+                        MediaKind::Movie,
+                        None,
+                        Some(root.as_path()),
+                    ),
+                    _ => anyhow::bail!("unsupported --kind (expected sonarr or radarr)"),
+                };
+                let review = VideoSnapshotReview::open(tv_root, movie_root)
+                    .map_err(|_| anyhow::anyhow!("review-video failed opening review"))?;
+                let titles = review
+                    .ingest(src, &snapshot)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("review-video failed ingesting snapshot"))?;
+                let files = review
+                    .db()
+                    .list_media_files_for_kind(media_kind)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("review-video failed reading media files"))?
+                    .len();
+                let quality_profiles = review
+                    .db()
+                    .list_quality_profiles(Some(media_kind))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("review-video failed reading quality profiles"))?
+                    .len();
+                let summary = sanitize_video_review_summary(src, titles, files, quality_profiles);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary)
+                        .map_err(|_| anyhow::anyhow!("review-video failed formatting summary"))?
+                );
+                Ok(())
+            }
+            #[cfg(not(feature = "media-library"))]
+            {
+                let _ = (kind, snapshot, root);
+                anyhow::bail!("at least one 'media-*' Cargo feature is required for review-video");
+            }
+        }
+        Commands::MigrateVideo { action } => {
+            #[cfg(feature = "media-library")]
+            {
+                use monarr_media::import_arr::{
+                    video_migration::{
+                        apply_detached_video_migration, reverse_detached_video_migration,
+                        review_detached_video_migration,
+                    },
+                    ArrSourceKind,
+                };
+
+                let cfg = MonarrConfig::load_or_default(&cli.config)
+                    .map_err(|_| anyhow::anyhow!("migrate-video failed loading configuration"))?;
+                if local_status::query(&cfg, local_status::Query::Status)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("migrate-video failed checking live daemon"))?
+                    .is_some()
+                {
+                    anyhow::bail!(
+                        "cannot run migrate-video while monarr daemon is running; stop the daemon first"
+                    );
+                }
+                let db = monarr_db::Database::open(&cfg.resolved_db_path())
+                    .map_err(|_| anyhow::anyhow!("migrate-video failed opening database"))?;
+
+                let out = match action {
+                    MigrateVideoCommands::Review {
+                        kind,
+                        root,
+                        snapshot,
+                    } => {
+                        let src = ArrSourceKind::parse(&kind)
+                            .filter(|k| *k != ArrSourceKind::Prowlarr)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("unsupported --kind (expected sonarr or radarr)")
+                            })?;
+                        let summary = review_detached_video_migration(&db, src, &root, &snapshot)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("migrate-video review failed: {e}"))?;
+                        sanitize_video_migration_review_summary(&summary)
+                    }
+                    MigrateVideoCommands::Apply {
+                        plan,
+                        kind,
+                        root,
+                        snapshot,
+                    } => {
+                        let src = ArrSourceKind::parse(&kind)
+                            .filter(|k| *k != ArrSourceKind::Prowlarr)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("unsupported --kind (expected sonarr or radarr)")
+                            })?;
+                        let summary =
+                            apply_detached_video_migration(&db, &plan, src, &root, &snapshot)
+                                .await
+                                .map_err(|e| anyhow::anyhow!("migrate-video apply failed: {e}"))?;
+                        sanitize_video_migration_apply_summary(&summary)
+                    }
+                    MigrateVideoCommands::Reverse { plan } => {
+                        let summary = reverse_detached_video_migration(&db, &plan)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("migrate-video reverse failed: {e}"))?;
+                        sanitize_video_migration_reverse_summary(&summary)
+                    }
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&out)
+                        .map_err(|_| anyhow::anyhow!("migrate-video failed formatting summary"))?
+                );
+                Ok(())
+            }
+            #[cfg(not(feature = "media-library"))]
+            {
+                let _ = action;
+                anyhow::bail!("at least one 'media-*' Cargo feature is required for migrate-video");
             }
         }
         Commands::BtRoute {
@@ -1096,6 +1895,8 @@ async fn async_main() -> Result<()> {
         Commands::BtMigrate {
             from,
             to,
+            source_instance_id,
+            target_instance_id,
             tracker,
             hashes,
             execute,
@@ -1108,6 +1909,9 @@ async fn async_main() -> Result<()> {
             let req = serde_json::json!({
                 "source_backend": from,
                 "target_backend": to,
+                "source_instance_id": source_instance_id,
+                "target_instance_id": target_instance_id,
+                "start_paused": true,
                 "tracker_filter": tracker,
                 "info_hashes": hashes,
                 "dry_run": !execute,
@@ -1119,13 +1923,21 @@ async fn async_main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
             Ok(())
         }
+        #[cfg(feature = "mcp")]
+        Commands::McpRemote { endpoint, credential_file, legacy_lan } => {
+            mcp_remote::serve(&cli.config, &credential_file, endpoint, legacy_lan).await
+        }
         Commands::Mcp => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             init_logging(&cfg.general.log_level, cfg.general.log_json, true);
             #[cfg(feature = "mcp")]
             {
-                let mcp_cfg = cfg.mcp.clone();
+                #[cfg(unix)]
+                if local_status::forward_stdio(&cfg).await? {
+                    return Ok(());
+                }
                 let rt = MonarrRuntime::build(cfg).await?;
+                let mcp_cfg = rt.config.read().await.mcp.clone();
                 rt.registry.require_enabled(monarr_core::ModuleId::Mcp)?;
                 let db = rt.db.clone();
                 let server = monarr_mcp::McpServer::with_config_and_db(rt, mcp_cfg, db);
@@ -1147,8 +1959,12 @@ async fn async_main() -> Result<()> {
             init_logging(&cfg.general.log_level, cfg.general.log_json, false);
             crate::auto_triage::install_panic_capture_hook();
 
-            let rt = MonarrRuntime::build(cfg).await?;
+            let rt = MonarrRuntime::build_for_serve(cfg).await?;
             rt.registry.start_enabled().await;
+            #[cfg(unix)]
+            if let Err(error) = local_status::start(&rt).await {
+                tracing::warn!(%error, "concurrent CLI queries unavailable");
+            }
             {
                 let scan_rt = std::sync::Arc::clone(&rt);
                 let scan_cancel = rt.core_cancel.child_token();
@@ -1352,8 +2168,18 @@ async fn async_main() -> Result<()> {
             Ok(())
         }
         Commands::Secrets { action } => {
+            if let SecretsCommands::ImportBtnFromProwlarr {
+                from_file: None, ..
+            } = &action
+            {
+                return Err(retired_prowlarr_btn_import_error());
+            }
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
-            let rt = MonarrRuntime::build(cfg).await?;
+            let rt = if secrets_action_uses_local_runtime(&action) {
+                MonarrRuntime::build_for_local_secrets(cfg).await?
+            } else {
+                MonarrRuntime::build(cfg).await?
+            };
             match action {
                 SecretsCommands::List => {
                     let res = rt.secrets_list().await?;
@@ -1383,8 +2209,13 @@ async fn async_main() -> Result<()> {
                     let res = rt.secrets_delete(&key).await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                SecretsCommands::ImportBtnFromProwlarr { dry_run, verify } => {
-                    let out = import_btn_from_prowlarr(&rt, dry_run, verify).await?;
+                SecretsCommands::ImportBtnFromProwlarr {
+                    from_file,
+                    dry_run,
+                    verify,
+                } => {
+                    let out = import_btn_from_prowlarr(&rt, from_file.as_deref(), dry_run, verify)
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&out)?);
                 }
                 SecretsCommands::ExtractPasskey {
@@ -1538,6 +2369,10 @@ async fn async_main() -> Result<()> {
                         .unwrap_or_else(|| default_recovered_db_path(&db_path));
                     let report = recover_sqlite_database(&db_path, &dest, force).await?;
                     println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                DbCommands::Snapshot { .. } | DbCommands::RestoreSnapshot { .. } => {
+                    unreachable!("snapshot commands are dispatched before config load")
                 }
             }
             Ok(())
@@ -1874,6 +2709,71 @@ async fn async_main() -> Result<()> {
                 anyhow::bail!("'bt-external' Cargo feature is not compiled in this binary");
             }
         }
+        #[cfg(all(feature = "bt-external", feature = "media-tv"))]
+        Commands::TvCheck {
+            instance,
+            password_stdin,
+            check_sources,
+        } => {
+            let out = tv_check::run(
+                tv_check::CheckMedia::Tv,
+                &cli.config,
+                &instance,
+                password_stdin,
+                check_sources,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        #[cfg(all(feature = "bt-external", feature = "media-movies"))]
+        Commands::MovieCheck {
+            instance,
+            password_stdin,
+            check_sources,
+        } => {
+            let out = tv_check::run(
+                tv_check::CheckMedia::Movie,
+                &cli.config,
+                &instance,
+                password_stdin,
+                check_sources,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        #[cfg(feature = "bt-external")]
+        Commands::TransferCheck => {
+            unreachable!("transfer-check is dispatched before bootstrap")
+        }
+        #[cfg(feature = "media-music")]
+        Commands::MusicPreview { .. } => {
+            unreachable!("music-preview is dispatched before bootstrap")
+        }
+        #[cfg(feature = "mediaserver")]
+        Commands::ExternalLibrary { action } => {
+            let out = external_library::run(&cli.config, action).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        #[cfg(any(feature = "media-books", feature = "media-illustrated"))]
+        Commands::ReaderDelivery(args) => {
+            let out = reader_delivery::run(&cli.config, args).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+    }
+}
+
+fn secrets_action_uses_local_runtime(action: &SecretsCommands) -> bool {
+    match action {
+        SecretsCommands::List | SecretsCommands::Delete { .. } => true,
+        SecretsCommands::Set { verify, .. } => !*verify,
+        SecretsCommands::ImportBtnFromProwlarr {
+            from_file, verify, ..
+        } => from_file.is_some() && !*verify,
+        SecretsCommands::ExtractPasskey { from_transfers, .. } => !*from_transfers,
     }
 }
 
@@ -1966,6 +2866,81 @@ async fn recover_sqlite_database(
         );
     }
 
+    /// Returns a `-wal` or `-journal` sidecar that may still hold pages for `db`. A plain rename of
+    /// the main file would drop those pages, or let SQLite replay them onto a different file.
+    fn nonempty_sqlite_sidecar(db: &std::path::Path) -> Option<PathBuf> {
+        ["-wal", "-journal"].into_iter().find_map(|suffix| {
+            let mut side = db.as_os_str().to_os_string();
+            side.push(suffix);
+            let side = PathBuf::from(side);
+            match std::fs::symlink_metadata(&side) {
+                Ok(meta) if meta.is_file() && meta.len() == 0 => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                _ => Some(side),
+            }
+        })
+    }
+
+    /// Read-only integrity and foreign key verification of the staged copy before publication.
+    fn verify_staged_recovery(path: &std::path::Path) -> Result<Vec<String>> {
+        use monarr_db::rusqlite::{Connection, OpenFlags};
+
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut integrity = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA integrity_check;")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                integrity.push(row.get::<_, String>(0)?);
+            }
+        }
+        if !(integrity.len() == 1 && integrity[0].eq_ignore_ascii_case("ok")) {
+            anyhow::bail!("integrity_check reported {integrity:?}");
+        }
+        let mut violations: u64 = 0;
+        let mut examples = Vec::new();
+        {
+            let mut stmt = conn.prepare("PRAGMA foreign_key_check;")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                violations += 1;
+                if examples.len() < 8 {
+                    let table: String = row.get(0)?;
+                    let rowid = row
+                        .get::<_, Option<i64>>(1)?
+                        .map_or_else(|| "?".to_string(), |v| v.to_string());
+                    let parent: String = row.get(2)?;
+                    examples.push(format!("{table} rowid {rowid} -> {parent}"));
+                }
+            }
+        }
+        if violations > 0 {
+            anyhow::bail!(
+                "foreign_key_check found {violations} orphaned row(s): {}",
+                examples.join(", ")
+            );
+        }
+        drop(conn);
+        if let Some(side) = nonempty_sqlite_sidecar(path) {
+            anyhow::bail!(
+                "staged copy left unpublished SQLite pages in '{}'",
+                side.display()
+            );
+        }
+        Ok(integrity)
+    }
+
+    if let Some(side) = nonempty_sqlite_sidecar(dest) {
+        anyhow::bail!(
+            "recovery destination '{}' has a live SQLite sidecar '{}'; stop any process using it and move both aside first",
+            dest.display(),
+            side.display()
+        );
+    }
+
     // Open read-only via monarr-db's recovery mode first to record baseline diagnostics without writing.
     let source_quick_check = {
         let ro_db = monarr_db::Database::open_readonly_for_recovery(source)?;
@@ -1975,27 +2950,29 @@ async fn recover_sqlite_database(
             .unwrap_or_else(|e| vec![e.to_string()])
     };
 
+    // Stage, verify, and only then atomically publish. Every failure before the final rename leaves
+    // an existing destination untouched, and the guard removes all staged artifacts.
+    struct StageGuard(PathBuf);
+    impl Drop for StageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let stage_dir = parent.join(format!(".monarr-recover-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&stage_dir)?;
+    let _stage_guard = StageGuard(stage_dir.clone());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let tmp_out = stage_dir.join("recovered.db");
+
     let src_owned = source.to_path_buf();
-    let dest_owned = dest.to_path_buf();
-    let parent_owned = parent.to_path_buf();
+    let tmp_owned = tmp_out.clone();
     let (strategy, tables_recovered, rows_recovered, warnings) = tokio::task::spawn_blocking(
         move || -> Result<(&'static str, usize, u64, Vec<String>)> {
-            let stage_dir =
-                parent_owned.join(format!(".monarr-recover-{}", uuid::Uuid::new_v4().simple()));
-            std::fs::create_dir_all(&stage_dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
-            }
-            struct StageGuard(PathBuf);
-            impl Drop for StageGuard {
-                fn drop(&mut self) {
-                    let _ = std::fs::remove_dir_all(&self.0);
-                }
-            }
-            let _guard = StageGuard(stage_dir.clone());
-            let tmp_out = stage_dir.join("recovered.db");
+            let tmp_out = tmp_owned;
             let tmp_out_str = tmp_out.to_string_lossy().to_string();
 
             let src_conn = Connection::open_with_flags(
@@ -2194,24 +3171,73 @@ async fn recover_sqlite_database(
                 use std::os::unix::fs::PermissionsExt as _;
                 std::fs::set_permissions(&tmp_out, std::fs::Permissions::from_mode(0o600))?;
             }
-            std::fs::rename(&tmp_out, &dest_owned)?;
             Ok((strategy, tables_recovered, rows_recovered, warnings))
         },
     )
     .await??;
 
-    let verified_db = monarr_db::Database::open(dest)?;
-    let recovered_quick_check = verified_db.quick_check().await?;
-    drop(verified_db);
+    let probe_path = stage_dir.join("open-probe.db");
+    let (staged, probe, dest_label) = (
+        tmp_out.clone(),
+        probe_path.clone(),
+        dest.display().to_string(),
+    );
+    let recovered_integrity_check = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let integrity = verify_staged_recovery(&staged).map_err(|e| {
+            anyhow::anyhow!(
+                "recovered database failed verification before publication ({e}); destination '{dest_label}' left unchanged"
+            )
+        })?;
+        std::fs::copy(&staged, &probe)?;
+        Ok(integrity)
+    })
+    .await??;
+
+    // Exercise Monarr's normal open path (startup quick_check, WAL and migrations) on a disposable
+    // copy so open side effects and migration failures never reach the artifact being published.
+    let recovered_quick_check = {
+        let probe_db = monarr_db::Database::open(&probe_path).map_err(|e| {
+            anyhow::anyhow!(
+                "recovered database failed Monarr open verification ({e}); destination '{}' left unchanged",
+                dest.display()
+            )
+        })?;
+        let checked = probe_db.quick_check().await;
+        drop(probe_db);
+        checked?
+    };
     let verified_ok =
         recovered_quick_check.len() == 1 && recovered_quick_check[0].eq_ignore_ascii_case("ok");
     if !verified_ok {
         anyhow::bail!(
-            "recovered database '{}' failed verification quick_check: {:?}",
-            dest.display(),
-            recovered_quick_check
+            "recovered database failed verification quick_check: {:?}; destination '{}' left unchanged",
+            recovered_quick_check,
+            dest.display()
         );
     }
+
+    let final_dest = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        // Durably publish the verified bytes, then persist the directory entry.
+        std::fs::File::open(&tmp_out)?.sync_all()?;
+        std::fs::rename(&tmp_out, &final_dest)?;
+        #[cfg(unix)]
+        {
+            let dir = final_dest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            if let Ok(dir) = std::fs::File::open(dir) {
+                if let Err(err) = dir.sync_all() {
+                    if err.kind() != std::io::ErrorKind::InvalidInput {
+                        return Err(err.into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+    .await??;
 
     Ok(serde_json::json!({
         "ok": true,
@@ -2219,6 +3245,7 @@ async fn recover_sqlite_database(
         "recovered_db": dest,
         "strategy": strategy,
         "source_quick_check": source_quick_check,
+        "recovered_integrity_check": recovered_integrity_check,
         "recovered_quick_check": recovered_quick_check,
         "tables_recovered": tables_recovered,
         "rows_recovered": rows_recovered,
@@ -2287,47 +3314,174 @@ fn read_secret_input(key: &str, from_stdin: bool) -> Result<monarr_core::Zeroizi
     Ok(trimmed)
 }
 
+const MAX_DETACHED_PROWLARR_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+fn retired_prowlarr_btn_import_error() -> anyhow::Error {
+    anyhow::anyhow!(
+        "live Prowlarr HTTP scraping in 'monarr secrets import-btn-from-prowlarr' is retired; pass a detached export via '--from-file <export.json>', set the key directly with 'monarr secrets set btn.api_key --from-stdin', or run offline 'monarr import-arr --kind prowlarr --snapshot <export.json>'"
+    )
+}
+
+#[cfg(unix)]
+const fn prowlarr_export_unix_open_flags() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0x0004 | 0x0100
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o100000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    {
+        // O_NONBLOCK | O_NOFOLLOW
+        0o4000 | 0o400000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux"
+    )))]
+    {
+        0
+    }
+}
+
+fn metadata_matches_regular_export(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    if a.len() != b.len() || a.modified().ok() != b.modified().ok() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if a.dev() != b.dev() || a.ino() != b.ino() {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_detached_prowlarr_export_bytes(
+    path: &std::path::Path,
+) -> Result<monarr_core::Zeroizing<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("detached Prowlarr export path must not be empty");
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("http://") || lowered.starts_with("https://") || trimmed.contains("://")
+    {
+        anyhow::bail!("detached Prowlarr export must be a local file path, not a URL");
+    }
+
+    let meta_before = std::fs::symlink_metadata(path)
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export file is unavailable"))?;
+    if meta_before.file_type().is_symlink() {
+        anyhow::bail!("detached Prowlarr export symlink rejected");
+    }
+    if !meta_before.file_type().is_file() {
+        anyhow::bail!("detached Prowlarr export must be a regular file");
+    }
+    if meta_before.len() > MAX_DETACHED_PROWLARR_EXPORT_BYTES as u64 {
+        anyhow::bail!("detached Prowlarr export exceeds 16 MiB limit");
+    }
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(prowlarr_export_unix_open_flags());
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export file is unavailable"))?;
+    let meta_opened = file
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export file is unavailable"))?;
+    if !meta_opened.file_type().is_file()
+        || !metadata_matches_regular_export(&meta_before, &meta_opened)
+    {
+        anyhow::bail!("detached Prowlarr export changed before read");
+    }
+
+    let mut buf = monarr_core::Zeroizing::new(Vec::with_capacity(
+        (meta_before.len() as usize).min(MAX_DETACHED_PROWLARR_EXPORT_BYTES),
+    ));
+    (&file)
+        .take((MAX_DETACHED_PROWLARR_EXPORT_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export read failed"))?;
+    if buf.len() > MAX_DETACHED_PROWLARR_EXPORT_BYTES {
+        anyhow::bail!("detached Prowlarr export exceeds 16 MiB limit");
+    }
+
+    let meta_after = file
+        .metadata()
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export changed during read"))?;
+    let path_after = std::fs::symlink_metadata(path)
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export changed during read"))?;
+    if path_after.file_type().is_symlink()
+        || !meta_after.file_type().is_file()
+        || meta_after.len() != buf.len() as u64
+        || !metadata_matches_regular_export(&meta_before, &meta_after)
+        || !metadata_matches_regular_export(&meta_before, &path_after)
+    {
+        anyhow::bail!("detached Prowlarr export changed during read");
+    }
+
+    Ok(buf)
+}
+
 async fn import_btn_from_prowlarr(
     rt: &MonarrRuntime,
+    from_file: Option<&std::path::Path>,
     dry_run: bool,
     verify: bool,
 ) -> Result<serde_json::Value> {
-    let prowlarr = {
-        let cfg = rt.config.read().await;
-        cfg.arr_sync
-            .iter()
-            .find(|s| s.enabled && s.kind == monarr_core::config::ArrAppKind::Prowlarr)
-            .cloned()
-    }
-    .ok_or_else(|| anyhow::anyhow!("no enabled Prowlarr source configured in [arr_sync]"))?;
+    // Reject legacy [arr_sync] Prowlarr live scraping before any vault/config lookup or HTTP client creation.
+    let Some(export_path) = from_file else {
+        return Err(retired_prowlarr_btn_import_error());
+    };
 
-    let base = prowlarr.url.trim_end_matches('/');
-    let endpoint = format!("{base}/api/v1/indexer");
-    let validated_endpoint = monarr_kernel::validate_http_url_with_policy(
-        &endpoint,
-        monarr_kernel::IpScopePolicy::AllowPrivateButBlockMetadata,
-    )?;
-    let http = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
-    let resp = http
-        .get(validated_endpoint)
-        .timeout(Duration::from_secs(15))
-        .header("X-Api-Key", prowlarr.api_key.expose_secret())
-        .send()
+    let path_owned = export_path.to_path_buf();
+    let buf = tokio::task::spawn_blocking(move || read_detached_prowlarr_export_bytes(&path_owned))
         .await
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "failed querying Prowlarr indexers ({}): {}",
-                monarr_core::redact_url_secrets(&endpoint),
-                e
-            )
-        })?;
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "Prowlarr returned HTTP {} for /api/v1/indexer",
-            resp.status()
-        );
-    }
-    let items: Vec<serde_json::Value> = resp.json().await?;
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export reader task failed"))??;
+    let items: Vec<serde_json::Value> = serde_json::from_slice(&buf)
+        .map_err(|_| anyhow::anyhow!("detached Prowlarr export must be a valid JSON array"))?;
     let mut matched: Option<(String, monarr_core::Zeroizing<String>)> = None;
     for item in items {
         let name = item
@@ -2372,11 +3526,13 @@ async fn import_btn_from_prowlarr(
     }
 
     let Some((prowlarr_name, raw_key)) = matched else {
-        anyhow::bail!("BroadcastheNet indexer or non-empty apiKey field was not found in Prowlarr");
+        anyhow::bail!(
+            "BroadcastheNet indexer or non-empty apiKey field was not found in detached Prowlarr export"
+        );
     };
     if is_masked_secret_placeholder(raw_key.as_str()) {
         anyhow::bail!(
-            "Prowlarr ({prowlarr_name}) returned a masked placeholder instead of the raw BTN key (`privacy: apiKey` redaction); enter `btn.api_key` directly via the Web UI Secrets Vault (/#config -> Set Secret -> Save & Test) or `monarr secrets set btn.api_key --verify`"
+            "detached Prowlarr export ({prowlarr_name}) contains a masked placeholder instead of the raw BTN key (`privacy: apiKey` redaction); enter `btn.api_key` directly via `monarr secrets set btn.api_key --from-stdin`"
         );
     }
     let hint = monarr_core::mask_secret_hint(raw_key.as_str());
@@ -3100,8 +4256,9 @@ async fn run_qbit_cli(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_extract_passkey_payload, is_masked_secret_placeholder, recover_sqlite_database, Cli,
-        Commands, DbCommands, QbitCommands,
+        build_extract_passkey_payload, is_masked_secret_placeholder, recover_sqlite_database,
+        secrets_action_uses_local_runtime, Cli, Commands, DbCommands, MigrateVideoCommands,
+        QbitCommands, SecretsCommands,
     };
     use clap::Parser;
     use std::path::PathBuf;
@@ -3134,7 +4291,7 @@ mod tests {
             "--secret-file",
             "/tmp/hook.secret",
             "--url",
-            "http://127.0.0.1:7878",
+            "http://127.0.0.1:8787",
         ])
         .expect("valid qbit-hook args");
         match cli.command {
@@ -3154,7 +4311,7 @@ mod tests {
                     secret_file.as_deref(),
                     Some(std::path::Path::new("/tmp/hook.secret"))
                 );
-                assert_eq!(url, "http://127.0.0.1:7878");
+                assert_eq!(url, "http://127.0.0.1:8787");
             }
             _ => panic!("expected QbitHook command"),
         }
@@ -3277,6 +4434,471 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn db_cli_parses_snapshot_and_restore_snapshot_and_rejects_missing_options() {
+        let snap = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/private/monarr.toml",
+            "db",
+            "snapshot",
+            "--output",
+            "/tmp/snap-out",
+            "--key-file",
+            "/private/vault.key",
+        ])
+        .expect("parse `monarr -c /private/monarr.toml db snapshot`");
+        assert_eq!(snap.config, PathBuf::from("/private/monarr.toml"));
+        match snap.command {
+            Commands::Db {
+                action: DbCommands::Snapshot { output, key_file },
+            } => {
+                assert_eq!(output, PathBuf::from("/tmp/snap-out"));
+                assert_eq!(key_file, PathBuf::from("/private/vault.key"));
+            }
+            _ => panic!("expected DbCommands::Snapshot"),
+        }
+
+        let restore = Cli::try_parse_from([
+            "monarr",
+            "db",
+            "restore-snapshot",
+            "--input",
+            "/tmp/snap-in",
+            "--output",
+            "/tmp/snap-restored",
+            "--key-file",
+            "/private/vault.key",
+        ])
+        .expect("parse `monarr db restore-snapshot`");
+        match restore.command {
+            Commands::Db {
+                action:
+                    DbCommands::RestoreSnapshot {
+                        input,
+                        output,
+                        key_file,
+                    },
+            } => {
+                assert_eq!(input, PathBuf::from("/tmp/snap-in"));
+                assert_eq!(output, PathBuf::from("/tmp/snap-restored"));
+                assert_eq!(key_file, PathBuf::from("/private/vault.key"));
+            }
+            _ => panic!("expected DbCommands::RestoreSnapshot"),
+        }
+
+        // Missing required options must be rejected by clap.
+        assert!(Cli::try_parse_from(["monarr", "db", "snapshot"]).is_err());
+        assert!(
+            Cli::try_parse_from(["monarr", "db", "snapshot", "--output", "/tmp/snap-out"]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "db",
+            "snapshot",
+            "--key-file",
+            "/private/vault.key"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["monarr", "db", "restore-snapshot"]).is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "db",
+            "restore-snapshot",
+            "--input",
+            "/tmp/snap-in",
+            "--output",
+            "/tmp/snap-restored",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "db",
+            "restore-snapshot",
+            "--input",
+            "/tmp/snap-in",
+            "--key-file",
+            "/private/vault.key",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "db",
+            "restore-snapshot",
+            "--output",
+            "/tmp/snap-restored",
+            "--key-file",
+            "/private/vault.key",
+        ])
+        .is_err());
+    }
+
+    #[cfg(all(feature = "bt-external", feature = "media-tv"))]
+    #[test]
+    fn tv_check_cli_parses_and_requires_instance() {
+        let parsed = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/tmp/profile.toml",
+            "tv-check",
+            "--instance",
+            "tv-qbit",
+            "--password-stdin",
+        ])
+        .expect("tv-check should parse with --instance and --password-stdin");
+        assert_eq!(parsed.config, PathBuf::from("/tmp/profile.toml"));
+        match parsed.command {
+            Commands::TvCheck {
+                instance,
+                password_stdin,
+                check_sources,
+            } => {
+                assert_eq!(instance, "tv-qbit");
+                assert!(password_stdin);
+                assert!(!check_sources);
+            }
+            _ => panic!("expected Commands::TvCheck"),
+        }
+
+        let parsed_sources = Cli::try_parse_from([
+            "monarr",
+            "tv-check",
+            "--instance",
+            "tv-qbit",
+            "--check-sources",
+        ])
+        .expect("tv-check should parse with --check-sources");
+        match parsed_sources.command {
+            Commands::TvCheck {
+                instance,
+                password_stdin,
+                check_sources,
+            } => {
+                assert_eq!(instance, "tv-qbit");
+                assert!(!password_stdin);
+                assert!(check_sources);
+            }
+            _ => panic!("expected Commands::TvCheck"),
+        }
+
+        assert!(Cli::try_parse_from(["monarr", "tv-check"]).is_err());
+        assert!(
+            Cli::try_parse_from(["monarr", "tv-check", "--instance", "tv-qbit", "--password"])
+                .is_err()
+        );
+    }
+
+    #[cfg(all(feature = "bt-external", feature = "media-movies"))]
+    #[test]
+    fn movie_check_cli_parses_and_requires_instance() {
+        let parsed = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/tmp/profile.toml",
+            "movie-check",
+            "--instance",
+            "movie-qbit",
+            "--password-stdin",
+        ])
+        .expect("movie-check should parse with --instance and --password-stdin");
+        assert_eq!(parsed.config, PathBuf::from("/tmp/profile.toml"));
+        match parsed.command {
+            Commands::MovieCheck {
+                instance,
+                password_stdin,
+                check_sources,
+            } => {
+                assert_eq!(instance, "movie-qbit");
+                assert!(password_stdin);
+                assert!(!check_sources);
+            }
+            _ => panic!("expected Commands::MovieCheck"),
+        }
+
+        let parsed_sources = Cli::try_parse_from([
+            "monarr",
+            "movie-check",
+            "--instance",
+            "movie-qbit",
+            "--check-sources",
+        ])
+        .expect("movie-check should parse with --check-sources");
+        match parsed_sources.command {
+            Commands::MovieCheck {
+                instance,
+                password_stdin,
+                check_sources,
+            } => {
+                assert_eq!(instance, "movie-qbit");
+                assert!(!password_stdin);
+                assert!(check_sources);
+            }
+            _ => panic!("expected Commands::MovieCheck"),
+        }
+
+        assert!(Cli::try_parse_from(["monarr", "movie-check"]).is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "movie-check",
+            "--instance",
+            "movie-qbit",
+            "--password"
+        ])
+        .is_err());
+    }
+
+    #[cfg(feature = "media-music")]
+    #[test]
+    fn music_preview_cli_parses_and_requires_input() {
+        let parsed = Cli::try_parse_from([
+            "monarr",
+            "music-preview",
+            "--input",
+            "/tmp/lidarr-export.json",
+        ])
+        .expect("music-preview should parse with --input");
+        match parsed.command {
+            Commands::MusicPreview { input } => {
+                assert_eq!(input, PathBuf::from("/tmp/lidarr-export.json"));
+            }
+            _ => panic!("expected Commands::MusicPreview"),
+        }
+
+        assert!(Cli::try_parse_from(["monarr", "music-preview"]).is_err());
+        assert!(Cli::try_parse_from(["monarr", "music-preview", "--apply"]).is_err());
+    }
+
+    #[cfg(feature = "mediaserver")]
+    #[test]
+    fn external_library_cli_parses_and_rejects_token_flags() {
+        use crate::external_library;
+
+        let snap = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/tmp/private.toml",
+            "external-library",
+            "snapshot",
+            "--provider",
+            "jellyfin",
+            "--server",
+            "srv-1",
+            "--library",
+            "lib-1",
+            "--viewer",
+            "usr-1",
+        ])
+        .expect("external-library snapshot should parse");
+        assert_eq!(snap.config, PathBuf::from("/tmp/private.toml"));
+        match snap.command {
+            Commands::ExternalLibrary {
+                action: external_library::ExternalLibraryCommands::Snapshot { scope },
+            } => {
+                assert_eq!(scope.provider, external_library::ProviderArg::Jellyfin);
+                assert_eq!(scope.server, "srv-1");
+                assert_eq!(scope.library, "lib-1");
+                assert_eq!(scope.viewer, "usr-1");
+            }
+            _ => panic!("expected ExternalLibrary::Snapshot"),
+        }
+
+        let scan = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/tmp/private.toml",
+            "external-library",
+            "scan",
+            "--provider",
+            "emby",
+            "--server",
+            "srv-1",
+            "--library",
+            "lib-1",
+            "--viewer",
+            "usr-1",
+            "--origin",
+            "https://media.example.com",
+            "--token-stdin",
+        ])
+        .expect("external-library scan should parse");
+        match scan.command {
+            Commands::ExternalLibrary {
+                action:
+                    external_library::ExternalLibraryCommands::Scan {
+                        scope,
+                        origin,
+                        token_stdin,
+                        include_watch_state,
+                    },
+            } => {
+                assert_eq!(scope.provider, external_library::ProviderArg::Emby);
+                assert_eq!(origin, "https://media.example.com");
+                assert!(token_stdin);
+                assert!(!include_watch_state);
+            }
+            _ => panic!("expected ExternalLibrary::Scan"),
+        }
+
+        let refresh = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/tmp/private.toml",
+            "external-library",
+            "refresh",
+            "--provider",
+            "jellyfin",
+            "--server",
+            "srv-1",
+            "--library",
+            "lib-1",
+            "--viewer",
+            "usr-1",
+            "--origin",
+            "http://127.0.0.1:8096",
+            "--token-stdin",
+            "--allow-refresh",
+            "--item",
+            "item-1",
+            "--source",
+            "src-1",
+            "--revision",
+            "rev-1",
+        ])
+        .expect("external-library refresh should parse");
+        match refresh.command {
+            Commands::ExternalLibrary {
+                action:
+                    external_library::ExternalLibraryCommands::Refresh {
+                        allow_refresh,
+                        item,
+                        source,
+                        revision,
+                        ..
+                    },
+            } => {
+                assert!(allow_refresh);
+                assert_eq!(item, "item-1");
+                assert_eq!(source, "src-1");
+                assert_eq!(revision, "rev-1");
+            }
+            _ => panic!("expected ExternalLibrary::Refresh"),
+        }
+
+        assert!(Cli::try_parse_from(["monarr", "external-library", "snapshot"]).is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "external-library",
+            "snapshot",
+            "--provider",
+            "plex",
+            "--server",
+            "srv-1",
+            "--library",
+            "lib-1",
+            "--viewer",
+            "usr-1",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "external-library",
+            "scan",
+            "--provider",
+            "jellyfin",
+            "--server",
+            "srv-1",
+            "--library",
+            "lib-1",
+            "--viewer",
+            "usr-1",
+            "--origin",
+            "https://media.example.com",
+            "--token",
+            "secret",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn secrets_dispatch_selects_local_runtime_only_for_non_verifying_and_offline_actions() {
+        assert!(secrets_action_uses_local_runtime(&SecretsCommands::List));
+        assert!(secrets_action_uses_local_runtime(
+            &SecretsCommands::Delete {
+                key: "btn.api_key".into(),
+            }
+        ));
+        assert!(secrets_action_uses_local_runtime(&SecretsCommands::Set {
+            key: "btn.api_key".into(),
+            label: None,
+            from_stdin: true,
+            verify: false,
+        }));
+        assert!(!secrets_action_uses_local_runtime(&SecretsCommands::Set {
+            key: "btn.api_key".into(),
+            label: None,
+            from_stdin: true,
+            verify: true,
+        }));
+        assert!(!secrets_action_uses_local_runtime(
+            &SecretsCommands::ImportBtnFromProwlarr {
+                from_file: None,
+                dry_run: false,
+                verify: false,
+            }
+        ));
+        assert!(secrets_action_uses_local_runtime(
+            &SecretsCommands::ImportBtnFromProwlarr {
+                from_file: Some(PathBuf::from("/tmp/prowlarr.json")),
+                dry_run: false,
+                verify: false,
+            }
+        ));
+        assert!(!secrets_action_uses_local_runtime(
+            &SecretsCommands::ImportBtnFromProwlarr {
+                from_file: Some(PathBuf::from("/tmp/prowlarr.json")),
+                dry_run: true,
+                verify: true,
+            }
+        ));
+        assert!(secrets_action_uses_local_runtime(
+            &SecretsCommands::ExtractPasskey {
+                torrent: Some(PathBuf::from("/tmp/example.torrent")),
+                announce_url_stdin: false,
+                from_transfers: false,
+                tracker: None,
+                info_hash: None,
+                key: None,
+                label: None,
+                overwrite: false,
+            }
+        ));
+        assert!(secrets_action_uses_local_runtime(
+            &SecretsCommands::ExtractPasskey {
+                torrent: None,
+                announce_url_stdin: true,
+                from_transfers: false,
+                tracker: None,
+                info_hash: None,
+                key: None,
+                label: None,
+                overwrite: false,
+            }
+        ));
+        assert!(!secrets_action_uses_local_runtime(
+            &SecretsCommands::ExtractPasskey {
+                torrent: None,
+                announce_url_stdin: false,
+                from_transfers: true,
+                tracker: None,
+                info_hash: None,
+                key: None,
+                label: None,
+                overwrite: false,
+            }
+        ));
+    }
+
     #[test]
     fn extract_passkey_payload_honors_overwrite_flag() {
         let no_overwrite = build_extract_passkey_payload(
@@ -3296,6 +4918,42 @@ mod tests {
             true,
         );
         assert_eq!(with_overwrite["overwrite"], true);
+    }
+
+    #[tokio::test]
+    async fn recover_sqlite_database_rejects_fk_violation_without_replacing_destination() {
+        let dir = std::env::temp_dir().join(format!("monarr-db-recover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("orphan.db");
+        let destination = dir.join("previous.db");
+        {
+            let conn = monarr_db::rusqlite::Connection::open(&source).unwrap();
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 CREATE TABLE parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE child(parent_id INTEGER REFERENCES parent(id));
+                 INSERT INTO child VALUES(9);",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&source).unwrap();
+        std::fs::write(&destination, b"last verified recovery").unwrap();
+        let result = recover_sqlite_database(&source, &destination, true).await;
+        let preserved = std::fs::read(&destination).unwrap();
+        let after = std::fs::read(&source).unwrap();
+        let staged = std::fs::read_dir(&dir).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".monarr-recover-")
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("foreign_key_check"), "{err}");
+        assert_eq!(before, after);
+        assert_eq!(preserved, b"last verified recovery");
+        assert!(!staged);
     }
 
     #[tokio::test]
@@ -3369,5 +5027,790 @@ mod tests {
         assert!(recover_sqlite_database(&db_path, &db_path, true)
             .await
             .is_err());
+    }
+
+    #[cfg(feature = "bt-external")]
+    #[test]
+    fn transfer_check_cli_accepts_no_args_and_rejects_extra_args() {
+        let parsed = Cli::try_parse_from(["monarr", "transfer-check"])
+            .expect("transfer-check should parse with no args");
+        assert!(matches!(parsed.command, Commands::TransferCheck));
+        assert!(Cli::try_parse_from(["monarr", "transfer-check", "--extra"]).is_err());
+        assert!(Cli::try_parse_from(["monarr", "transfer-check", "positional"]).is_err());
+    }
+
+    #[test]
+    fn make_and_edit_torrent_cli_support_v2_hybrid_and_preview() {
+        let make_v2 = Cli::try_parse_from([
+            "monarr",
+            "make-torrent",
+            "/tmp/media",
+            "--format",
+            "v2",
+            "--allow-bep52",
+            "--piece-length",
+            "262144",
+            "--comment",
+            "cli-v2",
+        ])
+        .expect("make-torrent v2 flags");
+        assert!(matches!(
+            make_v2.command,
+            Commands::MakeTorrent {
+                allow_bep52: true,
+                ..
+            }
+        ));
+
+        let edit_preview = Cli::try_parse_from([
+            "monarr",
+            "edit-torrent",
+            "/tmp/release.torrent",
+            "--announce",
+            "https://new.example/announce",
+            "--preview",
+        ])
+        .expect("edit-torrent preview flags");
+        assert!(matches!(
+            edit_preview.command,
+            Commands::EditTorrent { preview: true, .. }
+        ));
+    }
+
+    #[test]
+    fn helper_check_cli_accepts_config_and_rejects_extra_args() {
+        let parsed =
+            Cli::try_parse_from(["monarr", "--config", "/tmp/monarr.toml", "helper-check"])
+                .expect("helper-check should parse with --config");
+        assert_eq!(parsed.config, PathBuf::from("/tmp/monarr.toml"));
+        assert!(matches!(parsed.command, Commands::HelperCheck));
+
+        let default_parsed = Cli::try_parse_from(["monarr", "helper-check"])
+            .expect("helper-check should parse with default config");
+        assert!(matches!(default_parsed.command, Commands::HelperCheck));
+
+        assert!(Cli::try_parse_from(["monarr", "helper-check", "--extra"]).is_err());
+        assert!(Cli::try_parse_from(["monarr", "helper-check", "positional"]).is_err());
+    }
+
+    #[cfg(all(unix, feature = "reader-check"))]
+    #[test]
+    fn reader_worker_cli_accepts_kind_and_optional_extract_page() {
+        let manifest_only = Cli::try_parse_from(["monarr", "reader-worker", "--kind", "cbz"])
+            .expect("reader-worker should parse without --extract-page");
+        assert!(matches!(
+            manifest_only.command,
+            Commands::ReaderWorker {
+                kind: crate::reader_check::ReaderKind::Cbz,
+                extract_page: None
+            }
+        ));
+
+        let with_extract = Cli::try_parse_from([
+            "monarr",
+            "reader-worker",
+            "--kind",
+            "cbz",
+            "--extract-page",
+            "3",
+        ])
+        .expect("reader-worker should parse with --extract-page");
+        assert!(matches!(
+            with_extract.command,
+            Commands::ReaderWorker {
+                kind: crate::reader_check::ReaderKind::Cbz,
+                extract_page: Some(3)
+            }
+        ));
+
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "reader-worker",
+            "--kind",
+            "cbz",
+            "--extract-page"
+        ])
+        .is_err());
+    }
+
+    #[cfg(feature = "media-books")]
+    #[test]
+    fn readarr_preview_cli_parses_required_and_optional_flags() {
+        let dry_run = Cli::try_parse_from([
+            "monarr",
+            "readarr-preview",
+            "--snapshot",
+            "/tmp/readarr.db",
+            "--source-instance",
+            "readarr-main",
+        ])
+        .expect("readarr-preview should parse without --stage-dir");
+        assert!(matches!(
+            dry_run.command,
+            Commands::ReadarrPreview {
+                ref snapshot,
+                ref source_instance,
+                stage_dir: None,
+            } if snapshot == &PathBuf::from("/tmp/readarr.db") && source_instance == "readarr-main"
+        ));
+
+        let staged = Cli::try_parse_from([
+            "monarr",
+            "readarr-preview",
+            "--snapshot",
+            "/tmp/readarr.db",
+            "--source-instance",
+            "readarr-main",
+            "--stage-dir",
+            "/tmp/readarr-stage",
+        ])
+        .expect("readarr-preview should parse with --stage-dir");
+        assert!(matches!(
+            staged.command,
+            Commands::ReadarrPreview {
+                ref snapshot,
+                ref source_instance,
+                stage_dir: Some(ref dir),
+            } if snapshot == &PathBuf::from("/tmp/readarr.db")
+                && source_instance == "readarr-main"
+                && dir == &PathBuf::from("/tmp/readarr-stage")
+        ));
+
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "readarr-preview",
+            "--snapshot",
+            "/tmp/readarr.db",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "readarr-preview",
+            "--source-instance",
+            "readarr-main",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn import_arr_cli_parses_snapshot_and_rejects_live_http_flags() {
+        let dry_run = Cli::try_parse_from([
+            "monarr",
+            "import-arr",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/sonarr-series.json",
+        ])
+        .expect("import-arr should parse dry-run snapshot args");
+        assert!(matches!(
+            dry_run.command,
+            Commands::ImportArr {
+                ref kind,
+                ref snapshot,
+                apply: false,
+            } if kind == "sonarr" && snapshot == &PathBuf::from("/tmp/sonarr-series.json")
+        ));
+
+        let applied = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/tmp/private.toml",
+            "import-arr",
+            "--kind",
+            "radarr",
+            "--snapshot",
+            "/tmp/radarr-movies.json",
+            "--apply",
+        ])
+        .expect("import-arr should parse --config and --apply");
+        assert_eq!(applied.config, PathBuf::from("/tmp/private.toml"));
+        assert!(matches!(
+            applied.command,
+            Commands::ImportArr {
+                ref kind,
+                ref snapshot,
+                apply: true,
+            } if kind == "radarr" && snapshot == &PathBuf::from("/tmp/radarr-movies.json")
+        ));
+
+        let prowlarr = Cli::try_parse_from([
+            "monarr",
+            "import-arr",
+            "--kind",
+            "prowlarr",
+            "--snapshot",
+            "/tmp/prowlarr-indexers.json",
+        ])
+        .expect("import-arr should parse prowlarr kind");
+        assert!(matches!(
+            prowlarr.command,
+            Commands::ImportArr {
+                ref kind,
+                ref snapshot,
+                apply: false,
+            } if kind == "prowlarr" && snapshot == &PathBuf::from("/tmp/prowlarr-indexers.json")
+        ));
+
+        assert!(Cli::try_parse_from(["monarr", "import-arr", "--kind", "sonarr"]).is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "import-arr",
+            "--snapshot",
+            "/tmp/sonarr-series.json"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "import-arr",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/sonarr-series.json",
+            "--url",
+            "http://127.0.0.1:8989",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "import-arr",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/sonarr-series.json",
+            "--api-key",
+            "secret-key",
+        ])
+        .is_err());
+    }
+
+    #[cfg(feature = "media-library")]
+    #[test]
+    fn import_arr_summary_sanitizes_counts_without_paths_or_urls() {
+        let now = chrono::Utc::now();
+        let summary = monarr_media::import_arr::ArrImportSummary {
+            source: "sonarr".to_string(),
+            dry_run: true,
+            discovered: 2,
+            imported: 0,
+            indexers: vec![serde_json::json!({
+                "id": "prowlarr-1",
+                "name": "ExampleTracker",
+                "kind": "torznab",
+                "url": "http://127.0.0.1:9696/1/api",
+                "api_key": "[REDACTED]",
+                "enabled": true,
+            })],
+            items: vec![monarr_core::CatalogItem {
+                id: "item-1".to_string(),
+                kind: monarr_core::MediaKind::Tv,
+                title: "Severance".to_string(),
+                year: Some(2022),
+                external_id: Some("tt11280740".to_string()),
+                monitored: true,
+                quality_profile: "default".to_string(),
+                root_path: PathBuf::from("/private/media/tv/Severance"),
+                status: "available".to_string(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            }],
+        };
+
+        let sanitized = super::sanitize_arr_import_summary(&summary);
+        assert_eq!(sanitized["source"], "sonarr");
+        assert_eq!(sanitized["dry_run"], true);
+        assert_eq!(sanitized["discovered"], 2);
+        assert_eq!(sanitized["imported"], 0);
+        assert_eq!(sanitized["items"], 1);
+        assert_eq!(sanitized["indexers"], 1);
+
+        let serialized = serde_json::to_string(&sanitized).unwrap();
+        assert!(!serialized.contains("/private/media"));
+        assert!(!serialized.contains("127.0.0.1"));
+        assert!(!serialized.contains("Severance"));
+    }
+
+    #[test]
+    fn review_video_cli_parses_valid_inputs_and_rejects_invalid_inputs() {
+        let sonarr = Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/sonarr-series.json",
+            "--root",
+            "/tmp/tv",
+        ])
+        .expect("review-video should parse sonarr args");
+        assert!(matches!(
+            sonarr.command,
+            Commands::ReviewVideo {
+                ref kind,
+                ref snapshot,
+                ref root,
+            } if kind == "sonarr"
+                && snapshot == &PathBuf::from("/tmp/sonarr-series.json")
+                && root == &PathBuf::from("/tmp/tv")
+        ));
+
+        let radarr = Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "radarr",
+            "--snapshot",
+            "/tmp/radarr-movies.json",
+            "--root",
+            "/tmp/movies",
+        ])
+        .expect("review-video should parse radarr args");
+        assert!(matches!(
+            radarr.command,
+            Commands::ReviewVideo {
+                ref kind,
+                ref snapshot,
+                ref root,
+            } if kind == "radarr"
+                && snapshot == &PathBuf::from("/tmp/radarr-movies.json")
+                && root == &PathBuf::from("/tmp/movies")
+        ));
+
+        // Invalid --kind values
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "prowlarr",
+            "--snapshot",
+            "/tmp/prowlarr.json",
+            "--root",
+            "/tmp/tv",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "unknown",
+            "--snapshot",
+            "/tmp/snap.json",
+            "--root",
+            "/tmp/tv",
+        ])
+        .is_err());
+
+        // Missing required flags
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--snapshot",
+            "/tmp/snap.json",
+            "--root",
+            "/tmp/tv",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "sonarr",
+            "--root",
+            "/tmp/tv",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/snap.json",
+        ])
+        .is_err());
+
+        // Disallowed mutation, network, and credential flags
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/snap.json",
+            "--root",
+            "/tmp/tv",
+            "--apply",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/snap.json",
+            "--root",
+            "/tmp/tv",
+            "--url",
+            "http://127.0.0.1:8989",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "review-video",
+            "--kind",
+            "sonarr",
+            "--snapshot",
+            "/tmp/snap.json",
+            "--root",
+            "/tmp/tv",
+            "--api-key",
+            "secret-key",
+        ])
+        .is_err());
+    }
+
+    #[cfg(feature = "media-library")]
+    #[test]
+    fn review_video_summary_sanitizes_counts_and_sets_dry_run() {
+        let summary = super::sanitize_video_review_summary(
+            monarr_media::import_arr::ArrSourceKind::Sonarr,
+            3,
+            12,
+            2,
+        );
+        assert_eq!(summary["kind"], "sonarr");
+        assert_eq!(summary["titles"], 3);
+        assert_eq!(summary["files"], 12);
+        assert_eq!(summary["quality_profiles"], 2);
+        assert_eq!(summary["dry_run"], true);
+    }
+
+    #[test]
+    fn migrate_video_cli_parses_subcommands_and_rejects_invalid_flags() {
+        let rev = Cli::try_parse_from([
+            "monarr",
+            "-c",
+            "/tmp/monarr.toml",
+            "migrate-video",
+            "review",
+            "--kind",
+            "sonarr",
+            "--root",
+            "/tmp/tv",
+            "--snapshot",
+            "/tmp/sonarr.json",
+        ])
+        .expect("migrate-video review should parse");
+        assert!(matches!(
+            rev.command,
+            Commands::MigrateVideo {
+                action: MigrateVideoCommands::Review {
+                    ref kind,
+                    ref root,
+                    ref snapshot,
+                }
+            } if kind == "sonarr"
+                && root == &PathBuf::from("/tmp/tv")
+                && snapshot == &PathBuf::from("/tmp/sonarr.json")
+        ));
+
+        let app = Cli::try_parse_from([
+            "monarr",
+            "migrate-video",
+            "apply",
+            "--plan",
+            "mig-radarr-1234",
+            "--kind",
+            "radarr",
+            "--root",
+            "/tmp/movies",
+            "--snapshot",
+            "/tmp/radarr.json",
+        ])
+        .expect("migrate-video apply should parse");
+        assert!(matches!(
+            app.command,
+            Commands::MigrateVideo {
+                action: MigrateVideoCommands::Apply {
+                    ref plan,
+                    ref kind,
+                    ref root,
+                    ref snapshot,
+                }
+            } if plan == "mig-radarr-1234"
+                && kind == "radarr"
+                && root == &PathBuf::from("/tmp/movies")
+                && snapshot == &PathBuf::from("/tmp/radarr.json")
+        ));
+
+        let rev_undo = Cli::try_parse_from([
+            "monarr",
+            "migrate-video",
+            "reverse",
+            "--plan",
+            "mig-radarr-1234",
+        ])
+        .expect("migrate-video reverse should parse");
+        assert!(matches!(
+            rev_undo.command,
+            Commands::MigrateVideo {
+                action: MigrateVideoCommands::Reverse { ref plan }
+            } if plan == "mig-radarr-1234"
+        ));
+
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "migrate-video",
+            "review",
+            "--kind",
+            "prowlarr",
+            "--root",
+            "/tmp/tv",
+            "--snapshot",
+            "/tmp/p.json",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "migrate-video",
+            "apply",
+            "--kind",
+            "sonarr",
+            "--root",
+            "/tmp/tv",
+            "--snapshot",
+            "/tmp/s.json",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "monarr",
+            "migrate-video",
+            "review",
+            "--kind",
+            "sonarr",
+            "--root",
+            "/tmp/tv",
+            "--snapshot",
+            "/tmp/s.json",
+            "--url",
+            "http://127.0.0.1:8989",
+        ])
+        .is_err());
+    }
+
+    #[cfg(feature = "media-library")]
+    #[test]
+    fn migrate_video_summaries_omit_paths_urls_and_titles() {
+        let rev = monarr_media::import_arr::video_migration::DetachedVideoReviewSummary {
+            plan_id: "mig-sonarr-abc".into(),
+            kind: "sonarr".into(),
+            state: "reviewed".into(),
+            source_digest: "a".repeat(64),
+            canonical_root: "/secret/media/tv".into(),
+            local_revision_before: "b".repeat(64),
+            planned_items: 2,
+            skipped_existing_items: 1,
+            planned_nodes: 4,
+            planned_files: 2,
+            planned_rules: 3,
+            dry_run: true,
+        };
+        let rev_json = super::sanitize_video_migration_review_summary(&rev);
+        let rev_s = serde_json::to_string(&rev_json).unwrap();
+        assert!(!rev_s.contains("/secret/media"));
+        assert_eq!(rev_json["dry_run"], true);
+        assert_eq!(rev_json["planned_items"], 2);
+
+        let app = monarr_media::import_arr::video_migration::DetachedVideoApplySummary {
+            plan_id: "mig-sonarr-abc".into(),
+            kind: "sonarr".into(),
+            state: "applied".into(),
+            source_digest: "a".repeat(64),
+            canonical_root: "/secret/media/tv".into(),
+            local_revision_before: "b".repeat(64),
+            local_revision_after: "c".repeat(64),
+            idempotent_replay: false,
+            applied_items: 2,
+            skipped_existing_items: 1,
+            applied_nodes: 4,
+            applied_files: 2,
+            applied_rules: 3,
+            dry_run: false,
+        };
+        let app_json = super::sanitize_video_migration_apply_summary(&app);
+        let app_s = serde_json::to_string(&app_json).unwrap();
+        assert!(!app_s.contains("/secret/media"));
+        assert_eq!(app_json["dry_run"], false);
+        assert_eq!(app_json["applied_items"], 2);
+
+        let undo = monarr_media::import_arr::video_migration::DetachedVideoReverseSummary {
+            plan_id: "mig-sonarr-abc".into(),
+            kind: "sonarr".into(),
+            state: "reversed".into(),
+            already_reversed: false,
+            reversed_count: 5,
+            preserved_modified: 1,
+            preserved_in_use: 2,
+            local_revision_after: "d".repeat(64),
+        };
+        let undo_json = super::sanitize_video_migration_reverse_summary(&undo);
+        assert_eq!(undo_json["reversed_count"], 5);
+        assert_eq!(undo_json["preserved_modified"], 1);
+        assert_eq!(undo_json["preserved_in_use"], 2);
+    }
+
+    #[tokio::test]
+    async fn import_btn_from_prowlarr_refuses_legacy_arr_sync_without_network_or_secret_lookup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "monarr-btn-prowlarr-retire-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = super::MonarrConfig::default();
+        cfg.general.data_dir = dir.clone();
+        cfg.general.db_path = Some(dir.join("monarr.db"));
+        cfg.modules.web = false;
+        cfg.arr_sync = vec![monarr_core::config::ArrSourceConfig {
+            id: "prowlarr-legacy".into(),
+            name: "Prowlarr".into(),
+            kind: monarr_core::config::ArrAppKind::Prowlarr,
+            url: format!("http://{addr}"),
+            api_key: monarr_core::SecretString::new("prowlarr-secret-should-not-leak"),
+            enabled: true,
+            sync_indexers: true,
+            sync_library: false,
+        }];
+        let rt = super::MonarrRuntime::build_for_local_secrets(cfg)
+            .await
+            .unwrap();
+
+        let err = super::import_btn_from_prowlarr(&rt, None, false, false)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("retired"), "unexpected error: {msg}");
+        assert!(msg.contains("monarr secrets set btn.api_key --from-stdin"));
+        assert!(msg.contains("monarr import-arr --kind prowlarr"));
+        assert!(!msg.contains("prowlarr-secret-should-not-leak"));
+        assert!(!msg.contains(&addr.to_string()));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let url_err = super::import_btn_from_prowlarr(
+            &rt,
+            Some(std::path::Path::new(&format!(
+                "http://{addr}/api/v1/indexer"
+            ))),
+            false,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert!(url_err.to_string().contains("not a URL"));
+        assert!(!url_err.to_string().contains(&addr.to_string()));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn import_btn_from_prowlarr_from_file_supports_detached_export_and_rejects_unsafe_paths()
+    {
+        let dir =
+            std::env::temp_dir().join(format!("monarr-btn-prowlarr-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = super::MonarrConfig::default();
+        cfg.general.data_dir = dir.clone();
+        cfg.general.db_path = Some(dir.join("monarr.db"));
+        cfg.modules.web = false;
+        let rt = super::MonarrRuntime::build_for_local_secrets(cfg)
+            .await
+            .unwrap();
+
+        let export_path = dir.join("prowlarr-indexers.json");
+        let raw_btn_key = "btn-detached-secret-key-9876543210";
+        std::fs::write(
+            &export_path,
+            serde_json::to_vec(&serde_json::json!([{
+                "id": 1,
+                "name": "BroadcastheNet",
+                "implementation": "BroadcastheNet",
+                "fields": [{ "name": "apiKey", "value": raw_btn_key }]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("symlink-export.json");
+            std::os::unix::fs::symlink(&export_path, &link_path).unwrap();
+            let link_err = super::import_btn_from_prowlarr(&rt, Some(&link_path), false, false)
+                .await
+                .unwrap_err();
+            assert!(link_err.to_string().contains("symlink"));
+            assert!(!link_err.to_string().contains("symlink-export.json"));
+        }
+
+        let overlimit_path = dir.join("overlimit.json");
+        {
+            let f = std::fs::File::create(&overlimit_path).unwrap();
+            f.set_len((super::MAX_DETACHED_PROWLARR_EXPORT_BYTES as u64) + 1)
+                .unwrap();
+        }
+        let size_err = super::import_btn_from_prowlarr(&rt, Some(&overlimit_path), false, false)
+            .await
+            .unwrap_err();
+        assert!(size_err.to_string().contains("16 MiB"));
+        assert!(!size_err.to_string().contains("overlimit.json"));
+
+        let dry = super::import_btn_from_prowlarr(&rt, Some(&export_path), true, false)
+            .await
+            .unwrap();
+        assert_eq!(dry["status"], "dry_run");
+        assert_eq!(dry["found"], true);
+        assert_eq!(dry["key"], "btn.api_key");
+        assert!(!dry.to_string().contains(raw_btn_key));
+        assert!(rt
+            .db
+            .get_vault_secret_blob("btn.api_key")
+            .await
+            .unwrap()
+            .is_none());
+
+        let applied = super::import_btn_from_prowlarr(&rt, Some(&export_path), false, false)
+            .await
+            .unwrap();
+        assert_eq!(applied["status"], "stored");
+        assert_eq!(applied["key"], "btn.api_key");
+        assert!(!applied.to_string().contains(raw_btn_key));
+        let blob = rt
+            .db
+            .get_vault_secret_blob("btn.api_key")
+            .await
+            .unwrap()
+            .expect("btn.api_key sealed in vault");
+        let opened = rt
+            .vault
+            .open("btn.api_key", &blob.ciphertext, &blob.nonce)
+            .unwrap();
+        assert_eq!(opened.expose_secret(), raw_btn_key);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

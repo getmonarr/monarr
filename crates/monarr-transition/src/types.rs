@@ -465,6 +465,63 @@ pub struct HarvestedDownloadClient {
     pub api_key_slot: Option<String>,
 }
 
+/// Inventory only. These values cannot be converted to an adapter, vault slot
+/// or cutover target. The original settings stay in the source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreservedClientKind {
+    Deluge,
+    Rtorrent,
+    Aria2,
+    #[serde(rename = "monarr-bt")]
+    MonarrBt,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum ClientEvidence {
+    Servarr {
+        application: UpstreamAppKind,
+        row_id: i64,
+    },
+    LocalConfig,
+    DockerImage,
+    ComposeService,
+    UnraidTemplate,
+    /// The row number belongs to this export only. Neither the recorded
+    /// state nor the opaque source reference establishes live ownership.
+    OfflineSnapshot {
+        row_id: i64,
+        observed_state: Option<monarr_core::TransferState>,
+        ambiguous_identity: bool,
+    },
+    /// Compact resume JSON records a pause request separately from the state
+    /// the old engine actually observed.
+    CompactStateV1 {
+        observed_state: monarr_core::TransferState,
+        start_paused_after_metadata: bool,
+        ambiguous_identity: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientDisposition {
+    UnsupportedDisabledReadOnly,
+    HistoricalDisabledReadOnly,
+    HistoricalHeldReadOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreservedDownloadClient {
+    pub engine: PreservedClientKind,
+    pub source_ref: String,
+    pub evidence: ClientEvidence,
+    pub source_enabled: Option<bool>,
+    pub disposition: ClientDisposition,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarvestedUsenetServer {
     pub source_app_id: String,
@@ -578,10 +635,133 @@ pub struct LiveTvTransitionPlan {
     pub epg_sources: Vec<HarvestedLiveTvEpgSource>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPreviewStatus {
+    Ready,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestModerationDecision {
+    Pending,
+    Approved,
+    Declined,
+    Failed,
+    Completed,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestMediaKind {
+    Movie,
+    Tv,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestAccountResolution {
+    Unresolved,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestMissingMapping {
+    MissingMediaRecord,
+    MissingMediaExternalIds,
+    MissingRequester,
+    MissingModerator,
+    MissingRequestRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestQuotaWindow {
+    pub movie_quota_limit: Option<i64>,
+    pub movie_quota_days: Option<i64>,
+    pub tv_quota_limit: Option<i64>,
+    pub tv_quota_days: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestedRequestUserPreview {
+    pub qualified_id: String,
+    pub source_user_id: i64,
+    pub user_type: i64,
+    pub permissions: i64,
+    pub has_no_access: bool,
+    pub quota: RequestQuotaWindow,
+    pub resolution: RequestAccountResolution,
+    pub granted_permissions: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestedRequestSeasonPreview {
+    pub qualified_id: String,
+    pub source_season_id: i64,
+    pub qualified_request_id: Option<String>,
+    pub source_request_id: Option<i64>,
+    pub season_number: i64,
+    pub status: RequestModerationDecision,
+    pub raw_status: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestedRequestItemPreview {
+    pub qualified_id: String,
+    pub source_request_id: i64,
+    pub status: RequestModerationDecision,
+    pub raw_status: i64,
+    pub media_type: RequestMediaKind,
+    pub is_4k: bool,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub qualified_media_id: Option<String>,
+    pub source_media_id: Option<i64>,
+    pub tmdb_id: Option<i64>,
+    pub tvdb_id: Option<i64>,
+    pub qualified_requested_by_id: Option<String>,
+    pub source_requested_by_id: Option<i64>,
+    pub qualified_modified_by_id: Option<String>,
+    pub source_modified_by_id: Option<i64>,
+    #[serde(default)]
+    pub seasons: Vec<HarvestedRequestSeasonPreview>,
+    #[serde(default)]
+    pub missing_mappings: Vec<RequestMissingMapping>,
+    pub requester_resolution: RequestAccountResolution,
+    pub moderator_resolution: Option<RequestAccountResolution>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestedRequestPreview {
+    pub source_product: UpstreamAppKind,
+    pub source_app_id: String,
+    pub status: RequestPreviewStatus,
+    pub read_only: bool,
+    pub auto_apply: bool,
+    pub truncated: bool,
+    pub row_limit: usize,
+    pub total_users: usize,
+    pub total_requests: usize,
+    pub total_seasons: usize,
+    #[serde(default)]
+    pub counts_by_decision: BTreeMap<RequestModerationDecision, usize>,
+    #[serde(default)]
+    pub users: Vec<HarvestedRequestUserPreview>,
+    #[serde(default)]
+    pub requests: Vec<HarvestedRequestItemPreview>,
+    #[serde(default)]
+    pub unmapped_seasons: Vec<HarvestedRequestSeasonPreview>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarvestedEcosystemData {
     pub indexers: Vec<HarvestedIndexer>,
     pub download_clients: Vec<HarvestedDownloadClient>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_download_clients: Vec<PreservedDownloadClient>,
     pub usenet_servers: Vec<HarvestedUsenetServer>,
     pub irc_networks: Vec<HarvestedIrcNetwork>,
     pub remote_path_mappings: Vec<HarvestedRemotePathMapping>,
@@ -605,6 +785,8 @@ pub struct HarvestedEcosystemData {
     pub quality_profile_count: usize,
     pub custom_format_count: usize,
     pub estimated_catalog_items: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_previews: Vec<HarvestedRequestPreview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -620,6 +802,8 @@ pub struct ManualRemoteApp {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiscoverRequest {
+    /// List each standalone read-only *.monarr-bt.sqlite or <hash>.json
+    /// export directly to include historical held jobs. Directory walks skip them.
     pub search_roots: Vec<PathBuf>,
     pub compose_files: Vec<PathBuf>,
     pub docker_socket: Option<PathBuf>,
@@ -773,6 +957,8 @@ pub struct TransitionPlan {
     pub default_backend: Option<TransferBackendKind>,
     pub shadow_config_patch: Value,
     pub native_indexers: Vec<NativeIndexerPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_download_clients: Vec<PreservedDownloadClient>,
     #[serde(default)]
     pub livetv_plan: Option<LiveTvTransitionPlan>,
     pub artifacts: TransitionArtifacts,

@@ -337,22 +337,24 @@ impl IndexerClient for HdbitsAdapter {
         let url = format!("{base}/api/torrents");
         let payload = self.build_request_body(username, passkey, query);
 
-        let resp = self
-            .http
-            .post(&url)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Indexer {
+        let resp = crate::gate::send_req_gated(
+            self.http.post(&url).json(&payload),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: scrub_secrets(
                     &format!(
-                        "HDBits request failed ({}): {e}",
+                        "HDBits request failed ({}): {msg}",
                         redact_embedded_urls(&url)
                     ),
                     &[username, passkey],
                 ),
-            })?;
+            },
+        })?;
 
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {

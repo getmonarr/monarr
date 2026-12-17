@@ -14,15 +14,66 @@ pub(crate) const MONARR_UI_JS_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_ui.js.gz"));
 pub(crate) const MONARR_UI_WASM_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_ui_bg.wasm.gz"));
+pub(crate) const MONARR_ADMIN_WASM_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_admin.wasm.gz"));
 pub(crate) const MONARR_BOOT_JS_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/monarr_boot.js.gz"));
+const PLAYER_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/player.js.gz"));
+const READER_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/reader.js.gz"));
+const BACKLOG_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/backlog.js.gz"));
+pub(crate) const WORKFLOWS_JS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/workflows.js.gz"));
 pub(crate) const GLOBE_JS_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/globe.js.gz"));
+pub(crate) const GEOMETRY_JS_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_globe.js.gz"));
+pub(crate) const GEOMETRY_WASM_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/monarr_globe_bg.wasm.gz"));
 pub(crate) const WORLD_LAND_BIN_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/world_land.bin.gz"));
 pub(crate) const WORLD_BORDERS_BIN_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/world_borders.bin.gz"));
 pub(crate) const WORLD_FIBER_BIN_GZ: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/world_fiber.bin.gz"));
+
+pub(crate) async fn player_js(headers: HeaderMap) -> Response {
+    serve_precompressed_asset(
+        &headers,
+        PLAYER_JS_GZ,
+        "application/javascript; charset=utf-8",
+        PLAYER_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+pub(crate) async fn reader_js(headers: HeaderMap) -> Response {
+    serve_precompressed_asset(
+        &headers,
+        READER_JS_GZ,
+        "application/javascript; charset=utf-8",
+        READER_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+pub(crate) async fn backlog_js(headers: HeaderMap) -> Response {
+    serve_precompressed_asset(
+        &headers,
+        BACKLOG_JS_GZ,
+        "application/javascript; charset=utf-8",
+        BACKLOG_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
+pub(crate) async fn workflows_js(headers: HeaderMap) -> Response {
+    serve_precompressed_asset(
+        &headers,
+        WORKFLOWS_JS_GZ,
+        "application/javascript; charset=utf-8",
+        WORKFLOWS_JS_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
 
 fn accepts_gzip(headers: &HeaderMap) -> bool {
     headers
@@ -101,4 +152,76 @@ pub(crate) fn serve_precompressed_asset(
         Bytes::from(plain),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[tokio::test]
+    async fn on_demand_reader_and_backlog_js_serve_gzip_plain_and_not_modified() {
+        for (handler_kind, expected_etag, expected_gz, expected_symbol) in [
+            ("reader", READER_JS_ETAG, READER_JS_GZ, "openReader"),
+            ("backlog", BACKLOG_JS_ETAG, BACKLOG_JS_GZ, "openBacklog"),
+            (
+                "workflows",
+                WORKFLOWS_JS_ETAG,
+                WORKFLOWS_JS_GZ,
+                "openWorkflow",
+            ),
+        ] {
+            let mut gzip_headers = HeaderMap::new();
+            gzip_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+            let gz_resp = match handler_kind {
+                "reader" => reader_js(gzip_headers).await,
+                "workflows" => workflows_js(gzip_headers).await,
+                _ => backlog_js(gzip_headers).await,
+            };
+            assert_eq!(gz_resp.status(), StatusCode::OK);
+            assert_eq!(
+                gz_resp
+                    .headers()
+                    .get(header::CONTENT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                Some("gzip")
+            );
+            assert_eq!(
+                gz_resp
+                    .headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_etag)
+            );
+            let gz_body = axum::body::to_bytes(gz_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(gz_body.as_ref(), expected_gz);
+
+            let plain_resp = match handler_kind {
+                "reader" => reader_js(HeaderMap::new()).await,
+                "workflows" => workflows_js(HeaderMap::new()).await,
+                _ => backlog_js(HeaderMap::new()).await,
+            };
+            assert_eq!(plain_resp.status(), StatusCode::OK);
+            assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
+            let plain_body = axum::body::to_bytes(plain_resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            let plain_str = std::str::from_utf8(&plain_body).unwrap();
+            assert!(plain_str.contains(expected_symbol));
+
+            let mut etag_headers = HeaderMap::new();
+            etag_headers.insert(
+                header::IF_NONE_MATCH,
+                HeaderValue::from_str(expected_etag).unwrap(),
+            );
+            let not_mod = match handler_kind {
+                "reader" => reader_js(etag_headers).await,
+                "workflows" => workflows_js(etag_headers).await,
+                _ => backlog_js(etag_headers).await,
+            };
+            assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        }
+    }
 }

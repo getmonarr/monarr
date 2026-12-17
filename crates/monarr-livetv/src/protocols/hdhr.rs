@@ -448,6 +448,17 @@ async fn handle_auto_stream(
         return (StatusCode::NOT_FOUND, "channel not found").into_response();
     };
 
+    if let Some(resp) = crate::playout::try_open_playout_stream_response(
+        engine,
+        &scoped.channel,
+        crate::playout::PlayoutStreamOutput::MpegTs,
+        method == Method::HEAD,
+    )
+    .await
+    {
+        return resp;
+    }
+
     // HEAD probe returns 200 video/mp2t immediately with ZERO upstream slot allocation!
     if method == Method::HEAD {
         let mut resp = Response::new(Body::empty());

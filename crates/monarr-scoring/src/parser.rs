@@ -1,4 +1,5 @@
 use crate::quality::{ArrQuality, Language, QualityModel, Revision};
+pub use monarr_core::edition::parse_movie_edition;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -108,7 +109,9 @@ fn re_multi_season() -> &'static Regex {
 fn re_multi_episode() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})E(\d{1,3})(?:[-_.]?E?(\d{1,3}))+(?:[a-d])?(?:$|[\s._\-\]\)\[])").unwrap()
+        // An optional separator plus an optional E would split E11 into E1 and 1.
+        // Only a dash can introduce a second number without its own E.
+        Regex::new(r"(?i)(?:^|[\s._\-\[\(])S(\d{1,2})E(\d{1,3})((?:[-_.]?E\d{1,3})+|-(\d{1,3}))([a-d])?(?:$|[\s._\-\]\)\[])").unwrap()
     })
 }
 
@@ -192,13 +195,6 @@ fn re_tmdb() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\btmdb(?:id)?[-_:](\d+)\b").unwrap())
 }
 
-fn re_year_token() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?:^|[\s._\-\[\(])(18[89]\d|19\d{2}|20\d{2})(?:$|[\s._\-\]\)\[])").unwrap()
-    })
-}
-
 fn re_leading_group() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^\[([^\[\]]{2,32})\]").unwrap())
@@ -222,11 +218,6 @@ fn re_proper() -> &'static Regex {
 fn re_real() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)(?:^|[\s._\-\[\(])real(?:$|[\s._\-\]\)\[])").unwrap())
-}
-
-fn re_explicit_edition() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\{edition-([^}]+)\}").unwrap())
 }
 
 fn re_hardcoded_subs() -> &'static Regex {
@@ -784,32 +775,18 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
             .captures_iter(matched)
             .filter_map(|c| c.get(1)?.as_str().parse::<i32>().ok())
             .collect();
-        if es.len() == 2 && matched.contains('-') && es[1] > es[0] && (es[1] - es[0]) <= 30 {
-            for e in es[0]..=es[1] {
-                episode_numbers.push(e);
-            }
-        } else if es.len() == 1 {
-            // Check e.g. S01E01-03 without second E
-            if let Some(range_end) = cap.get(3).and_then(|x| x.as_str().parse::<i32>().ok()) {
-                if range_end > es[0] && (range_end - es[0]) <= 30 {
-                    for e in es[0]..=range_end {
-                        episode_numbers.push(e);
-                    }
-                } else {
-                    episode_numbers.push(es[0]);
-                    if range_end != es[0] {
-                        episode_numbers.push(range_end);
-                    }
-                }
-            } else {
-                episode_numbers.extend(es);
-            }
+        // Only an internal dash denotes a range. A trailing dash can start a release tag.
+        let range_end = match es.as_slice() {
+            [_] => cap.get(4).and_then(|x| x.as_str().parse::<i32>().ok()),
+            [_, end] if cap[3].starts_with('-') => Some(*end),
+            _ => None,
+        };
+        if let Some(end) = range_end.filter(|&end| end > es[0] && end - es[0] <= 30) {
+            episode_numbers.extend(es[0]..=end);
         } else {
             episode_numbers.extend(es);
         }
-        if matched.ends_with(|c: char| matches!(c.to_ascii_lowercase(), 'a'..='d')) {
-            is_split_episode = true;
-        }
+        is_split_episode = cap.get(5).is_some();
     } else if let Some(cap) = re_se_single().captures(raw_title) {
         if let Some(m) = cap.get(0) {
             title_cut = title_cut.min(m.start());
@@ -973,44 +950,6 @@ pub fn parse_episode_title(raw_title: &str) -> ParsedEpisodeInfo {
     }
 }
 
-/// Detect canonical movie edition tags matching Radarr v5.
-pub fn parse_movie_edition(raw_title: &str) -> Option<String> {
-    if let Some(cap) = re_explicit_edition().captures(raw_title) {
-        let ed = cap.get(1).map(|m| m.as_str().trim().to_string());
-        if ed.as_deref().is_some_and(|s| !s.is_empty()) {
-            return ed;
-        }
-    }
-    let lower = raw_title.to_ascii_lowercase().replace(['.', '_'], " ");
-    let table: &[(&str, &str)] = &[
-        ("director's cut", "Director's Cut"),
-        ("directors cut", "Director's Cut"),
-        ("final cut", "Final Cut"),
-        ("extended cut", "Extended"),
-        ("extended edition", "Extended"),
-        ("extended", "Extended"),
-        ("unrated", "Unrated"),
-        ("imax", "IMAX"),
-        ("criterion collection", "Criterion"),
-        ("criterion", "Criterion"),
-        ("open matte", "Open Matte"),
-        ("collector's edition", "Collector's Edition"),
-        ("collectors edition", "Collector's Edition"),
-        ("ultimate edition", "Ultimate Edition"),
-        ("special edition", "Special Edition"),
-        ("theatrical", "Theatrical"),
-        ("remastered", "Remastered"),
-        ("uncut", "Uncut"),
-        ("redux", "Redux"),
-    ];
-    for (pat, label) in table {
-        if has_token_str(&lower, pat) {
-            return Some((*label).to_string());
-        }
-    }
-    None
-}
-
 /// Parse Movie release title into full Radarr `ParsedMovieInfo`.
 pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
     let release_group = parse_release_group(raw_title);
@@ -1027,23 +966,7 @@ pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
         .and_then(|c| c.get(1))
         .and_then(|m| m.as_str().parse::<u64>().ok());
 
-    // Year extraction: skip resolution tokens (`2160p`), prefer rightmost year before codecs.
-    let mut year_cut = raw_title.len();
-    let mut year: Option<u16> = None;
-    for cap in re_year_token().captures_iter(raw_title) {
-        if let Some(m) = cap.get(1) {
-            if let Ok(y) = m.as_str().parse::<u16>() {
-                year = Some(y);
-                year_cut = m.start();
-            }
-        }
-    }
-
-    let meta_slice = if year.is_some() && year_cut < raw_title.len() {
-        &raw_title[year_cut..]
-    } else {
-        raw_title
-    };
+    let (year, raw_prefix, meta_slice) = monarr_core::edition::movie_metadata(raw_title);
     let mut quality = parse_quality(meta_slice, true);
     if quality.quality == ArrQuality::Unknown && meta_slice.len() < raw_title.len() {
         let full_q = parse_quality(raw_title, true);
@@ -1065,11 +988,6 @@ pub fn parse_movie_title(raw_title: &str) -> ParsedMovieInfo {
         &["3d", "hsbs", "htab", "sbs"],
     );
 
-    let raw_prefix = if year.is_some() {
-        &raw_title[..year_cut]
-    } else {
-        raw_title
-    };
     let clean_base = clean_series_or_movie_title(raw_prefix);
     let mut movie_titles = Vec::new();
     for part in clean_base.split(" AKA ") {
@@ -1141,6 +1059,35 @@ mod tests {
     }
 
     #[test]
+    fn episode_digits_and_release_tags_do_not_create_extra_episodes() {
+        for (title, episode) in [
+            ("Show.S02E11.mkv", 11),
+            ("Show.S01E19.1080p.WEB-DL", 19),
+            ("Show.S03E21.720p.H.264-GRP", 21),
+            ("Show.S03E126.264.mkv", 126),
+            ("Show.S01E02-720.mkv", 2),
+        ] {
+            let parsed = parse_episode_title(title);
+            assert_eq!(parsed.episode_numbers, [episode], "{title}");
+            assert_eq!(parsed.release_type, ReleaseType::SingleEpisode, "{title}");
+        }
+    }
+
+    #[test]
+    fn episode_lists_and_dash_ranges_use_explicit_boundaries() {
+        for (title, episodes) in [
+            ("Show.S01E02E03.mkv", vec![2, 3]),
+            ("Show-S01E02E04-GRP", vec![2, 4]),
+            ("Show.S01E02-E04.mkv", vec![2, 3, 4]),
+            ("Show.S01E02-04.mkv", vec![2, 3, 4]),
+        ] {
+            let parsed = parse_episode_title(title);
+            assert_eq!(parsed.episode_numbers, episodes, "{title}");
+            assert_eq!(parsed.release_type, ReleaseType::MultiEpisode, "{title}");
+        }
+    }
+
+    #[test]
     fn parses_sonarr_multi_ep_season_daily_and_anime() {
         let multi = parse_episode_title("Severance.S01E01-E03.1080p.WEB-DL-GRP");
         assert_eq!(multi.season_numbers, vec![1]);
@@ -1197,5 +1144,38 @@ mod tests {
         assert!(!canonical_title_matches("Her", "Hero", &[]));
         assert!(canonical_title_matches("Office", "The Office", &[]));
         assert!(canonical_title_matches("Show 2022", "Show", &[]));
+    }
+
+    #[test]
+    fn movie_edition_matches_core_release_edition_and_ignores_pre_year_text() {
+        let cases = [
+            "The.Unrated.Movie.2022.1080p.WEB-DL-GRP",
+            "The.Unrated.Movie.2022.{edition-Director's Cut}.2160p.UHD.BluRay-GRP",
+            "The.Extended.Cut.2022.IMAX.1080p.BluRay-GRP",
+            "Dune.Part.Two.2024.{edition-IMAX}.2160p.UHD.BluRay.REMUX-FraMeSToR",
+            "Blade.Runner.1982.Final.Cut.2160p.BluRay-GRP",
+            "NoYearRelease.Director's.Cut.1080p.BluRay-GRP",
+        ];
+
+        for title in cases {
+            let parsed = parse_movie_title(title);
+            assert_eq!(
+                monarr_core::edition::normalize_movie_edition(parsed.edition.as_deref()),
+                monarr_core::edition::movie_release_edition(title),
+                "regression equivalence failed for {title}"
+            );
+            assert_eq!(
+                parse_movie_edition(title),
+                monarr_core::edition::parse_movie_edition(title),
+                "parse_movie_edition reexport equivalence failed for {title}"
+            );
+        }
+
+        let explicit = parse_movie_title(
+            "The.Unrated.Movie.2022.{edition-Director's Cut}.2160p.UHD.BluRay-GRP",
+        );
+        assert_eq!(explicit.primary_movie_title, "The Unrated Movie");
+        assert_eq!(explicit.year, Some(2022));
+        assert_eq!(explicit.edition.as_deref(), Some("Director's Cut"));
     }
 }

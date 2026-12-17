@@ -16,12 +16,14 @@ monarr-core.workspace = true
 monarr-db.workspace = true
 monarr-kernel.workspace = true
 monarr-postprocess = { workspace = true, default-features = false, features = ["subtitles-core"] }
+monarr-probe.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

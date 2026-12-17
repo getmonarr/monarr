@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Monarr — Single-Binary Rust *arr Stack, qBittorrent Control Plane &amp; MCP Server</title>
-  <meta name="description" content="Monarr consolidates 24 modular *arr capabilities, deep qBittorrent 4.x/5.x fleet orchestration, Usenet, cross-seeding, media serving, and a 2-phase MCP server into one static Rust binary backed by SQLite WAL and a <= 1 MiB Leptos WASM UI.">
+  <meta name="description" content="Monarr consolidates 27 modular *arr capabilities, deep qBittorrent 4.x/5.x fleet orchestration, Usenet, cross-seeding, media serving, and a 2-phase MCP server into one static Rust binary backed by SQLite WAL and a <= 1 MiB Leptos WASM UI.">
   <meta name="theme-color" content="#080c14">
   <link rel="canonical" href="https://getmonarr.com/">
 
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Monarr">
   <meta property="og:title" content="Monarr — One Static Rust Binary for Your Entire *arr Stack">
-  <meta property="og:description" content="25 compile-time Cargo modules across 6 archetypes on one exclusive SQLite WAL substrate, with BEP-27 strict compliance, POSIX inode provenance, and 2-phase MCP governance.">
+  <meta property="og:description" content="27 compile-time Cargo modules across 6 archetypes on one exclusive SQLite WAL substrate, with BEP-27 strict compliance, POSIX inode provenance, and 2-phase MCP governance.">
   <meta property="og:url" content="https://getmonarr.com/">
   <meta property="og:image" content="https://getmonarr.com/assets/brand/og-image.png">
 
@@ -130,7 +130,7 @@
 
           <div class="hero-metrics" aria-label="Verified architecture metrics">
             <div class="hero-metric">
-              <span class="hero-metric-val">6 / 25</span>
+              <span class="hero-metric-val">6 / 27</span>
               <span class="hero-metric-lbl">Archetypes / Cargo features</span>
             </div>
             <div class="hero-metric">
@@ -175,12 +175,12 @@
       </div>
     </section>
 
-    <!-- 2. Interactive 6-Archetype / 25-Feature Stack Consolidation & Build Profile Builder -->
+    <!-- 2. Interactive 6-Archetype / 27-Feature Stack Consolidation & Build Profile Builder -->
     <section id="feature-builder" class="section-band" aria-labelledby="builder-heading">
       <div class="container">
         <div class="section-head">
           <span class="section-eyebrow">Modular Cargo Architecture</span>
-          <h2 id="builder-heading" class="section-title">Six Archetypes. Twenty-Four Compile-Time Features.</h2>
+          <h2 id="builder-heading" class="section-title">Six Archetypes. Twenty-Seven Compile-Time Features.</h2>
           <p class="section-lead">
             Ship the full media automation platform in one binary, select the <code>nas-mediacenter</code> profile for lean NAS / Plex deployments, or strip down to headless <code>bt-external,mcp</code> for qBittorrent agent control. Any compiled module can also be toggled cleanly at runtime.
           </p>
@@ -188,12 +188,12 @@
 
         <div class="builder-toolbar" role="region" aria-label="Cargo build profile presets">
           <div class="preset-group">
-            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (24)</button>
-            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (17)</button>
+            <button type="button" class="preset-btn active" data-profile-preset="full" aria-pressed="true">Full Stack (27)</button>
+            <button type="button" class="preset-btn" data-profile-preset="nas-mediacenter" aria-pressed="false">NAS MediaCenter (21)</button>
             <button type="button" class="preset-btn" data-profile-preset="qbit-mcp" aria-pressed="false">Headless qBit + MCP (2)</button>
             <button type="button" class="preset-btn" data-profile-preset="custom" aria-pressed="false">Custom</button>
           </div>
-          <span id="feature-count-badge" class="badge badge-accent">24 / 24 modules · full</span>
+          <span id="feature-count-badge" class="badge badge-accent">27 / 27 modules · full</span>
         </div>
 
         <div class="archetype-grid">
@@ -203,14 +203,17 @@
                 <div class="archetype-code">Archetype A</div>
                 <h3 class="archetype-title">Catalog Acquisition</h3>
               </div>
-              <span class="badge badge-accent" data-archetype-count>5/5</span>
+              <span class="badge badge-accent" data-archetype-count>8/8</span>
             </div>
-            <p class="archetype-desc">Shared <code>CatalogItem</code>, <code>ExternalIdRef</code>, quality profiles, and atomic hardlink imports across TV, Movies, Subtitles, Feeds, and Horizon.</p>
+            <p class="archetype-desc">Shared <code>CatalogItem</code>, <code>ExternalIdRef</code>, quality profiles, and atomic hardlink imports across TV, Movies, Subtitles, Feeds, Music, Books, Comics, and Horizon.</p>
             <div class="chip-list">
               <button type="button" class="feature-chip active" data-feature-chip="media-tv" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-tv <span class="feature-chip-eq">Sonarr</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="media-movies" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-movies <span class="feature-chip-eq">Radarr</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="media-subtitles" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-subtitles <span class="feature-chip-eq">Bazarr</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="media-feeds" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-feeds <span class="feature-chip-eq">Pinchflat</span></button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-music" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-music <span class="feature-chip-eq">Music</span></button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-books" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-books <span class="feature-chip-eq">Books</span></button>
+              <button type="button" class="feature-chip active" data-feature-chip="media-illustrated" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>media-illustrated <span class="feature-chip-eq">Comics</span></button>
               <button type="button" class="feature-chip active" data-feature-chip="horizon" aria-pressed="true"><span class="feature-chip-dot" aria-hidden="true"></span>horizon <span class="feature-chip-eq">Radar</span></button>
             </div>
           </article>
@@ -376,22 +379,23 @@
               </div>
               <div class="code-block">
                 <div class="code-header">
-                  <span>GET /api/v1/provenance/items/{item_id}</span>
+                  <span>GET /api/v1/library/{item_id}/provenance · example fields</span>
                   <button type="button" class="copy-btn" data-copy-target="preview-code-provenance">Copy</button>
                 </div>
                 <pre><code id="preview-code-provenance">{
-  "catalog_item": "movie:dune-part-two-2024",
-  "transfer": {
-    "info_hash": "9f8a4b...c41e",
-    "state": "Seeding",
-    "backend": "qbittorrent"
+  "item": { "id": "movie-42", "title": "Dune: Part Two" },
+  "external_ids": [],
+  "nodes": [],
+  "transfers": [],
+  "files": [],
+  "file_bindings": [],
+  "grab_history": [],
+  "overall_safety": {
+    "hnr_locked": false,
+    "safe_to_delete_file": false,
+    "safe_to_transcode_in_place": false
   },
-  "inode": { "dev": 2049, "ino": 4829104, "nlink": 2 },
-  "safety_verdict": {
-    "hnr_protected": true,
-    "evict_allowed": false,
-    "transcode_mode": "copy_on_write"
-  }
+  "explain_summary": "No files linked yet."
 }</code></pre>
               </div>
             </div>
@@ -447,7 +451,7 @@
               <span class="badge badge-violet">JSON-RPC 2.0 · 300s Single-Use Token</span>
               <h3>Two-Phase MCP Dry-Run &amp; Untrusted Data Fencing</h3>
               <p>
-                Run <code>monarr mcp</code> over local <code>stdio</code> or authenticated <code>POST /mcp</code> (max <code>2 MiB</code>, 32 JSON depth, Host allowlist). Destructive mutations default to dry-run preview and issue a single-use cryptographic <code>confirm_token</code> bound to the exact action fingerprint.
+                Run <code>monarr mcp</code> over local <code>stdio</code> or authenticated <code>POST /mcp</code> (max <code>24 MiB</code>, 32 JSON depth, Host allowlist). Destructive mutations default to dry-run preview and issue a single-use cryptographic <code>confirm_token</code> bound to the exact action fingerprint. Review the preview before confirming and include any required digests it returns.
               </p>
               <ul class="preview-facts">
                 <li><span class="fact-marker">+</span><span>Phase 1 returns dry-run impact + <code>confirm_token</code> (300s TTL)</span></li>
@@ -459,28 +463,10 @@
             <div>
               <div class="code-block">
                 <div class="code-header">
-                  <span>monarr mcp (2-Phase JSON-RPC 2.0 Confirmation)</span>
+                  <span>List available tools after MCP initialization</span>
                   <button type="button" class="copy-btn" data-copy-target="preview-code-mcp">Copy</button>
                 </div>
-                <pre><code id="preview-code-mcp">// Phase 1: Dry-run impact preview (no confirm_token)
-{
-  "tool": "monarr_guardian_prune",
-  "arguments": { "dry_run": false }
-}
-// -&gt; {
-//   "requires_confirm": true,
-//   "confirm_token": "tok_300s_91f2...",
-//   "affected": 0, "hnr_protected": 14
-// }
-
-// Phase 2: Explicit confirmation bound to fingerprint
-{
-  "tool": "monarr_guardian_prune",
-  "arguments": {
-    "dry_run": false,
-    "confirm_token": "tok_300s_91f2..."
-  }
-}</code></pre>
+                <pre><code id="preview-code-mcp">{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}</code></pre>
               </div>
             </div>
           </div>
@@ -667,7 +653,7 @@ docker compose up -d --build</code></pre>
 
         <div id="deploy-panel-cargo" class="deploy-panel-card" role="tabpanel" aria-labelledby="deploy-tab-cargo" data-deploy-panel="cargo" hidden>
           <div class="deploy-notes">
-            <span class="badge badge-ok">Rust 1.85+ · Zero Node.js</span>
+            <span class="badge badge-ok">Rust 1.88+ · Zero Node.js</span>
             <h3>Compile &amp; Run From Source</h3>
             <p>
               Generate a documented default <code>monarr.toml</code>, verify SQLite WAL wiring with <code>check</code>, and boot the unified daemon on loopback.
@@ -700,7 +686,7 @@ cargo run -p monarr -- serve --bind 127.0.0.1:8787</code></pre>
             </p>
             <ul>
               <li>Gracefully stop running daemons before upgrading so tracker <code>stopped</code> announces flush cleanly.</li>
-              <li>Run <code>verify-config</code> and <code>doctor</code> before resuming live swarms.</li>
+              <li>Run <code>monarr check</code> before resuming live swarms.</li>
             </ul>
           </div>
           <div class="code-block">
@@ -740,7 +726,7 @@ gh attestation verify \
               <span>Headless MCP Agent Launch</span>
               <button type="button" class="copy-btn" data-copy-target="deploy-code-mcp">Copy</button>
             </div>
-            <pre><code id="deploy-code-mcp"># Local stdio JSON-RPC 2.0 MCP server (&lt;= 2 MiB frames)
+            <pre><code id="deploy-code-mcp"># Local stdio JSON-RPC 2.0 MCP server (&lt;= 24 MiB frames)
 cargo run -p monarr -- mcp
 
 # Or compile a lean qBittorrent + MCP binary only:

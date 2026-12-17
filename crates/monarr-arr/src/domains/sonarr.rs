@@ -11,7 +11,8 @@ use monarr_scoring::{
     evaluate_download_decision, evaluate_release, normalize_search_title, parse_episode_title,
     ArrQualityProfile, ComparableDecision, CustomFormat, DecisionEvaluationInput, DelayProfile,
     DomainDecisionContext, DownloadDecision, ExistingMediaSnapshot, IndexerFlags,
-    ProperDownloadTypes, QualityProfile, ReleaseProfile, SonarrNamingConfig, SonarrRenameContext,
+    ParsedEpisodeInfo, ProperDownloadTypes, QualityProfile, ReleaseProfile, SonarrNamingConfig,
+    SonarrRenameContext,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -708,6 +709,77 @@ impl SonarrDomain {
         matched
     }
 
+    /// Extract an explicit 4-digit series premiere year (`1900..=2100`) from the parsed
+    /// TV series prefix without confusing resolutions (`1080p`/`2160p`), codecs (`x264`/`x265`),
+    /// leading title-year shows (`1923`), or daily episode air dates (`2024.10.15`).
+    pub fn extract_series_release_year(parsed: &ParsedEpisodeInfo) -> Option<u16> {
+        let tokens: Vec<&str> = parsed.series_title.split_whitespace().collect();
+        if tokens.len() <= 1 {
+            return None;
+        }
+        let air_year = parsed
+            .air_date
+            .as_deref()
+            .and_then(|d| d.get(..4))
+            .and_then(|y| y.parse::<u16>().ok());
+        let mut idx = tokens.len();
+        while idx > 1 {
+            idx -= 1;
+            let trimmed = tokens[idx].trim_matches(|c| matches!(c, '(' | ')' | '[' | ']' | ','));
+            if trimmed.len() == 4 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(year) = trimmed.parse::<u16>() {
+                    if (1900..=2100).contains(&year) {
+                        if air_year == Some(year)
+                            && parsed.release_title.contains(&format!("{year}."))
+                            && idx + 2 < tokens.len()
+                        {
+                            continue;
+                        }
+                        return Some(year);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Match a parsed TV release against a catalog series, disambiguating remakes when both
+    /// `item.year` (`1900..=2100`) and a distinct release premiere year (`1900..=2100`) exist.
+    pub fn title_matches_series(
+        parsed: &ParsedEpisodeInfo,
+        cand_tvdb: Option<u64>,
+        item: &CatalogItem,
+        meta: &SonarrSeriesMeta,
+        alt_titles: &[String],
+    ) -> bool {
+        if let (Some(a), Some(b)) = (cand_tvdb, meta.tvdb_id) {
+            if a == b {
+                return true;
+            }
+        }
+        let title_ok = canonical_title_matches(&parsed.series_title, &item.title, alt_titles)
+            || canonical_title_matches(&parsed.clean_series_title, &item.title, alt_titles);
+        if !title_ok {
+            return false;
+        }
+        if let (Some(series_year), Some(release_year)) = (
+            item.year.filter(|&y| (1900..=2100).contains(&y)),
+            Self::extract_series_release_year(parsed),
+        ) {
+            let ry_str = release_year.to_string();
+            let year_in_title = std::iter::once(item.title.as_str())
+                .chain(alt_titles.iter().map(String::as_str))
+                .any(|t| {
+                    t.split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|tok| tok == ry_str)
+                });
+            if !year_in_title && (release_year as i32 - series_year as i32).abs() > 1 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Evaluate and rank candidate releases against the full Sonarr Decision Engine.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_sonarr_candidates(
@@ -740,16 +812,18 @@ impl SonarrDomain {
             })
             .unwrap_or_default();
 
+        let rules = monarr_scoring::DecisionRules::new(
+            profile,
+            custom_formats,
+            delay_profile,
+            release_profiles,
+        );
         let mut evaluated: Vec<SonarrCandidateDecision> = candidates
             .iter()
             .map(|cand| {
                 let parsed = parse_episode_title(&cand.title);
-                let title_matched = (cand.tvdb_id.is_some() && cand.tvdb_id == meta.tvdb_id)
-                    || canonical_title_matches(
-                        &parsed.clean_series_title,
-                        &item.title,
-                        &alt_titles,
-                    );
+                let title_matched =
+                    Self::title_matches_series(&parsed, cand.tvdb_id, item, &meta, &alt_titles);
 
                 let resolved_ids = Self::resolve_file_to_episodes(
                     &parsed,
@@ -757,12 +831,20 @@ impl SonarrDomain {
                     scene_mappings,
                     meta.use_scene_numbering,
                 );
-                let target_ids = if resolved_ids.is_empty() {
-                    target_node.map(|n| vec![n.id.clone()]).unwrap_or_default()
-                } else {
-                    resolved_ids
-                };
-
+                // An explicit search scope constrains a result. It cannot prove a match.
+                let target_ids = resolved_ids;
+                let scope_ok = !target_ids.is_empty()
+                    && target_node.is_none_or(|target| match target.node_kind {
+                        CatalogNodeKind::Episode => target_ids.contains(&target.id),
+                        CatalogNodeKind::Season | CatalogNodeKind::Special => {
+                            target_ids.iter().all(|id| {
+                                nodes
+                                    .iter()
+                                    .any(|n| n.id == *id && n.index_number == target.index_number)
+                            })
+                        }
+                        _ => true,
+                    });
                 let mut runtimes = Vec::new();
                 let mut air_dates = Vec::new();
                 let mut existing_disk = Vec::new();
@@ -820,10 +902,7 @@ impl SonarrDomain {
                     blocklisted: is_bl,
                     user_invoked_search,
                     proper_preference: ProperDownloadTypes::PreferAndUpgrade,
-                    profile,
-                    custom_formats,
-                    delay_profile,
-                    release_profiles,
+                    rules,
                     item_tags,
                     existing_disk,
                     existing_queue,
@@ -838,6 +917,15 @@ impl SonarrDomain {
                         original_language: None,
                     },
                 });
+                if !scope_ok {
+                    decision.approved = false;
+                    decision
+                        .rejections
+                        .push(monarr_scoring::DownloadRejection::permanent(
+                            monarr_scoring::DownloadRejectionReason::TitleMismatch,
+                            "This release could not be matched to the selected episodes.".to_owned(),
+                        ));
+                }
                 if !title_matched {
                     decision.approved = false;
                     decision

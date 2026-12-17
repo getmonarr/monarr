@@ -238,7 +238,7 @@ impl PlexClient {
             .header("X-Plex-Token", self.token.expose_secret())
     }
 
-    async fn send_method(
+    pub(super) async fn send_method(
         &self,
         method: Method,
         path: &str,
@@ -339,6 +339,30 @@ impl PlexClient {
         }
 
         parse_identity_xml(&text, latency_ms)
+    }
+
+    // Never propagate a server response, error snippet, or URL from this endpoint.
+    // A preferences document may contain credentials and private network details.
+    pub(crate) async fn read_preferences(&self) -> Result<Value> {
+        let unavailable = |_| MonarrError::Network("Plex preferences unavailable".into());
+        let resp = self
+            .send_checked("/:/prefs", &[])
+            .await
+            .map_err(unavailable)?;
+        read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES)
+            .await
+            .map_err(unavailable)
+    }
+
+    pub(crate) async fn put_preferences(&self, query: &str) -> Result<()> {
+        self.send_method(Method::PUT, &format!("/:/prefs?{query}"), &[], None)
+            .await
+            .map_err(|_| {
+                MonarrError::Network(
+                    "Plex settings write unconfirmed. Read current values before retrying".into(),
+                )
+            })?;
+        Ok(())
     }
 
     pub async fn sections(&self) -> Result<Vec<PlexSection>> {
@@ -461,17 +485,22 @@ impl PlexClient {
             .collect())
     }
 
+    /// Fetch one oldest-first page of server-wide watch history.
+    ///
+    /// Returns the parsed rows plus the raw row count of the page. Pagination and
+    /// end-of-history detection must use the raw count because unparseable rows are dropped.
+    /// Oldest-first order lets a page-capped scan resume from its last row without gaps.
     pub async fn history(
         &self,
         since_epoch: Option<i64>,
         start: usize,
         size: usize,
-    ) -> Result<Vec<PlexHistoryItem>> {
+    ) -> Result<(Vec<PlexHistoryItem>, usize)> {
         let path = match since_epoch {
             Some(ts) => {
-                format!("/status/sessions/history/all?sort=viewedAt:desc&viewedAt%3E={ts}")
+                format!("/status/sessions/history/all?sort=viewedAt:asc&viewedAt%3E={ts}")
             }
-            None => "/status/sessions/history/all?sort=viewedAt:desc".to_string(),
+            None => "/status/sessions/history/all?sort=viewedAt:asc".to_string(),
         };
         let resp = self
             .send_checked(
@@ -488,7 +517,11 @@ impl PlexClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        Ok(meta.iter().filter_map(parse_history_item).collect())
+        let raw_len = meta.len();
+        Ok((
+            meta.iter().filter_map(parse_history_item).collect(),
+            raw_len,
+        ))
     }
 
     pub async fn fetch_transcoded_artwork(

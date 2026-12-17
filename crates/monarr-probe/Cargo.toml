@@ -1,0 +1,24 @@
+[package]
+name = "monarr-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Match the legacy MOV mux duration in deployments pinned to FFprobe 4.4.
+ffprobe4-mp4-timing = []
+
+[dependencies]
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

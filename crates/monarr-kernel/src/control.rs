@@ -7,6 +7,39 @@ use monarr_core::{
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+/// Prune requests share one scope parser across HTTP and MCP. Omission means all
+/// eligible transfers. An explicitly supplied selection must never expand to all.
+#[derive(Debug, serde::Deserialize)]
+pub struct GuardianPruneRequest {
+    pub dry_run: Option<bool>,
+    #[serde(alias = "policy")]
+    pub delete_policy: Option<DeletePolicy>,
+    #[serde(default, alias = "hashes", deserialize_with = "selected_hashes")]
+    pub info_hashes: Option<Vec<String>>,
+    pub review_digest: Option<String>,
+    pub policy_digest: Option<String>,
+}
+
+fn selected_hashes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    // A JSON null is not an omitted selection.
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+impl GuardianPruneRequest {
+    pub fn validate_selection(&self) -> Result<()> {
+        if self.info_hashes.as_ref().is_some_and(|hashes| {
+            hashes.is_empty() || hashes.iter().any(|hash| hash.trim().is_empty())
+        }) {
+            return Err(MonarrError::Parse(
+                "info_hashes must be a non-empty list of non-blank hashes".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn single_json_chunk_receiver(
     val: &Value,
     label: &str,
@@ -16,6 +49,26 @@ fn single_json_chunk_receiver(
     let (tx, rx) = tokio::sync::mpsc::channel(1);
     let _ = tx.try_send(Ok(bytes));
     Ok(rx)
+}
+
+/// Aggregate local background job counts across authoritative Monarr queues
+/// (`postprocess_jobs`, `retention_queue`, and `transfer_resolution_holds`),
+/// excluding completed/terminal records and restricted/orphan catalog data.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobMetrics {
+    /// Runnable or in-progress jobs (excluding completed, dry-run/planned, and held items).
+    pub active: u64,
+    /// Jobs explicitly blocked or withheld from automatic execution.
+    pub held: u64,
+}
+
+/// Local triage has no code execution or repository operations.
+pub enum IncidentCommand {
+    List { include_dismissed: bool },
+    Submit(Value),
+    Retry(String),
+    Dismiss(Option<String>),
+    Resolve { fingerprint: String, reason: String },
 }
 
 /// Decoupled control-plane interface consumed by `monarr-web` and `monarr-mcp`
@@ -42,6 +95,18 @@ pub trait ControlPlane: Send + Sync {
         None
     }
 
+    async fn assistant_incident(&self, _command: IncidentCommand) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Web))
+    }
+
+    async fn indexer_resource(
+        &self,
+        _kind: monarr_core::IndexerResource,
+        _action: monarr_core::IndexerResourceAction,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+
     async fn list_indexers(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
@@ -51,7 +116,61 @@ pub trait ControlPlane: Send + Sync {
     async fn test_indexer(&self, _id: &str) -> Result<String> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
+    /// Opaque, local identity for a reviewed active probe.
+    async fn indexer_probe_revision(&self, _id: &str) -> Result<String> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn test_indexer_if_current(&self, _id: &str, _revision: &str) -> Result<()> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    /// Inspect locally recorded observations without contacting the provider or changing its breaker.
+    async fn diagnose_indexer(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
     async fn search_indexers(&self, _query: SearchQuery) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn prowlarr_search(
+        &self,
+        _query: SearchQuery,
+        _principal: &str,
+        _application: Option<i64>,
+        _page: std::ops::Range<usize>,
+        _walk_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn prowlarr_stats(&self, _query: monarr_core::IndexerStatsQuery) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn prowlarr_history(
+        &self,
+        _query: monarr_core::IndexerHistoryQuery,
+        _providers: Vec<i64>,
+    ) -> Result<(usize, Vec<monarr_core::IndexerHistoryRow>)> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn prowlarr_download(
+        &self,
+        _principal: &str,
+        _indexer: &str,
+        _reference: &str,
+    ) -> Result<(Vec<u8>, String, String)> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn prowlarr_download_clients(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn prowlarr_grab(
+        &self,
+        _principal: &str,
+        _indexer: &str,
+        _reference: &str,
+        _request: Value,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
+    }
+    async fn prowlarr_sync_application(&self, _id: i64, _request: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
     async fn indexer_presets(&self) -> Result<Value> {
@@ -64,6 +183,25 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
 
+    /// Authenticated operator control, independent of downloader compatibility keys.
+    async fn usenet_job(
+        &self,
+        _instance: &str,
+        _hash: &str,
+        _edit: Option<monarr_core::UsenetJobEdit>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+
+    async fn usenet_queue(
+        &self,
+        _driver: monarr_core::config::UsenetQueueDriver,
+        _command: monarr_core::UsenetQueueCommand,
+        _authenticated: &monarr_core::config::UsenetCompatConfig,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn annotate_transfer_rows(&self, _rows: &mut [TransferInfo]) {}
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
@@ -77,12 +215,54 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<TransferInfo> {
         self.add_transfer(req).await
     }
+    /// The caller must echo a current job reference for scoped mutations.
+    async fn transfer_attempts(&self, _hash: &str) -> Result<Vec<monarr_core::TransferAttemptRef>> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn control_transfer_attempt(
+        &self,
+        _reference: &monarr_core::TransferAttemptRef,
+        _action: TransferAction,
+        _policy: DeletePolicy,
+    ) -> Result<()> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
     async fn control_transfer(
         &self,
         _info_hash: &str,
         _action: TransferAction,
         _delete_policy: DeletePolicy,
     ) -> Result<()> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn control_transfer_reviewed(
+        &self,
+        info_hash: &str,
+        delete_policy: DeletePolicy,
+        dry_run: Option<bool>,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+        attempt: Option<&monarr_core::TransferAttemptRef>,
+    ) -> Result<Value> {
+        let eff_dry = dry_run.unwrap_or(true);
+        self.transfer_batch_control(serde_json::json!({
+            "hashes": [info_hash],
+            "instance_id": attempt.map(|a| a.instance_id.as_str()),
+            "action": { "action": "remove", "delete_policy": delete_policy },
+            "dry_run": eff_dry,
+            "principal": principal,
+            "review_digest": review_digest,
+            "policy_digest": policy_digest,
+            "attempt": attempt,
+        }))
+        .await
+    }
+    async fn list_staging_receipts(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+    }
+    async fn restore_staging_receipt(&self, _receipt_id: &str, _dry_run: bool) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
     }
 
@@ -113,6 +293,17 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::CrossSeed))
     }
 
+    async fn guardian_review_replacement(&self, _source: &str, _alternate: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
+    async fn guardian_review_duplicates(
+        &self,
+        _catalog_item_id: Option<&str>,
+        _limit: usize,
+        _after: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
     async fn guardian_audit(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
@@ -130,6 +321,29 @@ pub trait ControlPlane: Send + Sync {
         _info_hashes: Option<Vec<String>>,
     ) -> Result<Value> {
         self.guardian_prune(dry_run, policy).await
+    }
+    async fn guardian_prune_selected_reviewed(
+        &self,
+        dry_run: Option<bool>,
+        policy: Option<DeletePolicy>,
+        info_hashes: Option<Vec<String>>,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+    ) -> Result<Value> {
+        let eff_dry = dry_run.unwrap_or(true);
+        if !eff_dry
+            && (principal.trim().is_empty()
+                || review_digest.map(str::trim).is_none_or(str::is_empty)
+                || policy_digest.map(str::trim).is_none_or(str::is_empty))
+        {
+            return Err(MonarrError::Policy(
+                "guardian_prune requires principal, review_digest, and policy_digest from a current preview"
+                    .into(),
+            ));
+        }
+        self.guardian_prune_selected(Some(eff_dry), policy, info_hashes)
+            .await
     }
     async fn guardian_history(&self, _limit: usize) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
@@ -212,8 +426,38 @@ pub trait ControlPlane: Send + Sync {
     async fn sync_policy_bundle(&self, _bundle_id: &str, _dry_run: Option<bool>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
+    async fn sync_policy_bundle_reviewed(
+        &self,
+        bundle_id: &str,
+        dry_run: Option<bool>,
+        _expected_review_id: Option<&str>,
+        _expected_preview_revision: Option<&str>,
+        _expected_content_digest: Option<&str>,
+    ) -> Result<Value> {
+        self.sync_policy_bundle(bundle_id, dry_run).await
+    }
+    /// Native read-only joint catalog/request projection. Compatibility backends may lack it.
+    async fn request_tracking(&self) -> Result<Option<Value>> {
+        Ok(None)
+    }
     async fn list_requests(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_compat_request_snapshot(&self) -> Result<Value> {
+        self.list_requests().await
+    }
+    async fn seerr_compat_request_ids(&self) -> Result<std::collections::HashMap<String, u64>> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    /// Resolve the existing validated Seerr numeric compat ID for an enabled user.
+    async fn seerr_compat_user_id(&self, _user_id: &str) -> Result<u64> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_compat_user_request_snapshot(&self, _user_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
+    }
+    async fn requester_suggestions(&self, _user_id: &str, _action: Option<Value>) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("requests".into()))
     }
     async fn submit_request(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
@@ -247,6 +491,33 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn retention_queue_execute(&self, _dry_run: Option<bool>) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
+    }
+    async fn retention_queue_execute_reviewed(
+        &self,
+        dry_run: Option<bool>,
+        principal: &str,
+        review_digest: Option<&str>,
+        policy_digest: Option<&str>,
+    ) -> Result<Value> {
+        let eff_dry = dry_run.unwrap_or(true);
+        if !eff_dry
+            && (principal.trim().is_empty()
+                || review_digest.map(str::trim).is_none_or(str::is_empty)
+                || policy_digest.map(str::trim).is_none_or(str::is_empty))
+        {
+            return Err(MonarrError::Policy(
+                "retention_queue_execute requires principal, review_digest, and policy_digest from a current preview"
+                    .into(),
+            ));
+        }
+        self.retention_queue_execute(Some(eff_dry)).await
+    }
+    async fn retention_queue_restore(
+        &self,
+        _operation: &str,
+        _dry_run: Option<bool>,
+    ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Retention))
     }
     async fn record_watch_event(&self, _req: Value) -> Result<Value> {
@@ -342,11 +613,55 @@ pub trait ControlPlane: Send + Sync {
     async fn wanted_cutoff(&self, _kind: Option<MediaKind>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
+    async fn wanted_search(
+        &self,
+        kind: MediaKind,
+        _cutoff: bool,
+        _limit: usize,
+        _preview_only: bool,
+        _after: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(match kind {
+            MediaKind::Movie => ModuleId::MediaMovies,
+            _ => ModuleId::MediaTv,
+        }))
+    }
+    async fn wanted_search_with_selection(
+        &self,
+        kind: MediaKind,
+        cutoff: bool,
+        limit: usize,
+        preview_only: bool,
+        after: Option<String>,
+        expected_selection_revision: Option<String>,
+    ) -> Result<Value> {
+        if expected_selection_revision.is_some() {
+            return Err(MonarrError::Policy(
+                "wanted_search selection revision verification is unsupported".into(),
+            ));
+        }
+        self.wanted_search(kind, cutoff, limit, preview_only, after)
+            .await
+    }
     async fn activity_queue(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn activity_records(&self, _blocked: bool, _offset: u32, _search: &str, _indexer: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn activity_history(&self, _item_id: Option<&str>, _limit: usize) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    /// Query native TV/movie history (`HistoryResource` rows) filtered by item or timestamp.
+    async fn video_history(
+        &self,
+        kind: MediaKind,
+        _query: monarr_core::VideoHistoryQuery,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(match kind {
+            MediaKind::Movie => ModuleId::MediaMovies,
+            _ => ModuleId::MediaTv,
+        }))
     }
     async fn blocklist_list(&self, _item_id: Option<&str>) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
@@ -583,6 +898,12 @@ pub trait ControlPlane: Send + Sync {
             .await?;
         single_json_chunk_receiver(&val, "sonarr episode files")
     }
+    async fn sonarr_compat_episode_file_update_batch(
+        &self,
+        _updates: Vec<(u64, Value)>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
     async fn sonarr_compat_episode_file_delete(&self, _file_id: u64) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
@@ -620,6 +941,21 @@ pub trait ControlPlane: Send + Sync {
     async fn sonarr_compat_release_push(&self, _body: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
+    /// Resolve the current queue row in the owning domain. Never authorize a
+    /// removal from the web cache or an unscoped download hash.
+    async fn arr_compat_queue_delete(
+        &self,
+        _kind: MediaKind,
+        _queue_id: u64,
+        _remove_from_client: bool,
+        _blocklist: bool,
+        _skip_redownload: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::Policy(
+            "scoped queue deletion unavailable".into(),
+        ))
+    }
+
     async fn sonarr_compat_queue(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
@@ -675,6 +1011,9 @@ pub trait ControlPlane: Send + Sync {
     async fn arr_compat_commands_list(&self, _domain: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
+    async fn arr_compat_backups_list(&self, _domain: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
     async fn arr_compat_command_get(&self, _domain: &str, _id: u64) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
@@ -723,8 +1062,30 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
     }
+    async fn radarr_compat_movie_file_update_batch(
+        &self,
+        _updates: Vec<(u64, Value)>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
+    }
     async fn radarr_compat_movie_file_delete(&self, _file_id: u64) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
+    }
+    async fn lidarr_compat_track_file_update_batch(
+        &self,
+        _updates: Vec<(u64, Value)>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    async fn arr_compat_custom_filters(
+        &self,
+        _domain: &str,
+        _principal: &str,
+        _op: Value,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable(
+            "arr_compat_custom_filters".into(),
+        ))
     }
     async fn radarr_compat_collections(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
@@ -765,6 +1126,35 @@ pub trait ControlPlane: Send + Sync {
         _end: Option<String>,
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Music Automation & Lidarr v1 Compatibility Surface
+    // -------------------------------------------------------------------------
+
+    /// Return a Lidarr v1 compatibility catalog snapshot (`artists`, `albums`, `tracks`, `trackFiles`).
+    async fn music_catalog_snapshot(&self, _artist_id: Option<u64>) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    /// Query native music history (`HistoryResource` rows) for Lidarr v1 compatibility.
+    async fn lidarr_history(&self, _query: monarr_core::LidarrHistoryQuery) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    /// List Lidarr v1 compatibility commands.
+    async fn lidarr_command_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    /// Fetch a single Lidarr v1 compatibility command by ID.
+    async fn lidarr_command_get(&self, _id: u64) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    /// Execute a bounded Lidarr v1 compatibility command (`RescanFolders`).
+    async fn lidarr_command_execute(
+        &self,
+        _body: Value,
+        _idempotency_key: Option<String>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
     }
 
     // -------------------------------------------------------------------------
@@ -867,10 +1257,16 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
+    async fn youtube_channel_grab_all(&self, _channel_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+    }
     async fn youtube_channel_delete(&self, _channel_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_videos_list(&self, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+    }
+    async fn youtube_video_channel(&self, _video_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
     async fn youtube_video_grab(&self, _req: Value) -> Result<Value> {
@@ -943,6 +1339,9 @@ pub trait ControlPlane: Send + Sync {
     async fn globe_set_home(&self, _lat: f64, _lon: f64, _label: String) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
+    async fn globe_lookup_wan(&self) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("globe".into()))
+    }
     async fn globe_reset_home(&self) -> Result<Value> {
         Err(MonarrError::ModuleUnavailable("globe".into()))
     }
@@ -968,6 +1367,15 @@ pub trait ControlPlane: Send + Sync {
     // -------------------------------------------------------------------------
 
     async fn plex_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
+    /// Read configured Plex server preferences or preview a typed patch. Only a
+    /// matching revision allows an apply, followed by independent readback.
+    async fn plex_server_settings(
+        &self,
+        _changes: Value,
+        _expected_revision: Option<&str>,
+    ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
     async fn plex_sessions(&self) -> Result<Value> {
@@ -1006,6 +1414,28 @@ pub trait ControlPlane: Send + Sync {
     }
     async fn plex_library_enrichment(&self) -> Result<Value> {
         Ok(serde_json::json!({ "artwork_mode": "off", "items": {} }))
+    }
+    /// Return aggregated Plex watch history for a single scoped Plex account and section.
+    ///
+    /// Only authenticated admin callers may supply a server-derived principal ID and a
+    /// single scoped Plex account and section.
+    async fn plex_history_aggregate(
+        &self,
+        _principal_id: &str,
+        _account_id: &str,
+        _section_key: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
+    }
+    /// Return combined scoped watch history counts (Plex observed + verified local stops)
+    /// for an explicitly linked Plex account, section, and authenticated admin principal.
+    async fn plex_combined_history(
+        &self,
+        _principal_id: &str,
+        _account_id: &str,
+        _section_key: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Plex))
     }
 
     // -------------------------------------------------------------------------
@@ -1096,6 +1526,9 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn delete_catalog_item(&self, _id: &str, _opts: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn bulk_catalog_delete_preview(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn bulk_delete_catalog_items(&self, _req: Value) -> Result<Value> {
@@ -1199,6 +1632,15 @@ pub trait ControlPlane: Send + Sync {
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Indexers))
     }
+    /// Principal is derived by the authentication gate, never by a query parameter.
+    async fn torznab_proxy_request_scoped(
+        &self,
+        indexer_id: Option<&str>,
+        query_params: std::collections::BTreeMap<String, String>,
+        _principal: Option<&str>,
+    ) -> Result<Value> {
+        self.torznab_proxy_request(indexer_id, query_params).await
+    }
     async fn torznab_download_request(
         &self,
         _indexer_id: &str,
@@ -1227,6 +1669,9 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn delete_policy_config(&self, _id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
+    }
+    async fn import_policy_profiles(&self, _request: Value, _dry_run: bool) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::PolicySync))
     }
     async fn import_recyclarr_yaml(&self, _yaml: &str, _dry_run: bool) -> Result<Value> {
@@ -1332,6 +1777,15 @@ pub trait ControlPlane: Send + Sync {
     async fn rss_item_action(&self, _id: &str, _action: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
     }
+    async fn rss_export_opml(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+    }
+    async fn rss_import_opml(&self, _xml: &str, _apply: bool) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+    }
+    async fn rss_prune_retention(&self, _apply: bool) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+    }
 
     // -------------------------------------------------------------------------
     // Parity 07: Cross-Seed Matcher, Search/Webhook/Announce & Season Pack
@@ -1390,6 +1844,18 @@ pub trait ControlPlane: Send + Sync {
         &self,
         _ids: Option<Vec<String>>,
         _dry_run: Option<bool>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
+    }
+    /// Stage only explicitly selected orphan records. A live submission must
+    /// match the file and policy digests returned by a preview.
+    async fn guardian_stage_orphans_reviewed(
+        &self,
+        _ids: Vec<String>,
+        _dry_run: bool,
+        _principal: &str,
+        _review_digest: Option<&str>,
+        _policy_digest: Option<&str>,
     ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Guardian))
     }
@@ -1502,6 +1968,12 @@ pub trait ControlPlane: Send + Sync {
     async fn seerr_approve_request_rich(&self, _id: &str, _opts: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
+    async fn seerr_get_issue(&self, _issue_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_reopen_issue(&self, _issue_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
     async fn seerr_list_issues(&self, _filter: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
@@ -1511,8 +1983,252 @@ pub trait ControlPlane: Send + Sync {
     async fn seerr_add_issue_comment(&self, _issue_id: &str, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
+    async fn seerr_add_own_issue_comment(
+        &self,
+        _issue_id: &str,
+        _authenticated_user_id: &str,
+        _req: Value,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
     async fn seerr_resolve_issue(&self, _issue_id: &str, _resolved_by: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_delete_issue(&self, _issue_id: &str) -> Result<bool> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_get_issue_comment(
+        &self,
+        _comment_id: &str,
+        _actor_user_id: Option<&str>,
+        _is_privileged: bool,
+    ) -> Result<Option<Value>> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_update_issue_comment(
+        &self,
+        _comment_id: &str,
+        _body: &str,
+        _actor_user_id: Option<&str>,
+        _is_privileged: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_delete_issue_comment(
+        &self,
+        _comment_id: &str,
+        _actor_user_id: Option<&str>,
+        _is_privileged: bool,
+    ) -> Result<bool> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_edit_request(&self, _request_id: &str, _patch: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_retry_request(&self, _request_id: &str, _opts: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_authenticate_plex(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_request_password_reset(&self, _email: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_confirm_password_reset(
+        &self,
+        _guid: &str,
+        _new_password: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_user_settings_get(&self, _user_id: &str, _section: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_user_settings_update(
+        &self,
+        _user_id: &str,
+        _section: &str,
+        _patch: Value,
+        _is_privileged: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_watchlist_list(&self, _user_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_watchlist_add(&self, _user_id: &str, _item: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_watchlist_remove(
+        &self,
+        _user_id: &str,
+        _tmdb_id: u64,
+        _kind: Option<MediaKind>,
+    ) -> Result<bool> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_override_rules_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_override_rule_create(&self, _rule: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_override_rule_update(&self, _rule_id: u64, _rule: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_override_rule_delete(&self, _rule_id: u64) -> Result<bool> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_blocklist_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_blocklist_add(&self, _entry: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_blocklist_remove(
+        &self,
+        _tmdb_id: u64,
+        _kind: Option<MediaKind>,
+    ) -> Result<bool> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_media_list(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_media_set_status(&self, _media_id: &str, _status: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    async fn seerr_media_delete(&self, _media_id: &str) -> Result<bool> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+    /// Atomically detach catalog file records (`media_files` + `media_file_details`)
+    /// for a single non-restricted Movie/TV catalog item without deleting files on disk,
+    /// mutating protected seeds, or erasing request/Seerr media history.
+    async fn detach_catalog_item_files(
+        &self,
+        _media_id: &str,
+        _is_4k: Option<bool>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+
+    /// Detach only the reviewed selection, rechecking membership in the write transaction.
+    async fn detach_catalog_item_files_reviewed(
+        &self,
+        _media_id: &str,
+        _is_4k: Option<bool>,
+        _expected_file_ids: &[String],
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+    }
+
+    // -------------------------------------------------------------------------
+    // Prowlarr Custom Filters & Command History (Durable SQLite kv_settings)
+    // -------------------------------------------------------------------------
+
+    async fn prowlarr_custom_filters_list(&self, _principal_key: &str) -> Result<Value> {
+        Ok(Value::Array(Vec::new()))
+    }
+    async fn prowlarr_custom_filter_upsert(
+        &self,
+        _principal_key: &str,
+        _id: Option<i64>,
+        _filter: Value,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable(
+            "prowlarr_custom_filter".into(),
+        ))
+    }
+    async fn prowlarr_custom_filter_delete(&self, _principal_key: &str, _id: i64) -> Result<bool> {
+        Ok(false)
+    }
+    async fn prowlarr_commands_list(&self) -> Result<Value> {
+        Ok(Value::Array(Vec::new()))
+    }
+    async fn prowlarr_command_get(&self, _id: u64) -> Result<Option<Value>> {
+        Ok(None)
+    }
+    async fn prowlarr_command_record(&self, _entry: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("prowlarr_command".into()))
+    }
+    async fn prowlarr_command_delete(&self, _id: u64) -> Result<bool> {
+        Ok(false)
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Usenet Policy, Library File Editing, Music, Offline Migration & Reading Variants
+    // -------------------------------------------------------------------------
+
+    async fn usenet_native_status(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn usenet_quotas_get(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn usenet_quotas_put(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn usenet_schedule_get(&self) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn usenet_schedule_put(&self, _body: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn usenet_pause_set(
+        &self,
+        _paused: bool,
+        _duration_secs: Option<u64>,
+        _clear_manual: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn usenet_speed_limit_set(&self, _bytes_per_second: Option<u64>) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::Usenet))
+    }
+    async fn native_library_files_list(
+        &self,
+        _catalog_item_id: Option<&str>,
+        _domain: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn native_library_files_edit(
+        &self,
+        _catalog_item_id: Option<&str>,
+        _domain: Option<&str>,
+        _updates: Vec<(u64, Value)>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+    }
+    async fn native_verify_audio_file(
+        &self,
+        _catalog_item_id: &str,
+        _file_id: &str,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    async fn music_albums_monitor(
+        &self,
+        _album_ids: Vec<String>,
+        _monitored: bool,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    async fn music_retag_preview(
+        &self,
+        _artist_id: Option<&str>,
+        _album_id: Option<&str>,
+    ) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMusic))
+    }
+    async fn transition_import_books(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn transition_import_comics(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleUnavailable("transition".into()))
+    }
+    async fn books_evaluate_variants(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaBooks))
     }
     async fn notification_list_channels(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Notifications))
@@ -1998,6 +2714,18 @@ pub trait ControlPlane: Send + Sync {
     async fn livetv_vod_delete_download(&self, _id: &str, _delete_file: bool) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
     }
+    async fn livetv_playout_get(&self, _channel_id: &str) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_playout_publish(&self, _channel_id: &str, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_playout_guide(&self, _channel_id: &str, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
+    async fn livetv_playout_handoff(&self, _channel_id: &str, _query: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::LiveTv))
+    }
 
     async fn mcp_audit_list(&self, _limit: usize) -> Result<Value> {
         Ok(serde_json::json!({ "items": [] }))
@@ -2019,6 +2747,13 @@ pub trait ControlPlane: Send + Sync {
     async fn delete_bucket(&self, _id: &str) -> Result<Value> {
         Err(MonarrError::Internal("buckets not implemented".into()))
     }
+    /// Labels and download rules are scoped to one enabled video domain.
+    async fn catalog_video_tags(&self, _kind: MediaKind, _item_id: Option<&str>) -> Result<Value> {
+        Ok(Value::Null)
+    }
+    async fn bulk_edit_movie_tags(&self, _req: Value) -> Result<Value> {
+        Err(MonarrError::ModuleNotCompiled(ModuleId::MediaMovies))
+    }
     async fn catalog_item_buckets(&self) -> Result<std::collections::HashMap<String, String>> {
         Ok(std::collections::HashMap::new())
     }
@@ -2036,6 +2771,20 @@ pub trait ControlPlane: Send + Sync {
         Err(MonarrError::Internal(
             "unified search add not implemented".into(),
         ))
+    }
+
+    /// Return aggregate active and held counts across authoritative local job queues.
+    ///
+    /// - `active`: runnable or in-progress jobs (`postprocess_jobs` in
+    ///   `queued`/`running`/`retry_wait`, `retention_queue` in `queued`/`staging`/`restoring`
+    ///   without `executed_at` or `blocked_reason`).
+    /// - `held`: explicitly blocked or withheld jobs (`postprocess_jobs` in `blocked`,
+    ///   `retention_queue` in `blocked`/`held` or `queued` with a non-empty `blocked_reason`,
+    ///   and unresolved `transfer_resolution_holds`).
+    /// - Completed/terminal records and restricted/private/orphan catalog references are excluded.
+    /// - Missing or unreadable sources fail closed with an error rather than returning zero.
+    async fn job_metrics(&self) -> Result<JobMetrics> {
+        Err(MonarrError::ModuleUnavailable("job_metrics".into()))
     }
 }
 
@@ -2088,6 +2837,16 @@ impl std::error::Error for McpHttpAuthError {}
 /// does not depend on `monarr-mcp` at compile time.
 #[async_trait]
 pub trait McpHttpBridge: Send + Sync {
+    /// Explicit agent grants preclude implicit web session or LAN authorization.
+    async fn requires_mcp_credentials(&self) -> bool {
+        false
+    }
+    fn http_path(&self) -> &str {
+        "/mcp"
+    }
+    async fn http_enabled(&self) -> bool {
+        true
+    }
     fn auth_token(&self) -> Option<&SecretString>;
     fn max_message_bytes(&self) -> usize {
         24 * 1024 * 1024
@@ -2154,5 +2913,589 @@ mod tests {
         let denied = McpHttpAuthError::ScopeDenied("missing mcp:admin".into());
         assert_eq!(unauth.to_string(), "unauthorized: bad token");
         assert_eq!(denied.to_string(), "scope denied: missing mcp:admin");
+    }
+
+    struct MinimalControlPlane;
+
+    #[async_trait]
+    impl ControlPlane for MinimalControlPlane {
+        async fn status_json(&self) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            unimplemented!()
+        }
+
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            unimplemented!()
+        }
+
+        async fn get_redacted_config(&self) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn plex_history_aggregate_default_returns_module_not_compiled() {
+        let cp = MinimalControlPlane;
+        let err = cp
+            .plex_history_aggregate("admin-1", "acct-1", "1")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::Plex)
+        ));
+    }
+
+    #[tokio::test]
+    async fn plex_combined_history_default_returns_module_not_compiled() {
+        let cp = MinimalControlPlane;
+        let err = cp
+            .plex_combined_history("admin-1", "acct-1", "1")
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::Plex)
+        ));
+    }
+
+    #[tokio::test]
+    async fn music_catalog_snapshot_default_returns_module_not_compiled() {
+        let cp = MinimalControlPlane;
+        let err = cp.music_catalog_snapshot(None).await.unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaMusic)
+        ));
+    }
+
+    #[tokio::test]
+    async fn lidarr_history_default_returns_module_not_compiled() {
+        let cp = MinimalControlPlane;
+        let err = cp
+            .lidarr_history(monarr_core::LidarrHistoryQuery::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaMusic)
+        ));
+        assert!(err.is_module_unavailable());
+    }
+
+    #[tokio::test]
+    async fn lidarr_command_defaults_return_module_not_compiled() {
+        let cp = MinimalControlPlane;
+        let list_err = cp.lidarr_command_list().await.unwrap_err();
+        assert!(matches!(
+            list_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaMusic)
+        ));
+        assert!(list_err.is_module_unavailable());
+
+        let get_err = cp.lidarr_command_get(1).await.unwrap_err();
+        assert!(matches!(
+            get_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaMusic)
+        ));
+        assert!(get_err.is_module_unavailable());
+
+        let exec_err = cp
+            .lidarr_command_execute(serde_json::json!({}), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            exec_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaMusic)
+        ));
+        assert!(exec_err.is_module_unavailable());
+    }
+
+    struct MockRequestsControlPlane;
+
+    #[async_trait]
+    impl ControlPlane for MockRequestsControlPlane {
+        async fn status_json(&self) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            unimplemented!()
+        }
+
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            unimplemented!()
+        }
+
+        async fn get_redacted_config(&self) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn list_requests(&self) -> Result<Value> {
+            Ok(serde_json::json!([{ "id": "req-1" }]))
+        }
+    }
+
+    #[tokio::test]
+    async fn seerr_compat_request_snapshot_default_delegates_to_list_requests() {
+        let minimal = MinimalControlPlane;
+        let err = minimal.seerr_compat_request_snapshot().await.unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::Requests)
+        ));
+
+        let mock = MockRequestsControlPlane;
+        let snapshot = mock.seerr_compat_request_snapshot().await.unwrap();
+        assert_eq!(snapshot, serde_json::json!([{ "id": "req-1" }]));
+    }
+
+    #[tokio::test]
+    async fn seerr_compat_request_ids_default_returns_module_not_compiled() {
+        let minimal = MinimalControlPlane;
+        let err = minimal.seerr_compat_request_ids().await.unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::Requests)
+        ));
+
+        let mock = MockRequestsControlPlane;
+        let mock_err = mock.seerr_compat_request_ids().await.unwrap_err();
+        assert!(matches!(
+            mock_err,
+            MonarrError::ModuleNotCompiled(ModuleId::Requests)
+        ));
+    }
+
+    #[tokio::test]
+    async fn seerr_compat_user_id_default_returns_module_not_compiled() {
+        let minimal = MinimalControlPlane;
+        let err = minimal.seerr_compat_user_id("user-1").await.unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::Requests)
+        ));
+        assert!(err.is_module_unavailable());
+
+        let mock = MockRequestsControlPlane;
+        let mock_err = mock.seerr_compat_user_id("user-1").await.unwrap_err();
+        assert!(matches!(
+            mock_err,
+            MonarrError::ModuleNotCompiled(ModuleId::Requests)
+        ));
+        assert!(mock_err.is_module_unavailable());
+    }
+
+    #[tokio::test]
+    async fn seerr_compat_user_request_snapshot_default_returns_module_unavailable_without_fallback(
+    ) {
+        let minimal = MinimalControlPlane;
+        let err = minimal
+            .seerr_compat_user_request_snapshot("user-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::ModuleUnavailable(_)));
+        assert!(err.is_module_unavailable());
+
+        let mock = MockRequestsControlPlane;
+        let mock_err = mock
+            .seerr_compat_user_request_snapshot("user-1")
+            .await
+            .unwrap_err();
+        assert!(matches!(mock_err, MonarrError::ModuleUnavailable(_)));
+        assert!(mock_err.is_module_unavailable());
+    }
+
+    #[tokio::test]
+    async fn requester_suggestions_default_returns_module_unavailable_without_fallback() {
+        let minimal = MinimalControlPlane;
+        let err = minimal
+            .requester_suggestions("user-1", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::ModuleUnavailable(_)));
+        assert!(err.is_module_unavailable());
+
+        let mock = MockRequestsControlPlane;
+        let mock_err = mock
+            .requester_suggestions(
+                "user-1",
+                Some(serde_json::json!({ "op": "consent", "enabled": false })),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(mock_err, MonarrError::ModuleUnavailable(_)));
+        assert!(mock_err.is_module_unavailable());
+    }
+
+    #[tokio::test]
+    async fn rss_opml_defaults_return_module_not_compiled() {
+        let cp = MinimalControlPlane;
+        let export_err = cp.rss_export_opml().await.unwrap_err();
+        assert!(matches!(
+            export_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds)
+        ));
+        let import_err = cp.rss_import_opml("<opml/>", false).await.unwrap_err();
+        assert!(matches!(
+            import_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds)
+        ));
+        let prune_err = cp.rss_prune_retention(false).await.unwrap_err();
+        assert!(matches!(
+            prune_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds)
+        ));
+    }
+
+    #[tokio::test]
+    async fn seerr_add_own_issue_comment_default_fails_closed() {
+        let minimal = MinimalControlPlane;
+        let err = minimal
+            .seerr_add_own_issue_comment("issue-1", "user-1", serde_json::json!({ "body": "hi" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            MonarrError::ModuleNotCompiled(ModuleId::Requests)
+        ));
+        assert!(err.is_module_unavailable());
+
+        let mock = MockRequestsControlPlane;
+        let mock_err = mock
+            .seerr_add_own_issue_comment("issue-1", "user-1", serde_json::json!({ "body": "hi" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            mock_err,
+            MonarrError::ModuleNotCompiled(ModuleId::Requests)
+        ));
+        assert!(mock_err.is_module_unavailable());
+    }
+
+    #[tokio::test]
+    async fn job_metrics_default_returns_module_unavailable_and_trait_is_dyn_compatible() {
+        let minimal = MinimalControlPlane;
+        let dyn_cp: &dyn ControlPlane = &minimal;
+        let err = dyn_cp.job_metrics().await.unwrap_err();
+        assert!(matches!(err, MonarrError::ModuleUnavailable(_)));
+        assert!(err.is_module_unavailable());
+        assert_eq!(JobMetrics::default(), JobMetrics { active: 0, held: 0 });
+    }
+
+    #[tokio::test]
+    async fn video_history_default_fails_closed() {
+        let minimal = MinimalControlPlane;
+        let tv_err = minimal
+            .video_history(MediaKind::Tv, monarr_core::VideoHistoryQuery::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            tv_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaTv)
+        ));
+        assert!(tv_err.is_module_unavailable());
+
+        let movie_err = minimal
+            .video_history(MediaKind::Movie, monarr_core::VideoHistoryQuery::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            movie_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaMovies)
+        ));
+        assert!(movie_err.is_module_unavailable());
+    }
+
+    #[tokio::test]
+    async fn wanted_search_default_fails_closed() {
+        let minimal = MinimalControlPlane;
+        let dyn_cp: &dyn ControlPlane = &minimal;
+
+        let tv_err = dyn_cp
+            .wanted_search(MediaKind::Tv, false, 5, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            tv_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaTv)
+        ));
+        assert!(tv_err.is_module_unavailable());
+
+        let movie_err = dyn_cp
+            .wanted_search(MediaKind::Movie, true, 5, false, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            movie_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaMovies)
+        ));
+        assert!(movie_err.is_module_unavailable());
+    }
+
+    struct LegacyWantedSearchControlPlane {
+        wanted_search_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ControlPlane for LegacyWantedSearchControlPlane {
+        async fn status_json(&self) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            unimplemented!()
+        }
+
+        async fn toggle_module(&self, _id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            unimplemented!()
+        }
+
+        async fn get_redacted_config(&self) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            unimplemented!()
+        }
+
+        async fn wanted_search(
+            &self,
+            kind: MediaKind,
+            cutoff: bool,
+            limit: usize,
+            preview_only: bool,
+            after: Option<String>,
+        ) -> Result<Value> {
+            self.wanted_search_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({
+                "kind": kind.as_str(),
+                "cutoff": cutoff,
+                "limit": limit,
+                "preview_only": preview_only,
+                "after": after,
+                "legacy": true,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn wanted_search_with_selection_default_rejects_expected_without_legacy_dispatch() {
+        let minimal = MinimalControlPlane;
+        let dyn_minimal: &dyn ControlPlane = &minimal;
+        let minimal_none_err = dyn_minimal
+            .wanted_search_with_selection(MediaKind::Tv, false, 5, true, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            minimal_none_err,
+            MonarrError::ModuleNotCompiled(ModuleId::MediaTv)
+        ));
+        let minimal_some_err = dyn_minimal
+            .wanted_search_with_selection(
+                MediaKind::Tv,
+                false,
+                5,
+                false,
+                None,
+                Some("0".repeat(64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(minimal_some_err, MonarrError::Policy(_)));
+
+        let legacy = LegacyWantedSearchControlPlane {
+            wanted_search_calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let dyn_legacy: &dyn ControlPlane = &legacy;
+        let expected_err = dyn_legacy
+            .wanted_search_with_selection(
+                MediaKind::Tv,
+                false,
+                5,
+                false,
+                None,
+                Some("a".repeat(64)),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(expected_err, MonarrError::Policy(_)));
+        assert_eq!(
+            legacy
+                .wanted_search_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        let passthrough = dyn_legacy
+            .wanted_search_with_selection(MediaKind::Movie, true, 5, true, None, None)
+            .await
+            .unwrap();
+        assert_eq!(passthrough["legacy"], true);
+        assert_eq!(passthrough["kind"], "movie");
+        assert_eq!(
+            legacy
+                .wanted_search_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn p08_wave15_seerr_and_prowlarr_control_defaults_fail_closed() {
+        let minimal = MinimalControlPlane;
+        let dyn_cp: &dyn ControlPlane = &minimal;
+
+        assert!(matches!(
+            dyn_cp
+                .seerr_edit_request("req-1", serde_json::json!({}))
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_retry_request("req-1", serde_json::json!({}))
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_delete_issue("iss-1").await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_get_issue_comment("cmt-1", None, true).await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_update_issue_comment("cmt-1", "hi", None, true)
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_delete_issue_comment("cmt-1", None, true).await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_authenticate_plex(serde_json::json!({})).await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_request_password_reset("alice@example.test")
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_confirm_password_reset("guid-1", "NewPass123!")
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_user_settings_get("uid-1", "main").await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_user_settings_update("uid-1", "main", serde_json::json!({}), false)
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_watchlist_list("uid-1").await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_watchlist_add("uid-1", serde_json::json!({}))
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_watchlist_remove("uid-1", 550, None).await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_override_rules_list().await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_override_rule_create(serde_json::json!({}))
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp
+                .seerr_override_rule_update(1, serde_json::json!({}))
+                .await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_override_rule_delete(1).await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_blocklist_list().await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_blocklist_add(serde_json::json!({})).await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_blocklist_remove(550, None).await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_media_list().await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_media_set_status("m-1", "available").await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+        assert!(matches!(
+            dyn_cp.seerr_media_delete("m-1").await,
+            Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
+        ));
+
+        assert_eq!(
+            dyn_cp.prowlarr_custom_filters_list("admin").await.unwrap(),
+            serde_json::json!([])
+        );
+        assert!(matches!(
+            dyn_cp
+                .prowlarr_custom_filter_upsert("admin", None, serde_json::json!({}))
+                .await,
+            Err(MonarrError::ModuleUnavailable(_))
+        ));
+        assert!(!dyn_cp
+            .prowlarr_custom_filter_delete("admin", 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            dyn_cp.prowlarr_commands_list().await.unwrap(),
+            serde_json::json!([])
+        );
+        assert!(dyn_cp.prowlarr_command_get(1).await.unwrap().is_none());
+        assert!(matches!(
+            dyn_cp.prowlarr_command_record(serde_json::json!({})).await,
+            Err(MonarrError::ModuleUnavailable(_))
+        ));
+        assert!(!dyn_cp.prowlarr_command_delete(1).await.unwrap());
     }
 }

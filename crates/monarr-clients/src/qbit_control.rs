@@ -236,6 +236,18 @@ struct QbitRawPreferencesJson {
     #[serde(default)]
     dont_count_slow_torrents: Option<bool>,
     #[serde(default)]
+    slow_torrent_dl_rate_threshold: Option<i64>,
+    #[serde(default)]
+    slow_torrent_ul_rate_threshold: Option<i64>,
+    #[serde(default)]
+    slow_torrent_inactive_timer: Option<i64>,
+    #[serde(default)]
+    save_resume_data_interval: Option<i64>,
+    #[serde(default)]
+    recheck_completed_torrents: Option<bool>,
+    #[serde(default)]
+    enable_upload_suggestions: Option<bool>,
+    #[serde(default)]
     save_path: Option<String>,
     #[serde(default)]
     temp_path_enabled: Option<bool>,
@@ -373,7 +385,7 @@ struct QbitRawPreferencesJson {
     max_uploads: Option<i64>,
     #[serde(default)]
     max_uploads_per_torrent: Option<i64>,
-    #[serde(default, rename = "banned_IPs")]
+    #[serde(default, rename = "banned_IPs", alias = "banned_ips")]
     banned_ips: Option<String>,
 }
 
@@ -396,6 +408,12 @@ impl From<QbitRawPreferencesJson> for QbitSafePreferences {
             max_active_torrents: raw.max_active_torrents,
             max_active_checking_torrents: raw.max_active_checking_torrents,
             dont_count_slow_torrents: raw.dont_count_slow_torrents,
+            slow_torrent_dl_rate_threshold: raw.slow_torrent_dl_rate_threshold,
+            slow_torrent_ul_rate_threshold: raw.slow_torrent_ul_rate_threshold,
+            slow_torrent_inactive_timer: raw.slow_torrent_inactive_timer,
+            save_resume_data_interval: raw.save_resume_data_interval,
+            recheck_completed_torrents: raw.recheck_completed_torrents,
+            enable_upload_suggestions: raw.enable_upload_suggestions,
             save_path: raw.save_path,
             temp_path_enabled: raw.temp_path_enabled,
             temp_path: raw.temp_path,
@@ -494,6 +512,26 @@ fn validate_no_traversal(raw: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_remote_path_segment(raw: &str, label: &str) -> Result<()> {
+    if raw.chars().any(char::is_control) {
+        return Err(MonarrError::Policy(format!(
+            "{label} contains forbidden control character"
+        )));
+    }
+    validate_no_traversal(raw, label)?;
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(MonarrError::Policy(format!(
+            "{label} contains forbidden '..' traversal segment"
+        )));
+    }
+    Ok(())
+}
+
+fn is_windows_style_path(raw: &str) -> bool {
+    raw.starts_with('\\')
+        || (raw.len() >= 2 && raw.as_bytes()[0].is_ascii_alphabetic() && raw.as_bytes()[1] == b':')
+}
+
 fn map_qbit_log_type(kind: i64) -> String {
     match kind {
         1 => "normal".into(),
@@ -587,6 +625,7 @@ impl QbittorrentBackend {
                     x_api_key_tried = true;
                     continue;
                 }
+                self.invalidate_trust_caches().await;
                 if using_api_key && has_creds && !auth_retried {
                     using_api_key = false;
                     auth_retried = true;
@@ -601,6 +640,11 @@ impl QbittorrentBackend {
                         .store(false, std::sync::atomic::Ordering::SeqCst);
                     self.login().await?;
                     continue;
+                }
+                if using_api_key && !has_creds {
+                    return Err(MonarrError::Policy(format!(
+                        "{path} rejected API key credentials (HTTP {status}); rotate or reconfigure credentials"
+                    )));
                 }
             }
             crate::redirect_error_if_3xx("qbittorrent", path, &resp)?;
@@ -672,6 +716,7 @@ impl QbittorrentBackend {
                 ptp_whitelisted,
             );
             *self.capabilities_cache.write().await = Some((Instant::now(), caps.clone()));
+            self.set_route_caps_tag(&caps);
             return Ok(caps);
         }
         let ver = self.fetch_client_version().await?;
@@ -686,6 +731,7 @@ impl QbittorrentBackend {
         );
         *self.version_cache.write().await = Some((Instant::now(), ver));
         *self.capabilities_cache.write().await = Some((Instant::now(), caps.clone()));
+        self.set_route_caps_tag(&caps);
         Ok(caps)
     }
 
@@ -746,6 +792,66 @@ impl QbittorrentBackend {
         Ok((infos.remove(0), flag_item))
     }
 
+    /// Exact, uncached inventory for a tag projection. Never synthesize a
+    /// file from content_path or infer that an omitted priority is selected.
+    pub async fn current_tag_inventory(&self, hash: &str) -> Result<monarr_core::TransferInfo> {
+        if !matches!(hash.len(), 40 | 64) || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(MonarrError::Policy("expected one torrent hash".into()));
+        }
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/info?hashes={hash}"))
+            .await?;
+        let [row]: [QbitTorrentJson; 1] = serde_json::from_str(&body)
+            .map_err(|_| MonarrError::Policy("expected one live qBittorrent row".into()))?;
+        if !row.hash.eq_ignore_ascii_case(hash) {
+            return Err(MonarrError::Policy("qBittorrent identity changed".into()));
+        }
+        let mut info = Self::to_transfer_info(row, self.instance_id());
+        let files = self
+            .get_json_or_text_with_retry(&format!("/api/v2/torrents/files?hash={hash}"))
+            .await?;
+        info.files = Self::tag_inventory_files(&files, &info.save_path)?;
+        Ok(info)
+    }
+
+    fn tag_inventory_files(body: &str, root: &Path) -> Result<Vec<TransferFile>> {
+        #[derive(Deserialize)]
+        struct Slot {
+            index: usize,
+            name: String,
+            size: u64,
+            progress: f64,
+            priority: u8,
+        }
+        let incomplete = || MonarrError::Policy("incomplete qBittorrent file inventory".into());
+        let files: Vec<Slot> = serde_json::from_str(body).map_err(|_| incomplete())?;
+        let mut seen = HashSet::new();
+        if files.is_empty() || !root.is_absolute() {
+            return Err(incomplete());
+        }
+        let mut rows = Vec::with_capacity(files.len());
+        for f in files {
+            if !seen.insert(f.index)
+                || f.name.is_empty()
+                || !Path::new(&f.name)
+                    .components()
+                    .all(|p| matches!(p, Component::Normal(_)))
+                || TransferFilePriority::from_u8(f.priority).is_none()
+            {
+                return Err(incomplete());
+            }
+            rows.push(QbitFileJson {
+                index: Some(f.index),
+                name: f.name,
+                size: f.size,
+                progress: f.progress,
+                priority: f.priority,
+            });
+        }
+        Ok(Self::map_qbit_files(rows, root))
+    }
+
     pub(crate) async fn inspect_transfer_impl(
         &self,
         info_hash: &str,
@@ -754,6 +860,12 @@ impl QbittorrentBackend {
         let (raw_info, flags) = self.fetch_torrent_raw(info_hash).await?;
         let instance_id = self.instance_id().to_string();
         let mut info = Self::to_transfer_info(raw_info.clone(), &instance_id);
+
+        // Listing rows may synthesize a dashboard entry from content_path.
+        // Only explicit inline or /files rows establish wanted file slots.
+        if raw_info.files.as_ref().is_none_or(Vec::is_empty) {
+            info.files.clear();
+        }
 
         let files_path = format!("/api/v2/torrents/files?hash={info_hash}");
         let trackers_path = format!("/api/v2/torrents/trackers?hash={info_hash}");
@@ -768,24 +880,62 @@ impl QbittorrentBackend {
             self.get_json_or_text_with_retry(&webseeds_path),
         );
 
-        if let Ok(files_body) = files_res {
-            if let Ok(rows) = serde_json::from_str::<Vec<QbitFileJson>>(&files_body) {
-                let files: Vec<TransferFile> = rows
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, f)| TransferFile {
-                        index: f.index.unwrap_or(i),
-                        path: info.save_path.join(&f.name),
-                        size_bytes: f.size,
-                        verified_bytes: ((f.size as f64) * f.progress.clamp(0.0, 1.0)).round()
-                            as u64,
-                        progress: f.progress,
-                        priority: TransferFilePriority::from_u8(f.priority)
-                            .unwrap_or(TransferFilePriority::Normal),
-                    })
-                    .collect();
-                if !files.is_empty() {
-                    info.files = files;
+        match files_res {
+            Ok(files_body) => match serde_json::from_str::<Vec<QbitFileJson>>(&files_body) {
+                Ok(rows) => {
+                    let files: Vec<TransferFile> = rows
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, f)| TransferFile {
+                            index: f.index.unwrap_or(i),
+                            path: info.save_path.join(&f.name),
+                            size_bytes: f.size,
+                            verified_bytes: ((f.size as f64) * f.progress.clamp(0.0, 1.0)).round()
+                                as u64,
+                            progress: f.progress,
+                            priority: TransferFilePriority::from_u8(f.priority)
+                                .unwrap_or(TransferFilePriority::Normal),
+                        })
+                        .collect();
+                    if files.is_empty()
+                        && info.files.is_empty()
+                        && info.has_metadata != Some(false)
+                        && info.total_bytes > 0
+                    {
+                        return Err(MonarrError::Transfer {
+                            backend: "qbittorrent".into(),
+                            message: format!(
+                                "incomplete inventory: /torrents/files returned 0 files for non-empty torrent '{info_hash}'"
+                            ),
+                        });
+                    }
+                    if !files.is_empty() {
+                        info.files = files;
+                    }
+                }
+                Err(e) => {
+                    if info.files.is_empty()
+                        && info.has_metadata != Some(false)
+                        && info.total_bytes > 0
+                    {
+                        return Err(MonarrError::Transfer {
+                            backend: "qbittorrent".into(),
+                            message: format!(
+                                "incomplete inventory: invalid /torrents/files JSON for '{info_hash}': {e}"
+                            ),
+                        });
+                    }
+                }
+            },
+            Err(e) => {
+                if info.files.is_empty() && info.has_metadata != Some(false) && info.total_bytes > 0
+                {
+                    return Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: format!(
+                            "incomplete inventory: /torrents/files failed for '{info_hash}': {e}"
+                        ),
+                    });
                 }
             }
         }
@@ -859,10 +1009,12 @@ impl QbittorrentBackend {
         } else {
             Some(PathBuf::from(&raw_info.content_path))
         };
-        let info_hash_v2 = raw_info
-            .infohash_v2
-            .clone()
-            .or_else(|| (!props.infohash_v2.trim().is_empty()).then(|| props.infohash_v2.clone()));
+        // A properties-only v2 signal must also reach the inspected identity
+        // used by handoff. An empty listing field must not mask it.
+        if info.info_hash_v2.is_none() && !props.infohash_v2.is_empty() {
+            info.info_hash_v2 = Some(props.infohash_v2);
+        }
+        let info_hash_v2 = info.info_hash_v2.clone();
         let queue_position = (flags.priority > 0)
             .then(|| u32::try_from(flags.priority).ok())
             .flatten();
@@ -911,6 +1063,11 @@ impl QbittorrentBackend {
         info_hash: &str,
         patch: &TransferTuningPatch,
     ) -> Result<()> {
+        if monarr_core::movie_owner::current()?
+            .is_some_and(|o| patch.category.as_deref().is_some_and(|c| o.reserved(c)))
+        {
+            return Err(monarr_core::movie_owner::denied());
+        }
         self.ensure_hash_mutation_allowed(info_hash).await?;
         let cfg = self.cfg();
         if cfg.read_only {
@@ -1153,6 +1310,9 @@ impl QbittorrentBackend {
 
     pub(crate) async fn set_location_impl(&self, info_hash: &str, new_path: &Path) -> Result<()> {
         self.ensure_hash_mutation_allowed(info_hash).await?;
+        if monarr_core::movie_owner::current()?.is_some_and(|o| o.overlaps(new_path)) {
+            return Err(monarr_core::movie_owner::denied());
+        }
         let mapped = self.cfg().translate_local_to_remote(new_path)?;
         let loc = mapped.to_string_lossy();
         self.post_form_with_retry_checked(
@@ -1652,6 +1812,80 @@ impl QbittorrentBackend {
         Ok(())
     }
 
+    pub(super) async fn movie_inventory(&self) -> Result<Vec<monarr_core::TransferInfo>> {
+        let raw = self
+            .get_json_or_text_with_retry("/api/v2/torrents/info")
+            .await?;
+        let rows: Vec<QbitTorrentJson> =
+            serde_json::from_str(&raw).map_err(|_| monarr_core::movie_owner::denied())?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Self::to_transfer_info(r, self.instance_id()))
+            .collect())
+    }
+
+    // Never use a cached category, synthesized add result or stale sync snapshot
+    // to establish an empty, exclusive destination.
+    pub(super) async fn check_movie_destination(
+        &self,
+        o: &monarr_core::movie_owner::MovieOwner,
+    ) -> Result<()> {
+        use monarr_core::movie_owner::denied;
+        o.check_empty_destination()?;
+        self.ensure_auth().await?;
+        let raw = self
+            .get_json_or_text_with_retry("/api/v2/torrents/categories")
+            .await?;
+        let categories: BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&raw).map_err(|_| denied())?;
+        let pilot = categories.get(&o.category).ok_or_else(denied)?;
+        if pilot["name"].as_str() != Some(o.category.as_str())
+            || pilot["savePath"].as_str().map(Path::new) != Some(&o.save_path)
+            || self.get_safe_preferences().await?.temp_path_enabled != Some(false)
+        {
+            return Err(denied());
+        }
+        for (key, cat) in &categories {
+            let own = key == &o.category;
+            if !own
+                && (o.reserved(key)
+                    || cat["savePath"]
+                        .as_str()
+                        .is_some_and(|s| o.overlaps(Path::new(s))))
+            {
+                return Err(denied());
+            }
+            for field in ["downloadPath", "download_path"] {
+                let dp = &cat[field];
+                if dp.is_null()
+                    || dp.as_bool() == Some(false)
+                    || dp["enabled"].as_bool() == Some(false)
+                {
+                    continue;
+                }
+                let path = dp
+                    .as_str()
+                    .or_else(|| dp["path"].as_str())
+                    .ok_or_else(denied)?;
+                if (!path.is_empty() && own) || o.overlaps(Path::new(path)) {
+                    return Err(denied());
+                }
+            }
+        }
+        if self.movie_inventory().await?.iter().any(|t| {
+            t.category.as_deref().is_some_and(|c| o.reserved(c))
+                || t.save_path.as_os_str().is_empty()
+                || o.overlaps(&t.save_path)
+                || t.content_path
+                    .iter()
+                    .chain(t.download_path.iter())
+                    .any(|p| o.overlaps(p))
+        }) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub async fn list_categories_impl(&self) -> Result<Vec<QbitCategory>> {
         if let Some(cached) = self.cached_categories(QBIT_GLOBAL_LIMITS_FRESH_TTL).await {
             return Ok(cached);
@@ -1685,6 +1919,211 @@ impl QbittorrentBackend {
             .collect())
     }
 
+    /// Resolve the configured effective remote absolute save path for a default add
+    /// (category set, `savepath` and `autoTMM` unset) using bounded read-only
+    /// `GET /api/v2/torrents/categories` and `GET /api/v2/app/preferences`.
+    /// Does not apply local path mapping.
+    pub async fn category_save_path_for_default_add(
+        &self,
+        category: &str,
+    ) -> Result<std::path::PathBuf> {
+        #[derive(Debug, Default, Deserialize)]
+        struct QbitAddSavePathPreferencesJson {
+            #[serde(default)]
+            save_path: Option<String>,
+            #[serde(default)]
+            auto_tmm_enabled: Option<bool>,
+            #[serde(default)]
+            use_category_paths_in_manual_mode: Option<bool>,
+        }
+
+        fn validate_default_save_path(raw: Option<&str>, category: &str) -> Result<PathBuf> {
+            let base_raw = raw.ok_or_else(|| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!(
+                    "cannot determine save path for category '{category}': default save_path is unset"
+                ),
+            })?;
+            if base_raw != base_raw.trim() {
+                return Err(MonarrError::Policy(
+                    "default save_path has surrounding whitespace".into(),
+                ));
+            }
+            if base_raw.is_empty() {
+                return Err(MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: format!(
+                        "cannot determine save path for category '{category}': default save_path is unset"
+                    ),
+                });
+            }
+            validate_remote_path_segment(base_raw, "default save_path")?;
+            if base_raw.split(['/', '\\']).any(|seg| seg == ".") {
+                return Err(MonarrError::Policy(format!(
+                    "default save_path '{base_raw}' contains forbidden '.' segment"
+                )));
+            }
+            if is_windows_style_path(base_raw) || base_raw.contains('\\') {
+                return Err(MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: format!(
+                        "cannot determine save path for category '{category}': default save_path uses unsupported non-local path format"
+                    ),
+                });
+            }
+            if !Path::new(base_raw).is_absolute() {
+                return Err(MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: format!(
+                        "cannot determine save path for category '{category}': default save_path is not absolute"
+                    ),
+                });
+            }
+            Ok(PathBuf::from(base_raw))
+        }
+
+        if category.trim().is_empty() || category != category.trim() {
+            return Err(MonarrError::Parse(
+                "category cannot be empty or have surrounding whitespace".into(),
+            ));
+        }
+        validate_remote_path_segment(category, "category")?;
+        if category.split(['/', '\\']).any(|seg| seg == ".") {
+            return Err(MonarrError::Policy(format!(
+                "category '{category}' contains forbidden '.' segment"
+            )));
+        }
+        if is_windows_style_path(category) || category.contains('\\') {
+            return Err(MonarrError::Policy(format!(
+                "category '{category}' is not a safe relative path segment"
+            )));
+        }
+
+        self.ensure_auth().await?;
+        let body = self
+            .get_json_or_text_with_retry("/api/v2/torrents/categories")
+            .await?;
+        let map: BTreeMap<String, QbitCategoryJson> =
+            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /torrents/categories JSON: {e}"),
+            })?;
+
+        let entry = map.get(category).ok_or_else(|| {
+            MonarrError::NotFound(format!("qBittorrent category '{category}' not found"))
+        })?;
+        if !entry.name.is_empty() && entry.name != category {
+            return Err(MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("qBittorrent category '{category}' has mismatched name"),
+            });
+        }
+        if map.iter().any(|(k, v)| k != category && v.name == category) {
+            return Err(MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("ambiguous qBittorrent category '{category}'"),
+            });
+        }
+
+        if entry.save_path != entry.save_path.trim() {
+            return Err(MonarrError::Policy(format!(
+                "category '{category}' save_path has surrounding whitespace"
+            )));
+        }
+        let cat_save = entry.save_path.as_str();
+        validate_remote_path_segment(cat_save, "category save_path")?;
+        if cat_save.split(['/', '\\']).any(|seg| seg == ".") {
+            return Err(MonarrError::Policy(format!(
+                "category save_path '{cat_save}' contains forbidden '.' segment"
+            )));
+        }
+        if is_windows_style_path(cat_save) || cat_save.contains('\\') {
+            return Err(MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!(
+                    "cannot determine save path for category '{category}': unsupported non-local path format"
+                ),
+            });
+        }
+
+        let prefs_body = self
+            .get_json_or_text_with_retry("/api/v2/app/preferences")
+            .await?;
+        let prefs: QbitAddSavePathPreferencesJson =
+            serde_json::from_str(&prefs_body).map_err(|e| MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /app/preferences JSON: {e}"),
+            })?;
+
+        let use_category_routing = match (
+            prefs.auto_tmm_enabled,
+            prefs.use_category_paths_in_manual_mode,
+        ) {
+            (Some(true), _) => true,
+            (Some(false), Some(manual_cat_paths)) => manual_cat_paths,
+            (Some(false), None) => {
+                return Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: format!(
+                            "cannot determine save path for category '{category}': missing use_category_paths_in_manual_mode preference"
+                        ),
+                    });
+            }
+            (None, _) => {
+                return Err(MonarrError::Transfer {
+                        backend: "qbittorrent".into(),
+                        message: format!(
+                            "cannot determine save path for category '{category}': missing auto_tmm_enabled preference"
+                        ),
+                    });
+            }
+        };
+
+        if !use_category_routing {
+            return validate_default_save_path(prefs.save_path.as_deref(), category);
+        }
+
+        if !cat_save.is_empty() && Path::new(cat_save).is_absolute() {
+            return Ok(PathBuf::from(cat_save));
+        }
+
+        let base = validate_default_save_path(prefs.save_path.as_deref(), category)?;
+        if cat_save.is_empty() {
+            if category.contains('/') || category.contains('\\') {
+                return Err(MonarrError::Policy(format!(
+                    "category '{category}' uses unsupported subcategory path"
+                )));
+            }
+            let mut comps = Path::new(category).components();
+            if Path::new(category).is_absolute()
+                || !matches!(comps.next(), Some(Component::Normal(_)))
+                || comps.next().is_some()
+            {
+                return Err(MonarrError::Policy(format!(
+                    "category '{category}' is not a safe relative path segment"
+                )));
+            }
+            return Ok(base.join(category));
+        }
+
+        if Path::new(cat_save)
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(MonarrError::Policy(
+                "category save_path is not a safe relative path".into(),
+            ));
+        }
+        Ok(base.join(cat_save))
+    }
+
+    /// Resolve the configured effective remote absolute save path for an existing category
+    /// using bounded read-only `GET /api/v2/torrents/categories` and `GET /api/v2/app/preferences`.
+    /// Does not apply local path mapping.
+    pub async fn tv_category_save_path(&self, category: &str) -> Result<std::path::PathBuf> {
+        self.category_save_path_for_default_add(category).await
+    }
+
     pub async fn upsert_category_impl(
         &self,
         category: &str,
@@ -1710,6 +2149,17 @@ impl QbittorrentBackend {
         category: &str,
         opts: &QbitCategoryOptions,
     ) -> Result<()> {
+        self.check_retained_labels(&[category.to_owned()], false).await?;
+        if monarr_core::movie_owner::current()?.is_some_and(|o| {
+            o.reserved(category)
+                || o.overlaps(Path::new(opts.save_path.trim()))
+                || opts
+                    .download_path
+                    .as_deref()
+                    .is_some_and(|p| o.overlaps(Path::new(p.trim())))
+        }) {
+            return Err(monarr_core::movie_owner::denied());
+        }
         let name = category.trim();
         if name.is_empty() {
             return Err(MonarrError::Parse("category name cannot be empty".into()));
@@ -1821,6 +2271,7 @@ impl QbittorrentBackend {
     }
 
     pub async fn edit_category(&self, category: &str, save_path: &str) -> Result<()> {
+        self.check_retained_labels(&[category.to_owned()], false).await?;
         if !save_path.is_empty() {
             validate_no_traversal(save_path, "category save_path")?;
         }
@@ -1834,6 +2285,12 @@ impl QbittorrentBackend {
     }
 
     pub async fn remove_categories_impl(&self, categories: &[String]) -> Result<()> {
+        self.check_retained_labels(categories, false).await?;
+        if monarr_core::movie_owner::current()?
+            .is_some_and(|o| categories.iter().any(|c| o.reserved(c)))
+        {
+            return Err(monarr_core::movie_owner::denied());
+        }
         if categories.is_empty() {
             return Ok(());
         }
@@ -1876,6 +2333,7 @@ impl QbittorrentBackend {
     }
 
     pub async fn delete_tags_impl(&self, tags: &[String]) -> Result<()> {
+        self.check_retained_labels(tags, true).await?;
         if tags.is_empty() {
             return Ok(());
         }
@@ -2018,6 +2476,15 @@ impl QbittorrentBackend {
         }
         for h in hashes {
             self.ensure_hash_mutation_allowed(h).await?;
+        }
+        if monarr_core::movie_owner::current()?.is_some_and(|o| match action {
+            QbitBatchTransferAction::SetCategory { category } => o.reserved(category),
+            QbitBatchTransferAction::SetLocation { location } => {
+                o.overlaps(Path::new(location.trim()))
+            }
+            _ => false,
+        }) {
+            return Err(monarr_core::movie_owner::denied());
         }
         let joined = hashes.join("|");
         match action {
@@ -2246,13 +2713,49 @@ impl QbittorrentBackend {
                 "backend is configured read_only; preferences mutation refused".into(),
             ));
         }
+        if monarr_core::movie_owner::current()?.is_some()
+            && [
+                "save_path",
+                "temp_path_enabled",
+                "temp_path",
+                "auto_tmm_enabled",
+            ]
+            .iter()
+            .any(|k| raw_patch.get(*k).is_some())
+        {
+            return Err(monarr_core::movie_owner::denied());
+        }
         let validated = validate_safe_qbit_preferences_json(raw_patch)?;
-        let json_str =
-            serde_json::to_string(&validated).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let expected =
+            serde_json::to_value(&validated).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let json_str = expected.to_string();
         self.post_form_with_retry("/api/v2/app/setPreferences", &[("json", json_str.as_str())])
             .await?;
         *self.vpn_cache.write().await = None;
-        self.get_safe_preferences().await
+        // qBittorrent can acknowledge an unknown, ignored or clamped setting.
+        // Never replay the write when a subsequent read cannot prove its effect.
+        let updated = self.get_safe_preferences().await.map_err(|_| MonarrError::Transfer {
+            backend: "qbittorrent".into(),
+            message: "preferences submitted but readback failed, inspect current values before retrying".into(),
+        })?;
+        let actual =
+            serde_json::to_value(&updated).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let fields = expected.as_object().ok_or_else(|| {
+            MonarrError::Internal("qBittorrent preference serialization failed".into())
+        })?;
+        for (key, value) in fields {
+            let read_key = if key == "banned_IPs" {
+                "banned_ips"
+            } else {
+                key.as_str()
+            };
+            if actual.get(read_key) != Some(value) {
+                return Err(MonarrError::Policy(format!(
+                    "qBittorrent preference '{key}' differs after submission, inspect the instance before retrying"
+                )));
+            }
+        }
+        Ok(updated)
     }
 
     pub async fn network_interfaces(&self) -> Result<Vec<QbitNetworkInterface>> {
@@ -2471,12 +2974,22 @@ impl QbittorrentBackend {
     pub async fn verify_paths(&self, media_roots: &[PathBuf]) -> Result<QbitPathVerifyReport> {
         let cfg = self.cfg();
         let instance_id = self.instance_id().to_string();
-        let default_save = self
-            .default_save_path()
-            .await
-            .ok()
-            .filter(|s| !s.is_empty());
-        let categories = self.list_categories_impl().await.unwrap_or_default();
+        let mut discovery_errors: Vec<(String, String)> = Vec::new();
+        let default_save = match self.default_save_path().await {
+            Ok(s) if !s.trim().is_empty() => Some(s),
+            Ok(_) => None,
+            Err(e) => {
+                discovery_errors.push(("default_save_path".into(), e.to_string()));
+                None
+            }
+        };
+        let categories = match self.list_categories_impl().await {
+            Ok(cats) => cats,
+            Err(e) => {
+                discovery_errors.push(("categories".into(), e.to_string()));
+                Vec::new()
+            }
+        };
 
         let mut targets: Vec<(String, String)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -2511,7 +3024,20 @@ impl QbittorrentBackend {
             .cloned()
             .collect();
 
-        let mut items = Vec::with_capacity(targets.len());
+        let mut items = Vec::with_capacity(targets.len() + discovery_errors.len());
+        for (label, err) in discovery_errors {
+            items.push(QbitPathVerifyItem {
+                label,
+                remote_path: String::new(),
+                mapped_local_path: String::new(),
+                exists: false,
+                readable: false,
+                writable: false,
+                hardlink_ok: None,
+                same_device_as_media: None,
+                error: Some(err),
+            });
+        }
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -2800,9 +3326,8 @@ impl QbittorrentBackend {
         }
 
         if server_state.free_space_on_disk > 0 {
-            const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
             const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
-            if server_state.free_space_on_disk < TWO_GIB {
+            if server_state.free_space_on_disk < crate::qbit_tuner::CRITICAL_FREE_BYTES {
                 issues.push(QbitDiagnosticIssue {
                     code: "disk_space_critical".into(),
                     severity: "critical".into(),
@@ -2827,7 +3352,7 @@ impl QbittorrentBackend {
             }
         }
 
-        if server_state.queued_io_jobs > 200 {
+        if server_state.queued_io_jobs > crate::qbit_tuner::HIGH_IO_QUEUE {
             issues.push(QbitDiagnosticIssue {
                 code: "disk_io_queue_high".into(),
                 severity: "warning".into(),
@@ -3428,6 +3953,9 @@ impl QbittorrentBackend {
             let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             g.api_key = Some(secret.clone());
         }
+        self.authenticated
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.invalidate_trust_caches().await;
         Ok(secret)
     }
 
@@ -3439,6 +3967,9 @@ impl QbittorrentBackend {
             let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             g.api_key = None;
         }
+        self.authenticated
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.invalidate_trust_caches().await;
         Ok(())
     }
 
@@ -3862,6 +4393,86 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn tag_inventory_requires_explicit_selection_and_unique_safe_slots() {
+        use axum::{
+            extract::{Form, Query, State},
+            routing::{get, post},
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const TAG: &str = "✓ Monarr Verified";
+        let root = Path::new("/jobs");
+        let slot =
+            serde_json::json!({"name":"a/b.mkv","priority":1,"index":4,"progress":1.0,"size":15});
+        let parse =
+            |v: serde_json::Value| QbittorrentBackend::tag_inventory_files(&v.to_string(), root);
+        let rows = parse(serde_json::json!([slot])).unwrap();
+        assert_eq!(rows[0].index, 4);
+        assert_eq!(rows[0].path, root.join("a/b.mkv"));
+        assert!(parse(serde_json::json!([slot, slot])).is_err());
+        for key in ["index", "priority", "progress"] {
+            let mut bad = slot.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(parse(serde_json::json!([bad])).is_err());
+        }
+        for name in ["/jobs/escape", "../a", "a/../b.mkv"] {
+            let mut bad = slot.clone();
+            bad["name"] = name.into();
+            assert!(parse(serde_json::json!([bad])).is_err());
+        }
+        type Tags = Arc<Mutex<Vec<String>>>;
+        let original = vec![String::from("family"), String::from("monarr-job1")];
+        let tags = Arc::new(Mutex::new(original.clone()));
+        let app = Router::new()
+            .route("/api/v2/torrents/info", get(|State(tags): State<Tags>, Query(query): Query<HashMap<String, String>>| async move {
+                let row = serde_json::json!({"hash":HASH,"state":"uploading","name":"test","save_path":"/jobs","size":15,"added_on":1000,"tags":tags.lock().unwrap().join(", ")});
+                Json(if query["hashes"] == HASH { vec![row] } else { vec![row.clone(), row] })
+            }))
+            .route("/api/v2/torrents/files", get(move || async move { Json(vec![slot]) }))
+            .route("/api/v2/torrents/{action}", post(|State(tags): State<Tags>, axum::extract::Path(action): axum::extract::Path<String>, Form(form): Form<HashMap<String, String>>| async move {
+                assert_eq!(form["hashes"], HASH);
+                assert_eq!(form["tags"], TAG);
+                match action.as_str() {
+                    "addTags" => tags.lock().unwrap().push(TAG.into()),
+                    "removeTags" => tags.lock().unwrap().retain(|tag| tag != TAG),
+                    _ => panic!("unexpected tag replacement"),
+                }
+                "Ok."
+            }))
+            .with_state(tags.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let qb = make_test_qbit_client(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert!(qb.current_tag_inventory("all").await.is_err());
+        assert!(qb.current_tag_inventory(&"b".repeat(40)).await.is_err());
+        assert_eq!(qb.current_tag_inventory(HASH).await.unwrap().tags, original);
+        qb.batch_control_impl(
+            &[HASH.into()],
+            &QbitBatchTransferAction::AddTags {
+                tags: vec![TAG.into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            qb.current_tag_inventory(HASH).await.unwrap().tags,
+            ["family", "monarr-job1", TAG]
+        );
+        qb.batch_control_impl(
+            &[HASH.into()],
+            &QbitBatchTransferAction::RemoveTags {
+                tags: vec![TAG.into()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(qb.current_tag_inventory(HASH).await.unwrap().tags, original);
+        server.abort();
+    }
+
     fn make_test_qbit_client(url: String) -> QbittorrentBackend {
         use monarr_core::config::QbittorrentConfig;
         use monarr_core::SecretString;
@@ -4206,5 +4817,388 @@ mod tests {
                 .download_limit_bps,
             9_000_000
         );
+    }
+
+    #[tokio::test]
+    async fn tv_category_save_path_resolves_absolute_relative_unset_and_fails_closed() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let categories_body = Arc::new(Mutex::new(
+            serde_json::json!({
+                "tv": { "name": "tv", "savePath": "/remote/tv" },
+                "tv-rel": { "name": "tv-rel", "savePath": "shows/hd" },
+                "tv-unset": { "name": "tv-unset", "savePath": "" },
+                "tv-trav": { "name": "tv-trav", "savePath": "/remote/../etc" },
+                "tv-mismatch": { "name": "other", "savePath": "/remote/other" },
+                "tv-dup": { "name": "tv-dup", "savePath": "/remote/dup1" },
+                "tv-alias": { "name": "tv-dup", "savePath": "/remote/dup2" }
+            })
+            .to_string(),
+        ));
+        let prefs_body = Arc::new(Mutex::new(
+            serde_json::json!({
+                "save_path": "/remote/downloads",
+                "auto_tmm_enabled": true,
+                "use_category_paths_in_manual_mode": false
+            })
+            .to_string(),
+        ));
+        let prefs_hits = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new()
+            .route(
+                "/api/v2/torrents/categories",
+                get({
+                    let categories_body = Arc::clone(&categories_body);
+                    move || {
+                        let categories_body = Arc::clone(&categories_body);
+                        async move { (StatusCode::OK, categories_body.lock().unwrap().clone()) }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/app/preferences",
+                get({
+                    let prefs_body = Arc::clone(&prefs_body);
+                    let prefs_hits = Arc::clone(&prefs_hits);
+                    move || {
+                        let prefs_body = Arc::clone(&prefs_body);
+                        let prefs_hits = Arc::clone(&prefs_hits);
+                        async move {
+                            prefs_hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, prefs_body.lock().unwrap().clone())
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = make_test_qbit_client(format!("http://{addr}"));
+
+        // Absolute category path still inspects /app/preferences when category exists.
+        assert_eq!(
+            client.tv_category_save_path("tv").await.unwrap(),
+            PathBuf::from("/remote/tv")
+        );
+        assert_eq!(prefs_hits.load(Ordering::SeqCst), 1);
+
+        // Relative and unset category paths resolve against safe default save_path.
+        assert_eq!(
+            client.tv_category_save_path("tv-rel").await.unwrap(),
+            PathBuf::from("/remote/downloads/shows/hd")
+        );
+        assert_eq!(
+            client.tv_category_save_path("tv-unset").await.unwrap(),
+            PathBuf::from("/remote/downloads/tv-unset")
+        );
+        assert_eq!(prefs_hits.load(Ordering::SeqCst), 3);
+
+        // Exact match, absent, malformed, ambiguous, and traversal cases fail closed.
+        assert!(matches!(
+            client.tv_category_save_path("TV").await.unwrap_err(),
+            MonarrError::NotFound(_)
+        ));
+        assert!(matches!(
+            client.tv_category_save_path("missing").await.unwrap_err(),
+            MonarrError::NotFound(_)
+        ));
+        assert!(matches!(
+            client.tv_category_save_path("").await.unwrap_err(),
+            MonarrError::Parse(_)
+        ));
+        assert!(matches!(
+            client.tv_category_save_path("tv-trav").await.unwrap_err(),
+            MonarrError::Policy(_)
+        ));
+        assert!(matches!(
+            client
+                .tv_category_save_path("tv-mismatch")
+                .await
+                .unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+        assert!(matches!(
+            client.tv_category_save_path("tv-dup").await.unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+
+        // Relative or unset default save_path in /app/preferences fails closed.
+        *prefs_body.lock().unwrap() =
+            serde_json::json!({ "save_path": "relative/downloads" }).to_string();
+        assert!(matches!(
+            client.tv_category_save_path("tv-unset").await.unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+        *prefs_body.lock().unwrap() = serde_json::json!({ "save_path": "" }).to_string();
+        assert!(matches!(
+            client.tv_category_save_path("tv-rel").await.unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+
+        // Malformed /torrents/categories JSON fails closed.
+        *categories_body.lock().unwrap() = "[]".to_string();
+        assert!(matches!(
+            client.tv_category_save_path("tv").await.unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn category_save_path_for_default_add_respects_tmm_manual_mode_and_strict_validation() {
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let categories_body = Arc::new(Mutex::new(
+            serde_json::json!({
+                "movies": { "name": "movies", "savePath": "/outside/movies" },
+                "movies-rel": { "name": "movies-rel", "savePath": "films/uhd" },
+                "movies-unset": { "name": "movies-unset", "savePath": "" },
+                "movies/uhd": { "name": "movies/uhd", "savePath": "" },
+                "movies-dot": { "name": "movies-dot", "savePath": "films/./uhd" },
+                "movies-pad": { "name": "movies-pad", "savePath": " /outside/movies " },
+                "movies-win": { "name": "movies-win", "savePath": "C:\\movies" },
+                "movies-bs": { "name": "movies-bs", "savePath": "films\\uhd" }
+            })
+            .to_string(),
+        ));
+        let prefs_body = Arc::new(Mutex::new(
+            serde_json::json!({
+                "save_path": "/remote/downloads",
+                "auto_tmm_enabled": false,
+                "use_category_paths_in_manual_mode": false
+            })
+            .to_string(),
+        ));
+        let prefs_hits = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new()
+            .route(
+                "/api/v2/torrents/categories",
+                get({
+                    let categories_body = Arc::clone(&categories_body);
+                    move || {
+                        let categories_body = Arc::clone(&categories_body);
+                        async move { (StatusCode::OK, categories_body.lock().unwrap().clone()) }
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/app/preferences",
+                get({
+                    let prefs_body = Arc::clone(&prefs_body);
+                    let prefs_hits = Arc::clone(&prefs_hits);
+                    move || {
+                        let prefs_body = Arc::clone(&prefs_body);
+                        let prefs_hits = Arc::clone(&prefs_hits);
+                        async move {
+                            prefs_hits.fetch_add(1, Ordering::SeqCst);
+                            (StatusCode::OK, prefs_body.lock().unwrap().clone())
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = make_test_qbit_client(format!("http://{addr}"));
+
+        // Manual mode (auto_tmm_enabled=false, use_category_paths_in_manual_mode=false)
+        // ignores a valid-looking absolute category savePath outside default save_path.
+        assert_eq!(
+            client
+                .category_save_path_for_default_add("movies")
+                .await
+                .unwrap(),
+            PathBuf::from("/remote/downloads")
+        );
+        assert_eq!(prefs_hits.load(Ordering::SeqCst), 1);
+
+        // Opt-in manual paths (auto_tmm_enabled=false, use_category_paths_in_manual_mode=true).
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": "/remote/downloads",
+            "auto_tmm_enabled": false,
+            "use_category_paths_in_manual_mode": true
+        })
+        .to_string();
+        assert_eq!(
+            client
+                .category_save_path_for_default_add("movies")
+                .await
+                .unwrap(),
+            PathBuf::from("/outside/movies")
+        );
+        assert_eq!(
+            client
+                .category_save_path_for_default_add("movies-rel")
+                .await
+                .unwrap(),
+            PathBuf::from("/remote/downloads/films/uhd")
+        );
+        assert_eq!(
+            client
+                .category_save_path_for_default_add("movies-unset")
+                .await
+                .unwrap(),
+            PathBuf::from("/remote/downloads/movies-unset")
+        );
+
+        // Missing manual-mode flag is acceptable when auto_tmm_enabled=true.
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": "/remote/downloads",
+            "auto_tmm_enabled": true
+        })
+        .to_string();
+        assert_eq!(
+            client
+                .category_save_path_for_default_add("movies")
+                .await
+                .unwrap(),
+            PathBuf::from("/outside/movies")
+        );
+        assert_eq!(
+            client
+                .category_save_path_for_default_add("movies-unset")
+                .await
+                .unwrap(),
+            PathBuf::from("/remote/downloads/movies-unset")
+        );
+
+        // Ambiguous preferences fail closed.
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": "/remote/downloads"
+        })
+        .to_string();
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies")
+                .await
+                .unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": "/remote/downloads",
+            "auto_tmm_enabled": false
+        })
+        .to_string();
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies")
+                .await
+                .unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": "/remote/downloads",
+            "auto_tmm_enabled": "true"
+        })
+        .to_string();
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies")
+                .await
+                .unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+
+        // Unsupported subcategories, '.' segments, padded values, and Windows ambiguities fail closed.
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": "/remote/downloads",
+            "auto_tmm_enabled": true
+        })
+        .to_string();
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies/uhd")
+                .await
+                .unwrap_err(),
+            MonarrError::Policy(_)
+        ));
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies-dot")
+                .await
+                .unwrap_err(),
+            MonarrError::Policy(_)
+        ));
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies-pad")
+                .await
+                .unwrap_err(),
+            MonarrError::Policy(_)
+        ));
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies-win")
+                .await
+                .unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies-bs")
+                .await
+                .unwrap_err(),
+            MonarrError::Transfer { .. }
+        ));
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add(" movies ")
+                .await
+                .unwrap_err(),
+            MonarrError::Parse(_)
+        ));
+
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": "/remote/./downloads",
+            "auto_tmm_enabled": true
+        })
+        .to_string();
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies-unset")
+                .await
+                .unwrap_err(),
+            MonarrError::Policy(_)
+        ));
+        *prefs_body.lock().unwrap() = serde_json::json!({
+            "save_path": " /remote/downloads ",
+            "auto_tmm_enabled": true
+        })
+        .to_string();
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("movies-unset")
+                .await
+                .unwrap_err(),
+            MonarrError::Policy(_)
+        ));
+
+        // Missing category fails before hitting /app/preferences.
+        let hits_before = prefs_hits.load(Ordering::SeqCst);
+        assert!(matches!(
+            client
+                .category_save_path_for_default_add("missing")
+                .await
+                .unwrap_err(),
+            MonarrError::NotFound(_)
+        ));
+        assert_eq!(prefs_hits.load(Ordering::SeqCst), hits_before);
     }
 }

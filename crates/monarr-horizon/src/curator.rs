@@ -21,7 +21,14 @@ const MAX_CURATOR_OUTPUT_BYTES: usize = 64 * 1024;
 
 /// Strictly allowlisted CLI curator binary basenames (case-insensitive, optional `.exe`).
 pub const ALLOWED_CURATOR_CLI_PROGRAMS: &[&str] = &[
-    "agy", "claude", "codex", "gemini", "ollama", "llm", "aichat", "opencode",
+    "agy-guard",
+    "claude",
+    "codex",
+    "gemini",
+    "ollama",
+    "llm",
+    "aichat",
+    "opencode",
 ];
 
 const FORBIDDEN_SHELL_BASENAMES: &[&str] = &[
@@ -85,9 +92,9 @@ pub fn validate_curator_cli_program(raw: &str) -> Result<String> {
         if let Some(target_base) = canon.file_name().and_then(|s| s.to_str()) {
             let low = target_base.to_ascii_lowercase();
             let clean = low.strip_suffix(".exe").unwrap_or(&low);
-            if FORBIDDEN_SHELL_BASENAMES.contains(&clean) {
+            if clean == "agy" || FORBIDDEN_SHELL_BASENAMES.contains(&clean) {
                 return Err(MonarrError::Policy(format!(
-                    "horizon.curator.cli_program '{trimmed}' resolves to forbidden shell '{target_base}'"
+                    "horizon.curator.cli_program '{trimmed}' resolves to forbidden executable '{target_base}'"
                 )));
             }
         }
@@ -168,8 +175,12 @@ impl CliCuratorBackend {
         let timeout = Duration::from_secs(cfg.timeout_secs.clamp(5, 300));
         match preset {
             "agy" => {
-                let raw_program = cfg.cli_program.clone().unwrap_or_else(|| "agy".to_string());
-                let program = validate_curator_cli_program(&raw_program)?;
+                let program = validate_curator_cli_program(
+                    cfg.cli_program.as_deref().unwrap_or("agy-guard"),
+                )?;
+                if Path::new(&program).file_name().and_then(|s| s.to_str()) != Some("agy-guard") {
+                    return Err(MonarrError::Policy("Antigravity requires agy-guard".into()));
+                }
                 let mut args = vec![
                     "-p".to_string(),
                     "--disable-slash-commands".to_string(),
@@ -338,6 +349,15 @@ impl CliCuratorBackend {
             )));
         }
 
+        if status.code() == Some(78)
+            || [&out_buf, &err_buf]
+                .iter()
+                .any(|b| String::from_utf8_lossy(b).contains("AGY_AUTH_BREAKER_OPEN"))
+        {
+            return Err(MonarrError::Policy(
+                "curator authentication unavailable, check agy-authd".into(),
+            ));
+        }
         if !status.success() {
             let err_s = String::from_utf8_lossy(&err_buf);
             return Err(MonarrError::Internal(format!(

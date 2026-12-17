@@ -10,7 +10,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     binaryen \
     ca-certificates \
     musl-tools \
-    python3 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add wasm32-unknown-unknown \
@@ -29,9 +28,9 @@ FROM toolchain AS ui-builder
 
 WORKDIR /src
 
-COPY scripts/build_ui_wasm.sh scripts/build_ui_wasm.sh
+COPY scripts/build_ui_wasm.sh scripts/monarr_css.rs scripts/monarr_js.rs scripts/monarr_wasm.rs scripts/
 COPY crates/monarr-ui crates/monarr-ui
-COPY crates/monarr-web/src/ui/globe.js crates/monarr-web/src/ui/globe.js
+COPY crates/monarr-web/src/ui/globe.js crates/monarr-web/src/ui/player.js crates/monarr-web/src/ui/reader.js crates/monarr-web/src/ui/backlog.js crates/monarr-web/src/ui/workflows.js crates/monarr-web/src/ui/
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
@@ -85,7 +84,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
       chmod 0755 /out/monarr \
     '
 
-FROM debian:bookworm-slim AS runtime
+# The networkless NAS worker reuses the exact same binary as the daemon.
+# Keep the reference tools here for explicitly configured legacy requests.
+FROM debian:bookworm-slim AS usenet-worker
+RUN apt-get update && apt-get install -y --no-install-recommends libarchive-tools par2 tini \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr
+ENV TOKIO_WORKER_THREADS=1
+USER 1000:1000
+WORKDIR /jobs
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/monarr", "usenet-worker"]
+
+FROM debian:bookworm-slim AS runtime-base
+
+# Optional native post-processing. Runtime activation also needs explicit
+# [usenet.processing] settings and an available isolation mechanism.
+ARG MONARR_USENET_TOOLS=false
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -96,6 +110,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gosu \
     tini \
     tzdata \
+    && if [ "$MONARR_USENET_TOOLS" = true ]; then apt-get install -y --no-install-recommends bubblewrap libarchive-tools par2; fi \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -g 1000 monarr \
@@ -103,8 +118,6 @@ RUN groupadd -g 1000 monarr \
     && mkdir -p /config /config/staging /data \
     && chmod 0700 /config /config/staging \
     && chown -R 1000:1000 /config /data
-
-COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr
 
 RUN cat <<'EOF' > /usr/local/bin/docker-entrypoint.sh
 #!/usr/bin/env sh
@@ -196,7 +209,7 @@ case "$1" in
     IS_MONARR_CMD=1
     SKIP_BOOTSTRAP=1
     ;;
-  init-config|explain-release|help)
+  init-config|explain-release|help|usenet-compat)
     IS_MONARR_CMD=1
     SKIP_BOOTSTRAP=1
     ;;
@@ -311,8 +324,9 @@ default_backend = "qbittorrent"
 [usenet]
 download_dir = "${ESC_MEDIA_ROOT}/downloads/usenet"
 
-[unpack]
-staging_dir = "${ESC_DATA_DIR}/unpack-staging"
+[usenet.processing]
+enabled = false
+repair = false
 
 [crossseed]
 link_dir = "${ESC_MEDIA_ROOT}/cross-seeds"
@@ -391,3 +405,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]
+
+FROM runtime-base AS runtime
+COPY --from=builder --chmod=0755 /out/monarr /usr/local/bin/monarr

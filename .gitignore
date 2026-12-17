@@ -27,4 +27,5 @@ docs/plans/
 deploy/website/dist/
 deploy/website/.cloudflare/
 
-
+# Private scratch mount for the optional extraction worker
+/usenet-work/

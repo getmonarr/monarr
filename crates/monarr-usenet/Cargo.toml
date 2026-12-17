@@ -11,19 +11,27 @@ workspace = true
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+crc32fast = "1"
 hex.workspace = true
+monarr-archive.workspace = true
 monarr-core.workspace = true
+monarr-kernel.workspace = true
 monarr-db.workspace = true
 quick-xml.workspace = true
+rand.workspace = true
+ring.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+subtle = "2.6"
+tempfile.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
+zeroize.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }

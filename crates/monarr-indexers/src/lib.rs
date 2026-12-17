@@ -4,14 +4,22 @@ pub mod bhd;
 pub mod btn_rpc;
 pub mod cardigann;
 pub mod categories;
+mod diagnosis;
 pub mod download;
 pub mod filelist;
 pub mod flaresolverr;
+pub(crate) mod gate;
 pub mod hdbits;
 pub mod irc_resolve;
+#[cfg(test)]
+mod pagination_tests;
 pub mod presets;
+mod proxy_ipv6;
+#[cfg(test)]
+mod proxy_tests;
 pub mod ptp;
 pub mod rss;
+mod search_pages;
 pub mod telemetry;
 pub mod torznab;
 
@@ -20,13 +28,12 @@ pub use download::{
     DownloadedReleasePayload, TorrentDownloadRequest, DEFAULT_CONNECT_TIMEOUT,
     DEFAULT_DOWNLOAD_TIMEOUT, DEFAULT_MAX_TORRENT_BYTES,
 };
+pub use gate::{ControllableIndexerClock, IndexerClock, SystemIndexerClock};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
-use monarr_core::config::{
-    ArrAppKind, ArrSourceConfig, IndexerConfig, IndexerKind, IndexersProxyConfig,
-};
+use monarr_core::config::{ArrSourceConfig, IndexerConfig, IndexerKind, IndexersProxyConfig};
 use monarr_core::net::{is_ip_blocked, is_restricted_hostname, IpScopePolicy};
 use monarr_core::{
     candidate_extra, redact_url_secrets, EventBus, ExternalIdScheme, GrabHistoryRecord,
@@ -36,13 +43,12 @@ use monarr_core::{
 };
 use monarr_db::{Database, PersistentHourlyQuotaBudget};
 use monarr_kernel::http::{validate_http_url_with_policy, HttpClientPool, SsrfValidatingResolver};
-use monarr_kernel::{CircuitBreaker, TokenBucket};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader;
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -54,9 +60,6 @@ use uuid::Uuid;
 
 /// Maximum streaming HTTP response body size accepted from indexer APIs / RSS / HTML pages (8 MiB).
 pub(crate) const MAX_INDEXER_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum number of cached per-proxy `reqwest::Client` instances held by `IndexerHub`.
-pub(crate) const MAX_CACHED_PROXY_CLIENTS: usize = 16;
 
 pub(crate) async fn read_bounded_text(resp: reqwest::Response, max_bytes: usize) -> Result<String> {
     let bytes = monarr_kernel::http::read_bounded_bytes(resp, max_bytes).await?;
@@ -72,7 +75,23 @@ const PERMANENT_AUTH_BACKOFF_SECS: i64 = 6 * 3600;
 /// Returns `true` when an indexer error indicates bad/misconfigured credentials
 /// or permanent authorization failure rather than a transient network/5xx fault.
 pub fn is_permanent_auth_error(msg: &str) -> bool {
+    // Only the locally generated BTN policy code establishes an IP refusal.
+    if msg.starts_with("protocol/policy violation: BTN API IP approval required (-32004):") {
+        return true;
+    }
     let lower = msg.to_ascii_lowercase();
+    if lower.starts_with("parse error:") {
+        return false;
+    }
+    // Classify Torznab/Newznab XML errors strictly by numeric code so untrusted
+    // server descriptions cannot spoof auth classification.
+    if let Some(after) = lower.split("torznab error ").nth(1) {
+        let code = after
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or("");
+        return code == "100";
+    }
     lower.contains("malformed api credentials")
         || lower.contains("identical apiuser and apikey")
         || lower.contains("apiuser and apikey cannot be identical")
@@ -85,6 +104,25 @@ pub fn is_permanent_auth_error(msg: &str) -> bool {
         || lower.contains("call not authorized")
         || lower.contains("authentication may have failed")
         || lower.contains("requires a non-empty api_")
+}
+
+fn redact_cfg_secrets(raw: &str, cfg: &IndexerConfig) -> String {
+    let mut out = monarr_core::redact_embedded_urls(raw);
+    for secret in [
+        cfg.api_key.as_ref(),
+        cfg.api_user.as_ref(),
+        cfg.passkey.as_ref(),
+        cfg.cookie.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = secret.expose_secret().trim();
+        if !trimmed.is_empty() {
+            out = out.replace(trimmed, "***");
+        }
+    }
+    out
 }
 
 pub fn validate_indexer_url(raw: &str, indexer_id: &str) -> Result<url::Url> {
@@ -111,6 +149,38 @@ pub fn validate_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
     if parsed.port() == Some(0) {
         return Err("proxy_url port 0 is disallowed".to_string());
     }
+    // reqwest passes proxy URLs to an HTTP URI matcher. Invalid authorities
+    // (including percent-escaped SOCKS hosts) can silently become no match.
+    // Leave room for the default SOCKS port in its 65,534-byte URI limit.
+    if !matches!(parsed.path(), "" | "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.as_str().len() > 65_529
+    {
+        return Err("invalid proxy endpoint".into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        match parsed.scheme() {
+            // reqwest sends only an empty USERID for SOCKS4 and SOCKS4a.
+            "socks4" | "socks4a" => return Err("SOCKS4 credentials are unsupported".into()),
+            "socks5" | "socks5h" => {
+                // RFC 1929 uses one-octet lengths for decoded credentials.
+                for value in [parsed.username(), parsed.password().unwrap_or_default()] {
+                    let escaped = value
+                        .as_bytes()
+                        .windows(3)
+                        .filter(|s| {
+                            s[0] == b'%' && s[1].is_ascii_hexdigit() && s[2].is_ascii_hexdigit()
+                        })
+                        .count();
+                    if !(1..=255).contains(&(value.len() - 2 * escaped)) {
+                        return Err("invalid SOCKS5 credentials".into());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let Some(host) = parsed.host_str() else {
         return Err("proxy_url URL missing host".to_string());
     };
@@ -128,6 +198,11 @@ pub fn validate_proxy_url(raw: &str) -> std::result::Result<url::Url, String> {
                 "proxy_url target IP '{ip}' is disallowed (SSRF guard)"
             ));
         }
+    } else if !clean_host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return Err("invalid proxy hostname".into());
     }
     Ok(parsed)
 }
@@ -316,17 +391,39 @@ impl TorznabAdapter {
         None
     }
 
+    fn torznab_xml_error(indexer_id: &str, code: &str, desc: &str) -> MonarrError {
+        let code = code.trim();
+        let safe_desc = monarr_core::redact_embedded_urls(desc.trim());
+        let message = if safe_desc.is_empty() {
+            format!("torznab error {code}")
+        } else {
+            format!("torznab error {code}: {safe_desc}")
+        };
+        MonarrError::Indexer {
+            indexer: indexer_id.to_string(),
+            message,
+        }
+    }
+
     pub fn parse_torznab_xml(
         indexer_id: &str,
         indexer_name: &str,
         protocol: &str,
         xml: &str,
     ) -> Result<Vec<ReleaseCandidate>> {
+        Self::parse_torznab_xml_with_cfg(indexer_id, indexer_name, protocol, xml, None)
+    }
+
+    fn parse_torznab_xml_with_cfg(
+        indexer_id: &str,
+        indexer_name: &str,
+        protocol: &str,
+        xml: &str,
+        cfg: Option<&IndexerConfig>,
+    ) -> Result<Vec<ReleaseCandidate>> {
         if let Some((code, desc)) = Self::extract_torznab_error(xml) {
-            return Err(MonarrError::Indexer {
-                indexer: indexer_id.to_string(),
-                message: format!("torznab error {code}: {desc}"),
-            });
+            let safe_desc = cfg.map(|c| redact_cfg_secrets(&desc, c)).unwrap_or(desc);
+            return Err(Self::torznab_xml_error(indexer_id, &code, &safe_desc));
         }
         let mut reader = Reader::from_str(xml);
 
@@ -336,6 +433,7 @@ impl TorznabAdapter {
         let mut cur_title = String::new();
         let mut cur_link = String::new();
         let mut cur_link_tag = String::new();
+        let mut cur_guid = String::new();
         let mut cur_size: u64 = 0;
         let mut cur_pub_date: Option<DateTime<Utc>> = None;
         let mut cur_seeders: Option<u32> = None;
@@ -348,6 +446,7 @@ impl TorznabAdapter {
         let mut cur_ul_factor: f64 = 1.0;
         let mut cur_cats: Vec<u32> = Vec::new();
         let mut cur_extra: BTreeMap<String, String> = BTreeMap::new();
+        let mut cur_conflicted_extra: BTreeSet<&'static str> = BTreeSet::new();
 
         let reset_item = |title: &mut String,
                           link: &mut String,
@@ -363,7 +462,8 @@ impl TorznabAdapter {
                           dl_f: &mut f64,
                           ul_f: &mut f64,
                           cats: &mut Vec<u32>,
-                          extra: &mut BTreeMap<String, String>| {
+                          extra: &mut BTreeMap<String, String>,
+                          conflicted_extra: &mut BTreeSet<&'static str>| {
             title.clear();
             link.clear();
             link_tag.clear();
@@ -379,6 +479,7 @@ impl TorznabAdapter {
             *ul_f = 1.0;
             cats.clear();
             extra.clear();
+            conflicted_extra.clear();
         };
 
         let mut buf = Vec::new();
@@ -393,6 +494,7 @@ impl TorznabAdapter {
                         .to_ascii_lowercase();
                     if local == "item" {
                         in_item = true;
+                        cur_guid.clear();
                         reset_item(
                             &mut cur_title,
                             &mut cur_link,
@@ -409,6 +511,7 @@ impl TorznabAdapter {
                             &mut cur_ul_factor,
                             &mut cur_cats,
                             &mut cur_extra,
+                            &mut cur_conflicted_extra,
                         );
                     } else if in_item {
                         current_tag = local;
@@ -427,6 +530,7 @@ impl TorznabAdapter {
                             &mut cur_ul_factor,
                             &mut cur_cats,
                             &mut cur_extra,
+                            &mut cur_conflicted_extra,
                         );
                     }
                 }
@@ -452,6 +556,7 @@ impl TorznabAdapter {
                         &mut cur_ul_factor,
                         &mut cur_cats,
                         &mut cur_extra,
+                        &mut cur_conflicted_extra,
                     );
                 }
                 Ok(XmlEvent::Text(ref e)) if in_item => {
@@ -461,6 +566,7 @@ impl TorznabAdapter {
                         .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
                     match current_tag.as_str() {
                         "title" => cur_title.push_str(&text),
+                        "guid" => cur_guid.push_str(&text),
                         "link" => cur_link_tag.push_str(&text),
                         "size" => {
                             let trimmed = text.trim();
@@ -495,6 +601,7 @@ impl TorznabAdapter {
                     if !resolved.is_empty() {
                         match current_tag.as_str() {
                             "title" => cur_title.push_str(&resolved),
+                            "guid" => cur_guid.push_str(&resolved),
                             "link" => cur_link_tag.push_str(&resolved),
                             _ => {}
                         }
@@ -504,6 +611,7 @@ impl TorznabAdapter {
                     let text = String::from_utf8_lossy(e.as_ref()).into_owned();
                     match current_tag.as_str() {
                         "title" => cur_title.push_str(&text),
+                        "guid" => cur_guid.push_str(&text),
                         "link" => cur_link_tag.push_str(&text),
                         _ => {}
                     }
@@ -528,8 +636,20 @@ impl TorznabAdapter {
                                 (Some(p), Some(s)) => Some(p.saturating_sub(s)),
                                 _ => None,
                             };
+                            // A GUID can be a passkey-bearing URL. Preserve source identity
+                            // across polls without serializing it into feeds or history.
+                            let source = if cur_guid.trim().is_empty() {
+                                final_link.as_str()
+                            } else {
+                                cur_guid.trim()
+                            };
+                            let digest = rss::sha256_bytes(
+                                format!("{indexer_id}\0{protocol}\0{source}").as_bytes(),
+                            );
+                            let mut id = [0_u8; 16];
+                            id.copy_from_slice(&digest[..16]);
                             results.push(ReleaseCandidate {
-                                id: Uuid::new_v4().to_string(),
+                                id: Uuid::from_bytes(id).to_string(),
                                 indexer_id: indexer_id.to_string(),
                                 indexer_name: indexer_name.to_string(),
                                 title: final_title,
@@ -563,6 +683,9 @@ impl TorznabAdapter {
             }
             buf.clear();
         }
+        if in_item {
+            return Err(MonarrError::Parse("incomplete Torznab item".into()));
+        }
         Ok(results)
     }
 
@@ -582,6 +705,7 @@ impl TorznabAdapter {
         cur_ul_factor: &mut f64,
         cur_cats: &mut Vec<u32>,
         cur_extra: &mut BTreeMap<String, String>,
+        cur_conflicted_extra: &mut BTreeSet<&'static str>,
     ) {
         if local_tag == "enclosure" {
             for attr in e.attributes().flatten() {
@@ -610,10 +734,14 @@ impl TorznabAdapter {
                     .map(|s| s.into_owned())
                     .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string());
                 if k == "name" {
-                    k_name = v.to_ascii_lowercase();
+                    k_name = v.trim().to_ascii_lowercase();
                 } else if k == "value" {
                     k_val = v;
                 }
+            }
+            if rss::record_canonical_metadata_attr(cur_extra, cur_conflicted_extra, &k_name, &k_val)
+            {
+                return;
             }
             match k_name.as_str() {
                 "seeders" => *cur_seeders = k_val.parse().ok(),
@@ -689,14 +817,14 @@ impl IndexerClient for TorznabAdapter {
 
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let url = self.build_search_url(query)?;
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        let resp = gate::send_req_gated(self.http.get(&url), self.cfg.proxy_url.as_deref())
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("request failed ({}): {e}", redact_url_secrets(&url)),
+            .map_err(|e| match e {
+                gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("request failed: {}", redact_cfg_secrets(&msg, &self.cfg)),
+                },
             })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
@@ -708,14 +836,20 @@ impl IndexerClient for TorznabAdapter {
             .await
             .map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: e.to_string(),
+                message: redact_cfg_secrets(&e.to_string(), &self.cfg),
             })?;
         let proto = if self.cfg.kind == IndexerKind::Newznab {
             "usenet"
         } else {
             "torrent"
         };
-        Self::parse_torznab_xml(&self.cfg.id, &self.cfg.name, proto, &body)
+        Self::parse_torznab_xml_with_cfg(
+            &self.cfg.id,
+            &self.cfg.name,
+            proto,
+            &body,
+            Some(&self.cfg),
+        )
     }
 
     async fn test_connection(&self) -> Result<String> {
@@ -728,14 +862,14 @@ impl IndexerClient for TorznabAdapter {
             }
         }
         let url = parsed.to_string();
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        let resp = proxy_ipv6::send(self.http.get(&url), self.cfg.proxy_url.as_deref())
             .await
             .map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: format!("caps check failed ({}): {e}", redact_url_secrets(&url)),
+                message: format!(
+                    "caps check failed: {}",
+                    redact_cfg_secrets(&e.to_string(), &self.cfg)
+                ),
             })?;
         let status = resp.status();
         if !status.is_success() {
@@ -748,16 +882,321 @@ impl IndexerClient for TorznabAdapter {
             .await
             .map_err(|e| MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
-                message: format!("caps body read failed: {e}"),
+                message: format!(
+                    "caps body read failed: {}",
+                    redact_cfg_secrets(&e.to_string(), &self.cfg)
+                ),
             })?;
         if let Some((code, desc)) = Self::extract_torznab_error(&body) {
-            return Err(MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: format!("torznab error {code}: {desc}"),
-            });
+            let safe_desc = redact_cfg_secrets(&desc, &self.cfg);
+            return Err(Self::torznab_xml_error(&self.cfg.id, &code, &safe_desc));
         }
         Ok(format!("caps ok (HTTP {})", status.as_u16()))
     }
+}
+
+const TORZNAB_CAPS_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn parse_xml_local_name(raw: &[u8]) -> String {
+    let name = String::from_utf8_lossy(raw);
+    name.rsplit(':')
+        .next()
+        .unwrap_or(&name)
+        .to_ascii_lowercase()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TorznabCapabilityTarget {
+    Tv,
+    Movie,
+}
+
+impl TorznabCapabilityTarget {
+    const fn search_element(self) -> &'static str {
+        match self {
+            Self::Tv => "tv-search",
+            Self::Movie => "movie-search",
+        }
+    }
+
+    fn category_matches(self, cat_id: u32) -> bool {
+        match self {
+            Self::Tv => (5000..=5999).contains(&cat_id),
+            Self::Movie => (2000..=2999).contains(&cat_id),
+        }
+    }
+
+    const fn missing_search_message(self) -> &'static str {
+        match self {
+            Self::Tv => "torznab caps does not support tv-search",
+            Self::Movie => "torznab caps does not support movie-search",
+        }
+    }
+
+    const fn missing_category_message(self) -> &'static str {
+        match self {
+            Self::Tv => "torznab caps does not expose TV category 5000 or TV child",
+            Self::Movie => "torznab caps does not expose Movies category 2000 or Movies child",
+        }
+    }
+}
+
+fn parse_torznab_capabilities(
+    indexer_id: &str,
+    xml: &str,
+    target: TorznabCapabilityTarget,
+) -> Result<()> {
+    if let Some((code, desc)) = TorznabAdapter::extract_torznab_error(xml) {
+        return Err(TorznabAdapter::torznab_xml_error(indexer_id, &code, &desc));
+    }
+
+    let mut reader = Reader::from_str(xml);
+    let mut buf = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut saw_caps = false;
+    let mut search_supported = false;
+    let mut has_category = false;
+
+    let check_search = |e: &quick_xml::events::BytesStart<'_>| -> bool {
+        let mut available = false;
+        let mut has_params = false;
+        for attr in e.attributes().flatten() {
+            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+            let v = attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string());
+            if k == "available" {
+                available = matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1");
+            } else if k == "supportedparams" {
+                has_params = v.split(',').any(|p| !p.trim().is_empty());
+            }
+        }
+        available && has_params
+    };
+
+    let check_category = |e: &quick_xml::events::BytesStart<'_>| -> bool {
+        for attr in e.attributes().flatten() {
+            let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
+            if k == "id" {
+                let v = attr
+                    .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map(|s| s.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(attr.value.as_ref()).to_string());
+                if let Ok(cat_id) = v.trim().parse::<u32>() {
+                    if target.category_matches(cat_id) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(XmlEvent::Start(ref e)) => {
+                let local = parse_xml_local_name(e.name().as_ref());
+                if stack.is_empty() {
+                    if saw_caps || local != "caps" {
+                        return Err(MonarrError::Parse(
+                            "unexpected root element in Torznab caps XML".into(),
+                        ));
+                    }
+                    saw_caps = true;
+                }
+                stack.push(local);
+                if stack.len() == 3
+                    && stack[0] == "caps"
+                    && stack[1] == "searching"
+                    && stack[2] == target.search_element()
+                {
+                    search_supported |= check_search(e);
+                } else if (stack.len() == 3
+                    && stack[0] == "caps"
+                    && stack[1] == "categories"
+                    && stack[2] == "category")
+                    || (stack.len() == 4
+                        && stack[0] == "caps"
+                        && stack[1] == "categories"
+                        && stack[2] == "category"
+                        && stack[3] == "subcat")
+                {
+                    has_category |= check_category(e);
+                }
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let local = parse_xml_local_name(e.name().as_ref());
+                if stack.is_empty() {
+                    if saw_caps || local != "caps" {
+                        return Err(MonarrError::Parse(
+                            "unexpected root element in Torznab caps XML".into(),
+                        ));
+                    }
+                    saw_caps = true;
+                } else if stack.len() == 2
+                    && stack[0] == "caps"
+                    && stack[1] == "searching"
+                    && local == target.search_element()
+                {
+                    search_supported |= check_search(e);
+                } else if (stack.len() == 2
+                    && stack[0] == "caps"
+                    && stack[1] == "categories"
+                    && local == "category")
+                    || (stack.len() == 3
+                        && stack[0] == "caps"
+                        && stack[1] == "categories"
+                        && stack[2] == "category"
+                        && local == "subcat")
+                {
+                    has_category |= check_category(e);
+                }
+            }
+            Ok(XmlEvent::Text(ref e)) => {
+                if stack.is_empty() {
+                    let text = e
+                        .decode()
+                        .map(|s| s.into_owned())
+                        .unwrap_or_else(|_| String::from_utf8_lossy(e.as_ref()).into_owned());
+                    if !text.trim().is_empty() {
+                        return Err(MonarrError::Parse(
+                            "unexpected non-XML content in Torznab caps response".into(),
+                        ));
+                    }
+                }
+            }
+            Ok(XmlEvent::End(ref e)) => {
+                let local = parse_xml_local_name(e.name().as_ref());
+                if stack.pop().as_deref() != Some(local.as_str()) {
+                    return Err(MonarrError::Parse(
+                        "mismatched XML end tag in Torznab caps".into(),
+                    ));
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(e) => {
+                return Err(MonarrError::Parse(format!(
+                    "torznab caps xml parse failed for {indexer_id}: {e}"
+                )));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !saw_caps || !stack.is_empty() {
+        return Err(MonarrError::Parse(
+            "incomplete or missing <caps> XML".into(),
+        ));
+    }
+    if !search_supported {
+        return Err(MonarrError::Indexer {
+            indexer: indexer_id.to_string(),
+            message: target.missing_search_message().to_string(),
+        });
+    }
+    if !has_category {
+        return Err(MonarrError::Indexer {
+            indexer: indexer_id.to_string(),
+            message: target.missing_category_message().to_string(),
+        });
+    }
+    Ok(())
+}
+
+async fn probe_capabilities(cfg: &IndexerConfig, target: TorznabCapabilityTarget) -> Result<()> {
+    if !cfg.enabled {
+        return Err(MonarrError::Indexer {
+            indexer: cfg.id.clone(),
+            message: "torznab indexer is disabled".to_string(),
+        });
+    }
+    if cfg.kind != IndexerKind::Torznab {
+        return Err(MonarrError::Indexer {
+            indexer: cfg.id.clone(),
+            message: "indexer is not configured as Torznab".to_string(),
+        });
+    }
+
+    let mut parsed = validate_indexer_url(&cfg.url, &cfg.id)?;
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.append_pair("t", "caps");
+        if let Some(key) = &cfg.api_key {
+            let secret = key.expose_secret().trim();
+            if !secret.is_empty() {
+                qp.append_pair("apikey", secret);
+            }
+        }
+    }
+    let url = parsed.to_string();
+
+    let proxy_opt = cfg
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let client = if let Some(purl) = proxy_opt {
+        validate_proxy_url(purl).map_err(|msg| MonarrError::Indexer {
+            indexer: cfg.id.clone(),
+            message: msg,
+        })?;
+        IndexerHub::custom_proxy_client(cfg).ok_or_else(|| MonarrError::Indexer {
+            indexer: cfg.id.clone(),
+            message: "required indexer proxy is unavailable".to_string(),
+        })?
+    } else {
+        HttpClientPool::try_shared()?.no_redirect_lan_safe().clone()
+    };
+
+    let body = tokio::time::timeout(TORZNAB_CAPS_PROBE_TIMEOUT, async {
+        let resp = proxy_ipv6::send(
+            client.get(&url).timeout(TORZNAB_CAPS_PROBE_TIMEOUT),
+            proxy_opt,
+        )
+        .await
+        .map_err(|e| MonarrError::Indexer {
+            indexer: cfg.id.clone(),
+            message: format!(
+                "caps probe failed: {}",
+                monarr_core::redact_embedded_urls(&e)
+            ),
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(MonarrError::Indexer {
+                indexer: cfg.id.clone(),
+                message: format!("HTTP {} from {}", status.as_u16(), redact_url_secrets(&url)),
+            });
+        }
+        read_bounded_text(resp, MAX_INDEXER_RESPONSE_BYTES)
+            .await
+            .map_err(|e| MonarrError::Indexer {
+                indexer: cfg.id.clone(),
+                message: format!(
+                    "caps body read failed: {}",
+                    monarr_core::redact_embedded_urls(&e.to_string())
+                ),
+            })
+    })
+    .await
+    .map_err(|_| MonarrError::Indexer {
+        indexer: cfg.id.clone(),
+        message: "caps probe timed out".to_string(),
+    })??;
+
+    parse_torznab_capabilities(&cfg.id, &body, target)
+}
+
+/// Explicit read-only Torznab source readiness probe (`GET ?t=caps`).
+pub async fn probe_tv_capabilities(cfg: &IndexerConfig) -> Result<()> {
+    probe_capabilities(cfg, TorznabCapabilityTarget::Tv).await
+}
+
+/// Explicit read-only Torznab movie source readiness probe (`GET ?t=caps`).
+pub async fn probe_movie_capabilities(cfg: &IndexerConfig) -> Result<()> {
+    probe_capabilities(cfg, TorznabCapabilityTarget::Movie).await
 }
 
 // ---- UNIT3D Native JSON Adapter ----
@@ -1010,13 +1449,15 @@ impl IndexerClient for Unit3dAdapter {
         if let Some(key) = &self.cfg.api_key {
             req = req.bearer_auth(key.expose_secret());
         }
-        let resp = req.send().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: format!(
-                "request failed ({}): {e}",
-                redact_url_secrets(parsed.as_str())
-            ),
-        })?;
+        let resp = gate::send_req_gated(req, self.cfg.proxy_url.as_deref())
+            .await
+            .map_err(|e| match e {
+                gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("request failed: {msg}"),
+                },
+            })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
@@ -1284,13 +1725,15 @@ impl IndexerClient for GazelleAdapter {
         if let Some(cookie) = &self.cfg.cookie {
             req = req.header("Cookie", cookie.expose_secret());
         }
-        let resp = req.send().await.map_err(|e| MonarrError::Indexer {
-            indexer: self.cfg.id.clone(),
-            message: format!(
-                "request failed ({}): {e}",
-                redact_url_secrets(parsed.as_str())
-            ),
-        })?;
+        let resp = gate::send_req_gated(req, self.cfg.proxy_url.as_deref())
+            .await
+            .map_err(|e| match e {
+                gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: format!("request failed: {msg}"),
+                },
+            })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
@@ -1362,6 +1805,39 @@ fn is_btn_indexer_config(cfg: &IndexerConfig, meta_impl: Option<&str>) -> bool {
         || url_low.contains("landof.tv")
 }
 
+/// Private providers never inherit a shared route. A per-provider proxy
+/// remains an explicit choice, independent of environment proxy settings.
+fn private_transport(
+    cfg: &IndexerConfig,
+    privacy: Option<&str>,
+    implementation: Option<&str>,
+) -> bool {
+    let url = cfg.url.to_ascii_lowercase();
+    cfg.ignore_env_proxy == Some(true)
+        || privacy.is_some_and(|p| p.eq_ignore_ascii_case("private"))
+        || is_btn_indexer_config(cfg, implementation)
+        || flaresolverr::is_flaresolverr_forbidden(cfg.kind, &url, &cfg.name)
+        || matches!(
+            cfg.kind,
+            IndexerKind::Hdbits
+                | IndexerKind::BeyondHd
+                | IndexerKind::FileList
+                | IndexerKind::Avistaz
+        )
+        || [
+            "hdbits.org",
+            "beyond-hd.me",
+            "filelist.io",
+            "avistaz.to",
+            "cinemaz.to",
+            "privatehd.to",
+            "exoticaz.to",
+            "animez.to",
+        ]
+        .iter()
+        .any(|domain| url.contains(domain))
+}
+
 fn btn_cap_and_reserve(cfg: &IndexerConfig) -> (u32, u32) {
     let cap = cfg.max_queries_per_hour.unwrap_or(150).clamp(1, 150);
     let reserve = cfg
@@ -1378,13 +1854,26 @@ struct BtnBudgetState {
 }
 
 pub(crate) struct ManagedIndexer {
+    // A reviewed probe can only use this particular provider client. Rotate
+    // on rebuild without hashing credentials or exposing a route to MCP.
+    probe_generation: Uuid,
+    direct_proxy: Option<String>,
+    filter_privacy: Option<&'static str>,
+    filter_language: Option<String>,
+    filter_observations: torznab::FilterObservations,
+    // Shared with the search adapter. Replacing a route drops its client
+    // and credentials instead of retaining password-bearing cache keys.
+    proxy_http: Option<Client>,
     pub(crate) cfg: IndexerConfig,
     pub(crate) client: Arc<dyn IndexerClient>,
     pub(crate) btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>>,
     pub(crate) client_enforces_quota: bool,
-    pub(crate) bucket: TokenBucket,
-    pub(crate) breaker: CircuitBreaker,
+    pub(crate) bucket: gate::ClockRateBucket,
+    pub(crate) breaker: gate::ClockCircuitBreaker,
     pub(crate) quota: Arc<PersistentHourlyQuotaBudget>,
+    pub(crate) arbiter: Arc<gate::ProviderArbiter>,
+    pub(crate) quota_scope: String,
+    pub(crate) quota_needs_db_hydrate: bool,
     pub(crate) latency: telemetry::LatencyWindow,
     pub(crate) capabilities: IndexerCapabilities,
     pub(crate) source_app: String,
@@ -1395,6 +1884,20 @@ pub(crate) struct ManagedIndexer {
     pub(crate) categories_count: usize,
     pub(crate) stats: Option<serde_json::Value>,
     pub(crate) searchable: bool,
+}
+
+impl ManagedIndexer {
+    pub(crate) fn gate_core(&self, clock: Arc<dyn IndexerClock>) -> gate::ProviderGateCore {
+        gate::ProviderGateCore {
+            indexer_id: self.cfg.id.clone(),
+            bucket: self.bucket.clone(),
+            breaker: self.breaker.clone(),
+            quota: Arc::clone(&self.quota),
+            arbiter: Arc::clone(&self.arbiter),
+            client_enforces_quota: self.client_enforces_quota,
+            clock,
+        }
+    }
 }
 
 struct IndexerMeta {
@@ -1417,14 +1920,124 @@ pub struct ConfiguredCredentialsView {
     pub cookie: bool,
 }
 
+fn split_extra_param_components(key: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = key.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|idx| chars[idx]);
+        let next = chars.get(i + 1).copied();
+        let is_camel_boundary = ch.is_ascii_uppercase()
+            && !current.is_empty()
+            && (prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+                || (prev.is_some_and(|p| p.is_ascii_uppercase())
+                    && next.is_some_and(|n| n.is_ascii_lowercase())));
+        if is_camel_boundary {
+            parts.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    parts
+}
+
 pub fn is_sensitive_extra_param_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    k.contains("pass")
+    if k.contains("pass")
         || k.contains("key")
         || k.contains("token")
         || k.contains("secret")
         || k.contains("cookie")
         || k.contains("pid")
+    {
+        return true;
+    }
+
+    let components = split_extra_param_components(key);
+    if components.is_empty() {
+        return false;
+    }
+    let normalized = components.concat();
+
+    if matches!(
+        normalized.as_str(),
+        "user"
+            | "username"
+            | "userid"
+            | "uid"
+            | "apiuser"
+            | "authuser"
+            | "loginuser"
+            | "auth"
+            | "authorization"
+            | "bearer"
+            | "session"
+            | "sessionid"
+            | "sessid"
+            | "phpsessid"
+            | "pin"
+            | "pincode"
+            | "pwd"
+            | "credential"
+            | "credentials"
+    ) {
+        return true;
+    }
+
+    if components.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "authorization"
+                | "bearer"
+                | "pin"
+                | "pwd"
+                | "username"
+                | "userid"
+                | "apiuser"
+                | "credential"
+                | "credentials"
+                | "sessionid"
+                | "sessid"
+                | "phpsessid"
+        )
+    }) {
+        return true;
+    }
+
+    if components.iter().any(|c| c == "user")
+        && !components
+            .iter()
+            .any(|c| matches!(c.as_str(), "agent" | "agents"))
+    {
+        return true;
+    }
+
+    components.iter().any(|c| c == "session")
+        && !components.iter().any(|c| {
+            matches!(
+                c.as_str(),
+                "timeout"
+                    | "ttl"
+                    | "duration"
+                    | "lifetime"
+                    | "expiry"
+                    | "expires"
+                    | "interval"
+                    | "limit"
+                    | "count"
+                    | "enabled"
+                    | "mode"
+                    | "type"
+            )
+        })
 }
 
 fn redact_extra_params(raw: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -1442,6 +2055,49 @@ fn redact_extra_params(raw: &BTreeMap<String, String>) -> BTreeMap<String, Strin
 
 fn has_non_empty_secret(secret: Option<&SecretString>) -> bool {
     secret.is_some_and(|s| !s.expose_secret().trim().is_empty())
+}
+
+fn secret_trimmed(opt: Option<&SecretString>) -> Option<&str> {
+    opt.map(|s| s.expose_secret().trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn credentials_rotated(old: &IndexerConfig, new: &IndexerConfig) -> bool {
+    if secret_trimmed(old.api_key.as_ref()) != secret_trimmed(new.api_key.as_ref())
+        || secret_trimmed(old.api_user.as_ref()) != secret_trimmed(new.api_user.as_ref())
+        || secret_trimmed(old.passkey.as_ref()) != secret_trimmed(new.passkey.as_ref())
+        || secret_trimmed(old.cookie.as_ref()) != secret_trimmed(new.cookie.as_ref())
+    {
+        return true;
+    }
+    fn sensitive(cfg: &IndexerConfig) -> BTreeMap<&str, &str> {
+        cfg.extra_params
+            .iter()
+            .filter(|(k, _)| is_sensitive_extra_param_key(k))
+            .map(|(k, v)| (k.as_str(), v.trim()))
+            .filter(|(_, v)| !v.is_empty())
+            .collect()
+    }
+    sensitive(old) != sensitive(new)
+}
+
+fn breaker_has_auth_backoff(
+    breaker: &gate::ClockCircuitBreaker,
+    db_row: Option<&telemetry::IndexerHealthTelemetry>,
+) -> bool {
+    let (fails, open_until, last_err) = breaker.snapshot();
+    if fails > 0 || open_until.is_some() {
+        if let Some(ref err) = last_err {
+            return is_permanent_auth_error(err);
+        }
+    }
+    if last_err.is_none() {
+        if let Some(h) = db_row {
+            return (h.consecutive_failures > 0 || h.backoff_until.is_some())
+                && h.last_error.as_deref().is_some_and(is_permanent_auth_error);
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1524,7 +2180,7 @@ pub struct IndexerSyncReport {
     pub errors: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FanoutSearchReport {
     pub results: Vec<ReleaseCandidate>,
     pub queried_indexers: Vec<String>,
@@ -1560,12 +2216,17 @@ pub struct IndexerHub {
     pub(crate) rss_ring: rss::RssRingCache,
     pub(crate) torznab_tokens: torznab::TorznabDownloadTokenCache,
     pub(crate) flaresolverr: Arc<RwLock<Option<flaresolverr::FlareSolverrClient>>>,
-    pub(crate) proxy_router: Arc<RwLock<flaresolverr::IndexerProxyRouter>>,
-    pub(crate) proxy_clients: Arc<RwLock<HashMap<String, Client>>>,
+    resources: Arc<std::sync::RwLock<app_sync::ResourceProjection>>,
+    resource_writer: Arc<tokio::sync::Mutex<()>>,
+    releases: app_sync::ReleaseReferences,
+    pages: search_pages::SearchPages,
     pub(crate) cardigann: cardigann::CardigannRegistry,
     btn_client: Arc<std::sync::RwLock<Option<Arc<btn_rpc::BtnJsonRpcClient>>>>,
     btn_budget_state: Arc<tokio::sync::Mutex<BtnBudgetState>>,
     btn_static_needs_db_hydrate: Arc<AtomicBool>,
+    pub(crate) clock: Arc<dyn IndexerClock>,
+    provider_quotas: Arc<tokio::sync::Mutex<HashMap<String, Arc<PersistentHourlyQuotaBudget>>>>,
+    provider_arbiters: Arc<tokio::sync::Mutex<HashMap<String, Arc<gate::ProviderArbiter>>>>,
     enable_torznab_proxy: Arc<AtomicBool>,
     runtime_configs: Arc<RwLock<HashMap<String, RuntimeIndexerEntry>>>,
     pub(crate) indexers: Arc<RwLock<Vec<ManagedIndexer>>>,
@@ -1578,6 +2239,23 @@ pub struct IndexerHub {
 impl IndexerHub {
     pub fn from_configs(configs: &[IndexerConfig], db: Database, events: EventBus) -> Result<Self> {
         Self::from_configs_and_arr(configs, &[], db, events)
+    }
+
+    pub fn from_configs_with_clock(
+        configs: &[IndexerConfig],
+        db: Database,
+        events: EventBus,
+        clock: Arc<dyn IndexerClock>,
+    ) -> Result<Self> {
+        Self::from_configs_and_arr_with_proxy_and_clock(
+            configs,
+            &[],
+            &IndexersProxyConfig::default(),
+            false,
+            db,
+            events,
+            clock,
+        )
     }
 
     pub fn from_configs_and_arr(
@@ -1596,6 +2274,18 @@ impl IndexerHub {
         )
     }
 
+    fn validate_definition(cfg: &IndexerConfig) -> Result<()> {
+        if let Some(yaml) = cfg.extra_params.get("cardigann_yaml") {
+            cardigann::parse_cardigann_yaml(yaml).map_err(|_| {
+                MonarrError::Config(format!(
+                    "indexer '{}' has an invalid Cardigann definition",
+                    cfg.id
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn from_configs_and_arr_with_proxy(
         configs: &[IndexerConfig],
         arr_sources: &[ArrSourceConfig],
@@ -1604,15 +2294,50 @@ impl IndexerHub {
         db: Database,
         events: EventBus,
     ) -> Result<Self> {
-        let http = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent("Monarr/0.1.0")
-            .redirect(Policy::none())
-            .dns_resolver(Arc::new(
-                SsrfValidatingResolver::allow_private_block_metadata(),
-            ))
-            .build()
-            .map_err(|e| MonarrError::Network(format!("http client build failed: {e}")))?;
+        Self::from_configs_and_arr_with_proxy_and_clock(
+            configs,
+            arr_sources,
+            proxy_cfg,
+            enable_torznab_proxy,
+            db,
+            events,
+            Arc::new(SystemIndexerClock),
+        )
+    }
+
+    pub fn from_configs_and_arr_with_proxy_and_clock(
+        configs: &[IndexerConfig],
+        arr_sources: &[ArrSourceConfig],
+        proxy_cfg: &IndexersProxyConfig,
+        enable_torznab_proxy: bool,
+        db: Database,
+        events: EventBus,
+        clock: Arc<dyn IndexerClock>,
+    ) -> Result<Self> {
+        for cfg in configs {
+            Self::validate_definition(cfg)?;
+        }
+        let build_http = || {
+            Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent("Monarr/0.1.0")
+                .redirect(Policy::none())
+                .dns_resolver(Arc::new(
+                    SsrfValidatingResolver::allow_private_block_metadata(),
+                ))
+                .build()
+                .map_err(|e| format!("http client build failed: {e}"))
+        };
+        let http = if btn_rpc::detect_active_env_proxies().is_empty() {
+            static SHARED_DEFAULT_HTTP: std::sync::OnceLock<std::result::Result<Client, String>> =
+                std::sync::OnceLock::new();
+            match SHARED_DEFAULT_HTTP.get_or_init(build_http) {
+                Ok(client) => client.clone(),
+                Err(msg) => return Err(MonarrError::Network(msg.clone())),
+            }
+        } else {
+            build_http().map_err(MonarrError::Network)?
+        };
         let http_no_proxy = btn_rpc::build_no_proxy_http_client("indexer_hub")?;
         let http_pool = HttpClientPool::shared().clone();
 
@@ -1621,15 +2346,38 @@ impl IndexerHub {
             .find(|c| is_btn_indexer_config(c, None))
             .map(|c| {
                 let (cap, reserve) = btn_cap_and_reserve(c);
-                Arc::new(PersistentHourlyQuotaBudget::in_memory("btn", cap, reserve))
+                Arc::new(PersistentHourlyQuotaBudget::in_memory_with_clock(
+                    "btn",
+                    cap,
+                    reserve,
+                    clock.quota_clock(),
+                ))
             });
         let has_static_btn = static_btn_budget.is_some();
+        let mut initial_arbiters: HashMap<String, Arc<gate::ProviderArbiter>> = HashMap::new();
         let mut list = Self::build_static_managed_with_budget(
             &http,
             &http_no_proxy,
             configs,
             static_btn_budget.clone(),
+            &clock,
         );
+        // Share in-memory quota + arbiter across static indexers targeting the same tracker scope.
+        let mut static_quotas: HashMap<String, Arc<PersistentHourlyQuotaBudget>> = HashMap::new();
+        for m in &mut list {
+            let scope = m.quota_scope.clone();
+            let arb = initial_arbiters
+                .entry(scope.clone())
+                .or_insert_with(|| Arc::new(gate::ProviderArbiter::new(1)))
+                .clone();
+            m.arbiter = arb;
+            if let Some(shared_q) = static_quotas.get(&scope) {
+                m.quota = Arc::clone(shared_q);
+            } else {
+                static_quotas.insert(scope, Arc::clone(&m.quota));
+            }
+            Self::rebind_btn_client_gate(m, &clock);
+        }
         Self::sort_managed(&mut list);
         let initial_btn = list.iter().find_map(|m| m.btn_rpc.clone());
         let fs_client = proxy_cfg
@@ -1648,8 +2396,10 @@ impl IndexerHub {
             rss_ring: rss::RssRingCache::new(),
             torznab_tokens: torznab::TorznabDownloadTokenCache::new(),
             flaresolverr: Arc::new(RwLock::new(fs_client)),
-            proxy_router: Arc::new(RwLock::new(flaresolverr::IndexerProxyRouter::default())),
-            proxy_clients: Arc::new(RwLock::new(HashMap::new())),
+            resources: Default::default(),
+            resource_writer: Default::default(),
+            releases: Default::default(),
+            pages: Default::default(),
             cardigann: cardigann::CardigannRegistry::new(),
             btn_client: Arc::new(std::sync::RwLock::new(initial_btn)),
             btn_budget_state: Arc::new(tokio::sync::Mutex::new(BtnBudgetState {
@@ -1657,6 +2407,9 @@ impl IndexerHub {
                 loaded_from_db: false,
             })),
             btn_static_needs_db_hydrate: Arc::new(AtomicBool::new(has_static_btn)),
+            clock,
+            provider_quotas: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            provider_arbiters: Arc::new(tokio::sync::Mutex::new(initial_arbiters)),
             enable_torznab_proxy: Arc::new(AtomicBool::new(enable_torznab_proxy)),
             runtime_configs: Arc::new(RwLock::new(HashMap::new())),
             indexers: Arc::new(RwLock::new(list)),
@@ -1665,6 +2418,19 @@ impl IndexerHub {
             db,
             events,
         })
+    }
+
+    fn rebind_btn_client_gate(m: &mut ManagedIndexer, clock: &Arc<dyn IndexerClock>) {
+        if m.cfg.kind == IndexerKind::BtnJsonRpc {
+            if let Some(ref existing) = m.btn_rpc {
+                existing.set_gate(Arc::new(m.gate_core(Arc::clone(clock))));
+                m.client_enforces_quota = true;
+            }
+        }
+    }
+
+    pub fn clock(&self) -> &Arc<dyn IndexerClock> {
+        &self.clock
     }
 
     async fn ensure_btn_budget(&self, cap: u32, reserve: u32) -> Arc<PersistentHourlyQuotaBudget> {
@@ -1680,21 +2446,23 @@ impl IndexerHub {
                 }
             }
         }
-        let budget = match PersistentHourlyQuotaBudget::load_from_db(
+        let budget = match PersistentHourlyQuotaBudget::load_from_db_with_clock(
             self.db.clone(),
             "btn",
             norm_cap,
             norm_reserve,
+            self.clock.quota_clock(),
         )
         .await
         {
             Ok(b) => Arc::new(b),
             Err(e) => {
                 warn!(error = %e, "failed loading persistent BTN hourly quota; using in-memory fallback");
-                Arc::new(PersistentHourlyQuotaBudget::in_memory(
+                Arc::new(PersistentHourlyQuotaBudget::in_memory_with_clock(
                     "btn",
                     norm_cap,
                     norm_reserve,
+                    self.clock.quota_clock(),
                 ))
             }
         };
@@ -1702,7 +2470,99 @@ impl IndexerHub {
         state.loaded_from_db = true;
         self.btn_static_needs_db_hydrate
             .store(false, AtomicOrdering::Release);
+        self.provider_quotas
+            .lock()
+            .await
+            .insert("btn".to_string(), Arc::clone(&budget));
         budget
+    }
+
+    async fn ensure_tracker_scope_arbiter(&self, scope: &str) -> Arc<gate::ProviderArbiter> {
+        let mut map = self.provider_arbiters.lock().await;
+        map.entry(scope.to_string())
+            .or_insert_with(|| Arc::new(gate::ProviderArbiter::new(1)))
+            .clone()
+    }
+
+    async fn ensure_tracker_scope_budget(
+        &self,
+        scope: &str,
+        cap: u32,
+        reserve: u32,
+    ) -> Result<Arc<PersistentHourlyQuotaBudget>> {
+        if scope == "btn" {
+            return Ok(self.ensure_btn_budget(cap, reserve).await);
+        }
+        let mut map = self.provider_quotas.lock().await;
+        if let Some(existing) = map.get(scope) {
+            if existing.max_per_hour() == cap && existing.interactive_reserve() == reserve {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let loaded = Arc::new(
+            PersistentHourlyQuotaBudget::load_from_db_with_clock(
+                self.db.clone(),
+                scope.to_string(),
+                cap,
+                reserve,
+                self.clock.quota_clock(),
+            )
+            .await?,
+        );
+        map.insert(scope.to_string(), Arc::clone(&loaded));
+        Ok(loaded)
+    }
+
+    pub(crate) async fn hydrate_provider_quotas_if_needed(&self) {
+        self.hydrate_btn_budget_from_db_if_needed().await;
+        let dirty_targets: Vec<(String, String, u32, u32)> = {
+            let guard = self.indexers.read().await;
+            guard
+                .iter()
+                .filter(|m| m.quota_needs_db_hydrate)
+                .map(|m| {
+                    (
+                        m.cfg.id.clone(),
+                        m.quota_scope.clone(),
+                        m.capabilities.max_queries_per_hour,
+                        m.capabilities.interactive_reserve,
+                    )
+                })
+                .collect()
+        };
+        if dirty_targets.is_empty() {
+            return;
+        }
+        let mut resolved_scopes: HashMap<
+            String,
+            (
+                Result<Arc<PersistentHourlyQuotaBudget>>,
+                Arc<gate::ProviderArbiter>,
+            ),
+        > = HashMap::new();
+        for (_id, scope, cap, reserve) in &dirty_targets {
+            if !resolved_scopes.contains_key(scope) {
+                let b = self
+                    .ensure_tracker_scope_budget(scope, *cap, *reserve)
+                    .await;
+                let a = self.ensure_tracker_scope_arbiter(scope).await;
+                resolved_scopes.insert(scope.clone(), (b, a));
+            }
+        }
+        let mut guard = self.indexers.write().await;
+        for m in guard.iter_mut() {
+            if m.quota_needs_db_hydrate {
+                if let Some((budget_res, arb)) = resolved_scopes.get(&m.quota_scope) {
+                    m.arbiter = Arc::clone(arb);
+                    if let Ok(b) = budget_res {
+                        m.quota = Arc::clone(b);
+                        m.quota_needs_db_hydrate = false;
+                        Self::rebind_btn_client_gate(m, &self.clock);
+                    }
+                }
+            }
+        }
+        self.refresh_btn_client_slot(&guard);
     }
 
     pub(crate) async fn hydrate_btn_budget_from_db_if_needed(&self) {
@@ -1725,20 +2585,36 @@ impl IndexerHub {
             return;
         };
         let db_budget = self.ensure_btn_budget(cap, reserve).await;
+        let db_arbiter = self.ensure_tracker_scope_arbiter("btn").await;
         let mut guard = self.indexers.write().await;
         let mut rebuilt_btn_slot = false;
         for m in guard.iter_mut() {
             if is_btn_indexer_config(&m.cfg, m.implementation.as_deref()) {
                 m.quota = Arc::clone(&db_budget);
+                m.arbiter = Arc::clone(&db_arbiter);
+                m.quota_needs_db_hydrate = false;
                 if m.cfg.kind == IndexerKind::BtnJsonRpc && m.btn_rpc.is_some() {
-                    let active_http = self.active_http_for_config(&m.cfg);
-                    let c = Arc::new(btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
-                        &m.cfg,
-                        active_http,
-                        Arc::clone(&db_budget),
-                    ));
+                    let active_http =
+                        m.proxy_http
+                            .as_ref()
+                            .unwrap_or(if m.cfg.ignore_env_proxy == Some(false) {
+                                &self.http
+                            } else {
+                                &self.http_no_proxy
+                            });
+                    let gate_core = Arc::new(m.gate_core(Arc::clone(&self.clock)));
+                    let c = Arc::new(
+                        btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
+                            &m.cfg,
+                            active_http.clone(),
+                            Arc::clone(&db_budget),
+                        )
+                        .with_gate(gate_core),
+                    );
                     m.btn_rpc = Some(Arc::clone(&c));
                     m.client = c as Arc<dyn IndexerClient>;
+                    m.probe_generation = Uuid::new_v4();
+                    m.filter_observations = Default::default();
                     rebuilt_btn_slot = true;
                 }
             }
@@ -1754,63 +2630,42 @@ impl IndexerHub {
         self.btn_budget_state.lock().await.budget.clone()
     }
 
-    fn active_http_for_config(&self, cfg: &IndexerConfig) -> Client {
-        let is_btn = is_btn_indexer_config(cfg, None);
-        let is_native_private = matches!(
-            cfg.kind,
-            IndexerKind::BtnJsonRpc
-                | IndexerKind::Ptp
-                | IndexerKind::Hdbits
-                | IndexerKind::BeyondHd
-                | IndexerKind::FileList
-                | IndexerKind::Avistaz
-        );
-        let url_low = cfg.url.to_ascii_lowercase();
-        let is_private = is_btn
-            || is_native_private
-            || cfg.ignore_env_proxy == Some(true)
-            || url_low.contains("passthepopcorn.me")
-            || url_low.contains("hdbits.org")
-            || url_low.contains("beyond-hd.me")
-            || url_low.contains("filelist.io")
-            || url_low.contains("avistaz.to")
-            || url_low.contains("cinemaz.to")
-            || url_low.contains("privatehd.to")
-            || url_low.contains("exoticaz.to")
-            || url_low.contains("animez.to");
-        let use_no_proxy = is_private && cfg.ignore_env_proxy != Some(false);
-        Self::custom_proxy_client(cfg).unwrap_or_else(|| {
-            if use_no_proxy {
-                self.http_no_proxy.clone()
-            } else {
-                self.http.clone()
-            }
-        })
+    fn routing_revision(&self) -> u64 {
+        self.resources
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .revision
+    }
+
+    pub(crate) fn build_custom_proxy_client(indexer_id: &str, proxy_url: &str) -> Option<Client> {
+        let trimmed = proxy_url.trim();
+        if trimmed.is_empty() {
+            None
+        } else if let Err(reason) = validate_proxy_url(trimmed) {
+            warn!(indexer = %indexer_id, error = %reason, "rejected unsafe indexer proxy_url");
+            None
+        } else {
+            reqwest::Proxy::all(trimmed).ok().and_then(|p| {
+                let builder = Client::builder()
+                    .proxy(p)
+                    .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+                    .redirect(Policy::none())
+                    .dns_resolver(Arc::new(
+                        SsrfValidatingResolver::allow_private_block_metadata(),
+                    ))
+                    .timeout(Duration::from_secs(20))
+                    .user_agent("Monarr/0.1.0");
+                #[cfg(test)]
+                let builder = proxy_tests::with_fixture_root(builder);
+                builder.build().ok()
+            })
+        }
     }
 
     fn custom_proxy_client(cfg: &IndexerConfig) -> Option<Client> {
-        cfg.proxy_url.as_deref().and_then(|purl| {
-            let trimmed = purl.trim();
-            if trimmed.is_empty() {
-                None
-            } else if let Err(reason) = validate_proxy_url(trimmed) {
-                warn!(indexer = %cfg.id, error = %reason, "rejected unsafe indexer proxy_url");
-                None
-            } else {
-                reqwest::Proxy::all(trimmed).ok().and_then(|p| {
-                    Client::builder()
-                        .proxy(p)
-                        .redirect(Policy::none())
-                        .dns_resolver(Arc::new(
-                            SsrfValidatingResolver::allow_private_block_metadata(),
-                        ))
-                        .timeout(Duration::from_secs(20))
-                        .user_agent("Monarr/0.1.0")
-                        .build()
-                        .ok()
-                })
-            }
-        })
+        cfg.proxy_url
+            .as_deref()
+            .and_then(|purl| Self::build_custom_proxy_client(&cfg.id, purl))
     }
 
     pub fn btn_rpc_client(&self) -> Option<Arc<btn_rpc::BtnJsonRpcClient>> {
@@ -1855,44 +2710,49 @@ impl IndexerHub {
     fn build_managed_indexer(
         http: &Client,
         http_no_proxy: &Client,
-        cfg: IndexerConfig,
-        meta: IndexerMeta,
+        mut cfg: IndexerConfig,
+        mut meta: IndexerMeta,
         shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
+        clock: &Arc<dyn IndexerClock>,
     ) -> ManagedIndexer {
-        let url_low = cfg.url.to_ascii_lowercase();
+        // Resolve the definition before choosing a transport. A private YAML
+        // tracker must not inherit a shared route via a generic Torznab kind.
+        let definition = cfg
+            .extra_params
+            .get("cardigann_yaml")
+            .map(|yaml| cardigann::parse_cardigann_yaml(yaml));
+        let mut filter_privacy = meta.privacy.as_deref().and_then(torznab::privacy_type);
+        if let Some(Ok(def)) = &definition {
+            if let Some(raw) = def.privacy.as_deref() {
+                let declared = torznab::privacy_type(raw);
+                let conflict = meta.privacy.is_some() && filter_privacy != declared;
+                // Disagreement cannot satisfy even a negated type predicate.
+                // Preserve private egress in either direction, including the
+                // environment proxy flag derived from runtime metadata.
+                if conflict && (declared == Some("private") || filter_privacy == Some("private")) {
+                    cfg.ignore_env_proxy = Some(true);
+                }
+                if meta.privacy.is_none() || declared == Some("private") {
+                    meta.privacy = declared.map(str::to_owned);
+                }
+                filter_privacy = declared.filter(|_| !conflict);
+            }
+        } else if definition.is_some() {
+            filter_privacy = None;
+        }
         let is_btn = is_btn_indexer_config(&cfg, meta.implementation.as_deref());
-        let is_native_private = matches!(
-            cfg.kind,
-            IndexerKind::BtnJsonRpc
-                | IndexerKind::Ptp
-                | IndexerKind::Hdbits
-                | IndexerKind::BeyondHd
-                | IndexerKind::FileList
-                | IndexerKind::Avistaz
+        let is_private = private_transport(
+            &cfg,
+            meta.privacy.as_deref(),
+            meta.implementation.as_deref(),
         );
-        let is_private = is_btn
-            || is_native_private
-            || cfg.ignore_env_proxy == Some(true)
-            || meta
-                .privacy
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("private"))
-            || url_low.contains("passthepopcorn.me")
-            || url_low.contains("hdbits.org")
-            || url_low.contains("beyond-hd.me")
-            || url_low.contains("filelist.io")
-            || url_low.contains("avistaz.to")
-            || url_low.contains("cinemaz.to")
-            || url_low.contains("privatehd.to")
-            || url_low.contains("exoticaz.to")
-            || url_low.contains("animez.to");
         let use_no_proxy = is_private && cfg.ignore_env_proxy != Some(false);
         let custom_proxy_http = Self::custom_proxy_client(&cfg);
         let active_http =
             custom_proxy_http
                 .as_ref()
                 .unwrap_or(if use_no_proxy { http_no_proxy } else { http });
-        if is_btn || is_native_private {
+        if is_private {
             let active_proxies = btn_rpc::detect_active_env_proxies();
             if !active_proxies.is_empty() && use_no_proxy && custom_proxy_http.is_none() {
                 warn!(
@@ -1902,6 +2762,7 @@ impl IndexerHub {
                 );
             }
         }
+        let quota_scope = gate::tracker_quota_scope(&cfg, meta.implementation.as_deref());
         let (max_qph, reserve) = if is_btn {
             btn_cap_and_reserve(&cfg)
         } else {
@@ -1914,79 +2775,118 @@ impl IndexerHub {
         };
         let quota = if is_btn {
             shared_btn_budget.unwrap_or_else(|| {
-                Arc::new(PersistentHourlyQuotaBudget::in_memory(
-                    "btn", max_qph, reserve,
+                Arc::new(PersistentHourlyQuotaBudget::in_memory_with_clock(
+                    "btn",
+                    max_qph,
+                    reserve,
+                    clock.quota_clock(),
                 ))
             })
         } else {
-            Arc::new(PersistentHourlyQuotaBudget::in_memory(
-                &cfg.id, max_qph, reserve,
+            Arc::new(PersistentHourlyQuotaBudget::in_memory_with_clock(
+                &quota_scope,
+                max_qph,
+                reserve,
+                clock.quota_clock(),
             ))
         };
+        let quota_needs_db_hydrate = !is_btn;
+        let arbiter = Arc::new(gate::ProviderArbiter::new(1));
+        let bucket = gate::ClockRateBucket::new_with_clock(
+            cfg.requests_per_minute,
+            cfg.burst,
+            Arc::clone(clock),
+        );
+        let breaker = gate::ClockCircuitBreaker::new_with_clock(3, 30, 3600, Arc::clone(clock));
 
         let mut btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>> = None;
         let mut client_enforces_quota = false;
-        let client: Arc<dyn IndexerClient> = if let Some(yaml) =
-            cfg.extra_params.get("cardigann_yaml")
-        {
-            match cardigann::parse_cardigann_yaml(yaml) {
-                Ok(def) => Arc::new(cardigann::CardigannAdapter::new(
-                    cfg.clone(),
-                    def,
-                    active_http.clone(),
-                )),
-                Err(e) => {
-                    warn!(indexer = %cfg.id, error = %e, "invalid cardigann_yaml; falling back to TorznabAdapter");
-                    Arc::new(TorznabAdapter::new(cfg.clone(), active_http.clone()))
+        let mut filter_language = None;
+        let client: Arc<dyn IndexerClient> =
+            if cfg.proxy_url.as_ref().is_some_and(|p| !p.trim().is_empty())
+                && custom_proxy_http.is_none()
+            {
+                Arc::new(UnavailableProvider(
+                    cfg.id.clone(),
+                    "required indexer proxy is unavailable",
+                ))
+            } else if let Some(definition) = definition {
+                match definition {
+                    Ok(def) => {
+                        filter_language = def.language.clone();
+                        Arc::new(cardigann::CardigannAdapter::new(
+                            cfg.clone(),
+                            def,
+                            active_http.clone(),
+                        ))
+                    }
+                    Err(_) => Arc::new(UnavailableProvider(
+                        cfg.id.clone(),
+                        "invalid Cardigann definition",
+                    )),
                 }
-            }
-        } else {
-            match cfg.kind {
-                IndexerKind::Torznab | IndexerKind::Newznab => {
-                    Arc::new(TorznabAdapter::new(cfg.clone(), active_http.clone()))
-                }
-                IndexerKind::Unit3d => {
-                    Arc::new(Unit3dAdapter::new(cfg.clone(), active_http.clone()))
-                }
-                IndexerKind::Gazelle => {
-                    Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone()))
-                }
-                IndexerKind::BtnJsonRpc => {
-                    let c = Arc::new(btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
-                        &cfg,
+            } else {
+                // An explicit provider language is local metadata. Do not
+                // infer it from the release language or the provider URL.
+                filter_language = cfg.extra_params.get("indexer_language").cloned();
+                match cfg.kind {
+                    IndexerKind::Torznab | IndexerKind::Newznab => {
+                        Arc::new(TorznabAdapter::new(cfg.clone(), active_http.clone()))
+                    }
+                    IndexerKind::Unit3d => {
+                        Arc::new(Unit3dAdapter::new(cfg.clone(), active_http.clone()))
+                    }
+                    IndexerKind::Gazelle => {
+                        Arc::new(GazelleAdapter::new(cfg.clone(), active_http.clone()))
+                    }
+                    IndexerKind::BtnJsonRpc => {
+                        let gate_core = Arc::new(gate::ProviderGateCore {
+                            indexer_id: cfg.id.clone(),
+                            bucket: bucket.clone(),
+                            breaker: breaker.clone(),
+                            quota: Arc::clone(&quota),
+                            arbiter: Arc::clone(&arbiter),
+                            client_enforces_quota: true,
+                            clock: Arc::clone(clock),
+                        });
+                        let c = Arc::new(
+                            btn_rpc::BtnJsonRpcClient::from_parts_with_budget(
+                                &cfg,
+                                active_http.clone(),
+                                Arc::clone(&quota),
+                            )
+                            .with_gate(gate_core),
+                        );
+                        btn_rpc = Some(Arc::clone(&c));
+                        client_enforces_quota = true;
+                        c
+                    }
+                    IndexerKind::Ptp => {
+                        Arc::new(ptp::PtpAdapter::new(cfg.clone(), active_http.clone()))
+                    }
+                    IndexerKind::Hdbits => {
+                        Arc::new(hdbits::HdbitsAdapter::new(cfg.clone(), active_http.clone()))
+                    }
+                    IndexerKind::BeyondHd => {
+                        Arc::new(bhd::BeyondHdAdapter::new(cfg.clone(), active_http.clone()))
+                    }
+                    IndexerKind::FileList => Arc::new(filelist::FileListAdapter::new(
+                        cfg.clone(),
                         active_http.clone(),
-                        Arc::clone(&quota),
-                    ));
-                    btn_rpc = Some(Arc::clone(&c));
-                    client_enforces_quota = true;
-                    c
+                    )),
+                    IndexerKind::Avistaz => Arc::new(avistaz::AvistazAdapter::new(
+                        cfg.clone(),
+                        active_http.clone(),
+                    )),
+                    IndexerKind::TorrentRss => Arc::new(rss::TorrentRssAdapter::new(
+                        cfg.clone(),
+                        active_http.clone(),
+                    )),
+                    IndexerKind::Nyaa => {
+                        Arc::new(rss::NyaaAdapter::new(cfg.clone(), active_http.clone()))
+                    }
                 }
-                IndexerKind::Ptp => {
-                    Arc::new(ptp::PtpAdapter::new(cfg.clone(), active_http.clone()))
-                }
-                IndexerKind::Hdbits => {
-                    Arc::new(hdbits::HdbitsAdapter::new(cfg.clone(), active_http.clone()))
-                }
-                IndexerKind::BeyondHd => {
-                    Arc::new(bhd::BeyondHdAdapter::new(cfg.clone(), active_http.clone()))
-                }
-                IndexerKind::FileList => Arc::new(filelist::FileListAdapter::new(
-                    cfg.clone(),
-                    active_http.clone(),
-                )),
-                IndexerKind::Avistaz => Arc::new(avistaz::AvistazAdapter::new(
-                    cfg.clone(),
-                    active_http.clone(),
-                )),
-                IndexerKind::TorrentRss => Arc::new(rss::TorrentRssAdapter::new(
-                    cfg.clone(),
-                    active_http.clone(),
-                )),
-                IndexerKind::Nyaa => {
-                    Arc::new(rss::NyaaAdapter::new(cfg.clone(), active_http.clone()))
-                }
-            }
-        };
+            };
         let supported_kinds = infer_supported_kinds(&cfg.categories);
         let supported_id_schemes = if meta.supported_id_schemes.is_empty() {
             match cfg.kind {
@@ -2028,9 +2928,18 @@ impl IndexerHub {
             hunt_enabled: cfg.enabled && cfg.hunt_enabled,
         };
         ManagedIndexer {
-            bucket: TokenBucket::new(cfg.requests_per_minute, cfg.burst),
-            breaker: CircuitBreaker::new(3, 30, 3600),
+            probe_generation: Uuid::new_v4(),
+            direct_proxy: cfg.proxy_url.clone(),
+            filter_privacy,
+            filter_language,
+            filter_observations: Default::default(),
+            proxy_http: custom_proxy_http,
+            bucket,
+            breaker,
             quota,
+            arbiter,
+            quota_scope,
+            quota_needs_db_hydrate,
             latency: telemetry::LatencyWindow::new(),
             capabilities,
             cfg,
@@ -2053,6 +2962,7 @@ impl IndexerHub {
         http_no_proxy: &Client,
         configs: &[IndexerConfig],
         shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
+        clock: &Arc<dyn IndexerClock>,
     ) -> Vec<ManagedIndexer> {
         configs
             .iter()
@@ -2084,6 +2994,7 @@ impl IndexerHub {
                         supported_id_schemes: Vec::new(),
                     },
                     btn_budget_arg,
+                    clock,
                 )
             })
             .collect()
@@ -2094,6 +3005,7 @@ impl IndexerHub {
         http_no_proxy: &Client,
         entry: RuntimeIndexerEntry,
         shared_btn_budget: Option<Arc<PersistentHourlyQuotaBudget>>,
+        clock: &Arc<dyn IndexerClock>,
     ) -> ManagedIndexer {
         let cfg = entry.cfg;
         let protocol = if cfg.kind == IndexerKind::Newznab {
@@ -2147,6 +3059,7 @@ impl IndexerHub {
                 supported_id_schemes: Vec::new(),
             },
             btn_budget_arg,
+            clock,
         )
     }
 
@@ -2310,445 +3223,6 @@ impl IndexerHub {
         });
     }
 
-    fn arr_kind_label(kind: ArrAppKind) -> &'static str {
-        match kind {
-            ArrAppKind::Prowlarr => "prowlarr",
-            ArrAppKind::Sonarr => "sonarr",
-            ArrAppKind::Radarr => "radarr",
-            ArrAppKind::Lidarr => "lidarr",
-            ArrAppKind::Readarr => "readarr",
-            ArrAppKind::Bazarr => "bazarr",
-            ArrAppKind::Chaptarr => "chaptarr",
-            ArrAppKind::Kapowarr => "kapowarr",
-            ArrAppKind::Whisparr => "whisparr",
-            ArrAppKind::Seerr => "seerr",
-            ArrAppKind::Maintainerr => "maintainerr",
-            ArrAppKind::Tautulli => "tautulli",
-            ArrAppKind::Tdarr => "tdarr",
-            ArrAppKind::Recyclarr => "recyclarr",
-        }
-    }
-
-    fn conservative_rate_limit(name: &str, implementation: Option<&str>) -> (u32, u32) {
-        let name_l = name.to_ascii_lowercase();
-        let impl_l = implementation.unwrap_or_default().to_ascii_lowercase();
-        if name_l.contains("broadcasthenet")
-            || name_l.contains("btn")
-            || impl_l.contains("broadcasthenet")
-            || impl_l.contains("btn")
-        {
-            (2, 2)
-        } else {
-            (10, 3)
-        }
-    }
-
-    async fn fetch_arr_json(
-        http: &Client,
-        url: &str,
-        api_key: &str,
-    ) -> std::result::Result<serde_json::Value, String> {
-        let resp = http
-            .get(url)
-            .header("X-Api-Key", api_key)
-            .timeout(Duration::from_secs(10))
-            .send()
-            .await
-            .map_err(|e| format!("request failed ({}): {e}", redact_url_secrets(url)))?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "HTTP {} from {}",
-                resp.status(),
-                redact_url_secrets(url)
-            ));
-        }
-        resp.json::<serde_json::Value>()
-            .await
-            .map_err(|e| format!("invalid JSON from {}: {e}", redact_url_secrets(url)))
-    }
-
-    fn extract_prowlarr_categories(item: &serde_json::Value) -> Vec<u32> {
-        let mut cats = Vec::new();
-        let mut seen = HashSet::new();
-        let Some(arr) = item
-            .pointer("/capabilities/categories")
-            .and_then(|v| v.as_array())
-        else {
-            return cats;
-        };
-        for entry in arr {
-            if let Some(id) = entry
-                .as_u64()
-                .or_else(|| entry.get("id").and_then(|v| v.as_u64()))
-            {
-                let id_u32 = id as u32;
-                if seen.insert(id_u32) {
-                    cats.push(id_u32);
-                }
-            }
-            if let Some(subs) = entry.get("subCategories").and_then(|v| v.as_array()) {
-                for sub in subs {
-                    if let Some(id) = sub
-                        .as_u64()
-                        .or_else(|| sub.get("id").and_then(|v| v.as_u64()))
-                    {
-                        let id_u32 = id as u32;
-                        if seen.insert(id_u32) {
-                            cats.push(id_u32);
-                        }
-                    }
-                }
-            }
-        }
-        cats
-    }
-
-    fn extract_prowlarr_search_params(item: &serde_json::Value) -> Vec<ExternalIdScheme> {
-        let mut params = Vec::new();
-        for ptr in [
-            "/capabilities/searchParams",
-            "/capabilities/tvSearchParams",
-            "/capabilities/movieSearchParams",
-        ] {
-            if let Some(arr) = item.pointer(ptr).and_then(|v| v.as_array()) {
-                for entry in arr {
-                    if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        let scheme = match s.to_ascii_lowercase().as_str() {
-                            "imdb" | "imdbid" => Some(ExternalIdScheme::Imdb),
-                            "tmdb" | "tmdbid" => Some(ExternalIdScheme::Tmdb),
-                            "tvdb" | "tvdbid" => Some(ExternalIdScheme::Tvdb),
-                            "tvmaze" | "tvmazeid" => Some(ExternalIdScheme::TvMaze),
-                            "anilist" | "anilistid" => Some(ExternalIdScheme::AniList),
-                            "mal" | "malid" => Some(ExternalIdScheme::Mal),
-                            "anidb" | "anidbid" => Some(ExternalIdScheme::AniDb),
-                            _ => None,
-                        };
-                        if let Some(sc) = scheme {
-                            if !params.contains(&sc) {
-                                params.push(sc);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        params
-    }
-
-    fn extract_prowlarr_flags(item: &serde_json::Value) -> Option<Vec<String>> {
-        let mut out = Vec::new();
-        if let Some(arr) = item
-            .pointer("/capabilities/flags")
-            .or_else(|| item.get("flags"))
-            .and_then(|v| v.as_array())
-        {
-            for entry in arr {
-                if let Some(s) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    out.push(s.to_string());
-                } else if let Some(n) = entry.get("name").and_then(|v| v.as_str()) {
-                    out.push(n.to_string());
-                }
-            }
-        }
-        (!out.is_empty()).then_some(out)
-    }
-
-    async fn fetch_prowlarr_indexers(
-        http: &Client,
-        http_no_proxy: &Client,
-        src: &ArrSourceConfig,
-    ) -> std::result::Result<Vec<ManagedIndexer>, String> {
-        let base = src.url.trim_end_matches('/');
-        let api_key = src.api_key.expose_secret();
-        let list_url = format!("{base}/api/v1/indexer");
-        let raw = Self::fetch_arr_json(http, &list_url, api_key).await?;
-        let items = raw
-            .as_array()
-            .ok_or_else(|| format!("expected JSON array from {}", redact_url_secrets(&list_url)))?;
-
-        let status_url = format!("{base}/api/v1/indexerstatus");
-        let stats_url = format!("{base}/api/v1/indexerstats");
-        let (status_res, stats_res) = tokio::join!(
-            Self::fetch_arr_json(http, &status_url, api_key),
-            Self::fetch_arr_json(http, &stats_url, api_key),
-        );
-
-        let mut status_map: HashMap<u64, String> = HashMap::new();
-        if let Ok(val) = status_res {
-            if let Some(arr) = val.as_array() {
-                for entry in arr {
-                    if let Some(id) = entry.get("indexerId").and_then(|v| v.as_u64()) {
-                        if let Some(disabled_till) = entry
-                            .get("disabledTill")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            status_map.insert(id, disabled_till.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut stats_map: HashMap<u64, (u64, u64, u64)> = HashMap::new();
-        if let Ok(val) = stats_res {
-            let entries = val
-                .get("indexers")
-                .and_then(|v| v.as_array())
-                .or_else(|| val.as_array());
-            if let Some(arr) = entries {
-                for entry in arr {
-                    if let Some(id) = entry
-                        .get("indexerId")
-                        .or_else(|| entry.get("id"))
-                        .and_then(|v| v.as_u64())
-                    {
-                        let queries = entry
-                            .get("numberOfQueries")
-                            .or_else(|| entry.get("queries"))
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let grabs = entry
-                            .get("numberOfGrabs")
-                            .or_else(|| entry.get("grabs"))
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        let failed_queries = entry
-                            .get("numberOfFailedQueries")
-                            .or_else(|| entry.get("failedQueries"))
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        stats_map.insert(id, (queries, grabs, failed_queries));
-                    }
-                }
-            }
-        }
-
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(idx_id) = item.get("id").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown")
-                .to_string();
-            let protocol = item
-                .get("protocol")
-                .and_then(|v| v.as_str())
-                .unwrap_or("torrent")
-                .to_ascii_lowercase();
-            let implementation = item
-                .get("implementationName")
-                .or_else(|| item.get("implementation"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let privacy = item
-                .get("privacy")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let enabled = item.get("enable").and_then(|v| v.as_bool()).unwrap_or(true);
-            let priority = item.get("priority").and_then(|v| v.as_i64()).unwrap_or(25) as i32;
-            let categories = Self::extract_prowlarr_categories(item);
-            let categories_count = categories.len();
-            let supported_id_schemes = Self::extract_prowlarr_search_params(item);
-            let flags = Self::extract_prowlarr_flags(item);
-            let (rpm, burst) = Self::conservative_rate_limit(&name, implementation.as_deref());
-
-            let stats = match (
-                stats_map.get(&idx_id),
-                status_map.get(&idx_id),
-                flags.as_ref(),
-            ) {
-                (None, None, None) => None,
-                (stat_opt, disabled_opt, flags_opt) => {
-                    let mut obj = serde_json::Map::new();
-                    if let Some((queries, grabs, failed_queries)) = stat_opt {
-                        obj.insert("queries".to_string(), serde_json::json!(queries));
-                        obj.insert("grabs".to_string(), serde_json::json!(grabs));
-                        obj.insert(
-                            "failedQueries".to_string(),
-                            serde_json::json!(failed_queries),
-                        );
-                    }
-                    if let Some(disabled_till) = disabled_opt {
-                        obj.insert("disabledTill".to_string(), serde_json::json!(disabled_till));
-                    }
-                    if let Some(fl) = flags_opt {
-                        obj.insert("flags".to_string(), serde_json::json!(fl));
-                    }
-                    Some(serde_json::Value::Object(obj))
-                }
-            };
-
-            let cfg = IndexerConfig {
-                id: format!("{}:{}", src.id, idx_id),
-                name,
-                kind: if protocol == "usenet" {
-                    IndexerKind::Newznab
-                } else {
-                    IndexerKind::Torznab
-                },
-                url: format!("{base}/{idx_id}/api"),
-                api_key: Some(src.api_key.clone()),
-                enabled,
-                requests_per_minute: rpm,
-                burst,
-                priority,
-                categories,
-                hunt_enabled: true,
-                ..Default::default()
-            };
-
-            out.push(Self::build_managed_indexer(
-                http,
-                http_no_proxy,
-                cfg,
-                IndexerMeta {
-                    source_app: src.id.clone(),
-                    protocol,
-                    privacy,
-                    implementation,
-                    preset_id: None,
-                    categories_count,
-                    stats,
-                    searchable: true,
-                    supported_id_schemes,
-                },
-                None,
-            ));
-        }
-
-        Ok(out)
-    }
-
-    async fn fetch_arr_app_indexers(
-        http: &Client,
-        http_no_proxy: &Client,
-        src: &ArrSourceConfig,
-    ) -> std::result::Result<Vec<ManagedIndexer>, String> {
-        let base = src.url.trim_end_matches('/');
-        let api_path = match src.kind {
-            ArrAppKind::Sonarr | ArrAppKind::Radarr => "/api/v3/indexer",
-            ArrAppKind::Lidarr | ArrAppKind::Readarr => "/api/v1/indexer",
-            _ => return Ok(Vec::new()),
-        };
-        let list_url = format!("{base}{api_path}");
-        let raw = Self::fetch_arr_json(http, &list_url, src.api_key.expose_secret()).await?;
-        let items = raw
-            .as_array()
-            .ok_or_else(|| format!("expected JSON array from {}", redact_url_secrets(&list_url)))?;
-
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(idx_id) = item.get("id").and_then(|v| v.as_u64()) else {
-                continue;
-            };
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Unknown")
-                .to_string();
-            let protocol = item
-                .get("protocol")
-                .and_then(|v| v.as_str())
-                .unwrap_or("torrent")
-                .to_ascii_lowercase();
-            let implementation = item
-                .get("implementationName")
-                .or_else(|| item.get("implementation"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let privacy = item
-                .get("privacy")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let priority = item.get("priority").and_then(|v| v.as_i64()).unwrap_or(25) as i32;
-
-            let enable_rss = item.get("enableRss").and_then(|v| v.as_bool());
-            let enable_auto = item.get("enableAutomaticSearch").and_then(|v| v.as_bool());
-            let enable_inter = item
-                .get("enableInteractiveSearch")
-                .and_then(|v| v.as_bool());
-            let enabled = if enable_rss.is_some() || enable_auto.is_some() || enable_inter.is_some()
-            {
-                enable_rss.unwrap_or(false)
-                    || enable_auto.unwrap_or(false)
-                    || enable_inter.unwrap_or(false)
-            } else {
-                item.get("enable").and_then(|v| v.as_bool()).unwrap_or(true)
-            };
-
-            let mut base_url: Option<String> = None;
-            let mut categories = Vec::new();
-            if let Some(fields) = item.get("fields").and_then(|v| v.as_array()) {
-                for field in fields {
-                    let fname = field
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    if fname == "baseUrl" {
-                        if let Some(val) = field
-                            .get("value")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            base_url = Some(val.to_string());
-                        }
-                    } else if fname == "categories" {
-                        if let Some(arr) = field.get("value").and_then(|v| v.as_array()) {
-                            for c in arr {
-                                if let Some(id) = c.as_u64() {
-                                    categories.push(id as u32);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let categories_count = categories.len();
-
-            let cfg = IndexerConfig {
-                id: format!("{}:{}", src.id, idx_id),
-                name,
-                kind: if protocol == "usenet" {
-                    IndexerKind::Newznab
-                } else {
-                    IndexerKind::Torznab
-                },
-                url: base_url.unwrap_or_else(|| base.to_string()),
-                enabled,
-                requests_per_minute: 10,
-                burst: 3,
-                priority,
-                categories,
-                hunt_enabled: true,
-                ..Default::default()
-            };
-
-            out.push(Self::build_managed_indexer(
-                http,
-                http_no_proxy,
-                cfg,
-                IndexerMeta {
-                    source_app: src.id.clone(),
-                    protocol,
-                    privacy,
-                    implementation,
-                    preset_id: None,
-                    categories_count,
-                    stats: None,
-                    searchable: false,
-                    supported_id_schemes: Vec::new(),
-                },
-                None,
-            ));
-        }
-
-        Ok(out)
-    }
-
     pub async fn set_arr_sources(&self, sources: Vec<ArrSourceConfig>) {
         *self.arr_sources.write().await = sources;
     }
@@ -2760,9 +3234,10 @@ impl IndexerHub {
             String,
             (
                 IndexerConfig,
-                TokenBucket,
-                CircuitBreaker,
+                gate::ClockRateBucket,
+                gate::ClockCircuitBreaker,
                 Arc<PersistentHourlyQuotaBudget>,
+                Arc<gate::ProviderArbiter>,
                 telemetry::LatencyWindow,
                 Option<Arc<btn_rpc::BtnJsonRpcClient>>,
             ),
@@ -2778,6 +3253,7 @@ impl IndexerHub {
                             m.bucket.clone(),
                             m.breaker.clone(),
                             Arc::clone(&m.quota),
+                            Arc::clone(&m.arbiter),
                             m.latency.clone(),
                             m.btn_rpc.clone(),
                         ),
@@ -2800,64 +3276,24 @@ impl IndexerHub {
             &self.http_no_proxy,
             &self.static_configs,
             static_btn_budget,
+            &self.clock,
         );
-        let mut sources = Vec::new();
-        let mut errors = BTreeMap::new();
-        let mut synced_count = 0usize;
+        let sources = Vec::new();
+        let errors = BTreeMap::new();
+        let synced_count = 0usize;
 
-        let arr_sources = self.arr_sources.read().await.clone();
-        for src in arr_sources.iter() {
-            if !src.enabled || !src.sync_indexers || src.kind == ArrAppKind::Bazarr {
-                continue;
-            }
-            let fetched = match src.kind {
-                ArrAppKind::Prowlarr => {
-                    Self::fetch_prowlarr_indexers(&self.http, &self.http_no_proxy, src).await
-                }
-                ArrAppKind::Sonarr
-                | ArrAppKind::Radarr
-                | ArrAppKind::Lidarr
-                | ArrAppKind::Readarr
-                | ArrAppKind::Chaptarr
-                | ArrAppKind::Whisparr => {
-                    Self::fetch_arr_app_indexers(&self.http, &self.http_no_proxy, src).await
-                }
-                ArrAppKind::Bazarr
-                | ArrAppKind::Kapowarr
-                | ArrAppKind::Seerr
-                | ArrAppKind::Maintainerr
-                | ArrAppKind::Tautulli
-                | ArrAppKind::Tdarr
-                | ArrAppKind::Recyclarr => Ok(Vec::new()),
-            };
-
-            match fetched {
-                Ok(items) => {
-                    let count = items.len();
-                    synced_count += count;
-                    sources.push(ArrIndexerSourceSummary {
-                        id: src.id.clone(),
-                        name: src.name.clone(),
-                        kind: Self::arr_kind_label(src.kind).to_string(),
-                        reachable: true,
-                        indexer_count: count,
-                        error: None,
-                    });
-                    new_list.extend(items);
-                }
-                Err(err) => {
-                    warn!(source = %src.id, error = %err, "arr indexer sync failed (isolated)");
-                    errors.insert(src.id.clone(), err.clone());
-                    sources.push(ArrIndexerSourceSummary {
-                        id: src.id.clone(),
-                        name: src.name.clone(),
-                        kind: Self::arr_kind_label(src.kind).to_string(),
-                        reachable: false,
-                        indexer_count: 0,
-                        error: Some(err),
-                    });
-                }
-            }
+        let retired_arr_sources = self
+            .arr_sources
+            .read()
+            .await
+            .iter()
+            .filter(|s| s.enabled && s.sync_indexers)
+            .count();
+        if retired_arr_sources > 0 {
+            warn!(
+                retired_sources = retired_arr_sources,
+                "live *arr/Prowlarr indexer sync is retired; skipping outbound sync (use `monarr import-arr --kind prowlarr` or direct `[[indexers]]` providers)"
+            );
         }
 
         let rt_entries: Vec<RuntimeIndexerEntry> = self
@@ -2880,6 +3316,7 @@ impl IndexerHub {
                 &self.http_no_proxy,
                 rt_entry,
                 shared_btn,
+                &self.clock,
             ));
         }
         Self::retain_active_indexers(&mut new_list);
@@ -2887,12 +3324,28 @@ impl IndexerHub {
             if is_btn_indexer_config(&m.cfg, m.implementation.as_deref()) && m.btn_rpc.is_none() {
                 let (cap, reserve) = btn_cap_and_reserve(&m.cfg);
                 m.quota = self.ensure_btn_budget(cap, reserve).await;
+                m.arbiter = self.ensure_tracker_scope_arbiter("btn").await;
+                m.quota_needs_db_hydrate = false;
             }
-            if let Some((old_cfg, old_bucket, old_breaker, old_quota, old_latency, old_btn)) =
-                prev_state.get(&m.cfg.id)
+            if let Some((
+                old_cfg,
+                old_bucket,
+                old_breaker,
+                old_quota,
+                old_arbiter,
+                old_latency,
+                old_btn,
+            )) = prev_state.get(&m.cfg.id)
             {
-                m.breaker = old_breaker.clone();
+                if credentials_rotated(old_cfg, &m.cfg)
+                    && breaker_has_auth_backoff(old_breaker, None)
+                {
+                    let _ = telemetry::reset_indexer_circuit_db(&self.db, &m.cfg.id).await;
+                } else {
+                    m.breaker = old_breaker.clone();
+                }
                 m.latency = old_latency.clone();
+                m.arbiter = Arc::clone(old_arbiter);
                 if old_cfg.requests_per_minute == m.cfg.requests_per_minute
                     && old_cfg.burst == m.cfg.burst
                 {
@@ -2916,6 +3369,7 @@ impl IndexerHub {
                         }
                     }
                 }
+                Self::rebind_btn_client_gate(m, &self.clock);
             }
         }
         let caps_to_persist: Vec<IndexerCapabilities> = new_list
@@ -2926,8 +3380,18 @@ impl IndexerHub {
         let total_indexers = new_list.len();
         let synced_at = Utc::now();
 
-        self.refresh_btn_client_slot(&new_list);
-        *self.indexers.write().await = new_list;
+        {
+            let mut live = self.indexers.write().await;
+            for m in &mut new_list {
+                self.hydrate_provider_quota(m).await?;
+            }
+            let routing = self.resources.read().unwrap_or_else(|e| e.into_inner());
+            for m in &mut new_list {
+                self.apply_effective_proxy(m, &routing);
+            }
+            self.refresh_btn_client_slot(&new_list);
+            *live = new_list;
+        }
         *self.last_synced_at.write().await = Some(synced_at);
         *self.last_sync_sources.write().await = sources.clone();
 
@@ -2953,6 +3417,25 @@ impl IndexerHub {
         })
     }
 
+    async fn hydrate_provider_quota(&self, m: &mut ManagedIndexer) -> Result<()> {
+        let scope = m.quota_scope.clone();
+        m.arbiter = self.ensure_tracker_scope_arbiter(&scope).await;
+        if is_btn_indexer_config(&m.cfg, m.implementation.as_deref()) {
+            m.quota_needs_db_hydrate = false;
+            Self::rebind_btn_client_gate(m, &self.clock);
+            return Ok(());
+        }
+        m.quota = self
+            .ensure_tracker_scope_budget(
+                &scope,
+                m.capabilities.max_queries_per_hour,
+                m.capabilities.interactive_reserve,
+            )
+            .await?;
+        m.quota_needs_db_hydrate = false;
+        Ok(())
+    }
+
     /// Hydrate circuit breakers from persisted `indexer_health.backoff_until` and `0029`
     /// `native_indexers` seeding/flaresolverr columns on startup or runtime reload.
     pub async fn hydrate_from_db(&self) -> Result<()> {
@@ -2970,10 +3453,41 @@ impl IndexerHub {
             .map(|r| (r.id.clone(), r))
             .collect();
 
+        let scope_reqs: Vec<(String, u32, u32)> = {
+            let guard = self.indexers.read().await;
+            guard
+                .iter()
+                .map(|m| {
+                    (
+                        m.quota_scope.clone(),
+                        m.capabilities.max_queries_per_hour,
+                        m.capabilities.interactive_reserve,
+                    )
+                })
+                .collect()
+        };
+        let mut loaded_scopes = HashMap::new();
+        for (scope, cap, reserve) in scope_reqs {
+            if let std::collections::hash_map::Entry::Vacant(e) = loaded_scopes.entry(scope) {
+                let scope_key = e.key().clone();
+                let budget = self
+                    .ensure_tracker_scope_budget(&scope_key, cap, reserve)
+                    .await?;
+                let arb = self.ensure_tracker_scope_arbiter(&scope_key).await;
+                e.insert((budget, arb));
+            }
+        }
+
         let mut guard = self.indexers.write().await;
         for m in guard.iter_mut() {
+            if let Some((budget, arb)) = loaded_scopes.get(&m.quota_scope) {
+                m.quota = Arc::clone(budget);
+                m.arbiter = Arc::clone(arb);
+                m.quota_needs_db_hydrate = false;
+                Self::rebind_btn_client_gate(m, &self.clock);
+            }
             if let Some(h) = health_map.get(&m.cfg.id) {
-                telemetry::hydrate_circuit_breaker(&m.breaker, h);
+                telemetry::hydrate_clock_circuit_breaker(&m.breaker, h);
             }
             if let Some(nt) = native_rows.get(&m.cfg.id) {
                 if m.preset_id.is_none() {
@@ -3024,6 +3538,12 @@ impl IndexerHub {
         preset_id: Option<String>,
     ) -> String {
         let id = cfg.id.clone();
+        if Self::validate_definition(&cfg).is_err()
+            && self.indexers.read().await.iter().any(|m| m.cfg.id == id)
+        {
+            warn!(indexer = %id, "rejected invalid Cardigann override, preserving active provider");
+            return id;
+        }
         let entry = RuntimeIndexerEntry {
             cfg,
             source_app: source_app.to_string(),
@@ -3042,31 +3562,73 @@ impl IndexerHub {
             } else {
                 None
             };
-        let mut managed =
-            Self::build_runtime_managed(&self.http, &self.http_no_proxy, entry, shared_btn_budget);
+        let prev_snapshot = {
+            let guard = self.indexers.read().await;
+            guard
+                .iter()
+                .find(|m| m.cfg.id == id)
+                .map(|m| (m.cfg.clone(), m.breaker.clone()))
+        };
+        let rotated = prev_snapshot
+            .as_ref()
+            .is_some_and(|(old_cfg, _)| credentials_rotated(old_cfg, &entry.cfg));
 
-        if let Ok(rows) = telemetry::list_indexer_health_telemetry(&self.db).await {
-            if let Some(h) = rows.iter().find(|r| r.indexer_id == id) {
-                telemetry::hydrate_circuit_breaker(&managed.breaker, h);
+        let mut managed = Self::build_runtime_managed(
+            &self.http,
+            &self.http_no_proxy,
+            entry,
+            shared_btn_budget,
+            &self.clock,
+        );
+
+        let health_row = telemetry::list_indexer_health_telemetry(&self.db)
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|r| r.indexer_id == id));
+
+        let reset_auth_backoff = rotated
+            && prev_snapshot
+                .as_ref()
+                .is_some_and(|(_, br)| breaker_has_auth_backoff(br, health_row.as_ref()));
+
+        if reset_auth_backoff {
+            let _ = telemetry::reset_indexer_circuit_db(&self.db, &id).await;
+            self.events.publish(MonarrEvent::IndexerHealthChanged {
+                indexer_id: id.clone(),
+                healthy: true,
+                reason: Some("credential rotation".to_string()),
+                at: Utc::now(),
+            });
+        } else if let Some((_, prev_breaker)) = &prev_snapshot {
+            let (fails, open_until, _) = prev_breaker.snapshot();
+            if fails > 0 || open_until.is_some() {
+                managed.breaker = prev_breaker.clone();
+            } else if let Some(ref h) = health_row {
+                telemetry::hydrate_clock_circuit_breaker(&managed.breaker, h);
             }
+        } else if let Some(ref h) = health_row {
+            telemetry::hydrate_clock_circuit_breaker(&managed.breaker, h);
         }
 
+        if self.hydrate_provider_quota(&mut managed).await.is_err() {
+            warn!(indexer = %id, "failed to hydrate hourly quota, leaving provider unavailable");
+            managed.searchable = false;
+        }
         let mut guard = self.indexers.write().await;
         if let Some(prev) = guard.iter().find(|m| m.cfg.id == id) {
-            if prev.cfg.max_queries_per_hour == managed.cfg.max_queries_per_hour
-                && prev.cfg.interactive_reserve == managed.cfg.interactive_reserve
-                && Arc::ptr_eq(&prev.quota, &managed.quota)
-                && prev.cfg.kind == IndexerKind::BtnJsonRpc
-                && prev.cfg.api_key == managed.cfg.api_key
+            if prev.cfg.requests_per_minute == managed.cfg.requests_per_minute
+                && prev.cfg.burst == managed.cfg.burst
             {
-                if let Some(ref btn_arc) = prev.btn_rpc {
-                    managed.btn_rpc = Some(Arc::clone(btn_arc));
-                    managed.client = Arc::clone(btn_arc) as Arc<dyn IndexerClient>;
-                    managed.client_enforces_quota = true;
-                }
+                managed.bucket = prev.bucket.clone();
             }
+            managed.arbiter = Arc::clone(&prev.arbiter);
             managed.latency = prev.latency.clone();
         }
+        Self::rebind_btn_client_gate(&mut managed, &self.clock);
+        self.apply_effective_proxy(
+            &mut managed,
+            &self.resources.read().unwrap_or_else(|e| e.into_inner()),
+        );
         guard.retain(|m| m.cfg.id != id);
         guard.push(managed);
         Self::retain_active_indexers(&mut guard);
@@ -3089,7 +3651,10 @@ impl IndexerHub {
             .iter()
             .find(|m| m.cfg.id == id)
             .map(|m| RuntimeIndexerSnapshot {
-                cfg: m.cfg.clone(),
+                cfg: IndexerConfig {
+                    proxy_url: m.direct_proxy.clone(),
+                    ..m.cfg.clone()
+                },
                 source_app: m.source_app.clone(),
                 privacy: m.privacy.clone(),
                 implementation: m.implementation.clone(),
@@ -3123,7 +3688,10 @@ impl IndexerHub {
                     .find(|m| m.cfg.id == id)
                     .ok_or_else(|| MonarrError::NotFound(format!("indexer '{id}' not found")))?;
                 RuntimeIndexerEntry {
-                    cfg: m.cfg.clone(),
+                    cfg: IndexerConfig {
+                        proxy_url: m.direct_proxy.clone(),
+                        ..m.cfg.clone()
+                    },
                     source_app: m.source_app.clone(),
                     privacy: m.privacy.clone(),
                     implementation: m.implementation.clone(),
@@ -3241,6 +3809,7 @@ impl IndexerHub {
             entry.cfg.cookie = Some(c);
         }
 
+        Self::validate_definition(&entry.cfg)?;
         let _ = telemetry::upsert_native_indexer_telemetry(
             &self.db,
             id,
@@ -3291,7 +3860,7 @@ impl IndexerHub {
     }
 
     pub async fn list_status(&self) -> Vec<IndexerStatusView> {
-        self.hydrate_btn_budget_from_db_if_needed().await;
+        self.hydrate_provider_quotas_if_needed().await;
         let health_map: HashMap<String, telemetry::IndexerHealthTelemetry> =
             telemetry::list_indexer_health_telemetry(&self.db)
                 .await
@@ -3308,6 +3877,7 @@ impl IndexerHub {
             .map(|r| (r.id.clone(), r))
             .collect();
         let torznab_enabled = self.enable_torznab_proxy.load(AtomicOrdering::Relaxed);
+        let now_utc = self.clock.now_utc();
 
         let guard = self.indexers.read().await;
         guard
@@ -3318,7 +3888,7 @@ impl IndexerHub {
                 if fails == 0 {
                     if let Some(h) = health_row {
                         if open_until.is_none()
-                            && h.backoff_until.is_some_and(|u| u > Utc::now())
+                            && h.backoff_until.is_some_and(|u| u > now_utc)
                         {
                             fails = h.consecutive_failures;
                             open_until = h.backoff_until;
@@ -3479,7 +4049,16 @@ impl IndexerHub {
     }
 
     pub async fn status_report(&self) -> serde_json::Value {
-        let indexers = self.list_status().await;
+        let statuses = self.list_status().await;
+        let mut indexers = serde_json::json!(statuses);
+        {
+            let guard = self.indexers.read().await;
+            for row in indexers.as_array_mut().into_iter().flatten() {
+                if let Some(m) = guard.iter().find(|m| row["id"] == m.cfg.id) {
+                    row["tags"] = serde_json::json!(self.status_tags(&m.cfg));
+                }
+            }
+        }
         let arr_sources = self.last_sync_sources.read().await.clone();
         let last_synced_at = *self.last_synced_at.read().await;
         serde_json::json!({
@@ -3489,17 +4068,61 @@ impl IndexerHub {
         })
     }
 
+    fn probe_target<'a>(entries: &'a [ManagedIndexer], id: &str) -> Result<&'a ManagedIndexer> {
+        let mut matches = entries.iter().filter(|m| m.cfg.id == id);
+        let target = matches
+            .next()
+            .ok_or_else(|| MonarrError::NotFound("unknown indexer".into()))?;
+        if matches.next().is_some() || !target.cfg.enabled || !target.searchable {
+            return Err(MonarrError::Policy(
+                "a probe requires one enabled, searchable indexer".into(),
+            ));
+        }
+        Ok(target)
+    }
+
+    /// Local preview only. Do not hydrate a client or record a health event.
+    pub async fn indexer_probe_revision(&self, id: &str) -> Result<String> {
+        let guard = self.indexers.read().await;
+        let target = Self::probe_target(&guard, id)?;
+        Ok(format!(
+            "{}:{}",
+            target.probe_generation,
+            self.routing_revision()
+        ))
+    }
+
     pub async fn test_indexer(&self, id: &str) -> Result<String> {
-        let (client, breaker, latency, searchable, url, proxy_url) = {
+        self.run_indexer_probe(id, None).await
+    }
+
+    /// Bind the final check to the same registry snapshot as the selected client.
+    pub async fn test_indexer_if_current(&self, id: &str, revision: &str) -> Result<()> {
+        self.run_indexer_probe(id, Some(revision)).await.map(|_| ())
+    }
+
+    async fn run_indexer_probe(&self, id: &str, expected: Option<&str>) -> Result<String> {
+        let (client, breaker, latency, observations, searchable, url, proxy_url) = {
             let guard = self.indexers.read().await;
-            let target = guard
-                .iter()
-                .find(|m| m.cfg.id == id)
-                .ok_or_else(|| MonarrError::NotFound(format!("indexer '{id}' not found")))?;
+            let revision = self.routing_revision();
+            let target = if let Some(expected) = expected {
+                let target = Self::probe_target(&guard, id)?;
+                if expected != format!("{}:{}", target.probe_generation, revision) {
+                    return Err(MonarrError::Policy("indexer changed, preview again".into()));
+                }
+                target
+            } else {
+                guard
+                    .iter()
+                    .find(|m| m.cfg.id == id)
+                    .ok_or_else(|| MonarrError::NotFound(format!("indexer '{id}' not found")))?
+            };
+            self.db.ensure_indexer_revision(revision).await?;
             (
                 Arc::clone(&target.client),
                 target.breaker.clone(),
                 target.latency.clone(),
+                target.filter_observations.clone(),
                 target.searchable,
                 target.cfg.url.clone(),
                 target.cfg.proxy_url.clone(),
@@ -3524,18 +4147,20 @@ impl IndexerHub {
         }
         let started = Instant::now();
         let res = client.test_connection().await;
+        observations.record_probe(res.is_ok());
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
         latency.record(elapsed_ms);
         match &res {
             Ok(_) => {
                 let recovered = breaker.record_success_changed();
-                let _ = telemetry::record_indexer_search_telemetry(
+                let _ = telemetry::record_activity(
                     &self.db,
                     id,
                     true,
                     Some(elapsed_ms),
                     None,
                     None,
+                    telemetry::Activity::Probe,
                 )
                 .await;
                 if recovered {
@@ -3548,7 +4173,7 @@ impl IndexerHub {
                 }
             }
             Err(e) => {
-                let msg = e.to_string();
+                let msg = monarr_core::redact_embedded_urls(&e.to_string());
                 let backoff = if is_permanent_auth_error(&msg) {
                     Some(
                         breaker
@@ -3561,13 +4186,14 @@ impl IndexerHub {
                 } else {
                     breaker.record_failure(msg.clone())
                 };
-                let _ = telemetry::record_indexer_search_telemetry(
+                let _ = telemetry::record_activity(
                     &self.db,
                     id,
                     false,
                     Some(elapsed_ms),
                     Some(msg),
                     backoff,
+                    telemetry::Activity::Probe,
                 )
                 .await;
             }
@@ -3583,14 +4209,52 @@ impl IndexerHub {
     }
 
     /// Deep Prowlarr-style intent-aware fan-out search.
-    /// Enforces per-indexer `TokenBucket`, `CircuitBreaker`, capability kind/category matching,
-    /// and `PersistentHourlyQuotaBudget` interactive reserve so `BacklogHunt` yields before starving interactive searches.
+    /// Enforces per-indexer `ProviderArbiter`, `ClockRateBucket`, `ClockCircuitBreaker`,
+    /// capability kind/category matching, and `PersistentHourlyQuotaBudget` interactive reserve
+    /// at every upstream HTTP send boundary.
     pub async fn search_with_intent(
         &self,
         query: &SearchQuery,
         intent: IndexerSearchIntent,
     ) -> FanoutSearchReport {
-        self.hydrate_btn_budget_from_db_if_needed().await;
+        self.search_with_intent_and_cancel(query, intent, CancellationToken::new())
+            .await
+    }
+
+    /// Cancellable intent-aware fan-out search.
+    pub async fn search_with_intent_and_cancel(
+        &self,
+        query: &SearchQuery,
+        intent: IndexerSearchIntent,
+        cancel: CancellationToken,
+    ) -> FanoutSearchReport {
+        self.search_in_scope(query, intent, None, cancel).await
+    }
+
+    async fn search_in_scope(
+        &self,
+        query: &SearchQuery,
+        intent: IndexerSearchIntent,
+        scope: Option<(u64, &search_pages::Clients)>,
+        cancel: CancellationToken,
+    ) -> FanoutSearchReport {
+        if query.kind.is_some_and(MediaKind::is_restricted)
+            || query.categories.iter().any(|c| (6000..7000).contains(c))
+        {
+            return FanoutSearchReport {
+                results: Vec::new(),
+                queried_indexers: Vec::new(),
+                errors: BTreeMap::from([("policy".into(), "catalog scope unavailable".into())]),
+            };
+        }
+        if cancel.is_cancelled() {
+            return FanoutSearchReport {
+                results: Vec::new(),
+                queried_indexers: Vec::new(),
+                errors: BTreeMap::from([("policy".into(), "search cancelled".into())]),
+            };
+        }
+        self.hydrate_provider_quotas_if_needed().await;
         enum IndexerTaskOutcome {
             Ok(Vec<ReleaseCandidate>),
             Failed(String),
@@ -3598,24 +4262,44 @@ impl IndexerHub {
         }
 
         struct SearchTarget {
+            query: SearchQuery,
+            observations: torznab::FilterObservations,
             id: String,
             url: String,
             proxy_url: Option<String>,
             client: Arc<dyn IndexerClient>,
             btn_rpc: Option<Arc<btn_rpc::BtnJsonRpcClient>>,
-            client_enforces_quota: bool,
-            bucket: TokenBucket,
-            breaker: CircuitBreaker,
-            quota: Arc<PersistentHourlyQuotaBudget>,
+            gate_core: gate::ProviderGateCore,
             latency: telemetry::LatencyWindow,
         }
 
         let mut skipped_errors = BTreeMap::new();
         let candidates: Vec<SearchTarget> = {
             let guard = self.indexers.read().await;
+            // A page can wait behind another fan-out. Recheck under the very
+            // same lock used to capture the client and its transport.
+            let revision = self.routing_revision();
+            let changed = scope.is_some_and(|(expected, clients)| {
+                expected != revision || !search_pages::matches_scope(&guard, clients, query)
+            });
+            if changed || self.db.ensure_indexer_revision(revision).await.is_err() {
+                return FanoutSearchReport {
+                    results: Vec::new(),
+                    queried_indexers: Vec::new(),
+                    errors: BTreeMap::from([(
+                        "policy".into(),
+                        "indexer routing reload required".into(),
+                    )]),
+                };
+            }
             let mut out = Vec::new();
             for m in guard.iter() {
                 if !m.cfg.enabled || !m.searchable {
+                    continue;
+                }
+                if !m.cfg.categories.is_empty()
+                    && m.cfg.categories.iter().all(|c| (6000..7000).contains(c))
+                {
                     continue;
                 }
                 if !query.indexer_ids.is_empty()
@@ -3641,16 +4325,18 @@ impl IndexerHub {
                         continue;
                     }
                 }
+                let Some(routed) = routed_query(query, &m.capabilities, intent) else {
+                    continue;
+                };
                 out.push(SearchTarget {
+                    query: routed,
+                    observations: m.filter_observations.clone(),
                     id: m.cfg.id.clone(),
                     url: m.cfg.url.clone(),
                     proxy_url: m.cfg.proxy_url.clone(),
                     client: Arc::clone(&m.client),
                     btn_rpc: m.btn_rpc.clone(),
-                    client_enforces_quota: m.client_enforces_quota,
-                    bucket: m.bucket.clone(),
-                    breaker: m.breaker.clone(),
-                    quota: Arc::clone(&m.quota),
+                    gate_core: m.gate_core(Arc::clone(&self.clock)),
                     latency: m.latency.clone(),
                 });
             }
@@ -3660,19 +4346,20 @@ impl IndexerHub {
         let mut tasks = Vec::with_capacity(candidates.len());
         for target in candidates {
             let id = target.id;
+            let observations = target.observations;
             let target_url = target.url;
             let target_proxy = target.proxy_url;
             let client = target.client;
             let btn_rpc = target.btn_rpc;
-            let client_enforces_quota = target.client_enforces_quota;
-            let bucket = target.bucket;
-            let breaker = target.breaker;
-            let quota = target.quota;
+            let gate_core = target.gate_core;
+            let breaker = gate_core.breaker.clone();
+            let clock = Arc::clone(&self.clock);
+            let cancel = cancel.clone();
             let latency = target.latency;
             let db = self.db.clone();
             let events = self.events.clone();
             let rss_ring = self.rss_ring.clone();
-            let q = query.clone();
+            let q = target.query;
 
             tasks.push(async move {
                 if let Err(e) = validate_indexer_url(&target_url, &id) {
@@ -3686,6 +4373,9 @@ impl IndexerHub {
                         }
                     }
                 }
+                if cancel.is_cancelled() {
+                    return (id, IndexerTaskOutcome::Failed("search cancelled".into()));
+                }
                 if let Err(until) = breaker.check_ready() {
                     return (
                         id,
@@ -3695,44 +4385,73 @@ impl IndexerHub {
                         )),
                     );
                 }
-                if let Err(wait) = bucket.try_acquire() {
-                    return (
-                        id,
-                        IndexerTaskOutcome::Failed(format!(
-                            "rate limited (retry in {}ms)",
-                            wait.as_millis()
-                        )),
-                    );
-                }
-                if !client_enforces_quota {
-                    if let Err(msg) = quota.try_acquire(intent).await {
-                        return (id, IndexerTaskOutcome::Failed(msg));
-                    }
-                }
 
+                let active_gate = gate::ActiveSendGate::new(gate_core, intent, cancel.clone());
                 let started = Instant::now();
-                let outcome = if let Some(ref btn) = btn_rpc {
-                    tokio::time::timeout(
-                        Duration::from_secs(15),
-                        btn.search_with_intent(&q, intent),
-                    )
-                    .await
-                } else {
-                    tokio::time::timeout(Duration::from_secs(15), client.search(&q)).await
+                let search_fut = gate::ACTIVE_SEND_GATE.scope(active_gate.clone(), async {
+                    if let Some(ref btn) = btn_rpc {
+                        btn.search_with_intent(&q, intent).await
+                    } else {
+                        client.search(&q).await
+                    }
+                });
+                enum TimedOutcome {
+                    Completed(Result<Vec<ReleaseCandidate>>),
+                    TimedOut,
+                    Cancelled,
+                }
+                let timed = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => TimedOutcome::Cancelled,
+                    res = tokio::time::timeout(Duration::from_secs(15), search_fut) => {
+                        match res {
+                            Ok(inner) => TimedOutcome::Completed(inner),
+                            Err(_) => TimedOutcome::TimedOut,
+                        }
+                    }
+                };
+                let outcome = match timed {
+                    TimedOutcome::Cancelled => {
+                        return (id, IndexerTaskOutcome::Failed("search cancelled".into()));
+                    }
+                    TimedOutcome::Completed(inner) => Ok(inner),
+                    TimedOutcome::TimedOut => Err(()),
                 };
                 let elapsed_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-                latency.record(elapsed_ms);
+                let was_gate_rejected = active_gate
+                    .last_rejection
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_some();
+                if matches!(&outcome, Ok(Ok(_))) || !was_gate_rejected {
+                    observations.record_search(matches!(&outcome, Ok(Ok(_))));
+                    latency.record(elapsed_ms);
+                }
 
                 match outcome {
-                    Ok(Ok(items)) => {
+                    Ok(Ok(mut items)) => {
+                        // Mixed indexers may return off-category results even
+                        // for an explicit TV or movie query. Filter before RSS.
+                        items.retain(|item| {
+                            !item.categories.iter().any(|c| (6000..7000).contains(c))
+                                && (q.categories.is_empty()
+                                    || item.categories.is_empty()
+                                    || item.categories.iter().any(|c| {
+                                        q.categories.iter().any(|q| category_matches(*q, *c))
+                                    }))
+                        });
                         let recovered = breaker.record_success_changed();
-                        let _ = telemetry::record_indexer_search_telemetry(
+                        let _ = telemetry::record_activity(
                             &db,
                             &id,
                             true,
                             Some(elapsed_ms),
                             None,
                             None,
+                            telemetry::Activity::Search {
+                                intent,
+                                results: Some(items.len()),
+                            },
                         )
                         .await;
                         if recovered {
@@ -3740,11 +4459,25 @@ impl IndexerHub {
                                 indexer_id: id.clone(),
                                 healthy: true,
                                 reason: None,
-                                at: Utc::now(),
+                                at: clock.now_utc(),
                             });
                         }
                         if intent == IndexerSearchIntent::RssSync {
-                            let (new_items, authkey_rotated) = rss_ring.record_poll(&id, &items);
+                            let generic = q.kind.is_none()
+                                && q.categories.is_empty()
+                                && q.text.is_none()
+                                && q.season.is_none()
+                                && q.episode.is_none()
+                                && q.year.is_none()
+                                && q.tmdb_id.is_none()
+                                && q.imdb_id.is_none()
+                                && q.tvdb_id.is_none();
+                            let (new_items, authkey_rotated) = rss_ring.record_scoped_poll(
+                                &id,
+                                &items,
+                                Some(Arc::downgrade(&client)),
+                                generic,
+                            );
                             if authkey_rotated {
                                 warn!(indexer = %id, "RSS authkey rotation detected in feed URLs");
                             }
@@ -3758,9 +4491,29 @@ impl IndexerHub {
                         (id, IndexerTaskOutcome::Ok(items))
                     }
                     Ok(Err(e)) => {
-                        let msg = e.to_string();
+                        if let Some(rej) = active_gate.take_rejection() {
+                            return match rej {
+                                gate::GateRejection::CircuitOpen(until) => (
+                                    id,
+                                    IndexerTaskOutcome::SkippedCircuitOpen(format!(
+                                        "circuit open until {}",
+                                        until.format("%H:%M:%S UTC")
+                                    )),
+                                ),
+                                gate::GateRejection::Cancelled => {
+                                    (id, IndexerTaskOutcome::Failed("search cancelled".into()))
+                                }
+                                gate::GateRejection::RateLimited(msg)
+                                | gate::GateRejection::QuotaExceeded(msg) => {
+                                    (id, IndexerTaskOutcome::Failed(msg))
+                                }
+                            };
+                        }
+                        let msg = monarr_core::redact_embedded_urls(&e.to_string());
                         let lower = msg.to_ascii_lowercase();
-                        let is_rate = lower.contains("429") || lower.contains("rate limit");
+                        let is_rate = lower.contains("429")
+                            || lower.contains("rate limit")
+                            || lower.contains("rate/call limit");
                         let (backoff, became_unhealthy) = if is_permanent_auth_error(&msg) {
                             let (until, transitioned) = breaker
                                 .record_permanent_failure_transition(
@@ -3782,13 +4535,17 @@ impl IndexerHub {
                         } else {
                             breaker.record_failure_transition(msg.clone())
                         };
-                        let _ = telemetry::record_indexer_search_telemetry(
+                        let _ = telemetry::record_activity(
                             &db,
                             &id,
                             false,
                             Some(elapsed_ms),
                             Some(msg.clone()),
                             backoff,
+                            telemetry::Activity::Search {
+                                intent,
+                                results: None,
+                            },
                         )
                         .await;
                         if became_unhealthy {
@@ -3805,13 +4562,17 @@ impl IndexerHub {
                         let msg = "search timed out after 15s".to_string();
                         let (backoff, became_unhealthy) =
                             breaker.record_failure_transition(msg.clone());
-                        let _ = telemetry::record_indexer_search_telemetry(
+                        let _ = telemetry::record_activity(
                             &db,
                             &id,
                             false,
                             Some(elapsed_ms),
                             Some(msg.clone()),
                             backoff,
+                            telemetry::Activity::Search {
+                                intent,
+                                results: None,
+                            },
                         )
                         .await;
                         if became_unhealthy {
@@ -3832,19 +4593,23 @@ impl IndexerHub {
         let mut results = Vec::new();
         let mut queried = Vec::new();
         let mut errors = skipped_errors;
-        let mut seen_hashes = HashSet::new();
+        let mut seen_releases = HashSet::new();
 
         for (id, outcome) in outcomes {
             queried.push(id.clone());
             match outcome {
                 IndexerTaskOutcome::Ok(items) => {
                     for item in items.into_iter().take(query.limit.unwrap_or(usize::MAX)) {
-                        if let Some(ref h) = item.info_hash {
-                            if !seen_hashes.insert(format!("{}:{h}", item.indexer_id)) {
-                                continue;
-                            }
+                        if item.id.is_empty()
+                            || seen_releases.insert((
+                                item.indexer_id.clone(),
+                                item.protocol.clone(),
+                                item.id.clone(),
+                                item.info_hash.clone(),
+                            ))
+                        {
+                            results.push(item);
                         }
-                        results.push(item);
                     }
                 }
                 IndexerTaskOutcome::Failed(err) => {
@@ -3885,13 +4650,80 @@ impl IndexerHub {
     }
 
     pub async fn remaining_hourly_quota(&self, indexer_id: &str) -> Option<u32> {
-        self.hydrate_btn_budget_from_db_if_needed().await;
-        let guard = self.indexers.read().await;
-        guard
-            .iter()
-            .find(|m| m.cfg.id == indexer_id)
-            .map(|m| m.quota.remaining())
+        self.hydrate_provider_quotas_if_needed().await;
+        let quota = {
+            let guard = self.indexers.read().await;
+            guard
+                .iter()
+                .find(|m| m.cfg.id == indexer_id)
+                .map(|m| Arc::clone(&m.quota))
+        }?;
+        let _ = quota.sync_from_db().await;
+        Some(quota.remaining())
     }
+}
+
+struct UnavailableProvider(String, &'static str);
+#[async_trait]
+impl IndexerClient for UnavailableProvider {
+    fn id(&self) -> &str {
+        &self.0
+    }
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn kind_label(&self) -> &'static str {
+        "unavailable"
+    }
+    async fn search(&self, _: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
+        Err(MonarrError::Config(self.1.into()))
+    }
+    async fn test_connection(&self) -> Result<String> {
+        Err(MonarrError::Config(self.1.into()))
+    }
+}
+
+fn category_matches(a: u32, b: u32) -> bool {
+    a == b || ((a % 1000 == 0 || b % 1000 == 0) && a / 1000 == b / 1000)
+}
+
+fn routed_query(
+    request: &SearchQuery,
+    caps: &IndexerCapabilities,
+    intent: IndexerSearchIntent,
+) -> Option<SearchQuery> {
+    if matches!(intent, IndexerSearchIntent::RssSync) && !caps.rss_enabled
+        || matches!(intent, IndexerSearchIntent::Interactive) && !caps.interactive_enabled
+    {
+        return None;
+    }
+    let mut q = request.clone();
+    if !q.categories.is_empty() && !caps.categories.is_empty() {
+        q.categories = app_sync::category_intersection(&q.categories, &caps.categories);
+        if q.categories.is_empty() {
+            return None;
+        }
+    }
+    let ids = &caps.supported_id_schemes;
+    if !ids.is_empty() && (q.tmdb_id.is_some() || q.tvdb_id.is_some() || q.imdb_id.is_some()) {
+        if !ids.contains(&ExternalIdScheme::Imdb) {
+            q.imdb_id = None;
+        }
+        if !ids.contains(&ExternalIdScheme::Tmdb) {
+            q.tmdb_id = None;
+        }
+        if !ids.contains(&ExternalIdScheme::Tvdb) {
+            q.tvdb_id = None;
+        }
+        if q.tvdb_id.is_none()
+            && q.tmdb_id.is_none()
+            && q.imdb_id.is_none()
+            && q.text.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return None;
+        }
+    }
+    Some(q)
 }
 
 fn infer_supported_kinds(categories: &[u32]) -> Vec<MediaKind> {
@@ -3908,7 +4740,10 @@ fn infer_supported_kinds(categories: &[u32]) -> Vec<MediaKind> {
             3000..=3999 => push(MediaKind::Music),
             5000..=5999 => push(MediaKind::Tv),
             6000..=6999 => push(MediaKind::Adult),
-            7030 => push(MediaKind::Comic),
+            7030 => {
+                push(MediaKind::Comic);
+                push(MediaKind::Manga);
+            }
             7000..=7999 => push(MediaKind::Book),
             _ => {}
         }
@@ -3932,37 +4767,15 @@ impl Module for IndexerHub {
 
     async fn run(&self, cancel: CancellationToken) -> Result<()> {
         let count = self.indexers.read().await.len();
-        let arr_count = self.arr_sources.read().await.len();
-        debug!(count, arr_sources = arr_count, "indexer hub active");
-
-        if arr_count == 0 {
-            cancel.cancelled().await;
-            return Ok(());
+        let retired_arr_sources = self.arr_sources.read().await.len();
+        debug!(count, retired_arr_sources, "indexer hub active");
+        if retired_arr_sources > 0 {
+            warn!(
+                retired_arr_sources,
+                "live *arr/Prowlarr indexer sync loop is retired; use `monarr import-arr --kind prowlarr` or direct `[[indexers]]` setup"
+            );
         }
-
-        tokio::select! {
-            _ = cancel.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-        }
-
-        if let Err(e) = self.sync_from_arr().await {
-            warn!(error = %e, "initial arr indexer sync failed");
-        }
-
-        let mut interval = tokio::time::interval(Duration::from_secs(1800));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
-
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break,
-                _ = interval.tick() => {
-                    if let Err(e) = self.sync_from_arr().await {
-                        warn!(error = %e, "periodic arr indexer sync failed");
-                    }
-                }
-            }
-        }
+        cancel.cancelled().await;
         Ok(())
     }
 }
@@ -3970,11 +4783,8 @@ impl Module for IndexerHub {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        http::{HeaderMap, StatusCode},
-        routing::get,
-        Json, Router,
-    };
+    use axum::{http::StatusCode, routing::get, Json, Router};
+    use monarr_core::config::ArrAppKind;
     use monarr_core::SecretString;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
@@ -4076,198 +4886,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn syncs_prowlarr_sonarr_and_radarr_indexers_without_leaking_keys() {
-        let forbidden_search_hits = Arc::new(AtomicUsize::new(0));
-        let hits_sonarr = Arc::clone(&forbidden_search_hits);
-        let hits_radarr = Arc::clone(&forbidden_search_hits);
+    async fn sync_from_arr_and_module_run_retire_live_arr_sync_with_zero_http_calls() {
+        let prowlarr_hits = Arc::new(AtomicUsize::new(0));
+        let prowlarr_hits_c = Arc::clone(&prowlarr_hits);
+        let lidarr_hits = Arc::new(AtomicUsize::new(0));
+        let lidarr_hits_c = Arc::clone(&lidarr_hits);
+        let readarr_hits = Arc::new(AtomicUsize::new(0));
+        let readarr_hits_c = Arc::clone(&readarr_hits);
+        let sonarr_hits = Arc::new(AtomicUsize::new(0));
+        let sonarr_hits_c = Arc::clone(&sonarr_hits);
+        let radarr_hits = Arc::new(AtomicUsize::new(0));
+        let radarr_hits_c = Arc::clone(&radarr_hits);
 
-        let prowlarr_app = Router::new()
-            .route(
-                "/api/v1/indexer",
-                get(|headers: HeaderMap| async move {
-                    if headers.get("x-api-key").and_then(|v| v.to_str().ok())
-                        != Some("prowlarr-secret-xyz")
-                    {
-                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([])));
-                    }
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!([
-                            {
-                                "id": 1,
-                                "name": "BroadcastheNet",
-                                "protocol": "torrent",
-                                "implementationName": "Gazelle",
-                                "privacy": "private",
-                                "enable": true,
-                                "priority": 10,
-                                "capabilities": {
-                                    "categories": [
-                                        { "id": 5000, "name": "TV" },
-                                        { "id": 5040, "name": "TV/HD" }
-                                    ]
-                                }
-                            },
-                            {
-                                "id": 2,
-                                "name": "TorrentLeech",
-                                "protocol": "torrent",
-                                "implementationName": "Torznab",
-                                "privacy": "private",
-                                "enable": true,
-                                "priority": 20,
-                                "capabilities": {
-                                    "categories": [
-                                        { "id": 2000, "name": "Movies" }
-                                    ]
-                                }
-                            }
-                        ])),
-                    )
-                }),
-            )
-            .route(
-                "/api/v1/indexerstatus",
-                get(|| async {
-                    Json(serde_json::json!([
-                        { "indexerId": 2, "disabledTill": "2026-12-03T00:00:00Z" }
-                    ]))
-                }),
-            )
-            .route(
-                "/api/v1/indexerstats",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "indexers": [
-                            {
-                                "indexerId": 1,
-                                "numberOfQueries": 15,
-                                "numberOfGrabs": 4,
-                                "numberOfFailedQueries": 1
-                            }
-                        ]
-                    }))
-                }),
-            )
-            .route(
-                "/1/api",
-                get(|| async {
-                    r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
-                      <channel><item>
-                        <title>Test.Show.S01E01.1080p.WEB-DL-BTN</title>
-                        <link>https://btn.test/dl/1</link>
-                        <torznab:attr name="seeders" value="25" />
-                      </item></channel></rss>"#
-                }),
-            )
-            .route(
-                "/2/api",
-                get(|| async {
-                    r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
-                      <channel><item>
-                        <title>Test.Movie.2024.1080p.BluRay-TL</title>
-                        <link>https://tl.test/dl/2</link>
-                        <torznab:attr name="seeders" value="12" />
-                      </item></channel></rss>"#
-                }),
-            );
-
-        let sonarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sonarr_addr = sonarr_listener.local_addr().unwrap();
-        let sonarr_app = Router::new()
-            .route(
-                "/api/v3/indexer",
-                get(move |headers: HeaderMap| async move {
-                    if headers.get("x-api-key").and_then(|v| v.to_str().ok())
-                        != Some("sonarr-secret-abc")
-                    {
-                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([])));
-                    }
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!([
-                            {
-                                "id": 10,
-                                "name": "BTN (Prowlarr)",
-                                "protocol": "torrent",
-                                "implementationName": "Torznab",
-                                "enableRss": true,
-                                "enableAutomaticSearch": false,
-                                "enableInteractiveSearch": false,
-                                "priority": 25,
-                                "fields": [
-                                    {
-                                        "name": "baseUrl",
-                                        "value": format!("http://{sonarr_addr}/forbidden-sonarr-search")
-                                    }
-                                ]
-                            }
-                        ])),
-                    )
-                }),
-            )
-            .route(
-                "/forbidden-sonarr-search",
-                get(move || async move {
-                    hits_sonarr.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }),
-            );
-
-        let radarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let radarr_addr = radarr_listener.local_addr().unwrap();
-        let radarr_app = Router::new()
-            .route(
-                "/api/v3/indexer",
-                get(move |headers: HeaderMap| async move {
-                    if headers.get("x-api-key").and_then(|v| v.to_str().ok())
-                        != Some("radarr-secret-123")
-                    {
-                        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!([])));
-                    }
-                    (
-                        StatusCode::OK,
-                        Json(serde_json::json!([
-                            {
-                                "id": 20,
-                                "name": "NZBgeek (Prowlarr)",
-                                "protocol": "usenet",
-                                "implementationName": "Newznab",
-                                "enableRss": false,
-                                "enableAutomaticSearch": false,
-                                "enableInteractiveSearch": false,
-                                "priority": 30,
-                                "fields": [
-                                    {
-                                        "name": "baseUrl",
-                                        "value": format!("http://{radarr_addr}/forbidden-radarr-search")
-                                    }
-                                ]
-                            }
-                        ])),
-                    )
-                }),
-            )
-            .route(
-                "/forbidden-radarr-search",
-                get(move || async move {
-                    hits_radarr.fetch_add(1, Ordering::SeqCst);
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }),
-            );
+        let make_counter_app = |hits: Arc<AtomicUsize>| {
+            Router::new().fallback(move || {
+                let hits = Arc::clone(&hits);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(serde_json::json!([])))
+                }
+            })
+        };
 
         let prowlarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let prowlarr_addr = prowlarr_listener.local_addr().unwrap();
+        let lidarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lidarr_addr = lidarr_listener.local_addr().unwrap();
+        let readarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let readarr_addr = readarr_listener.local_addr().unwrap();
+        let sonarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sonarr_addr = sonarr_listener.local_addr().unwrap();
+        let radarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let radarr_addr = radarr_listener.local_addr().unwrap();
+
+        let direct_app = Router::new().route(
+            "/api",
+            get(|| async {
+                r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+                  <channel><item>
+                    <title>Test.Show.S01E01.1080p.WEB-DL-GRP</title>
+                    <link>https://tracker.test/dl/1</link>
+                    <torznab:attr name="seeders" value="25" />
+                  </item></channel></rss>"#
+            }),
+        );
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_addr = direct_listener.local_addr().unwrap();
 
         tokio::spawn(async move {
-            let _ = axum::serve(prowlarr_listener, prowlarr_app).await;
+            let _ = axum::serve(prowlarr_listener, make_counter_app(prowlarr_hits_c)).await;
         });
         tokio::spawn(async move {
-            let _ = axum::serve(sonarr_listener, sonarr_app).await;
+            let _ = axum::serve(lidarr_listener, make_counter_app(lidarr_hits_c)).await;
         });
         tokio::spawn(async move {
-            let _ = axum::serve(radarr_listener, radarr_app).await;
+            let _ = axum::serve(readarr_listener, make_counter_app(readarr_hits_c)).await;
         });
+        tokio::spawn(async move {
+            let _ = axum::serve(sonarr_listener, make_counter_app(sonarr_hits_c)).await;
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(radarr_listener, make_counter_app(radarr_hits_c)).await;
+        });
+        tokio::spawn(async move {
+            let _ = axum::serve(direct_listener, direct_app).await;
+        });
+
+        let direct_cfgs = vec![IndexerConfig {
+            id: "direct-torznab".into(),
+            name: "Direct Torznab".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{direct_addr}/api"),
+            api_key: Some(SecretString::new("direct-secret-key")),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 5,
+            priority: 10,
+            categories: vec![5000],
+            hunt_enabled: true,
+            ..Default::default()
+        }];
 
         let arr_sources = vec![
             ArrSourceConfig {
@@ -4276,6 +4974,26 @@ mod tests {
                 kind: ArrAppKind::Prowlarr,
                 url: format!("http://{prowlarr_addr}"),
                 api_key: SecretString::new("prowlarr-secret-xyz"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
+            ArrSourceConfig {
+                id: "lidarr".into(),
+                name: "Lidarr".into(),
+                kind: ArrAppKind::Lidarr,
+                url: format!("http://{lidarr_addr}"),
+                api_key: SecretString::new("lidarr-secret-lmn"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
+            ArrSourceConfig {
+                id: "readarr".into(),
+                name: "Readarr".into(),
+                kind: ArrAppKind::Readarr,
+                url: format!("http://{readarr_addr}"),
+                api_key: SecretString::new("readarr-secret-opq"),
                 enabled: true,
                 sync_indexers: true,
                 sync_library: false,
@@ -4303,114 +5021,77 @@ mod tests {
         ];
 
         let db = Database::open_in_memory().unwrap();
-        let hub =
-            IndexerHub::from_configs_and_arr(&[], &arr_sources, db.clone(), EventBus::default())
-                .unwrap();
+        let hub = IndexerHub::from_configs_and_arr(
+            &direct_cfgs,
+            &arr_sources,
+            db.clone(),
+            EventBus::default(),
+        )
+        .unwrap();
 
         let sync_report = hub.sync_from_arr().await.unwrap();
-        assert_eq!(sync_report.total_indexers, 4);
-        assert_eq!(sync_report.synced_count, 4);
+        assert_eq!(sync_report.total_indexers, 1);
+        assert_eq!(sync_report.synced_count, 0);
         assert!(sync_report.errors.is_empty());
-        assert_eq!(sync_report.sources.len(), 3);
-        assert!(sync_report.sources.iter().all(|s| s.reachable));
+        assert!(sync_report.sources.is_empty());
+
+        let cancel = CancellationToken::new();
+        let hub_run = hub.clone();
+        let cancel_run = cancel.clone();
+        let handle = tokio::spawn(async move { Module::run(&hub_run, cancel_run).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+        handle.await.unwrap().unwrap();
+
+        assert_eq!(prowlarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(lidarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(readarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(sonarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(radarr_hits.load(Ordering::SeqCst), 0);
 
         let statuses = hub.list_status().await;
-        assert_eq!(statuses.len(), 4);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].id, "direct-torznab");
 
-        let btn = statuses.iter().find(|s| s.id == "prowlarr:1").unwrap();
-        assert_eq!(btn.source_app, "prowlarr");
-        assert_eq!(btn.protocol, "torrent");
-        assert_eq!(btn.privacy.as_deref(), Some("private"));
-        assert_eq!(btn.implementation.as_deref(), Some("Gazelle"));
-        assert_eq!(btn.categories_count, 2);
-        assert!(btn.searchable);
-        assert_eq!(
-            btn.stats
-                .as_ref()
-                .and_then(|v| v.get("queries"))
-                .and_then(|v| v.as_u64()),
-            Some(15)
-        );
-        assert_eq!(
-            btn.stats
-                .as_ref()
-                .and_then(|v| v.get("grabs"))
-                .and_then(|v| v.as_u64()),
-            Some(4)
-        );
-        assert_eq!(
-            btn.stats
-                .as_ref()
-                .and_then(|v| v.get("failedQueries"))
-                .and_then(|v| v.as_u64()),
-            Some(1)
-        );
-
-        let tl = statuses.iter().find(|s| s.id == "prowlarr:2").unwrap();
-        assert_eq!(
-            tl.stats
-                .as_ref()
-                .and_then(|v| v.get("disabledTill"))
-                .and_then(|v| v.as_str()),
-            Some("2026-12-03T00:00:00Z")
-        );
-
-        let sonarr_idx = statuses.iter().find(|s| s.id == "sonarr:10").unwrap();
-        assert_eq!(sonarr_idx.source_app, "sonarr");
-        assert!(sonarr_idx.enabled);
-        assert!(!sonarr_idx.searchable);
-
-        let radarr_idx = statuses.iter().find(|s| s.id == "radarr:20").unwrap();
-        assert_eq!(radarr_idx.source_app, "radarr");
-        assert_eq!(radarr_idx.protocol, "usenet");
-        assert_eq!(radarr_idx.kind, "newznab");
-        assert!(!radarr_idx.enabled);
-        assert!(!radarr_idx.searchable);
-
-        // Searchable isolation: fan-out queries only Prowlarr indexers, never Sonarr/Radarr.
         let search_report = hub
             .search(&SearchQuery {
                 text: Some("Test".into()),
                 ..Default::default()
             })
             .await;
-        assert_eq!(search_report.results.len(), 2);
-        assert!(!search_report
-            .queried_indexers
-            .iter()
-            .any(|id| id == "sonarr:10" || id == "radarr:20"));
-        assert_eq!(forbidden_search_hits.load(Ordering::SeqCst), 0);
-
-        // Verify conservative BTN rate limit (burst: 2, rpm: 2):
-        // BTN was queried once above; 2nd query succeeds, 3rd is rate-limited.
-        let btn_q = SearchQuery {
-            text: Some("Test".into()),
-            indexer_ids: vec!["prowlarr:1".into()],
-            ..Default::default()
-        };
-        let r2 = hub.search(&btn_q).await;
-        assert_eq!(r2.results.len(), 1);
-        assert!(r2.errors.is_empty());
-
-        let r3 = hub.search(&btn_q).await;
-        assert!(r3.results.is_empty());
-        assert!(r3
-            .errors
-            .get("prowlarr:1")
-            .map(|e| e.contains("rate limited"))
-            .unwrap_or(false));
+        assert_eq!(search_report.results.len(), 1);
+        assert_eq!(search_report.queried_indexers, vec!["direct-torznab"]);
+        assert_eq!(prowlarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(lidarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(readarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(sonarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(radarr_hits.load(Ordering::SeqCst), 0);
 
         // Verify zero API key leaks in status_report() and persisted DB summary.
         let status_json = serde_json::to_string(&hub.status_report().await).unwrap();
-        assert!(!status_json.contains("prowlarr-secret-xyz"));
-        assert!(!status_json.contains("sonarr-secret-abc"));
-        assert!(!status_json.contains("radarr-secret-123"));
+        for secret in [
+            "direct-secret-key",
+            "prowlarr-secret-xyz",
+            "lidarr-secret-lmn",
+            "readarr-secret-opq",
+            "sonarr-secret-abc",
+            "radarr-secret-123",
+        ] {
+            assert!(!status_json.contains(secret));
+        }
 
         let persisted = db.get_kv("synced_indexers_summary").await.unwrap().unwrap();
         let persisted_str = serde_json::to_string(&persisted).unwrap();
-        assert!(!persisted_str.contains("prowlarr-secret-xyz"));
-        assert!(!persisted_str.contains("sonarr-secret-abc"));
-        assert!(!persisted_str.contains("radarr-secret-123"));
+        for secret in [
+            "direct-secret-key",
+            "prowlarr-secret-xyz",
+            "lidarr-secret-lmn",
+            "readarr-secret-opq",
+            "sonarr-secret-abc",
+            "radarr-secret-123",
+        ] {
+            assert!(!persisted_str.contains(secret));
+        }
     }
 
     #[tokio::test]
@@ -4557,41 +5238,18 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_btn_rpc_survives_sync_from_arr_and_suppresses_prowlarr_btn_duplicate() {
-        use axum::{routing::get, Json, Router};
+        use axum::Router;
         use tokio::net::TcpListener;
 
-        let app = Router::new()
-            .route(
-                "/api/v1/indexer",
-                get(|| async {
-                    Json(serde_json::json!([
-                        {
-                            "id": 2,
-                            "name": "BroadcastheNet",
-                            "protocol": "torrent",
-                            "implementationName": "BroadcastheNet",
-                            "privacy": "private",
-                            "priority": 25,
-                            "enable": true,
-                            "fields": []
-                        },
-                        {
-                            "id": 3,
-                            "name": "NZBgeek",
-                            "protocol": "usenet",
-                            "implementationName": "Newznab",
-                            "privacy": "private",
-                            "priority": 25,
-                            "enable": true,
-                            "fields": []
-                        }
-                    ]))
-                }),
-            )
-            .route(
-                "/api/v1/indexerstats",
-                get(|| async { Json(serde_json::json!({ "indexers": [] })) }),
-            );
+        let prowlarr_hits = Arc::new(AtomicUsize::new(0));
+        let prowlarr_hits_c = Arc::clone(&prowlarr_hits);
+        let app = Router::new().fallback(move || {
+            let hits = Arc::clone(&prowlarr_hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -4616,6 +5274,35 @@ mod tests {
         )
         .unwrap();
 
+        hub.upsert_runtime_indexer_with_meta(
+            IndexerConfig {
+                id: "prowlarr:2".into(),
+                name: "BroadcastheNet".into(),
+                kind: IndexerKind::Torznab,
+                url: "https://tracker.example/2/api".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            "prowlarr",
+            Some("private".into()),
+            Some("BroadcastheNet".into()),
+        )
+        .await;
+        hub.upsert_runtime_indexer_with_meta(
+            IndexerConfig {
+                id: "prowlarr:3".into(),
+                name: "NZBgeek".into(),
+                kind: IndexerKind::Newznab,
+                url: "https://nzb.example/api".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            "prowlarr",
+            Some("private".into()),
+            Some("Newznab".into()),
+        )
+        .await;
+
         let btn_cfg = IndexerConfig {
             id: "btn-rpc".into(),
             name: "BroadcastheNet (JSON-RPC)".into(),
@@ -4635,7 +5322,10 @@ mod tests {
         };
         hub.upsert_runtime_indexer(btn_cfg).await;
 
-        hub.sync_from_arr().await.unwrap();
+        let report = hub.sync_from_arr().await.unwrap();
+        assert_eq!(report.synced_count, 0);
+        assert_eq!(prowlarr_hits.load(Ordering::SeqCst), 0);
+
         let list = hub.list_status().await;
         let ids: Vec<&str> = list.iter().map(|i| i.id.as_str()).collect();
         assert!(
@@ -4644,7 +5334,7 @@ mod tests {
         );
         assert!(
             ids.contains(&"prowlarr:3"),
-            "non-BTN synced indexer preserved: {ids:?}"
+            "non-BTN imported indexer preserved: {ids:?}"
         );
         assert!(
             !ids.contains(&"prowlarr:2"),
@@ -4691,6 +5381,7 @@ mod tests {
                 "/idx2/api",
                 get(|| async {
                     r#"<rss version="2.0"><channel>
+                      <item><title>Restricted fixture</title><guid>5</guid><enclosure url="https://e/5.torrent" length="100" /><torznab:attr xmlns:torznab="http://torznab.com/schemas/2015/feed" name="category" value="6060" /></item>
                       <item><title>Idx2.Item1</title><guid>3</guid><enclosure url="https://e/3.torrent" length="100" /><torznab:attr xmlns:torznab="http://torznab.com/schemas/2015/feed" name="infohash" value="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" /></item>
                       <item><title>Idx2.Item2</title><guid>4</guid><enclosure url="https://e/4.torrent" length="100" /><torznab:attr xmlns:torznab="http://torznab.com/schemas/2015/feed" name="infohash" value="cccccccccccccccccccccccccccccccccccccccc" /></item>
                     </channel></rss>"#
@@ -4753,6 +5444,18 @@ mod tests {
         let mut rx = events.subscribe();
         let db = Database::open_in_memory().unwrap();
         let hub = IndexerHub::from_configs(&cfgs, db, events).unwrap();
+        for (kind, categories) in [(Some(MediaKind::Adult), vec![]), (None, vec![6060])] {
+            let blocked = hub
+                .search(&SearchQuery {
+                    kind,
+                    categories,
+                    ..Default::default()
+                })
+                .await;
+            assert!(blocked.results.is_empty());
+            assert!(blocked.queried_indexers.is_empty());
+            assert!(blocked.errors.contains_key("policy"));
+        }
         let res = hub
             .search_with_intent(
                 &SearchQuery {
@@ -4765,6 +5468,7 @@ mod tests {
             )
             .await;
         assert_eq!(res.results.len(), 2);
+        assert!(res.results.iter().all(|r| r.title != "Restricted fixture"));
         assert_eq!(hub.remaining_hourly_quota("idx1").await, Some(4));
 
         // Second immediate call hits idx1 burst=1 limit BEFORE consuming idx1 hourly quota (remains 4)
@@ -4924,90 +5628,50 @@ mod tests {
             );
         }
 
-        // Now test Prowlarr + Radarr shadow dedup + native suppression.
-        let prowlarr_app = Router::new()
-            .route(
-                "/api/v1/indexer",
-                get(|| async {
-                    Json(serde_json::json!([
-                        {
-                            "id": 1,
-                            "name": "PassThePopcorn",
-                            "protocol": "torrent",
-                            "implementationName": "PassThePopcorn",
-                            "privacy": "private",
-                            "enable": true,
-                            "priority": 25
-                        },
-                        {
-                            "id": 2,
-                            "name": "CinemaZ",
-                            "protocol": "torrent",
-                            "implementationName": "CinemaZ",
-                            "privacy": "private",
-                            "enable": true,
-                            "priority": 25
-                        },
-                        {
-                            "id": 3,
-                            "name": "AvistaZ",
-                            "protocol": "torrent",
-                            "implementationName": "AvistaZ",
-                            "privacy": "private",
-                            "enable": true,
-                            "priority": 25
-                        },
-                        {
-                            "id": 4,
-                            "name": "TorrentLeech",
-                            "protocol": "torrent",
-                            "implementationName": "Torznab",
-                            "privacy": "private",
-                            "enable": true,
-                            "priority": 25
-                        }
-                    ]))
-                }),
-            )
-            .route(
-                "/api/v1/indexerstats",
-                get(|| async { Json(serde_json::json!({ "indexers": [] })) }),
-            );
+        // Verify live Prowlarr/Radarr/Lidarr sync makes 0 HTTP hits while native vault indexers survive and suppress shadows.
+        let prowlarr_hits = Arc::new(AtomicUsize::new(0));
+        let prowlarr_hits_c = Arc::clone(&prowlarr_hits);
+        let prowlarr_app = Router::new().fallback(move || {
+            let hits = Arc::clone(&prowlarr_hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
         let p_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let p_addr = p_listener.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = axum::serve(p_listener, prowlarr_app).await;
         });
 
-        let radarr_app = Router::new().route(
-            "/api/v3/indexer",
-            get(move || async move {
-                Json(serde_json::json!([
-                    {
-                        "id": 11,
-                        "name": "PassThePopcorn (Prowlarr)",
-                        "protocol": "torrent",
-                        "implementationName": "Torznab",
-                        "enableRss": true,
-                        "priority": 25,
-                        "fields": [{ "name": "baseUrl", "value": format!("http://{p_addr}/1/") }]
-                    },
-                    {
-                        "id": 12,
-                        "name": "TorrentLeech (Prowlarr)",
-                        "protocol": "torrent",
-                        "implementationName": "Torznab",
-                        "enableRss": true,
-                        "priority": 25,
-                        "fields": [{ "name": "baseUrl", "value": format!("http://{p_addr}/4/") }]
-                    }
-                ]))
-            }),
-        );
+        let radarr_hits = Arc::new(AtomicUsize::new(0));
+        let radarr_hits_c = Arc::clone(&radarr_hits);
+        let radarr_app = Router::new().fallback(move || {
+            let hits = Arc::clone(&radarr_hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
         let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let r_addr = r_listener.local_addr().unwrap();
         tokio::spawn(async move {
             let _ = axum::serve(r_listener, radarr_app).await;
+        });
+
+        let lidarr_hits = Arc::new(AtomicUsize::new(0));
+        let lidarr_hits_c = Arc::clone(&lidarr_hits);
+        let lidarr_app = Router::new().fallback(move || {
+            let hits = Arc::clone(&lidarr_hits_c);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        });
+        let l_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l_addr = l_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(l_listener, lidarr_app).await;
         });
 
         let arr = vec![
@@ -5031,6 +5695,16 @@ mod tests {
                 sync_indexers: true,
                 sync_library: false,
             },
+            ArrSourceConfig {
+                id: "lidarr".into(),
+                name: "Lidarr".into(),
+                kind: ArrAppKind::Lidarr,
+                url: format!("http://{l_addr}"),
+                api_key: SecretString::new("l-key"),
+                enabled: true,
+                sync_indexers: true,
+                sync_library: false,
+            },
         ];
 
         let hub2 = IndexerHub::from_configs_and_arr(
@@ -5040,6 +5714,28 @@ mod tests {
             EventBus::default(),
         )
         .unwrap();
+
+        for (id, name, impl_name) in [
+            ("prowlarr:1", "PassThePopcorn", "PassThePopcorn"),
+            ("prowlarr:2", "CinemaZ", "CinemaZ"),
+            ("prowlarr:3", "AvistaZ", "AvistaZ"),
+            ("prowlarr:4", "TorrentLeech", "Torznab"),
+        ] {
+            hub2.upsert_runtime_indexer_with_meta(
+                IndexerConfig {
+                    id: id.into(),
+                    name: name.into(),
+                    kind: IndexerKind::Torznab,
+                    url: format!("https://tracker.example/{id}/api"),
+                    enabled: true,
+                    ..Default::default()
+                },
+                "prowlarr",
+                Some("private".into()),
+                Some(impl_name.into()),
+            )
+            .await;
+        }
 
         hub2.upsert_runtime_indexer_with_meta(
             IndexerConfig {
@@ -5063,7 +5759,8 @@ mod tests {
         })
         .await;
 
-        hub2.sync_from_arr().await.unwrap();
+        let report = hub2.sync_from_arr().await.unwrap();
+        assert_eq!(report.synced_count, 0);
         let statuses2 = hub2.list_status().await;
         let ids2: Vec<&str> = statuses2.iter().map(|s| s.id.as_str()).collect();
 
@@ -5093,14 +5790,17 @@ mod tests {
             "Prowlarr TorrentLeech should remain: {ids2:?}"
         );
 
-        // Radarr shadow entries proxying Prowlarr base URL paths are suppressed.
+        // Live Prowlarr, Radarr, and Lidarr endpoints receive zero outbound requests.
+        assert_eq!(prowlarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(radarr_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(lidarr_hits.load(Ordering::SeqCst), 0);
         assert!(
-            !ids2.contains(&"radarr:11"),
-            "Radarr PTP shadow must be suppressed: {ids2:?}"
+            !ids2.contains(&"radarr:11") && !ids2.contains(&"radarr:12"),
+            "Radarr entries must not be synced: {ids2:?}"
         );
         assert!(
-            !ids2.contains(&"radarr:12"),
-            "Radarr TorrentLeech shadow must be suppressed: {ids2:?}"
+            !ids2.contains(&"lidarr:13") && !ids2.contains(&"lidarr:14"),
+            "Lidarr entries must not be synced: {ids2:?}"
         );
 
         assert!(hub2.remove_runtime_indexer("ptp-vault").await);
@@ -5373,6 +6073,7 @@ mod tests {
                     // Cross-origin redirect MUST strip Authorization and Cookie!
                     assert!(headers.get("authorization").is_none());
                     assert!(headers.get("cookie").is_none());
+                    assert!(headers.get("proxy-authorization").is_none());
                     (
                         StatusCode::OK,
                         [("content-type", "application/x-bittorrent")],
@@ -5526,15 +6227,38 @@ mod tests {
             .is_err());
 
         // 5. Cross-origin 302 strips Authorization & Cookie headers.
-        let cross_bytes = hub
-            .download_torrent_bytes(
-                Some("red-gazelle"),
-                &format!("http://{main_addr}/redir_cross"),
-                DEFAULT_MAX_TORRENT_BYTES,
-            )
-            .await
-            .unwrap();
-        assert_eq!(cross_bytes, sample_torrent);
+        crate::download::TEST_CROSS_ORIGIN_TARGETS
+            .scope(vec![("127.0.0.1".into(), target_addr.port())], async {
+                let cross_bytes = hub
+                    .download_torrent_bytes(
+                        Some("red-gazelle"),
+                        &format!("http://{main_addr}/redir_cross"),
+                        DEFAULT_MAX_TORRENT_BYTES,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(cross_bytes, sample_torrent);
+
+                // A foreign enclosure supplied directly by a provider is also anonymous.
+                let extra = [
+                    ("Authorization".into(), SecretString::new("untrusted")),
+                    ("Cookie".into(), SecretString::new("untrusted")),
+                    ("Proxy-Authorization".into(), SecretString::new("untrusted")),
+                ];
+                let external = hub
+                    .download_release_payload(TorrentDownloadRequest {
+                        indexer_id: Some("red-gazelle"),
+                        url: &format!("http://{target_addr}/cross.torrent"),
+                        max_bytes: DEFAULT_MAX_TORRENT_BYTES,
+                        intent: IndexerSearchIntent::Interactive,
+                        extra_headers: &extra,
+                        timeout_override: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(external.bytes, sample_torrent);
+            })
+            .await;
 
         // 6. Magnet URI returns clear error instead of HTTP fetch.
         assert!(hub
@@ -6187,6 +6911,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_view_redacts_credential_aliases_and_preserves_nonsecret_extra_params() {
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+
+        let mut extra = BTreeMap::new();
+        // Existing masks
+        extra.insert("pid".to_string(), "raw-pid".to_string());
+        extra.insert("api_token".to_string(), "raw-token".to_string());
+        extra.insert("my_passkey".to_string(), "raw-passkey".to_string());
+        extra.insert("session_cookie".to_string(), "raw-cookie".to_string());
+        extra.insert("secret_note".to_string(), "raw-secret".to_string());
+        // Credential aliases (exact component / normalized spelling)
+        extra.insert("api-key".to_string(), "raw-api-key".to_string());
+        extra.insert("user".to_string(), "raw-user".to_string());
+        extra.insert("user_name".to_string(), "raw-user-name".to_string());
+        extra.insert("userName".to_string(), "raw-camel-user".to_string());
+        extra.insert("api_user".to_string(), "raw-api-user".to_string());
+        extra.insert("authorization".to_string(), "raw-authz".to_string());
+        extra.insert("bearer".to_string(), "raw-bearer".to_string());
+        extra.insert("session".to_string(), "raw-session".to_string());
+        extra.insert("sessionId".to_string(), "raw-session-id".to_string());
+        extra.insert("pin".to_string(), "raw-pin".to_string());
+        extra.insert("two_factor_pin".to_string(), "raw-2fa-pin".to_string());
+        // Clearly nonsecret fields
+        extra.insert("country".to_string(), "US".to_string());
+        extra.insert("spin".to_string(), "up".to_string());
+        extra.insert("author".to_string(), "someone".to_string());
+        extra.insert("sessionTimeout".to_string(), "300".to_string());
+        extra.insert("session_timeout".to_string(), "600".to_string());
+        extra.insert("user_agent".to_string(), "Monarr/1.0".to_string());
+        extra.insert("freeleech_only".to_string(), "true".to_string());
+
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "alias-test".into(),
+            name: "Alias Test".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://tracker.test/api".into(),
+            extra_params: extra,
+            ..Default::default()
+        })
+        .await;
+
+        let statuses = hub.list_status().await;
+        let view = statuses.iter().find(|s| s.id == "alias-test").unwrap();
+
+        for masked_key in [
+            "pid",
+            "api_token",
+            "my_passkey",
+            "session_cookie",
+            "secret_note",
+            "api-key",
+            "user",
+            "user_name",
+            "userName",
+            "api_user",
+            "authorization",
+            "bearer",
+            "session",
+            "sessionId",
+            "pin",
+            "two_factor_pin",
+        ] {
+            assert_eq!(
+                view.extra_params.get(masked_key).map(String::as_str),
+                Some("***"),
+                "expected '{masked_key}' to be masked in IndexerStatusView"
+            );
+        }
+
+        for (plain_key, expected_val) in [
+            ("country", "US"),
+            ("spin", "up"),
+            ("author", "someone"),
+            ("sessionTimeout", "300"),
+            ("session_timeout", "600"),
+            ("user_agent", "Monarr/1.0"),
+            ("freeleech_only", "true"),
+        ] {
+            assert_eq!(
+                view.extra_params.get(plain_key).map(String::as_str),
+                Some(expected_val),
+                "expected nonsecret '{plain_key}' to remain unmasked in IndexerStatusView"
+            );
+        }
+
+        // Internal runtime snapshot retains unredacted values.
+        let snap = hub.runtime_indexer_snapshot("alias-test").await.unwrap();
+        assert_eq!(
+            snap.cfg.extra_params.get("pin").map(String::as_str),
+            Some("raw-pin")
+        );
+        assert_eq!(
+            snap.cfg.extra_params.get("user_name").map(String::as_str),
+            Some("raw-user-name")
+        );
+
+        // Patching with "***" preserves existing secret aliases without overwriting them.
+        let mut patched_extra = BTreeMap::new();
+        patched_extra.insert("pin".to_string(), "***".to_string());
+        patched_extra.insert("sessionTimeout".to_string(), "450".to_string());
+        let patched = hub
+            .patch_runtime_indexer(
+                "alias-test",
+                RuntimeIndexerPatch {
+                    extra_params: Some(patched_extra),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            patched.extra_params.get("pin").map(String::as_str),
+            Some("***")
+        );
+        assert_eq!(
+            patched
+                .extra_params
+                .get("sessionTimeout")
+                .map(String::as_str),
+            Some("450")
+        );
+        let snap_after = hub.runtime_indexer_snapshot("alias-test").await.unwrap();
+        assert_eq!(
+            snap_after.cfg.extra_params.get("pin").map(String::as_str),
+            Some("raw-pin")
+        );
+    }
+
+    #[tokio::test]
     async fn btn_quota_shared_across_hub_direct_and_racer_no_double_count_and_no_jsonrpc2() {
         use axum::{
             http::StatusCode,
@@ -6487,5 +7341,1966 @@ mod tests {
                 "expected fail-closed error for {bad_url}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn probe_tv_capabilities_accepts_fixture_tv_caps_and_tv_child_and_sends_single_caps_get()
+    {
+        use axum::{extract::Query, routing::get, Router};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Router::new()
+            .route(
+                "/api",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let hits = Arc::clone(&hits_c);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        assert_eq!(params.get("t").map(String::as_str), Some("caps"));
+                        assert_eq!(
+                            params.get("apikey").map(String::as_str),
+                            Some("probe-secret-key")
+                        );
+                        "<caps><searching><tv-search available=\"yes\" supportedParams=\"q,season,ep\"/></searching><categories><category id=\"5000\" name=\"TV\"/></categories></caps>"
+                    }
+                }),
+            )
+            .route(
+                "/child-api",
+                get(|| async {
+                    "<caps><searching><tv-search available=\"yes\" supportedParams=\"q,tvdbid\"/></searching><categories><category id=\"0\" name=\"Root\"><subcat id=\"5040\" name=\"TV/HD\"/></category></categories></caps>"
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = IndexerConfig {
+            id: "torznab-tv".into(),
+            name: "Torznab TV".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/api"),
+            api_key: Some(SecretString::new("probe-secret-key")),
+            enabled: true,
+            ..Default::default()
+        };
+        probe_tv_capabilities(&cfg).await.unwrap();
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+
+        let child_cfg = IndexerConfig {
+            url: format!("http://{addr}/child-api"),
+            ..cfg
+        };
+        probe_tv_capabilities(&child_cfg).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_tv_capabilities_rejects_disabled_non_torznab_and_bad_urls() {
+        let disabled = IndexerConfig {
+            id: "disabled-tz".into(),
+            kind: IndexerKind::Torznab,
+            url: "http://127.0.0.1:9999/api".into(),
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(probe_tv_capabilities(&disabled).await.is_err());
+
+        let newznab = IndexerConfig {
+            id: "nzb".into(),
+            kind: IndexerKind::Newznab,
+            url: "http://127.0.0.1:9999/api".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(probe_tv_capabilities(&newznab).await.is_err());
+
+        let imds = IndexerConfig {
+            id: "imds".into(),
+            kind: IndexerKind::Torznab,
+            url: "http://169.254.169.254/latest/meta-data".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(probe_tv_capabilities(&imds).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_tv_capabilities_rejects_redirects_html_error_malformed_and_unsupported() {
+        use axum::{response::Redirect, routing::get, Router};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let redir_target_hits = Arc::new(AtomicUsize::new(0));
+        let redir_target_hits_c = Arc::clone(&redir_target_hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Router::new()
+            .route("/redirect", get(|| async { Redirect::temporary("/target") }))
+            .route(
+                "/target",
+                get(move || {
+                    let hits = Arc::clone(&redir_target_hits_c);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        "<caps><searching><tv-search available=\"yes\" supportedParams=\"q,season,ep\"/></searching><categories><category id=\"5000\" name=\"TV\"/></categories></caps>"
+                    }
+                }),
+            )
+            .route("/html", get(|| async { "<html><body><h1>Login</h1></body></html>" }))
+            .route(
+                "/error",
+                get(|| async { "<error code=\"100\" description=\"Invalid API Key\"/>" }),
+            )
+            .route(
+                "/malformed",
+                get(|| async {
+                    "<caps><searching><tv-search available=\"yes\" supportedParams=\"q\"/></searching>"
+                }),
+            )
+            .route(
+                "/no-tv-search",
+                get(|| async {
+                    "<caps><searching><tv-search available=\"no\" supportedParams=\"q,season,ep\"/></searching><categories><category id=\"5000\" name=\"TV\"/></categories></caps>"
+                }),
+            )
+            .route(
+                "/empty-params",
+                get(|| async {
+                    "<caps><searching><tv-search available=\"yes\" supportedParams=\"\"/></searching><categories><category id=\"5000\" name=\"TV\"/></categories></caps>"
+                }),
+            )
+            .route(
+                "/movies-only",
+                get(|| async {
+                    "<caps><searching><tv-search available=\"yes\" supportedParams=\"q,season,ep\"/></searching><categories><category id=\"2000\" name=\"Movies\"/></categories></caps>"
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for path in [
+            "/redirect",
+            "/html",
+            "/error",
+            "/malformed",
+            "/no-tv-search",
+            "/empty-params",
+            "/movies-only",
+        ] {
+            let cfg = IndexerConfig {
+                id: format!("bad-{path}"),
+                name: "Bad".into(),
+                kind: IndexerKind::Torznab,
+                url: format!("http://{addr}{path}"),
+                api_key: Some(SecretString::new("top-secret-api-key")),
+                enabled: true,
+                ..Default::default()
+            };
+            let err = probe_tv_capabilities(&cfg).await.unwrap_err();
+            assert!(
+                !err.to_string().contains("top-secret-api-key"),
+                "error leaked api_key for {path}: {err}"
+            );
+        }
+        assert_eq!(redir_target_hits.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_movie_capabilities_accepts_movie_caps_and_child_and_enforces_tv_movie_isolation()
+    {
+        use axum::{extract::Query, response::Redirect, routing::get, Router};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = Router::new()
+            .route(
+                "/api",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let hits = Arc::clone(&hits_c);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        assert_eq!(params.get("t").map(String::as_str), Some("caps"));
+                        assert_eq!(
+                            params.get("apikey").map(String::as_str),
+                            Some("probe-secret-key")
+                        );
+                        "<caps><searching><movie-search available=\"yes\" supportedParams=\"q,imdbid\"/></searching><categories><category id=\"2000\" name=\"Movies\"/></categories></caps>"
+                    }
+                }),
+            )
+            .route(
+                "/child-api",
+                get(|| async {
+                    "<caps><searching><movie-search available=\"yes\" supportedParams=\"q,tmdbid\"/></searching><categories><category id=\"0\" name=\"Root\"><subcat id=\"2040\" name=\"Movies/HD\"/></category></categories></caps>"
+                }),
+            )
+            .route(
+                "/tv-only",
+                get(|| async {
+                    "<caps><searching><tv-search available=\"yes\" supportedParams=\"q,season,ep\"/></searching><categories><category id=\"5000\" name=\"TV\"/></categories></caps>"
+                }),
+            )
+            .route(
+                "/tv-search-movie-cat",
+                get(|| async {
+                    "<caps><searching><tv-search available=\"yes\" supportedParams=\"q\"/></searching><categories><category id=\"2000\" name=\"Movies\"/></categories></caps>"
+                }),
+            )
+            .route(
+                "/movie-search-tv-cat",
+                get(|| async {
+                    "<caps><searching><movie-search available=\"yes\" supportedParams=\"q,imdbid\"/></searching><categories><category id=\"5000\" name=\"TV\"/></categories></caps>"
+                }),
+            )
+            .route("/redirect", get(|| async { Redirect::temporary("/api") }))
+            .route("/html", get(|| async { "<html><body><h1>Login</h1></body></html>" }))
+            .route(
+                "/error",
+                get(|| async { "<error code=\"100\" description=\"Invalid API Key\"/>" }),
+            )
+            .route(
+                "/malformed",
+                get(|| async {
+                    "<caps><searching><movie-search available=\"yes\" supportedParams=\"q,imdbid\"/></searching>"
+                }),
+            )
+            .route(
+                "/no-movie-search",
+                get(|| async {
+                    "<caps><searching><movie-search available=\"no\" supportedParams=\"q,imdbid\"/></searching><categories><category id=\"2000\" name=\"Movies\"/></categories></caps>"
+                }),
+            )
+            .route(
+                "/empty-params",
+                get(|| async {
+                    "<caps><searching><movie-search available=\"yes\" supportedParams=\"\"/></searching><categories><category id=\"2000\" name=\"Movies\"/></categories></caps>"
+                }),
+            );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let make_cfg = |id: &str, path: &str, api_key: &str| IndexerConfig {
+            id: id.into(),
+            name: "Torznab Movie".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}{path}"),
+            api_key: Some(SecretString::new(api_key)),
+            enabled: true,
+            ..Default::default()
+        };
+
+        let movie_cfg = make_cfg("torznab-movie", "/api", "probe-secret-key");
+        probe_movie_capabilities(&movie_cfg).await.unwrap();
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+        assert!(probe_tv_capabilities(&movie_cfg).await.is_err());
+
+        let child_cfg = make_cfg("torznab-movie-child", "/child-api", "probe-secret-key");
+        probe_movie_capabilities(&child_cfg).await.unwrap();
+        assert!(probe_tv_capabilities(&child_cfg).await.is_err());
+
+        let tv_only_cfg = make_cfg("torznab-tv-only", "/tv-only", "probe-secret-key");
+        probe_tv_capabilities(&tv_only_cfg).await.unwrap();
+        assert!(probe_movie_capabilities(&tv_only_cfg).await.is_err());
+
+        for bad_cfg in [
+            IndexerConfig {
+                enabled: false,
+                ..make_cfg("disabled-movie", "/api", "top-secret-api-key")
+            },
+            IndexerConfig {
+                kind: IndexerKind::Newznab,
+                ..make_cfg("newznab-movie", "/api", "top-secret-api-key")
+            },
+            IndexerConfig {
+                url: "http://169.254.169.254/latest/meta-data".into(),
+                ..make_cfg("imds-movie", "/api", "top-secret-api-key")
+            },
+        ] {
+            let err = probe_movie_capabilities(&bad_cfg).await.unwrap_err();
+            assert!(!err.to_string().contains("top-secret-api-key"));
+        }
+
+        for path in [
+            "/tv-search-movie-cat",
+            "/movie-search-tv-cat",
+            "/redirect",
+            "/html",
+            "/error",
+            "/malformed",
+            "/no-movie-search",
+            "/empty-params",
+        ] {
+            let cfg = make_cfg(&format!("bad-movie-{path}"), path, "top-secret-api-key");
+            let err = probe_movie_capabilities(&cfg).await.unwrap_err();
+            assert!(
+                !err.to_string().contains("top-secret-api-key"),
+                "error leaked api_key for {path}: {err}"
+            );
+        }
+        // Redirect must not have been followed to /api, and movie_cfg only hit /api twice (movie + tv cross-check).
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn scoped_music_audiobook_book_comic_manga_routing_and_rotation_exclusions() {
+        use axum::{extract::Query, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let torznab_ok = |title: &'static str, cat: &'static str| {
+            format!(
+                r#"<rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+                  <channel><item>
+                    <title>{title}</title>
+                    <link>https://tracker.test/dl/1</link>
+                    <torznab:attr name="category" value="{cat}" />
+                    <torznab:attr name="seeders" value="10" />
+                  </item></channel></rss>"#
+            )
+        };
+
+        let app = Router::new()
+            .route(
+                "/music",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let body = torznab_ok("Music.Album.FLAC", "3000");
+                    async move {
+                        assert_eq!(params.get("t").map(String::as_str), Some("search"));
+                        body
+                    }
+                }),
+            )
+            .route(
+                "/audio",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let body = torznab_ok("Audiobook.M4B", "3030");
+                    async move {
+                        assert_eq!(params.get("t").map(String::as_str), Some("search"));
+                        body
+                    }
+                }),
+            )
+            .route(
+                "/book",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let body = torznab_ok("Book.EPUB", "7000");
+                    async move {
+                        assert_eq!(params.get("t").map(String::as_str), Some("search"));
+                        body
+                    }
+                }),
+            )
+            .route(
+                "/comics",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let body = torznab_ok("Comic.Manga.CBZ", "7030");
+                    async move {
+                        assert_eq!(params.get("t").map(String::as_str), Some("search"));
+                        body
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Direct infer_supported_kinds checks with strict sibling exclusions.
+        assert_eq!(infer_supported_kinds(&[3000]), vec![MediaKind::Music]);
+        assert_eq!(infer_supported_kinds(&[3010]), vec![MediaKind::Music]);
+        assert_eq!(infer_supported_kinds(&[3030]), vec![MediaKind::Audiobook]);
+        assert_eq!(
+            infer_supported_kinds(&[3000, 3030]),
+            vec![MediaKind::Music, MediaKind::Audiobook]
+        );
+        assert_eq!(infer_supported_kinds(&[7000]), vec![MediaKind::Book]);
+        assert_eq!(infer_supported_kinds(&[7020]), vec![MediaKind::Book]);
+        assert_eq!(
+            infer_supported_kinds(&[7030]),
+            vec![MediaKind::Comic, MediaKind::Manga]
+        );
+        assert_eq!(
+            infer_supported_kinds(&[7000, 7030]),
+            vec![MediaKind::Book, MediaKind::Comic, MediaKind::Manga]
+        );
+
+        // 2. Torznab URL builder preserves default t=search and narrows exact subcategories.
+        let adapter = TorznabAdapter::new(
+            IndexerConfig {
+                id: "mixed".into(),
+                name: "Mixed".into(),
+                kind: IndexerKind::Torznab,
+                url: format!("http://{addr}/comics"),
+                categories: vec![3000, 3030, 7000, 7030],
+                enabled: true,
+                ..Default::default()
+            },
+            Client::new(),
+        );
+        let audio_url = adapter
+            .build_search_url(&SearchQuery {
+                text: Some("Dune".into()),
+                kind: Some(MediaKind::Audiobook),
+                categories: vec![3030],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(audio_url.contains("t=search"));
+        assert!(audio_url.contains("cat=3030"));
+        let manga_url = adapter
+            .build_search_url(&SearchQuery {
+                text: Some("Akira".into()),
+                kind: Some(MediaKind::Manga),
+                categories: vec![7030],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(manga_url.contains("t=search"));
+        assert!(manga_url.contains("cat=7030"));
+
+        // 3. Hub routing enforces strict sibling isolation before and after provider rotation.
+        let make_cfg = |id: &str, path: &str, cats: Vec<u32>| IndexerConfig {
+            id: id.into(),
+            name: id.into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}{path}"),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            priority: 1,
+            categories: cats,
+            hunt_enabled: true,
+            ..Default::default()
+        };
+
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+        hub.upsert_runtime_indexer(make_cfg("music-idx", "/music", vec![3000]))
+            .await;
+        hub.upsert_runtime_indexer(make_cfg("audio-idx", "/audio", vec![3030]))
+            .await;
+        hub.upsert_runtime_indexer(make_cfg("book-idx", "/book", vec![7000]))
+            .await;
+        hub.upsert_runtime_indexer(make_cfg("comics-idx", "/comics", vec![7030]))
+            .await;
+
+        let music_rep = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Music),
+                categories: vec![3000],
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(music_rep.queried_indexers, vec!["music-idx"]);
+
+        let audio_rep = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Audiobook),
+                categories: vec![3030],
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(audio_rep.queried_indexers, vec!["audio-idx"]);
+
+        let book_rep = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Book),
+                categories: vec![7000],
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(book_rep.queried_indexers, vec!["book-idx"]);
+
+        let comic_rep = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Comic),
+                categories: vec![7030],
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(comic_rep.queried_indexers, vec!["comics-idx"]);
+
+        let manga_rep = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Manga),
+                categories: vec![7030],
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(manga_rep.queried_indexers, vec!["comics-idx"]);
+
+        // Rotate music-idx -> [3030] and book-idx -> [7030] and verify updated scopes.
+        hub.patch_runtime_indexer(
+            "music-idx",
+            RuntimeIndexerPatch {
+                categories: Some(vec![3030]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        hub.patch_runtime_indexer(
+            "book-idx",
+            RuntimeIndexerPatch {
+                categories: Some(vec![7030]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let music_after = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Music),
+                categories: vec![3000],
+                ..Default::default()
+            })
+            .await;
+        assert!(music_after.queried_indexers.is_empty());
+
+        let mut audio_after = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Audiobook),
+                categories: vec![3030],
+                ..Default::default()
+            })
+            .await;
+        audio_after.queried_indexers.sort();
+        assert_eq!(audio_after.queried_indexers, vec!["audio-idx", "music-idx"]);
+
+        let book_after = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Book),
+                categories: vec![7000],
+                ..Default::default()
+            })
+            .await;
+        assert!(book_after.queried_indexers.is_empty());
+
+        let mut manga_after = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                kind: Some(MediaKind::Manga),
+                categories: vec![7030],
+                ..Default::default()
+            })
+            .await;
+        manga_after.queried_indexers.sort();
+        assert_eq!(manga_after.queried_indexers, vec!["book-idx", "comics-idx"]);
+    }
+
+    #[tokio::test]
+    async fn torznab_xml_code_100_auth_backoff_and_untrusted_description_classification() {
+        use axum::{extract::Query, routing::get, Router};
+        use std::sync::atomic::AtomicU8;
+        use tokio::net::TcpListener;
+
+        // Classification ignores untrusted descriptions and transient parse errors.
+        assert!(is_permanent_auth_error(
+            "indexer error (tz): torznab error 100: Incorrect user credentials"
+        ));
+        assert!(is_permanent_auth_error(
+            "indexer error (tz): torznab error 100"
+        ));
+        assert!(!is_permanent_auth_error(
+            "indexer error (tz): torznab error 500: Request limit reached (invalid api key)"
+        ));
+        assert!(!is_permanent_auth_error(
+            "indexer error (tz): torznab error 500: protocol/policy violation: BTN API IP approval required (-32004): rejected"
+        ));
+        assert!(!is_permanent_auth_error(
+            "indexer error (tz): torznab error 200: Missing parameter (invalid api credentials)"
+        ));
+        assert!(!is_permanent_auth_error(
+            "parse error: torznab xml parse failed for tz: invalid api key"
+        ));
+
+        let auth_hits = Arc::new(AtomicUsize::new(0));
+        let auth_hits_srv = Arc::clone(&auth_hits);
+        let non_auth_mode = Arc::new(AtomicU8::new(0)); // 0=quota 500, 1=bad query 200, 2=malformed XML
+        let non_auth_mode_srv = Arc::clone(&non_auth_mode);
+
+        let app = Router::new()
+            .route(
+                "/auth-err",
+                get(move |Query(_params): Query<HashMap<String, String>>| {
+                    let hits = Arc::clone(&auth_hits_srv);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        // HTTP 200 with XML error code=100 echoing the secret key in description.
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+                           <error code="100" description="Incorrect user credentials for key super-secret-key-100 http://127.0.0.1/api?apikey=super-secret-key-100"/>"#
+                    }
+                }),
+            )
+            .route(
+                "/non-auth",
+                get(move || {
+                    let mode = Arc::clone(&non_auth_mode_srv);
+                    async move {
+                        match mode.load(Ordering::SeqCst) {
+                            0 => r#"<?xml version="1.0"?><error code="500" description="Request limit reached (invalid api key)"/>"#,
+                            1 => r#"<?xml version="1.0"?><error code="200" description="Missing parameter (invalid api credentials)"/>"#,
+                            _ => r#"<rss version="2.0"><channel><item><title>Truncated"#,
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "nzb-auth".into(),
+            name: "Newznab Auth".into(),
+            kind: IndexerKind::Newznab,
+            url: format!("http://{addr}/auth-err"),
+            api_key: Some(SecretString::new("super-secret-key-100")),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            ..Default::default()
+        })
+        .await;
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "tz-nonauth".into(),
+            name: "Torznab NonAuth".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/non-auth"),
+            api_key: Some(SecretString::new("non-auth-secret")),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            ..Default::default()
+        })
+        .await;
+
+        // 1. test_indexer on HTTP 200 code=100 triggers permanent auth backoff without leaking secret.
+        let test_err = hub.test_indexer("nzb-auth").await.unwrap_err().to_string();
+        assert!(test_err.contains("torznab error 100"));
+        assert!(!test_err.contains("super-secret-key-100"));
+        let st_after_test = hub.list_status().await;
+        let nzb_st = st_after_test.iter().find(|s| s.id == "nzb-auth").unwrap();
+        let open_until = nzb_st
+            .circuit_open_until
+            .expect("code=100 in test_connection must open permanent auth backoff");
+        assert!((open_until - Utc::now()).num_seconds() > 21_000);
+        assert!(!nzb_st
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("super-secret-key-100"));
+
+        // Subsequent search is blocked by the open auth circuit breaker without hitting remote.
+        let hits_before = auth_hits.load(Ordering::SeqCst);
+        let blocked = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["nzb-auth".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(auth_hits.load(Ordering::SeqCst), hits_before);
+        assert!(blocked
+            .errors
+            .get("nzb-auth")
+            .is_some_and(|e| e.contains("circuit open")));
+
+        // 2. search() on HTTP 200 code=100 also triggers permanent auth backoff immediately.
+        hub.reset_circuit("nzb-auth").await.unwrap();
+        let search_err = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["nzb-auth".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(search_err.errors.get("nzb-auth").is_some_and(
+            |e| e.contains("torznab error 100") && !e.contains("super-secret-key-100")
+        ));
+        let hits_after_search = auth_hits.load(Ordering::SeqCst);
+        let search_blocked = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["nzb-auth".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(auth_hits.load(Ordering::SeqCst), hits_after_search);
+        assert!(search_blocked
+            .errors
+            .get("nzb-auth")
+            .is_some_and(|e| e.contains("circuit open")));
+
+        // 3. Quota (500), bad query (200), and transient parse errors never trigger auth backoff.
+        for mode_val in [0u8, 1u8, 2u8] {
+            non_auth_mode.store(mode_val, Ordering::SeqCst);
+            hub.reset_circuit("tz-nonauth").await.unwrap();
+            let _ = hub
+                .search(&SearchQuery {
+                    indexer_ids: vec!["tz-nonauth".into()],
+                    text: Some("Test".into()),
+                    ..Default::default()
+                })
+                .await;
+            let st = hub.list_status().await;
+            let nonauth_st = st.iter().find(|s| s.id == "tz-nonauth").unwrap();
+            assert!(
+                nonauth_st.circuit_open_until.is_none(),
+                "mode {mode_val} must not trigger permanent auth backoff"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_rotation_resets_only_stale_auth_backoff_preserving_quotas_rate_limits_and_other_providers(
+    ) {
+        use axum::{extract::Query, http::StatusCode, routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let app = Router::new()
+            .route(
+                "/tz-auth",
+                get(|Query(params): Query<HashMap<String, String>>| async move {
+                    if params.get("apikey").map(String::as_str) != Some("valid-new-key") {
+                        return (
+                            StatusCode::OK,
+                            r#"<?xml version="1.0"?><error code="100" description="Wrong API key"/>"#
+                                .to_string(),
+                        );
+                    }
+                    if params.get("t").map(String::as_str) == Some("caps") {
+                        return (
+                            StatusCode::OK,
+                            "<caps><searching><search available=\"yes\" supportedParams=\"q\"/></searching></caps>".to_string(),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        r#"<rss version="2.0"><channel><item><title>Rotated.OK.1080p</title><link>https://tz.test/dl/1</link></item></channel></rss>"#.to_string(),
+                    )
+                }),
+            )
+            .route(
+                "/tz-rate",
+                get(|| async { (StatusCode::TOO_MANY_REQUESTS, "rate limited") }),
+            )
+            .route(
+                "/tz-other",
+                get(|| async {
+                    r#"<?xml version="1.0"?><error code="100" description="Incorrect credentials"/>"#
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let hub = IndexerHub::from_configs(&[], db, EventBus::default()).unwrap();
+
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "tz-auth".into(),
+            name: "Auth Provider".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/tz-auth"),
+            api_key: Some(SecretString::new("stale-bad-key")),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 2,
+            max_queries_per_hour: Some(10),
+            interactive_reserve: Some(2),
+            ..Default::default()
+        })
+        .await;
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "tz-rate".into(),
+            name: "Rate Limited Provider".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/tz-rate"),
+            api_key: Some(SecretString::new("rate-key-1")),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 5,
+            ..Default::default()
+        })
+        .await;
+        hub.upsert_runtime_indexer(IndexerConfig {
+            id: "tz-other".into(),
+            name: "Other Provider".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/tz-other"),
+            api_key: Some(SecretString::new("other-bad-key")),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 5,
+            ..Default::default()
+        })
+        .await;
+
+        // Drive tz-auth and tz-other into permanent auth backoff, tz-rate into rate-limit backoff.
+        let _ = hub
+            .search(&SearchQuery {
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(9));
+
+        // Non-rotation patches (priority change, masked "***", or identical key) keep auth backoff.
+        for patch in [
+            RuntimeIndexerPatch {
+                priority: Some(5),
+                ..Default::default()
+            },
+            RuntimeIndexerPatch {
+                api_key: Some(SecretString::new("***")),
+                ..Default::default()
+            },
+            RuntimeIndexerPatch {
+                api_key: Some(SecretString::new("stale-bad-key")),
+                ..Default::default()
+            },
+        ] {
+            let st = hub.patch_runtime_indexer("tz-auth", patch).await.unwrap();
+            assert!(
+                st.circuit_open_until.is_some(),
+                "non-rotation patch must not clear auth backoff"
+            );
+        }
+
+        // Real credential rotation on tz-auth clears only its stale auth backoff.
+        let rotated_st = hub
+            .patch_runtime_indexer(
+                "tz-auth",
+                RuntimeIndexerPatch {
+                    api_key: Some(SecretString::new("valid-new-key")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(rotated_st.circuit_open_until.is_none());
+        assert_eq!(rotated_st.consecutive_failures, 0);
+        // Hourly quota usage is preserved across rotation.
+        assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(9));
+
+        // Revalidation succeeds immediately; second immediate search hits preserved burst=2 token bucket!
+        assert!(hub.test_indexer("tz-auth").await.is_ok());
+        let reval = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["tz-auth".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(reval.results.len(), 1);
+        assert_eq!(hub.remaining_hourly_quota("tz-auth").await, Some(8));
+
+        let rate_limited_after_rotate = hub
+            .search(&SearchQuery {
+                indexer_ids: vec!["tz-auth".into()],
+                text: Some("Test".into()),
+                ..Default::default()
+            })
+            .await;
+        assert!(rate_limited_after_rotate
+            .errors
+            .get("tz-auth")
+            .is_some_and(|e| e.contains("rate limited")));
+
+        // Unrelated provider tz-other retains its auth backoff.
+        let statuses = hub.list_status().await;
+        assert!(statuses
+            .iter()
+            .find(|s| s.id == "tz-other")
+            .unwrap()
+            .circuit_open_until
+            .is_some());
+
+        // Rotating credentials on tz-rate (in 429 rate-limit backoff, not auth) preserves backoff.
+        let rate_st = hub
+            .patch_runtime_indexer(
+                "tz-rate",
+                RuntimeIndexerPatch {
+                    api_key: Some(SecretString::new("rate-key-2")),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            rate_st.circuit_open_until.is_some(),
+            "credential rotation must not clear non-auth rate-limit backoff"
+        );
+    }
+
+    #[test]
+    fn credentials_rotated_detects_sensitive_extra_params_without_false_positives() {
+        let mut base = IndexerConfig {
+            id: "idx-1".into(),
+            name: "Test".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://example.test/api".into(),
+            api_key: Some(SecretString::new("key-1")),
+            extra_params: BTreeMap::from([
+                ("session_id".to_string(), "sess-1".to_string()),
+                ("category".to_string(), "movies".to_string()),
+            ]),
+            ..Default::default()
+        };
+
+        // Identical config and non-sensitive or whitespace/empty-only changes do not count as rotation.
+        assert!(!credentials_rotated(&base, &base));
+
+        let mut non_sensitive = base.clone();
+        non_sensitive
+            .extra_params
+            .insert("category".to_string(), "tv".to_string());
+        non_sensitive
+            .extra_params
+            .insert("session_id".to_string(), "  sess-1  ".to_string());
+        non_sensitive
+            .extra_params
+            .insert("bearer".to_string(), "   ".to_string());
+        assert!(!credentials_rotated(&base, &non_sensitive));
+
+        // Changing a sensitive extra param value counts as rotation.
+        let mut rotated_sensitive = base.clone();
+        rotated_sensitive
+            .extra_params
+            .insert("session_id".to_string(), "sess-2".to_string());
+        assert!(credentials_rotated(&base, &rotated_sensitive));
+
+        // Adding a non-empty sensitive extra param counts as rotation.
+        base.extra_params
+            .insert("bearer".to_string(), "tok-1".to_string());
+        assert!(credentials_rotated(&non_sensitive, &base));
+    }
+
+    #[test]
+    fn torznab_and_newznab_parsers_flag_repeated_attr_conflicts_and_malformed_ids_without_opaque_collision(
+    ) {
+        let torznab_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
+          <channel>
+            <item>
+              <title>Artist - Album [FLAC]</title>
+              <link>https://tz.test/dl/1.torrent</link>
+              <torznab:attr name="musicbrainz_recording_id" value="550E8400-E29B-41D4-A716-446655440000" />
+              <torznab:attr name="recording_id" value="550e8400-e29b-41d4-a716-446655440000" />
+              <torznab:attr name="foreign_release_id" value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" />
+              <torznab:attr name="mb_release_id" value="ffffffff-bbbb-cccc-dddd-eeeeeeeeeeee" />
+              <torznab:attr name="foreign_release_id" value="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" />
+              <torznab:attr name="release_id" value="12345" />
+              <torznab:attr name="trackid" value="67890" />
+              <torznab:attr name="language" value="EN" />
+              <torznab:attr name="lang" value="FR" />
+              <torznab:attr name="medium" value="CD" />
+              <torznab:attr name="media" value="Vinyl" />
+              <torznab:attr name="format" value="FLAC" />
+            </item>
+          </channel>
+        </rss>"#;
+
+        let tz_items =
+            TorznabAdapter::parse_torznab_xml("tz-1", "Torznab", "torrent", torznab_xml).unwrap();
+        assert_eq!(tz_items.len(), 1);
+        let tz = &tz_items[0];
+        assert_eq!(
+            tz.extra.get("recording_id").map(String::as_str),
+            Some("550e8400-e29b-41d4-a716-446655440000")
+        );
+        assert!(!tz.extra.contains_key("conflict_recording_id"));
+        assert_eq!(tz.extra.get("foreign_release_id"), None);
+        assert!(tz.extra.contains_key("conflict_foreign_release_id"));
+        assert_eq!(tz.extra.get("foreign_track_id"), None);
+        assert!(!tz.extra.contains_key("conflict_foreign_track_id"));
+        assert_eq!(
+            tz.extra.get("release_id").map(String::as_str),
+            Some("12345")
+        );
+        assert_eq!(tz.extra.get("trackid").map(String::as_str), Some("67890"));
+        assert_eq!(tz.extra.get("language"), None);
+        assert!(tz.extra.contains_key("conflict_language"));
+        assert_eq!(tz.extra.get("medium"), None);
+        assert!(tz.extra.contains_key("conflict_medium"));
+        assert_eq!(tz.extra.get("format").map(String::as_str), Some("FLAC"));
+
+        let newznab_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:newznab="http://www.newznab.com/schemas/2010/feeds/attributes/">
+          <channel>
+            <item>
+              <title>Example Book [EPUB]</title>
+              <link>https://nzb.test/dl/1.nzb</link>
+              <newznab:attr name="recording_id" value="not-a-uuid" />
+              <newznab:attr name="recording_id" value="550e8400-e29b-41d4-a716-446655440000" />
+              <newznab:attr name="edition_asin" value="b08n5wrwnw" />
+              <newznab:attr name="asin" value="BAD" />
+              <newznab:attr name="edition_asin" value="b08n5wrwnw" />
+              <newznab:attr name="isbn-13" value="978-0-306-40615-7" />
+              <newznab:attr name="isbn10" value="0306406159" />
+              <newznab:attr name="foreign_track_id" value="00000000-0000-0000-0000-000000000000" />
+            </item>
+          </channel>
+        </rss>"#;
+
+        let nzb_items =
+            TorznabAdapter::parse_torznab_xml("nzb-1", "Newznab", "usenet", newznab_xml).unwrap();
+        assert_eq!(nzb_items.len(), 1);
+        let nzb = &nzb_items[0];
+        assert_eq!(nzb.extra.get("recording_id"), None);
+        assert!(nzb.extra.contains_key("conflict_recording_id"));
+        assert_eq!(nzb.extra.get("asin"), None);
+        assert!(nzb.extra.contains_key("conflict_asin"));
+        assert_eq!(nzb.extra.get("isbn"), None);
+        assert!(nzb.extra.contains_key("conflict_isbn"));
+        assert_eq!(nzb.extra.get("foreign_track_id"), None);
+        assert!(nzb.extra.contains_key("conflict_foreign_track_id"));
+    }
+
+    #[tokio::test]
+    async fn w07_exit_controllable_clock_arbitration_reserve_cooldown_and_restart() {
+        use axum::{extract::Query, http::StatusCode, routing::get, Router};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-14T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(ControllableIndexerClock::new(t0));
+        let shared_hits = Arc::new(AtomicUsize::new(0));
+        let nohunt_hits = Arc::new(AtomicUsize::new(0));
+        let fail_shared = Arc::new(AtomicBool::new(false));
+        let arrival_order = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let hold_started = Arc::new(tokio::sync::Notify::new());
+        let hold_release = Arc::new(tokio::sync::Notify::new());
+
+        let shared_hits_r = Arc::clone(&shared_hits);
+        let fail_shared_r = Arc::clone(&fail_shared);
+        let nohunt_hits_r = Arc::clone(&nohunt_hits);
+        let order_r = Arc::clone(&arrival_order);
+        let hold_started_r = Arc::clone(&hold_started);
+        let hold_release_r = Arc::clone(&hold_release);
+
+        let app = Router::new()
+            .route(
+                "/shared",
+                get(move || {
+                    let hits = Arc::clone(&shared_hits_r);
+                    let fail = Arc::clone(&fail_shared_r);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        if fail.load(AtomicOrdering::SeqCst) {
+                            return (StatusCode::BAD_GATEWAY, "upstream 502".to_string());
+                        }
+                        (
+                            StatusCode::OK,
+                            r#"<rss version="2.0"><channel><item>
+                                <title>Shared.Tracker.Item.1080p</title>
+                                <link>https://shared.test/dl/1.torrent</link>
+                            </item></channel></rss>"#
+                                .to_string(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/nohunt",
+                get(move || {
+                    nohunt_hits_r.fetch_add(1, AtomicOrdering::SeqCst);
+                    async { r#"<rss version="2.0"><channel></channel></rss>"# }
+                }),
+            )
+            .route(
+                "/priority",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let order = Arc::clone(&order_r);
+                    let started = Arc::clone(&hold_started_r);
+                    let release = Arc::clone(&hold_release_r);
+                    async move {
+                        let q = params.get("q").cloned().unwrap_or_default();
+                        if q == "hold" {
+                            started.notify_one();
+                            release.notified().await;
+                        } else {
+                            order.lock().await.push(q);
+                        }
+                        r#"<rss version="2.0"><channel></channel></rss>"#
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db_path = std::env::temp_dir().join(format!("monarr-w07-quota-{}.db", Uuid::new_v4()));
+
+        let shared_tv = IndexerConfig {
+            id: "shared-tv".into(),
+            name: "Shared TV".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/shared"),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 1,
+            priority: 10,
+            categories: vec![5000],
+            max_queries_per_hour: Some(4),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+            extra_params: BTreeMap::from([("tracker_scope".into(), "alpha".into())]),
+            ..Default::default()
+        };
+        let shared_mv = IndexerConfig {
+            id: "shared-mv".into(),
+            name: "Shared Movie".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/shared"),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 1,
+            priority: 10,
+            categories: vec![2000],
+            max_queries_per_hour: Some(4),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+            extra_params: BTreeMap::from([("tracker_scope".into(), "alpha".into())]),
+            ..Default::default()
+        };
+        let nohunt_mv = IndexerConfig {
+            id: "nohunt-mv".into(),
+            name: "NoHunt Movie".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/nohunt"),
+            enabled: true,
+            requests_per_minute: 60,
+            burst: 5,
+            priority: 20,
+            categories: vec![2000],
+            max_queries_per_hour: Some(50),
+            interactive_reserve: Some(2),
+            hunt_enabled: false,
+            ..Default::default()
+        };
+        let cfgs = vec![shared_tv, shared_mv, nohunt_mv];
+        let events = EventBus::default();
+        let mut rx = events.subscribe();
+
+        {
+            let db = Database::open(&db_path).unwrap();
+            let hub = IndexerHub::from_configs_with_clock(
+                &cfgs,
+                db.clone(),
+                events.clone(),
+                Arc::clone(&clock) as Arc<dyn IndexerClock>,
+            )
+            .unwrap();
+
+            // 1. RssSync uses 1/4 shared tracker slot on shared-mv (+1 on nohunt-mv). Remaining=3.
+            let r1 = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Arrival".into()),
+                        kind: Some(MediaKind::Movie),
+                        categories: vec![2000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::RssSync,
+                )
+                .await;
+            assert!(r1.errors.is_empty());
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(nohunt_hits.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(hub.remaining_hourly_quota("shared-tv").await, Some(3));
+            assert_eq!(hub.remaining_hourly_quota("shared-mv").await, Some(3));
+
+            clock.advance_secs(1);
+
+            // 2. BacklogHunt on shared-tv uses 2/4 (remaining drops from 3 to 2 == interactive_reserve).
+            let r2 = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Show".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert!(
+                !r2.errors.contains_key("shared-tv"),
+                "shared-tv should succeed in r2: {:?}",
+                r2.errors
+            );
+            assert!(
+                r2.errors
+                    .get("nohunt-mv")
+                    .is_some_and(|e| e.contains("disabled")),
+                "nohunt-mv should skip hunt_enabled=false: {:?}",
+                r2.errors
+            );
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 2);
+            assert_eq!(hub.remaining_hourly_quota("shared-tv").await, Some(2));
+            assert_eq!(hub.remaining_hourly_quota("shared-mv").await, Some(2));
+
+            // Refill shared-tv burst to 1.0 before reserve rejection test.
+            clock.advance_secs(1);
+
+            // 3. Second BacklogHunt on shared-tv yields at reserve=2 -> 0 HTTP hits AND 0 burst wasted!
+            let r3_yielded = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Show".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert!(r3_yielded
+                .errors
+                .get("shared-tv")
+                .is_some_and(|e| e.contains("yielded for")));
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 2);
+
+            // At exact SAME clock timestamp (+0ms), Interactive immediately succeeds using the UNBURNT burst token!
+            let r4_interactive = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Show".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert!(
+                r4_interactive.errors.is_empty(),
+                "burst must not be burned by reserve yield: {:?}",
+                r4_interactive.errors
+            );
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 3);
+            assert_eq!(hub.remaining_hourly_quota("shared-tv").await, Some(1));
+
+            // 4. BacklogHunt on Movie skips hunt_enabled=false (0 hits) and yields shared-mv on reserve.
+            let r5_mv_hunt = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Movie".into()),
+                        kind: Some(MediaKind::Movie),
+                        categories: vec![2000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await;
+            assert_eq!(nohunt_hits.load(AtomicOrdering::SeqCst), 1);
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 3);
+            assert!(r5_mv_hunt
+                .errors
+                .get("shared-mv")
+                .is_some_and(|e| e.contains("yielded for")));
+
+            // Interactive consumes final shared slot 4/4 via shared-mv, then hourly exhaustion blocks without burning burst.
+            clock.advance_secs(1);
+            let r6_last = hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Last".into()),
+                        kind: Some(MediaKind::Movie),
+                        categories: vec![2000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert!(r6_last.errors.is_empty());
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 4);
+            assert_eq!(hub.remaining_hourly_quota("shared-tv").await, Some(0));
+            assert_eq!(hub.remaining_hourly_quota("shared-mv").await, Some(0));
+        }
+
+        // 5. Simulated restart: new DB + IndexerHub preserves exhausted shared quota, and +3601s recovers it cleanly!
+        {
+            let db2 = Database::open(&db_path).unwrap();
+            let hub2 = IndexerHub::from_configs_with_clock(
+                &cfgs,
+                db2,
+                EventBus::default(),
+                Arc::clone(&clock) as Arc<dyn IndexerClock>,
+            )
+            .unwrap();
+            assert_eq!(hub2.remaining_hourly_quota("shared-tv").await, Some(0));
+            let blocked = hub2
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Blocked".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert!(blocked
+                .errors
+                .get("shared-tv")
+                .is_some_and(|e| e.contains("hourly quota exhausted")));
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 4);
+
+            // Advance controllable clock past 1h window -> burst also still intact!
+            clock.advance_secs(3601);
+            let recovered = hub2
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Recovered".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert!(recovered.errors.is_empty());
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), 5);
+        }
+
+        // 6. ProviderGateCore breaker trips on 3 consecutive 502s and recovers after clock advance past 30s.
+        {
+            let db3 = Database::open_in_memory().unwrap();
+            let hub3 = IndexerHub::from_configs_with_clock(
+                &[cfgs[0].clone()],
+                db3,
+                events.clone(),
+                Arc::clone(&clock) as Arc<dyn IndexerClock>,
+            )
+            .unwrap();
+            fail_shared.store(true, AtomicOrdering::SeqCst);
+            for _ in 0..3 {
+                clock.advance_secs(2);
+                let res = hub3
+                    .search_with_intent(
+                        &SearchQuery {
+                            text: Some("Fail".into()),
+                            kind: Some(MediaKind::Tv),
+                            categories: vec![5000],
+                            ..Default::default()
+                        },
+                        IndexerSearchIntent::Interactive,
+                    )
+                    .await;
+                assert!(res.errors.contains_key("shared-tv"));
+            }
+            let hits_at_open = shared_hits.load(AtomicOrdering::SeqCst);
+            clock.advance_secs(10);
+            let skipped = hub3
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Skipped".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert!(skipped
+                .errors
+                .get("shared-tv")
+                .is_some_and(|e| e.contains("circuit open")));
+            assert_eq!(shared_hits.load(AtomicOrdering::SeqCst), hits_at_open);
+
+            // Advance past 30s cooldown -> clears circuit breaker and recovers health event.
+            fail_shared.store(false, AtomicOrdering::SeqCst);
+            clock.advance_secs(25);
+            let healed = hub3
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("Healed".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                )
+                .await;
+            assert!(healed.errors.is_empty());
+            assert_eq!(healed.results.len(), 1);
+            let mut saw_unhealthy = false;
+            let mut saw_healthy = false;
+            while let Ok(ev) = rx.try_recv() {
+                if let MonarrEvent::IndexerHealthChanged {
+                    indexer_id,
+                    healthy,
+                    ..
+                } = ev
+                {
+                    if indexer_id == "shared-tv" {
+                        if healthy {
+                            saw_healthy = true;
+                        } else {
+                            saw_unhealthy = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_unhealthy && saw_healthy);
+        }
+
+        // 7. Strict arbiter priority order: Interactive > RacerAnnounce > RssSync > BacklogHunt > CrossSeed.
+        let prio_cfg = IndexerConfig {
+            id: "prio-idx".into(),
+            name: "Priority".into(),
+            kind: IndexerKind::Torznab,
+            url: format!("http://{addr}/priority"),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            priority: 1,
+            categories: vec![5000],
+            max_queries_per_hour: Some(50),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+            ..Default::default()
+        };
+        let prio_hub = Arc::new(
+            IndexerHub::from_configs_with_clock(
+                &[prio_cfg],
+                Database::open_in_memory().unwrap(),
+                EventBus::default(),
+                Arc::clone(&clock) as Arc<dyn IndexerClock>,
+            )
+            .unwrap(),
+        );
+        let holder_hub = Arc::clone(&prio_hub);
+        let holder = tokio::spawn(async move {
+            holder_hub
+                .search_with_intent(
+                    &SearchQuery {
+                        text: Some("hold".into()),
+                        kind: Some(MediaKind::Tv),
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::CrossSeed,
+                )
+                .await
+        });
+        hold_started.notified().await;
+
+        let intents = [
+            ("q_cross", IndexerSearchIntent::CrossSeed),
+            ("q_backlog", IndexerSearchIntent::BacklogHunt),
+            ("q_rss", IndexerSearchIntent::RssSync),
+            ("q_racer", IndexerSearchIntent::RacerAnnounce),
+            ("q_interactive", IndexerSearchIntent::Interactive),
+        ];
+        let mut waiters = Vec::new();
+        for (q_str, intent) in intents {
+            let h = Arc::clone(&prio_hub);
+            waiters.push(tokio::spawn(async move {
+                h.search_with_intent(
+                    &SearchQuery {
+                        text: Some(q_str.into()),
+                        kind: Some(MediaKind::Tv),
+                        ..Default::default()
+                    },
+                    intent,
+                )
+                .await
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        hold_release.notify_one();
+        let _ = holder.await;
+        for w in waiters {
+            let _ = w.await;
+        }
+        assert_eq!(
+            *arrival_order.lock().await,
+            vec!["q_interactive", "q_racer", "q_rss", "q_backlog", "q_cross"]
+        );
+    }
+
+    #[tokio::test]
+    async fn w07_exit_multipage_cardigann_send_boundary_dedup_and_cancel() {
+        use axum::{
+            extract::Query,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+            Router,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+
+        let login_hits = Arc::new(AtomicUsize::new(0));
+        let page1_hits = Arc::new(AtomicUsize::new(0));
+        let page2_hits = Arc::new(AtomicUsize::new(0));
+        let page3_hits = Arc::new(AtomicUsize::new(0));
+        let page1_entered = Arc::new(tokio::sync::Notify::new());
+        let page1_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let base_holder = Arc::new(std::sync::Mutex::new(String::new()));
+
+        let login_hits_r = Arc::clone(&login_hits);
+        let p1_r = Arc::clone(&page1_hits);
+        let p2_r = Arc::clone(&page2_hits);
+        let p3_r = Arc::clone(&page3_hits);
+        let p1_entered_r = Arc::clone(&page1_entered);
+        let p1_delay_r = Arc::clone(&page1_delay_ms);
+        let base_r = Arc::clone(&base_holder);
+
+        let app = Router::new()
+            .route(
+                "/login.php",
+                post(move || {
+                    login_hits_r.fetch_add(1, AtomicOrdering::SeqCst);
+                    async {
+                        (
+                            StatusCode::OK,
+                            [("set-cookie", "sid=cardigann_w07; Path=/; HttpOnly")],
+                            "ok",
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/api/search",
+                get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                    let p1 = Arc::clone(&p1_r);
+                    let p2 = Arc::clone(&p2_r);
+                    let p3 = Arc::clone(&p3_r);
+                    let entered = Arc::clone(&p1_entered_r);
+                    let delay = Arc::clone(&p1_delay_r);
+                    let base = base_r.lock().unwrap().clone();
+                    async move {
+                        let cookie = headers
+                            .get("cookie")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if !cookie.contains("sid=cardigann_w07") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({"error": "unauthorized"})),
+                            );
+                        }
+                        match q.get("page").map(String::as_str) {
+                            Some("2") => {
+                                p2.fetch_add(1, AtomicOrdering::SeqCst);
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "results": [
+                                            { "name": "Show.Dup.1080p", "dl": "dup.torrent", "bytes": 1000, "seeders": 9 },
+                                            { "name": "Show.S01E02.1080p", "dl": "2.torrent", "bytes": 2000, "seeders": 7 }
+                                        ],
+                                        "next_url": format!("{base}/api/search?page=3")
+                                    })),
+                                )
+                            }
+                            Some("3") => {
+                                p3.fetch_add(1, AtomicOrdering::SeqCst);
+                                // Duplicate body + cycle back to page=2: both cycle and duplicate guards stop cleanly.
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "results": [
+                                            { "name": "Show.S01E02.1080p", "dl": "2.torrent", "bytes": 2000, "seeders": 7 }
+                                        ],
+                                        "next_url": format!("{base}/api/search?page=2")
+                                    })),
+                                )
+                            }
+                            _ => {
+                                p1.fetch_add(1, AtomicOrdering::SeqCst);
+                                let d = delay.load(AtomicOrdering::SeqCst);
+                                if d > 0 {
+                                    entered.notify_one();
+                                    tokio::time::sleep(std::time::Duration::from_millis(d)).await;
+                                }
+                                (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "results": [
+                                            { "name": "Show.S01E01.1080p", "dl": "1.torrent", "bytes": 1500, "seeders": 12 },
+                                            { "name": "Show.Dup.1080p", "dl": "dup.torrent", "bytes": 1000, "seeders": 9 }
+                                        ],
+                                        "next_url": format!("{base}/api/search?page=2")
+                                    })),
+                                )
+                            }
+                        }
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        *base_holder.lock().unwrap() = base.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let yaml = r#"
+id: cardigann-w07
+name: Cardigann W07
+type: public
+caps:
+  categorymappings:
+    - { id: tv, cat: TV, desc: TV }
+login:
+  path: login.php
+  method: post
+  inputs:
+    username: "{{ .Config.username }}"
+    password: "{{ .Config.password }}"
+search:
+  paths:
+    - path: api/search
+      categories: [tv]
+      response:
+        type: json
+  inputs:
+    q: "{{ .Keywords }}"
+  rows:
+    selector: results
+    next:
+      selector: next_url
+  fields:
+    title:
+      selector: name
+    download:
+      selector: dl
+      filters:
+        - name: prepend
+          args: "/torrents/"
+    size:
+      selector: bytes
+    seeders:
+      selector: seeders
+    category:
+      text: tv
+"#;
+        let t0 = chrono::DateTime::parse_from_rfc3339("2026-12-14T13:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let clock = Arc::new(ControllableIndexerClock::new(t0));
+
+        let mut base_cfg = IndexerConfig {
+            id: "cg-w07".into(),
+            name: "CG W07".into(),
+            kind: IndexerKind::Torznab,
+            url: base.clone(),
+            api_user: Some(SecretString::new("alice")),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 20,
+            priority: 1,
+            categories: vec![5000],
+            max_queries_per_hour: Some(10),
+            interactive_reserve: Some(2),
+            hunt_enabled: true,
+            ..Default::default()
+        };
+        base_cfg
+            .extra_params
+            .insert("password".into(), "hunter2".into());
+        base_cfg
+            .extra_params
+            .insert("cardigann_yaml".into(), yaml.into());
+
+        // 1. Send-boundary quota charges login + 3 pages (4 total), dedups Show.Dup, and breaks cycle cleanly.
+        let hub1 = IndexerHub::from_configs_with_clock(
+            &[base_cfg.clone()],
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+            Arc::clone(&clock) as Arc<dyn IndexerClock>,
+        )
+        .unwrap();
+        let rep1 = hub1
+            .search_with_intent(
+                &SearchQuery {
+                    text: Some("Show".into()),
+                    kind: Some(MediaKind::Tv),
+                    categories: vec![5000],
+                    ..Default::default()
+                },
+                IndexerSearchIntent::Interactive,
+            )
+            .await;
+        assert!(rep1.errors.is_empty(), "{:?}", rep1.errors);
+        assert_eq!(rep1.results.len(), 3);
+        assert_eq!(login_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(page1_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(page2_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(page3_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hub1.remaining_hourly_quota("cg-w07").await, Some(6));
+
+        // 2. Cap=4, reserve=2: login (1) + page1 (1) drops remaining to reserve=2 -> page2 gracefully omitted, page1 items preserved!
+        let mut cap_cfg = base_cfg.clone();
+        cap_cfg.id = "cg-w07-cap".into();
+        cap_cfg.max_queries_per_hour = Some(4);
+        cap_cfg.interactive_reserve = Some(2);
+        let hub2 = IndexerHub::from_configs_with_clock(
+            &[cap_cfg],
+            Database::open_in_memory().unwrap(),
+            EventBus::default(),
+            Arc::clone(&clock) as Arc<dyn IndexerClock>,
+        )
+        .unwrap();
+        let rep2 = hub2
+            .search_with_intent(
+                &SearchQuery {
+                    text: Some("Show".into()),
+                    kind: Some(MediaKind::Tv),
+                    categories: vec![5000],
+                    ..Default::default()
+                },
+                IndexerSearchIntent::BacklogHunt,
+            )
+            .await;
+        assert!(rep2.errors.is_empty(), "{:?}", rep2.errors);
+        assert_eq!(rep2.results.len(), 2);
+        assert_eq!(login_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(page1_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(page2_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hub2.remaining_hourly_quota("cg-w07-cap").await, Some(2));
+
+        // 3. CancellationToken mid-pagination aborts cleanly before page 2 without tripping circuit breaker.
+        page1_delay_ms.store(40, AtomicOrdering::SeqCst);
+        let mut cancel_cfg = base_cfg;
+        cancel_cfg.id = "cg-w07-cancel".into();
+        let hub3 = Arc::new(
+            IndexerHub::from_configs_with_clock(
+                &[cancel_cfg],
+                Database::open_in_memory().unwrap(),
+                EventBus::default(),
+                Arc::clone(&clock) as Arc<dyn IndexerClock>,
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+        let hub3_clone = Arc::clone(&hub3);
+        let task = tokio::spawn(async move {
+            hub3_clone
+                .search_with_intent_and_cancel(
+                    &SearchQuery {
+                        text: Some("Show".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::Interactive,
+                    cancel_clone,
+                )
+                .await
+        });
+        page1_entered.notified().await;
+        cancel.cancel();
+        let rep3 = task.await.unwrap();
+        assert!(rep3
+            .errors
+            .get("cg-w07-cancel")
+            .is_some_and(|e| e.contains("cancelled")));
+        assert_eq!(page2_hits.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(hub3.remaining_hourly_quota("cg-w07-cancel").await, Some(8));
+    }
+
+    #[tokio::test]
+    async fn w07_exit_irc_announce_latency_and_matching_under_backlog_load() {
+        use axum::{
+            extract::Query,
+            routing::{get, post},
+            Json, Router,
+        };
+        use monarr_core::irc_locator::AnnounceDownloadResolver;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use tokio::net::TcpListener;
+
+        let sample_torrent = b"d8:announce19:http://tr.test/ann4:infod4:name4:ircxee".to_vec();
+        let backlog_hits = Arc::new(AtomicUsize::new(0));
+        let rpc_hits = Arc::new(AtomicUsize::new(0));
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let first_backlog_entered = Arc::new(tokio::sync::Notify::new());
+        let addr_holder = Arc::new(std::sync::Mutex::new(String::new()));
+
+        let backlog_r = Arc::clone(&backlog_hits);
+        let rpc_r = Arc::clone(&rpc_hits);
+        let dl_r = Arc::clone(&dl_hits);
+        let entered_r = Arc::clone(&first_backlog_entered);
+        let addr_r = Arc::clone(&addr_holder);
+        let torrent_r = sample_torrent.clone();
+
+        let app = Router::new()
+            .route(
+                "/rpc",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let rpc_c = Arc::clone(&rpc_r);
+                    let bl_c = Arc::clone(&backlog_r);
+                    let entered = Arc::clone(&entered_r);
+                    let base = addr_r.lock().unwrap().clone();
+                    async move {
+                        rpc_c.fetch_add(1, AtomicOrdering::SeqCst);
+                        let filter = &body["params"][1];
+                        let is_id_lookup = filter.get("id").is_some();
+                        let is_hash_lookup = filter.get("hash").is_some();
+                        if !is_id_lookup && !is_hash_lookup {
+                            if bl_c.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                                entered.notify_one();
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        }
+                        Json(serde_json::json!({
+                            "id": body["id"],
+                            "result": {
+                                "results": "1",
+                                "torrents": {
+                                    "9911": {
+                                        "TorrentID": "9911",
+                                        "ReleaseName": "Severance.S02E01.1080p.WEB-DL-NTb",
+                                        "InfoHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                        "Size": "1073741824",
+                                        "Seeders": "42",
+                                        "Leechers": "2",
+                                        "DownloadURL": format!("{base}/torrents.php?action=download&id=9911&authkey=abc&torrent_pass=def"),
+                                        "Time": "1734177600",
+                                        "Category": "Episode"
+                                    }
+                                }
+                            },
+                            "error": null
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/torrents.php",
+                get(move |Query(_q): Query<HashMap<String, String>>| {
+                    dl_r.fetch_add(1, AtomicOrdering::SeqCst);
+                    let bytes = torrent_r.clone();
+                    async move { bytes }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+        *addr_holder.lock().unwrap() = base.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = IndexerConfig {
+            id: "btn-irc-w07".into(),
+            name: "BTN".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: format!("{base}/rpc"),
+            api_key: Some(SecretString::new("btn_key_w07_secret")),
+            enabled: true,
+            requests_per_minute: 600,
+            burst: 30,
+            priority: 1,
+            categories: vec![5000],
+            max_queries_per_hour: Some(20),
+            interactive_reserve: Some(5),
+            hunt_enabled: true,
+            ..Default::default()
+        };
+        let hub = Arc::new(
+            IndexerHub::from_configs(
+                &[cfg],
+                Database::open_in_memory().unwrap(),
+                EventBus::default(),
+            )
+            .unwrap(),
+        );
+
+        // Queue 4 slow BacklogHunt calls ahead (4 * 80ms = 320ms).
+        let mut bl_tasks = Vec::new();
+        for _ in 0..4 {
+            let h = Arc::clone(&hub);
+            bl_tasks.push(tokio::spawn(async move {
+                h.search_with_intent(
+                    &SearchQuery {
+                        text: Some("Backlog".into()),
+                        kind: Some(MediaKind::Tv),
+                        categories: vec![5000],
+                        ..Default::default()
+                    },
+                    IndexerSearchIntent::BacklogHunt,
+                )
+                .await
+            }));
+        }
+        first_backlog_entered.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // RacerAnnounce IRC TorrentId + InfoHash resolution preempts remaining backlog queue immediately!
+        let t_start = std::time::Instant::now();
+        let res_id = hub
+            .fetch_announced_torrent_bytes(
+                "irc://btn/torrent/9911",
+                crate::download::DEFAULT_MAX_TORRENT_BYTES,
+            )
+            .await
+            .expect("RacerAnnounce TorrentId must resolve under backlog pressure");
+        let id_elapsed = t_start.elapsed();
+        assert_eq!(res_id.bytes, sample_torrent);
+        assert!(
+            id_elapsed < std::time::Duration::from_millis(220),
+            "RacerAnnounce should preempt queued backlog within SLA, got {id_elapsed:?}",
+        );
+
+        let res_hash = hub
+            .fetch_announced_torrent_bytes(
+                "irc://btn/hash/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                crate::download::DEFAULT_MAX_TORRENT_BYTES,
+            )
+            .await
+            .expect("RacerAnnounce InfoHash must match via getTorrents filter");
+        assert_eq!(res_hash.bytes, sample_torrent);
+        assert_eq!(dl_hits.load(AtomicOrdering::SeqCst), 2);
+
+        for t in bl_tasks {
+            let _ = t.await;
+        }
+        assert_eq!(backlog_hits.load(AtomicOrdering::SeqCst), 4);
     }
 }

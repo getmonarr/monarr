@@ -139,7 +139,6 @@ pub struct FlareSolverrSolution {
 #[derive(Debug, Deserialize)]
 struct FlareSolverrWireResponse {
     status: Option<String>,
-    message: Option<String>,
     solution: Option<FlareSolverrWireSolution>,
 }
 
@@ -202,18 +201,14 @@ impl FlareSolverrClient {
     }
 
     pub fn cached_clearance_for_url(&self, target_url: &str) -> Option<CfClearanceEntry> {
-        let host = Url::parse(target_url)
-            .ok()?
-            .host_str()?
-            .to_ascii_lowercase();
-        self.cache.get(&host)
+        let origin = Url::parse(target_url).ok()?.origin().ascii_serialization();
+        self.cache.get(&origin)
     }
 
     pub fn invalidate_for_url(&self, target_url: &str) {
         if let Ok(parsed) = Url::parse(target_url) {
-            if let Some(host) = parsed.host_str() {
-                self.cache.invalidate(host);
-            }
+            self.cache
+                .invalidate(&parsed.origin().ascii_serialization());
         }
     }
 
@@ -285,15 +280,34 @@ impl FlareSolverrClient {
                 redact_url_secrets(target_url)
             ),
         })?;
-        let domain = parsed_target
-            .host_str()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
+        // A browser sidecar is a separate credential boundary. Never send
+        // it proxy credentials or reuse a clearance across egress routes.
+        let configured = cfg
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let proxy_url = proxy_url.map(str::trim).filter(|v| !v.is_empty());
+        if configured.is_some() && proxy_url.is_some() && configured != proxy_url {
+            return Err(MonarrError::Policy(
+                "conflicting solver proxy routes".into(),
+            ));
+        }
+        let proxy_url = configured.or(proxy_url);
+        if let Some(proxy) = proxy_url {
+            let endpoint = crate::validate_proxy_url(proxy).map_err(MonarrError::Policy)?;
+            if !endpoint.username().is_empty() || endpoint.password().is_some() {
+                return Err(MonarrError::Policy(
+                    "authenticated proxy cannot be delegated to FlareSolverr".into(),
+                ));
+            }
+        }
+        let domain = parsed_target.origin().ascii_serialization();
 
         let domain_lock = self.lock_for_domain(&domain);
         let _single_flight = domain_lock.lock().await;
 
-        if cmd == "request.get" {
+        if proxy_url.is_none() && cmd == "request.get" {
             if let Some(cached) = self.cache.get(&domain) {
                 return Ok(FlareSolverrSolution {
                     url: target_url.to_string(),
@@ -315,7 +329,7 @@ impl FlareSolverrClient {
         if let Some(data) = post_data {
             payload["postData"] = serde_json::Value::String(data.to_string());
         }
-        if let Some(purl) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(purl) = proxy_url {
             payload["proxy"] = serde_json::json!({ "url": purl });
         }
 
@@ -328,10 +342,7 @@ impl FlareSolverrClient {
             .await
             .map_err(|e| MonarrError::Indexer {
                 indexer: cfg.id.clone(),
-                message: format!(
-                    "FlareSolverr request failed ({}): {e}",
-                    redact_url_secrets(target_url)
-                ),
+                message: format!("FlareSolverr request failed: {}", e.without_url()),
             })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
@@ -343,9 +354,9 @@ impl FlareSolverrClient {
         let wire: FlareSolverrWireResponse =
             monarr_kernel::http::read_bounded_json(resp, crate::MAX_INDEXER_RESPONSE_BYTES)
                 .await
-                .map_err(|e| MonarrError::Indexer {
+                .map_err(|_| MonarrError::Indexer {
                     indexer: cfg.id.clone(),
-                    message: format!("FlareSolverr invalid JSON response: {e}"),
+                    message: "FlareSolverr invalid JSON response".into(),
                 })?;
         if !wire
             .status
@@ -354,16 +365,21 @@ impl FlareSolverrClient {
         {
             return Err(MonarrError::Indexer {
                 indexer: cfg.id.clone(),
-                message: format!(
-                    "FlareSolverr solve failed: {}",
-                    wire.message.unwrap_or_else(|| "unknown error".into())
-                ),
+                // Solver errors can echo the credential-bearing request URL.
+                message: "FlareSolverr solve failed".into(),
             });
         }
         let sol = wire.solution.ok_or_else(|| MonarrError::Indexer {
             indexer: cfg.id.clone(),
             message: "FlareSolverr returned ok without solution".into(),
         })?;
+        if let Some(final_url) = &sol.url {
+            if !Url::parse(final_url).is_ok_and(|url| url.origin() == parsed_target.origin()) {
+                return Err(MonarrError::Policy(
+                    "FlareSolverr returned an invalid or cross-origin solution".into(),
+                ));
+            }
+        }
         let cookie_pairs: Vec<String> = sol
             .cookies
             .into_iter()
@@ -376,7 +392,7 @@ impl FlareSolverrClient {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "Mozilla/5.0".to_string());
 
-        if !cookie_header.is_empty() && !domain.is_empty() {
+        if proxy_url.is_none() && !cookie_header.is_empty() && !domain.is_empty() {
             self.cache
                 .insert(&domain, cookie_header.clone(), user_agent.clone());
         }
@@ -393,7 +409,7 @@ impl FlareSolverrClient {
 
 // ---- Per-Tag / Per-Indexer Proxy Routing ----
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct IndexerProxyRule {
     pub id: String,
     pub name: String,
@@ -402,6 +418,17 @@ pub struct IndexerProxyRule {
     pub tags: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for IndexerProxyRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexerProxyRule")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("tags", &self.tags)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_true() -> bool {
@@ -436,7 +463,7 @@ impl IndexerProxyRouter {
     }
 
     /// Resolve effective proxy URL for an indexer given its config and tag list.
-    /// Never routes BTN/PTP through shared tag proxies unless `cfg.proxy_url` is explicitly set.
+    /// Never routes private indexers through shared tag proxies.
     pub fn resolve_proxy_for_indexer<'a>(
         &'a self,
         cfg: &'a IndexerConfig,
@@ -450,9 +477,7 @@ impl IndexerProxyRouter {
         {
             return Some(direct);
         }
-        if is_flaresolverr_forbidden(cfg.kind, &cfg.url, &cfg.name)
-            || cfg.ignore_env_proxy == Some(true)
-        {
+        if crate::private_transport(cfg, None, None) {
             return None;
         }
         for rule in &self.rules {
@@ -526,11 +551,21 @@ mod tests {
                 async move {
                     c.fetch_add(1, Ordering::Relaxed);
                     assert_eq!(body["cmd"], "request.get");
+                    if body["url"] == "https://tracker.example:8443/error" {
+                        return Json(serde_json::json!({
+                            "status":"error","message":"unable to solve ?apikey=provider-token"
+                        }));
+                    }
+                    let final_url = if body["url"] == "https://tracker.example:8443/redirect" {
+                        serde_json::json!("https://tracker.example/?apikey=provider-token")
+                    } else {
+                        body["url"].clone()
+                    };
                     Json(serde_json::json!({
                         "status": "ok",
                         "message": "Challenge solved!",
                         "solution": {
-                            "url": body["url"],
+                            "url": final_url,
                             "status": 200,
                             "userAgent": "Mozilla/5.0 TestAgent",
                             "cookies": [
@@ -593,6 +628,36 @@ mod tests {
         assert_eq!(sol2.user_agent, "Mozilla/5.0 TestAgent");
         // Second call hit the 25m CfClearanceCache without calling FlareSolverr again.
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert!(client
+            .cached_clearance_for_url("https://tracker.example:8443/api")
+            .is_none());
+        let authenticated = IndexerConfig {
+            proxy_url: Some("socks5h://alice:proxy-secret@127.0.0.1:1080".into()),
+            ..pub_cfg.clone()
+        };
+        let err = client
+            .solve_get(&authenticated, &authenticated.url, None)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert!(!err.to_string().contains("proxy-secret"));
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        for route in ["http://127.0.0.1:3128", "http://127.0.0.1:3129"] {
+            client
+                .solve_get(&pub_cfg, &pub_cfg.url, Some(route))
+                .await
+                .unwrap();
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 3);
+        for (path, reason) in [("redirect", "cross-origin"), ("error", "solve failed")] {
+            let target = format!("https://tracker.example:8443/{path}");
+            let err = client.solve_get(&pub_cfg, &target, None).await.unwrap_err();
+            assert!(err.to_string().contains(reason));
+            assert!(!err.to_string().contains("provider-token"));
+            assert!(client.cached_clearance_for_url(&target).is_none());
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
     }
 
     #[test]
@@ -629,6 +694,21 @@ mod tests {
         assert_eq!(
             router.resolve_proxy_for_indexer(&btn_cfg, &["public".into()]),
             None
+        );
+        let mut private = IndexerConfig {
+            id: "private".into(),
+            kind: IndexerKind::Torznab,
+            url: "https://api.hdbits.org/api".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            router.resolve_proxy_for_indexer(&private, &["public".into()]),
+            None
+        );
+        private.proxy_url = Some("http://specific.internal:3128".into());
+        assert_eq!(
+            router.resolve_proxy_for_indexer(&private, &["public".into()]),
+            Some("http://specific.internal:3128")
         );
     }
 }

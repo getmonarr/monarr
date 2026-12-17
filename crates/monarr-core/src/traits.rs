@@ -1,6 +1,6 @@
 use crate::arr::{
-    ArrModuleMeta, CatalogNode, DomainScoreResult, ExternalIdRef, PolicyBundleSpec,
-    ReleaseGateStatus, SafetyVerdict,
+    ArrModuleMeta, CatalogNode, CatalogOccurrence, DomainScoreResult, ExternalIdRef,
+    PolicyBundleSpec, ReleaseGateStatus, SafetyVerdict,
 };
 use crate::error::{MonarrError, Result};
 use crate::qbit::{QbitBatchTransferAction, QbitCategory, QbitQueuePriorityAction};
@@ -32,6 +32,33 @@ pub trait Module: Send + Sync {
     }
 }
 
+/// A catalog reservation may be released only when the adapter has proof
+/// that no new transfer was submitted. Ambiguous errors retain the attempt.
+#[derive(Debug, thiserror::Error)]
+pub enum TransferSubmissionError {
+    #[error("transfer submission rejected: {0}")]
+    Rejected(MonarrError),
+    #[error("transfer submission outcome unknown: {0}")]
+    Unknown(#[from] MonarrError),
+}
+
+impl TransferSubmissionError {
+    pub fn into_inner(self) -> MonarrError {
+        match self {
+            Self::Rejected(error) | Self::Unknown(error) => error,
+        }
+    }
+}
+
+/// RAII lease returned by [`ByteVerificationAdmission::acquire_byte_verify`].
+pub type ByteVerifyPermit = Box<dyn Send + Sync>;
+
+/// Bounded concurrency gate guarding full-file byte-hashing reads in `monarr-db`.
+#[async_trait]
+pub trait ByteVerificationAdmission: Send + Sync {
+    async fn acquire_byte_verify(&self, interactive: bool) -> Result<ByteVerifyPermit>;
+}
+
 /// Unified download/transfer abstraction implemented by external BitTorrent
 /// client adapters (qBittorrent/Transmission), Usenet, and TransferRouter.
 #[async_trait]
@@ -44,9 +71,69 @@ pub trait TransferBackend: Send + Sync {
         self.name()
     }
 
+    /// Warm endpoint capabilities/routes consistently prior to [`Self::handoff_route`].
+    async fn prepare_handoff_route(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Local route fingerprint and grant for stopped torrent handoff. The
+    /// digest excludes secrets and must change with the destination or
+    /// account. Unsupported backends never receive a handoff command.
+    fn handoff_route(&self, _category: Option<&str>) -> Option<([u8; 32], bool)> {
+        None
+    }
+
+    fn owns_attempt(&self, reference: &crate::TransferAttemptRef) -> bool {
+        self.kind() == reference.driver
+            && self
+                .instance_id()
+                .eq_ignore_ascii_case(&reference.instance_id)
+    }
+
     async fn list_transfers(&self) -> Result<Vec<TransferInfo>>;
+
+    /// Backends with stale-while-revalidate listings must bypass those caches here.
+    async fn removal_inventory(&self, with_files: bool) -> Result<Vec<TransferInfo>> {
+        let mut rows = self.list_transfers().await?;
+        if with_files && rows.iter().any(|t| t.files.is_empty()) {
+            self.hydrate_transfer_details(&mut rows).await?;
+        }
+        Ok(rows)
+    }
+
+    /// Preflight the whole batch before sending any removals. The backend still
+    /// checks its current permissions when executing each command.
+    fn validate_removal(&self, _transfer: &TransferInfo) -> Result<()> {
+        Ok(())
+    }
+
+    /// Remove the transfer selected by the checked inventory. Backends that
+    /// reuse hashes across generations can verify the observation under the
+    /// same lock as the removal.
+    async fn remove_observed_transfer(
+        &self,
+        observed: &TransferInfo,
+        delete_policy: DeletePolicy,
+    ) -> Result<()> {
+        self.control_transfer(&observed.info_hash, TransferAction::Remove, delete_policy)
+            .await
+    }
+
     async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>>;
     async fn add_transfer(&self, req: AddTransferRequest) -> Result<TransferInfo>;
+
+    /// Submit once to the reserved instance. Torrent adapters receive the
+    /// exact job marker as the final tag. Keep unknown replies fenced until
+    /// an independent inventory confirms ownership.
+    async fn add_bound_transfer(
+        &self,
+        req: AddTransferRequest,
+    ) -> std::result::Result<TransferInfo, TransferSubmissionError> {
+        self.add_transfer(req)
+            .await
+            .map_err(TransferSubmissionError::Unknown)
+    }
+
     async fn control_transfer(
         &self,
         info_hash: &str,
@@ -377,6 +464,14 @@ pub trait ArrCatalogDomain: Send + Sync {
     fn should_upgrade(&self, current_score: i32, candidate_score: i32, cutoff: i32) -> bool {
         current_score < cutoff && candidate_score > current_score
     }
+
+    fn occurrences(
+        &self,
+        _item: &CatalogItem,
+        _nodes: &[CatalogNode],
+    ) -> Result<Vec<CatalogOccurrence>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Contract for post-import processors (Bazarr, Tdarr/Unmanic/FileFlows, Checkrr, Kometa)
@@ -406,4 +501,117 @@ pub trait PolicySyncProvider: Send + Sync {
 pub trait LifecycleCoordinator: Send + Sync {
     fn meta(&self) -> ArrModuleMeta;
     async fn evaluate_dry_run(&self) -> Result<serde_json::Value>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arr::{ArrArchetype, CatalogNodeKind, NodeStatus, UiSurfaceSpec};
+    use crate::types::MediaKind;
+    use chrono::Utc;
+
+    struct DummyDomain;
+
+    impl ArrCatalogDomain for DummyDomain {
+        fn meta(&self) -> ArrModuleMeta {
+            ArrModuleMeta {
+                id: ModuleId::MediaMovies,
+                archetype: ArrArchetype::CatalogAcquisition,
+                upstream_projects: vec![],
+                display_name: "Dummy",
+                shared_foundation: "",
+                dissimilar_axes: vec![],
+                supported_kinds: vec![MediaKind::Movie],
+                default_categories: vec![],
+                ui_surface: UiSurfaceSpec {
+                    primary_tab: "library",
+                    supports_provenance: false,
+                    supports_dry_run: false,
+                    safety_badges: vec![],
+                },
+            }
+        }
+
+        fn build_search_queries(
+            &self,
+            _item: &CatalogItem,
+            _node: Option<&CatalogNode>,
+            _ids: &[ExternalIdRef],
+        ) -> Vec<SearchQuery> {
+            Vec::new()
+        }
+
+        fn evaluate_candidate(
+            &self,
+            _release_title: &str,
+            _profile: &str,
+            _item: &CatalogItem,
+        ) -> DomainScoreResult {
+            DomainScoreResult {
+                accepted: false,
+                total_score: 0,
+                cutoff_met: false,
+                quality_label: String::new(),
+                reasons: Vec::new(),
+            }
+        }
+
+        fn plan_import_path(
+            &self,
+            _item: &CatalogItem,
+            _node: Option<&CatalogNode>,
+            source_path: &Path,
+            _quality_label: &str,
+        ) -> PathBuf {
+            source_path.to_path_buf()
+        }
+
+        fn release_gate(
+            &self,
+            _item: &CatalogItem,
+            _node: Option<&CatalogNode>,
+        ) -> ReleaseGateStatus {
+            ReleaseGateStatus::Available
+        }
+    }
+
+    #[test]
+    fn default_occurrences_does_not_infer_coverage() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "item-1".to_string(),
+            kind: MediaKind::Movie,
+            title: "Example".to_string(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".to_string(),
+            root_path: PathBuf::from("/movies"),
+            status: "wanted".to_string(),
+            metadata_json: serde_json::Value::Null,
+            created_at: now,
+            updated_at: now,
+        };
+        let node = CatalogNode {
+            id: "node-1".to_string(),
+            catalog_item_id: "item-1".to_string(),
+            parent_node_id: Some("edition-1".to_string()),
+            node_kind: CatalogNodeKind::Track,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Track 1".to_string(),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: serde_json::Value::Null,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let occ = DummyDomain
+            .occurrences(&item, &[node])
+            .expect("default occurrences should succeed");
+        assert!(occ.is_empty());
+    }
 }

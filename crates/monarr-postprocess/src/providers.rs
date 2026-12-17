@@ -331,7 +331,10 @@ pub fn evaluate_profile_for_file(
             let upgrade_candidate = profile.upgrade_enabled
                 && within_age_limit
                 && !sc.hash_matched
-                && (sc.score.is_some() && sc_score < 100 || sc.provider.as_deref() == Some("disk"));
+                // An unscored disk or manually selected sidecar has no
+                // comparable provider baseline. Never auto-replace it.
+                && !matches!(sc.provider.as_deref(), Some("manual_upload" | "manual" | "disk"))
+                && sc.score.is_some() && sc_score < 100;
 
             if upgrade_candidate {
                 out.push(WantedLanguageSlot {
@@ -455,8 +458,8 @@ pub async fn get_default_subtitle_language_profile(
                     min_score_movie, upgrade_enabled, upgrade_min_delta, upgrade_days_limit,
                     auto_sync_enabled, must_contain_json, must_not_contain_json,
                     created_at, updated_at
-             FROM subtitle_language_profiles
-             ORDER BY is_default DESC, created_at ASC
+             FROM subtitle_language_profiles WHERE is_default = 1
+             ORDER BY created_at ASC
              LIMIT 1",
             [],
             map_profile_row,
@@ -498,7 +501,10 @@ pub async fn upsert_subtitle_language_profile(
         let must_nc_s = serde_json::to_string(&p_clone.must_not_contain)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let created_s = fmt_utc(p_clone.created_at);
-        let updated_s = fmt_utc(p_clone.updated_at);
+        // A same-second edit must still differ from the untouched seed.
+        let updated_s = p_clone
+            .updated_at
+            .to_rfc3339_opts(SecondsFormat::Nanos, true);
 
         tx.execute(
             "INSERT INTO subtitle_language_profiles (
@@ -660,7 +666,7 @@ pub async fn resolve_effective_profile_for_item(
     get_default_subtitle_language_profile(db).await
 }
 
-fn map_subtitle_track_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<SubtitleTrackRow> {
+pub(crate) fn map_subtitle_track_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<SubtitleTrackRow> {
     let created_s: String = row.get(19)?;
     let updated_s: String = row.get(20)?;
     Ok(SubtitleTrackRow {
@@ -715,7 +721,8 @@ pub async fn upsert_subtitle_track(db: &Database, track: &SubtitleTrackRow) -> R
                 sync_error = excluded.sync_error,
                 size_bytes = excluded.size_bytes,
                 sha256 = excluded.sha256,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             WHERE excluded.provider IS NOT 'disk'",
             params![
                 t.id,
                 t.media_file_id,
@@ -923,34 +930,216 @@ pub async fn is_subtitle_blacklisted(
     .await
 }
 
+pub(crate) fn insert_subtitle_history_row(
+    conn: &monarr_db::rusqlite::Connection,
+    row: &SubtitleHistoryRow,
+) -> Result<()> {
+    let detail_s = serde_json::to_string(&row.detail_json)
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    conn.execute(
+        "INSERT INTO subtitle_history (
+            id, catalog_item_id, media_file_id, action, language, forced,
+            hearing_impaired, provider, provider_sub_id, score, sync_engine,
+            detail_json, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            row.id,
+            row.catalog_item_id,
+            row.media_file_id,
+            row.action,
+            row.language,
+            i64::from(row.forced),
+            i64::from(row.hearing_impaired),
+            row.provider,
+            row.provider_sub_id,
+            row.score,
+            row.sync_engine,
+            detail_s,
+            fmt_utc(row.created_at),
+        ],
+    )
+    .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(())
+}
+
 pub async fn record_subtitle_history(db: &Database, row: &SubtitleHistoryRow) -> Result<()> {
     let h = row.clone();
-    db.with_conn(move |conn| {
-        let detail_s = serde_json::to_string(&h.detail_json)
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        conn.execute(
-            "INSERT INTO subtitle_history (
-                id, catalog_item_id, media_file_id, action, language, forced,
-                hearing_impaired, provider, provider_sub_id, score, sync_engine,
-                detail_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    db.with_conn(move |conn| insert_subtitle_history_row(conn, &h))
+        .await
+}
+
+fn is_valid_lowercase_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn record_track_sync_result_tx(
+    tx: &monarr_db::rusqlite::Transaction<'_>,
+    track: &SubtitleTrackRow,
+    outcome: &crate::SyncOutcome,
+    row: &SubtitleHistoryRow,
+    installed: Option<(&str, i64)>,
+) -> Result<()> {
+    if row.catalog_item_id.as_deref() != Some(track.catalog_item_id.as_str())
+        || row.media_file_id.as_deref() != Some(track.media_file_id.as_str())
+    {
+        return Err(MonarrError::Policy(
+            "subtitle history row does not match track ownership".into(),
+        ));
+    }
+
+    let installed_update = if outcome.synced {
+        match installed {
+            Some((sha256, size_bytes)) => {
+                if !is_valid_lowercase_sha256(sha256) || size_bytes < 0 {
+                    return Err(MonarrError::Policy(
+                        "invalid installed subtitle track digest or size".into(),
+                    ));
+                }
+                Some((sha256, size_bytes))
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    let expected_updated_at = fmt_utc(track.updated_at);
+    let now_s = fmt_utc(Utc::now());
+
+    let valid: Option<i64> = tx
+        .query_row(
+            "SELECT 1
+             FROM subtitle_tracks st
+             INNER JOIN media_files mf ON mf.id = st.media_file_id
+             INNER JOIN catalog_items ci ON ci.id = mf.catalog_item_id
+             WHERE st.id = ?1
+               AND st.media_file_id = ?2
+               AND st.catalog_item_id = ?3
+               AND st.path = ?4
+               AND st.updated_at = ?5
+               AND mf.catalog_item_id = st.catalog_item_id
+               AND mf.superseded = 0
+               AND NOT monarr_restricted_kind(ci.kind)",
             params![
-                h.id,
-                h.catalog_item_id,
-                h.media_file_id,
-                h.action,
-                h.language,
-                i64::from(h.forced),
-                i64::from(h.hearing_impaired),
-                h.provider,
-                h.provider_sub_id,
-                h.score,
-                h.sync_engine,
-                detail_s,
-                fmt_utc(h.created_at),
+                track.id,
+                track.media_file_id,
+                track.catalog_item_id,
+                track.path,
+                expected_updated_at,
+            ],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+    if valid.is_none() {
+        return Err(MonarrError::Policy(
+            "subtitle track no longer matches active visible media file".into(),
+        ));
+    }
+
+    let updated = if let Some((sha256, size_bytes)) = installed_update {
+        tx.execute(
+            "UPDATE subtitle_tracks
+             SET synced = ?6,
+                 sync_engine = ?7,
+                 sync_offset_ms = ?8,
+                 sync_error = ?9,
+                 sha256 = ?10,
+                 size_bytes = ?11,
+                 updated_at = ?12
+             WHERE id = ?1
+               AND media_file_id = ?2
+               AND catalog_item_id = ?3
+               AND path = ?4
+               AND updated_at = ?5",
+            params![
+                track.id,
+                track.media_file_id,
+                track.catalog_item_id,
+                track.path,
+                expected_updated_at,
+                i64::from(outcome.synced),
+                outcome.sync_engine,
+                outcome.sync_offset_ms,
+                outcome.error,
+                sha256,
+                size_bytes,
+                now_s,
             ],
         )
+    } else {
+        tx.execute(
+            "UPDATE subtitle_tracks
+             SET synced = ?6,
+                 sync_engine = ?7,
+                 sync_offset_ms = ?8,
+                 sync_error = ?9,
+                 updated_at = ?10
+             WHERE id = ?1
+               AND media_file_id = ?2
+               AND catalog_item_id = ?3
+               AND path = ?4
+               AND updated_at = ?5",
+            params![
+                track.id,
+                track.media_file_id,
+                track.catalog_item_id,
+                track.path,
+                expected_updated_at,
+                i64::from(outcome.synced),
+                outcome.sync_engine,
+                outcome.sync_offset_ms,
+                outcome.error,
+                now_s,
+            ],
+        )
+    }
+    .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+    if updated != 1 {
+        return Err(MonarrError::Policy(
+            "subtitle track changed before sync state update".into(),
+        ));
+    }
+
+    if outcome.synced {
+        tx.execute(
+            "UPDATE kv_settings
+             SET value_json = json_set(value_json, '$.updated_at', ?1),
+                 updated_at = ?1
+             WHERE key GLOB 'publication.subtitle.v1.*'
+               AND json_valid(value_json) = 1
+               AND json_extract(value_json, '$.track_id') = ?2
+               AND json_extract(value_json, '$.media_file_id') = ?3
+               AND json_extract(value_json, '$.catalog_item_id') = ?4
+               AND json_extract(value_json, '$.state') = 'committed'",
+            params![now_s, track.id, track.media_file_id, track.catalog_item_id],
+        )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
+    }
+
+    insert_subtitle_history_row(tx, row)?;
+    Ok(())
+}
+
+pub async fn record_track_sync_result(
+    db: &Database,
+    track: &SubtitleTrackRow,
+    outcome: &crate::SyncOutcome,
+    row: &SubtitleHistoryRow,
+) -> Result<()> {
+    let t = track.clone();
+    let o = outcome.clone();
+    let h = row.clone();
+
+    db.with_conn(move |conn| {
+        let tx = conn
+            .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        record_track_sync_result_tx(&tx, &t, &o, &h, None)?;
+        tx.commit()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
         Ok(())
     })
     .await
@@ -986,18 +1175,30 @@ pub async fn list_subtitle_history(
             })
         };
 
+        const SELECT_FROM: &str =
+            "SELECT sh.id, sh.catalog_item_id, sh.media_file_id, sh.action, sh.language, sh.forced,
+                    sh.hearing_impaired, sh.provider, sh.provider_sub_id, sh.score, sh.sync_engine,
+                    sh.detail_json, sh.created_at
+             FROM subtitle_history sh
+             LEFT JOIN catalog_items ci_direct ON ci_direct.id = sh.catalog_item_id
+             LEFT JOIN media_files mf ON mf.id = sh.media_file_id
+             LEFT JOIN catalog_items ci_file ON ci_file.id = mf.catalog_item_id";
+        const VISIBILITY_FILTER: &str =
+            "(ci_direct.kind IS NULL OR NOT monarr_restricted_kind(ci_direct.kind))
+             AND (ci_file.kind IS NULL OR NOT monarr_restricted_kind(ci_file.kind))
+             AND (sh.catalog_item_id IS NULL OR mf.catalog_item_id IS NULL OR sh.catalog_item_id = mf.catalog_item_id)";
+
         let mut out = Vec::new();
         if let Some(cid) = item {
+            let sql = format!(
+                "{SELECT_FROM}
+                 WHERE sh.catalog_item_id = ?1
+                   AND {VISIBILITY_FILTER}
+                 ORDER BY sh.created_at DESC
+                 LIMIT ?2 OFFSET ?3"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, catalog_item_id, media_file_id, action, language, forced,
-                            hearing_impaired, provider, provider_sub_id, score, sync_engine,
-                            detail_json, created_at
-                     FROM subtitle_history
-                     WHERE catalog_item_id = ?1
-                     ORDER BY created_at DESC
-                     LIMIT ?2 OFFSET ?3",
-                )
+                .prepare(&sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map(params![cid, lim, off], map_hist)
@@ -1006,15 +1207,14 @@ pub async fn list_subtitle_history(
                 out.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
             }
         } else {
+            let sql = format!(
+                "{SELECT_FROM}
+                 WHERE {VISIBILITY_FILTER}
+                 ORDER BY sh.created_at DESC
+                 LIMIT ?1 OFFSET ?2"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, catalog_item_id, media_file_id, action, language, forced,
-                            hearing_impaired, provider, provider_sub_id, score, sync_engine,
-                            detail_json, created_at
-                     FROM subtitle_history
-                     ORDER BY created_at DESC
-                     LIMIT ?1 OFFSET ?2",
-                )
+                .prepare(&sql)
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             let rows = stmt
                 .query_map(params![lim, off], map_hist)
@@ -1229,6 +1429,14 @@ pub async fn record_subtitle_provider_success(db: &Database, provider: &str) -> 
         let Some((fails, backoff, err)) = existing else {
             return Ok(());
         };
+        // A late search result must not cancel a newer OpenSubtitles limit.
+        if prov == "opensubtitles"
+            && backoff
+                .as_deref()
+                .is_some_and(|s| parse_utc(s) > Utc::now())
+        {
+            return Ok(());
+        }
         if fails == 0 && backoff.is_none() && err.is_none() {
             return Ok(());
         }
@@ -1308,6 +1516,34 @@ pub struct SubtitleSearchQuery {
     pub release_group: Option<String>,
     pub edition: Option<String>,
     pub quality_label: Option<String>,
+}
+
+impl SubtitleSearchQuery {
+    /// A fixed read-only lookup keeps library data out of credential and connection tests.
+    pub fn provider_probe() -> Self {
+        Self {
+            media_file_id: "probe".into(),
+            catalog_item_id: "probe".into(),
+            media_kind: MediaKind::Movie,
+            title: "The Matrix".into(),
+            year: Some(1999),
+            season: None,
+            episode: None,
+            imdb_id: Some("tt0133093".into()),
+            tmdb_id: Some(603),
+            tvdb_id: None,
+            language: "en".into(),
+            forced: false,
+            hi_policy: HearingImpairedPolicy::Include,
+            moviehash: None,
+            moviebytesize: None,
+            video_path: None,
+            release_name: None,
+            release_group: None,
+            edition: None,
+            quality_label: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1982,8 +2218,11 @@ pub fn rank_candidates(
         })
         .unwrap_or(70);
 
+    // The worker names sidecars after the requested slot, even on a hash match.
+    let language = normalize_lang_code(&query.language);
     let mut out: Vec<ScoredSubtitleCandidate> = candidates
         .into_iter()
+        .filter(|cand| language != "und" && normalize_lang_code(&cand.language) == language)
         .map(|cand| {
             let blacklisted = blacklist
                 .iter()
@@ -2229,6 +2468,7 @@ pub fn extract_subtitle_payload(
 
 // ---------------------------------------------------------------------------
 // OpenSubtitles REST API v1 Provider
+mod opensubtitles;
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
@@ -2250,31 +2490,59 @@ impl std::fmt::Debug for CachedJwt {
     }
 }
 
+/// The only account fields a successful login check can disclose.
+pub struct OpenSubtitlesAccount {
+    pub vip: Option<bool>,
+    pub allowed_downloads: Option<u32>,
+}
+
 #[derive(Clone)]
 pub struct OpenSubtitlesV1Provider {
     db: Database,
     pool: HttpClientPool,
-    rate_limiter: HostRateLimiter,
     base_url: String,
     api_key: Arc<RwLock<Option<String>>>,
     username: Arc<RwLock<Option<String>>>,
     password: Arc<RwLock<Option<String>>>,
     jwt_cache: Arc<RwLock<Option<CachedJwt>>>,
     allow_private_endpoints: bool,
+    record_quota: bool,
+}
+
+fn loopback_test_override_url(env_key: &str) -> Option<String> {
+    let raw = std::env::var(env_key).ok()?;
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed).ok()?;
+    if parsed.scheme() == "http"
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "::1" | "[::1]" | "localhost")
+        )
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+    {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
 }
 
 impl OpenSubtitlesV1Provider {
     pub fn new(db: Database, pool: HttpClientPool) -> Self {
+        let override_base = loopback_test_override_url("MONARR_TEST_OPENSUBTITLES_BASE");
+        let allow_private_endpoints = override_base.is_some();
         Self {
             db,
             pool,
-            rate_limiter: HostRateLimiter::new(120, 10),
-            base_url: DEFAULT_OPENSUBTITLES_BASE.to_string(),
+            base_url: override_base.unwrap_or_else(|| DEFAULT_OPENSUBTITLES_BASE.to_string()),
             api_key: Arc::new(RwLock::new(None)),
             username: Arc::new(RwLock::new(None)),
             password: Arc::new(RwLock::new(None)),
             jwt_cache: Arc::new(RwLock::new(None)),
-            allow_private_endpoints: false,
+            allow_private_endpoints,
+            record_quota: true,
         }
     }
 
@@ -2316,16 +2584,48 @@ impl OpenSubtitlesV1Provider {
             .filter(|s| !s.is_empty())
     }
 
+    fn login_credentials(&self) -> Option<(String, String)> {
+        let username = self.username.read().ok()?.clone()?;
+        let password = self.password.read().ok()?.clone()?;
+        Some((username, password))
+    }
+
+    // Credential checks must not change a worker's cooldown or quota.
+    fn credential_probe(&self) -> Self {
+        let mut probe = self.clone();
+        probe.record_quota = false;
+        probe
+    }
+
+    /// A fresh login checks this pair and never uses or updates the worker's JWT.
+    pub async fn test_account(&self) -> std::result::Result<OpenSubtitlesAccount, ProviderError> {
+        let api_key = self.current_api_key().ok_or_else(|| {
+            ProviderError::NotConfigured("missing media.opensubtitles_api_key".into())
+        })?;
+        let (username, password) = self.login_credentials().ok_or_else(|| {
+            ProviderError::NotConfigured("missing OpenSubtitles account credentials".into())
+        })?;
+        let (_, account) = self
+            .credential_probe()
+            .login(&api_key, username, password)
+            .await?;
+        Ok(account)
+    }
+
+    /// Only the consumer header on this successful key-only search is evidence.
+    pub async fn test_api_key(&self) -> std::result::Result<Option<bool>, ProviderError> {
+        let (_, consumer_vip) = self
+            .credential_probe()
+            .search_with_consumer(&SubtitleSearchQuery::provider_probe())
+            .await?;
+        Ok(consumer_vip)
+    }
+
     async fn ensure_jwt_token(
         &self,
         api_key: &str,
     ) -> std::result::Result<Option<(String, Option<String>)>, ProviderError> {
-        let (user, pass) = {
-            let u = self.username.read().ok().and_then(|g| g.clone());
-            let p = self.password.read().ok().and_then(|g| g.clone());
-            (u, p)
-        };
-        let (Some(username), Some(password)) = (user, pass) else {
+        let Some((username, password)) = self.login_credentials() else {
             return Ok(None);
         };
 
@@ -2342,10 +2642,24 @@ impl OpenSubtitlesV1Provider {
             }
         }
 
+        let (jwt, _) = self.login(api_key, username, password).await?;
+        let credentials = (jwt.token.expose_secret().to_owned(), jwt.base_url.clone());
+        if let Ok(mut guard) = self.jwt_cache.write() {
+            *guard = Some(jwt);
+        }
+        Ok(Some(credentials))
+    }
+
+    async fn login(
+        &self,
+        api_key: &str,
+        username: String,
+        password: String,
+    ) -> std::result::Result<(CachedJwt, OpenSubtitlesAccount), ProviderError> {
         let login_url = format!("{}/login", self.base_url);
         let parsed = validate_http_url(&login_url, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
-        self.rate_limiter.acquire_for_url(&parsed).await;
+        opensubtitles::REQUESTS.acquire().await;
 
         let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .post(parsed)
@@ -2369,6 +2683,9 @@ impl OpenSubtitlesV1Provider {
                 "OpenSubtitles /login rejected credentials".into(),
             ));
         }
+        if resp.status().as_u16() == 429 {
+            return Err(self.throttled(resp.headers(), "HTTP 429 at login").await);
+        }
         if !resp.status().is_success() {
             return Err(ProviderError::Network(format!(
                 "OpenSubtitles /login HTTP {}",
@@ -2382,6 +2699,7 @@ impl OpenSubtitlesV1Provider {
         let token = val
             .get("token")
             .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
             .ok_or_else(|| ProviderError::AuthFailed("OpenSubtitles /login missing token".into()))?
             .to_string();
         let base_url = match val.get("base_url").and_then(Value::as_str) {
@@ -2393,16 +2711,20 @@ impl OpenSubtitlesV1Provider {
             None => None,
         };
 
-        if let Ok(mut guard) = self.jwt_cache.write() {
-            *guard = Some(CachedJwt {
-                api_key: SecretString::new(api_key.to_string()),
-                token: SecretString::new(token.clone()),
-                base_url: base_url.clone(),
-                expires_at: Utc::now() + ChronoDuration::hours(23),
-            });
-        }
-
-        Ok(Some((token, base_url)))
+        let account = OpenSubtitlesAccount {
+            vip: val.pointer("/user/vip").and_then(Value::as_bool),
+            allowed_downloads: val
+                .pointer("/user/allowed_downloads")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok()),
+        };
+        let jwt = CachedJwt {
+            api_key: SecretString::new(api_key),
+            token: SecretString::new(token),
+            base_url,
+            expires_at: Utc::now() + ChronoDuration::hours(23),
+        };
+        Ok((jwt, account))
     }
 
     async fn persist_quota_state(
@@ -2413,6 +2735,9 @@ impl OpenSubtitlesV1Provider {
         last_error: Option<String>,
         success: bool,
     ) {
+        if !self.record_quota {
+            return;
+        }
         let prev = get_subtitle_provider_state(&self.db, "opensubtitles")
             .await
             .ok()
@@ -2424,7 +2749,11 @@ impl OpenSubtitlesV1Provider {
             daily_remaining: daily_remaining
                 .or_else(|| prev.as_ref().and_then(|p| p.daily_remaining)),
             daily_reset_at: daily_reset_at.or_else(|| prev.as_ref().and_then(|p| p.daily_reset_at)),
-            backoff_until,
+            backoff_until: backoff_until.max(
+                prev.as_ref()
+                    .and_then(|p| p.backoff_until)
+                    .filter(|t| *t > now),
+            ),
             consecutive_fails: if success {
                 0
             } else {
@@ -2441,117 +2770,28 @@ impl OpenSubtitlesV1Provider {
         let _ = upsert_subtitle_provider_state(&self.db, &state).await;
     }
 
-    fn parse_rate_limit_headers(headers: &HeaderMap) -> (Option<i32>, Option<DateTime<Utc>>) {
-        let rem = headers
-            .get("x-ratelimit-remaining-day")
-            .or_else(|| headers.get("x-ratelimit-remaining"))
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<i32>().ok());
-        let retry_secs = headers
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<i64>().ok());
-        let reset_at = retry_secs.map(|s| Utc::now() + ChronoDuration::seconds(s.max(1)));
-        (rem, reset_at)
-    }
-}
-
-#[async_trait]
-impl SubtitleProvider for OpenSubtitlesV1Provider {
-    fn id(&self) -> &'static str {
-        "opensubtitles"
+    async fn throttled(&self, headers: &HeaderMap, message: &str) -> ProviderError {
+        let until = opensubtitles::retry_at(headers)
+            .unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(15));
+        self.persist_quota_state(None, None, Some(until), Some(message.into()), false)
+            .await;
+        opensubtitles::rate_error(until, message)
     }
 
-    fn display_name(&self) -> &'static str {
-        "OpenSubtitles.com"
-    }
-
-    fn requires_auth(&self) -> bool {
-        true
-    }
-
-    fn is_configured(&self) -> bool {
-        self.current_api_key().is_some()
-    }
-
-    async fn search(
+    async fn search_with_consumer(
         &self,
         q: &SubtitleSearchQuery,
-    ) -> std::result::Result<ProviderSearchOutput, ProviderError> {
+    ) -> std::result::Result<(ProviderSearchOutput, Option<bool>), ProviderError> {
         let Some(api_key) = self.current_api_key() else {
             return Err(ProviderError::NotConfigured(
                 "missing media.opensubtitles_api_key".into(),
             ));
         };
 
-        let mut url = reqwest::Url::parse(&format!("{}/subtitles", self.base_url))
-            .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
-        {
-            let mut qp = url.query_pairs_mut();
-            let norm_lang = normalize_lang_code(&q.language);
-            qp.append_pair("languages", &norm_lang);
-            qp.append_pair(
-                "type",
-                if matches!(q.media_kind, MediaKind::Tv) {
-                    "episode"
-                } else {
-                    "movie"
-                },
-            );
-            qp.append_pair(
-                "hearing_impaired",
-                match q.hi_policy {
-                    HearingImpairedPolicy::Exclude => "exclude",
-                    HearingImpairedPolicy::Only => "only",
-                    HearingImpairedPolicy::Include | HearingImpairedPolicy::Prefer => "include",
-                },
-            );
-            qp.append_pair(
-                "foreign_parts_only",
-                if q.forced { "only" } else { "exclude" },
-            );
-
-            if let Some(ref hash) = q.moviehash {
-                qp.append_pair("moviehash", hash);
-            }
-            if let Some(sz) = q.moviebytesize {
-                qp.append_pair("moviebytesize", &sz.to_string());
-            }
-            if matches!(q.media_kind, MediaKind::Tv) {
-                if let Some(ref imdb) = q.imdb_id {
-                    let num = imdb.trim().trim_start_matches("tt");
-                    if !num.is_empty() {
-                        qp.append_pair("parent_imdb_id", num);
-                    }
-                }
-                if let Some(tmdb) = q.tmdb_id {
-                    qp.append_pair("parent_tmdb_id", &tmdb.to_string());
-                }
-                if let Some(s) = q.season {
-                    qp.append_pair("season_number", &s.to_string());
-                }
-                if let Some(e) = q.episode {
-                    qp.append_pair("episode_number", &e.to_string());
-                }
-            } else {
-                if let Some(ref imdb) = q.imdb_id {
-                    let num = imdb.trim().trim_start_matches("tt");
-                    if !num.is_empty() {
-                        qp.append_pair("imdb_id", num);
-                    }
-                }
-                if let Some(tmdb) = q.tmdb_id {
-                    qp.append_pair("tmdb_id", &tmdb.to_string());
-                }
-            }
-            if q.moviehash.is_none() && q.imdb_id.is_none() && q.tmdb_id.is_none() {
-                qp.append_pair("query", q.title.trim());
-            }
-        }
-
+        let url = opensubtitles::search_url(&self.base_url, q)?;
         let validated = validate_http_url(url.as_str(), self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
-        self.rate_limiter.acquire_for_url(&validated).await;
+        opensubtitles::REQUESTS.acquire().await;
 
         let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
@@ -2564,28 +2804,15 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .map_err(|e| ProviderError::Network(redact_error(&e)))?;
 
         let status = resp.status();
-        let (hdr_rem, hdr_reset) = Self::parse_rate_limit_headers(resp.headers());
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return Err(ProviderError::AuthFailed(format!(
                 "OpenSubtitles search rejected credentials (HTTP {status})"
             )));
         }
         if status.as_u16() == 429 || status.as_u16() == 406 {
-            let until = hdr_reset.unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(15));
-            self.persist_quota_state(
-                Some(0),
-                hdr_reset,
-                Some(until),
-                Some(format!("HTTP {status} quota/rate limit")),
-                false,
-            )
-            .await;
-            return Err(ProviderError::RateLimited {
-                provider: "opensubtitles".into(),
-                retry_after: Some(Duration::from_secs(900)),
-                daily_reset_at: Some(until),
-                message: format!("HTTP {status}"),
-            });
+            return Err(self
+                .throttled(resp.headers(), &format!("HTTP {status} at search"))
+                .await);
         }
         if !status.is_success() {
             return Err(ProviderError::Network(format!(
@@ -2593,10 +2820,19 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             )));
         }
 
+        let consumer_vip = {
+            let values = resp.headers().get_all("x-vip-consumer");
+            let mut values = values.iter();
+            match (values.next(), values.next()) {
+                (Some(value), None) => value.to_str().ok().and_then(|v| v.parse::<bool>().ok()),
+                _ => None,
+            }
+        };
         let body = read_response_capped(resp, MAX_API_JSON_BYTES).await?;
         let val: Value = serde_json::from_slice(&body)
             .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
 
+        let requested_language = normalize_lang_code(&q.language);
         let mut candidates = Vec::new();
         if let Some(arr) = val.get("data").and_then(Value::as_array) {
             for item in arr.iter().take(50) {
@@ -2611,11 +2847,14 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
                 let Some(file_id) = file_obj.get("file_id").and_then(Value::as_u64) else {
                     continue;
                 };
-                let lang = attrs
+                let Some(lang) = attrs
                     .get("language")
                     .and_then(Value::as_str)
                     .map(normalize_lang_code)
-                    .unwrap_or_else(|| normalize_lang_code(&q.language));
+                    .filter(|lang| lang != "und" && lang == &requested_language)
+                else {
+                    continue;
+                };
                 let release_name = attrs
                     .get("release")
                     .and_then(Value::as_str)
@@ -2649,7 +2888,7 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
                     .is_some_and(|id| {
                         q.imdb_id
                             .as_deref()
-                            .is_some_and(|qi| qi.trim_start_matches("tt") == id.to_string())
+                            .is_some_and(|qi| opensubtitles::imdb_number(qi) == Some(id))
                     });
                 let tmdb_match = feature
                     .get("tmdb_id")
@@ -2687,16 +2926,48 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
                     }),
                 });
             }
+        } else {
+            return Err(ProviderError::InvalidPayload(
+                "OpenSubtitles search returned no data array".into(),
+            ));
         }
 
-        self.persist_quota_state(hdr_rem, hdr_reset, None, None, true)
-            .await;
+        Ok((
+            ProviderSearchOutput {
+                provider: "opensubtitles".to_string(),
+                candidates,
+                rate_limited_until: None,
+            },
+            consumer_vip,
+        ))
+    }
+}
 
-        Ok(ProviderSearchOutput {
-            provider: "opensubtitles".to_string(),
-            candidates,
-            rate_limited_until: None,
-        })
+#[async_trait]
+impl SubtitleProvider for OpenSubtitlesV1Provider {
+    fn id(&self) -> &'static str {
+        "opensubtitles"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "OpenSubtitles.com"
+    }
+
+    fn requires_auth(&self) -> bool {
+        true
+    }
+
+    fn is_configured(&self) -> bool {
+        self.current_api_key().is_some()
+    }
+
+    async fn search(
+        &self,
+        q: &SubtitleSearchQuery,
+    ) -> std::result::Result<ProviderSearchOutput, ProviderError> {
+        self.search_with_consumer(q)
+            .await
+            .map(|(results, _)| results)
     }
 
     async fn download(
@@ -2715,9 +2986,15 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .parse()
             .map_err(|_| ProviderError::InvalidPayload("invalid opensubtitles file_id".into()))?;
 
+        // Serialize through the metadata response so queued candidates see the
+        // previous call's remaining count before another request can be sent.
+        let permit = opensubtitles::DOWNLOAD.lock().await;
+        opensubtitles::check_download(&self.db).await?;
         let jwt = match self.ensure_jwt_token(&api_key).await {
             Ok(v) => v,
-            Err(e @ ProviderError::InvalidPayload(_)) => return Err(e),
+            Err(e @ (ProviderError::InvalidPayload(_) | ProviderError::RateLimited { .. })) => {
+                return Err(e)
+            }
             Err(_) => None,
         };
         let dl_base = jwt
@@ -2727,7 +3004,6 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         let dl_url = format!("{dl_base}/download");
         let validated_dl = validate_http_url(&dl_url, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
-        self.rate_limiter.acquire_for_url(&validated_dl).await;
 
         let mut req = provider_http_client(&self.pool, self.allow_private_endpoints)
             .post(validated_dl)
@@ -2741,35 +3017,38 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             }
         }
 
+        opensubtitles::REQUESTS.acquire().await;
+        opensubtitles::reserve_download(&self.db).await?;
         let dl_resp = req
             .send()
             .await
             .map_err(|e| ProviderError::Network(e.to_string()))?;
         let status = dl_resp.status();
         if status.as_u16() == 406 || status.as_u16() == 429 {
+            let retry_at = opensubtitles::retry_at(dl_resp.headers());
             let body = read_response_capped(dl_resp, MAX_API_JSON_BYTES)
                 .await
                 .unwrap_or_default();
             let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let reset_at = val
-                .get("reset_time_utc")
-                .and_then(Value::as_str)
-                .map(parse_utc)
-                .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(6));
+            let exhausted =
+                status.as_u16() == 406 || val.get("remaining").and_then(Value::as_i64) == Some(0);
+            let until = if exhausted {
+                opensubtitles::reset_at(&val)
+                    .max(retry_at)
+                    .unwrap_or_else(|| Utc::now() + ChronoDuration::hours(6))
+            } else {
+                retry_at.unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(15))
+            };
+            let msg = format!("HTTP {status} at download");
             self.persist_quota_state(
-                Some(0),
-                Some(reset_at),
-                Some(reset_at),
-                Some(format!("OpenSubtitles quota exhausted (HTTP {status})")),
+                exhausted.then_some(0),
+                exhausted.then_some(until),
+                Some(until),
+                Some(msg.clone()),
                 false,
             )
             .await;
-            return Err(ProviderError::RateLimited {
-                provider: "opensubtitles".into(),
-                retry_after: Some(Duration::from_secs(3600)),
-                daily_reset_at: Some(reset_at),
-                message: format!("HTTP {status} daily quota reached"),
-            });
+            return Err(opensubtitles::rate_error(until, &msg));
         }
         if !status.is_success() {
             return Err(ProviderError::Network(format!(
@@ -2784,17 +3063,13 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
             .get("remaining")
             .and_then(Value::as_i64)
             .and_then(|v| i32::try_from(v).ok());
-        let reset_at = dl_val
-            .get("reset_time_utc")
-            .and_then(Value::as_str)
-            .map(parse_utc);
-        let backoff = if remaining == Some(0) {
-            Some(reset_at.unwrap_or_else(|| Utc::now() + ChronoDuration::hours(6)))
-        } else {
-            None
-        };
-        self.persist_quota_state(remaining, reset_at, backoff, None, true)
+        let reset_at = opensubtitles::reset_at(&dl_val);
+        let backoff = remaining
+            .filter(|n| *n <= 0)
+            .map(|_| reset_at.unwrap_or_else(|| Utc::now() + ChronoDuration::hours(6)));
+        self.persist_quota_state(remaining, reset_at.or(backoff), backoff, None, true)
             .await;
+        drop(permit);
 
         let link = dl_val.get("link").and_then(Value::as_str).ok_or_else(|| {
             ProviderError::InvalidPayload("OpenSubtitles /download missing link".into())
@@ -2806,12 +3081,18 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         };
         let link_url = validate_http_url(&resolved_link, self.allow_private_endpoints)
             .map_err(|e| ProviderError::Network(e.to_string()))?;
+        opensubtitles::REQUESTS.acquire().await;
         let file_resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(link_url)
             .header(USER_AGENT, concat!("Monarr v", env!("CARGO_PKG_VERSION")))
             .send()
             .await
             .map_err(|e| ProviderError::Network(redact_error(&e)))?;
+        if file_resp.status().as_u16() == 429 {
+            return Err(self
+                .throttled(file_resp.headers(), "HTTP 429 at file fetch")
+                .await);
+        }
         if !file_resp.status().is_success() {
             return Err(ProviderError::Network(format!(
                 "OpenSubtitles file fetch HTTP {}",
@@ -2840,14 +3121,18 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
                 "missing media.opensubtitles_api_key".into(),
             ));
         };
-        let authed = self.ensure_jwt_token(&api_key).await?.is_some();
+        let probe = self.credential_probe();
+        let authed = probe.ensure_jwt_token(&api_key).await?.is_some();
+        if !authed {
+            probe.search(&SubtitleSearchQuery::provider_probe()).await?;
+        }
         Ok(ProviderHealth {
             provider: "opensubtitles".to_string(),
             ok: true,
             detail: if authed {
                 "API key + JWT login verified".into()
             } else {
-                "API key configured (anonymous quota)".into()
+                "API key verified by search".into()
             },
             authenticated: authed,
         })
@@ -2870,13 +3155,23 @@ pub struct SubdlProvider {
 
 impl SubdlProvider {
     pub fn new(pool: HttpClientPool) -> Self {
+        let api_override = loopback_test_override_url("MONARR_TEST_SUBDL_API_BASE");
+        let dl_override = loopback_test_override_url("MONARR_TEST_SUBDL_DL_BASE");
+        let (api_base, dl_base, allow_private_endpoints) = match (api_override, dl_override) {
+            (Some(api), Some(dl)) => (api, dl, true),
+            _ => (
+                DEFAULT_SUBDL_API_BASE.to_string(),
+                DEFAULT_SUBDL_DL_BASE.to_string(),
+                false,
+            ),
+        };
         Self {
             pool,
             rate_limiter: HostRateLimiter::new(90, 10),
-            api_base: DEFAULT_SUBDL_API_BASE.to_string(),
-            dl_base: DEFAULT_SUBDL_DL_BASE.to_string(),
+            api_base,
+            dl_base,
             api_key: Arc::new(RwLock::new(None)),
-            allow_private_endpoints: false,
+            allow_private_endpoints,
         }
     }
 
@@ -3006,6 +3301,13 @@ impl SubtitleProvider for SubdlProvider {
         let val: Value = serde_json::from_slice(&body)
             .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
 
+        // SubDL may report failure in a successful HTTP response. Do not turn
+        // that into an empty successful search or a verified credential.
+        if val.get("status").and_then(Value::as_bool) == Some(false) {
+            return Err(ProviderError::InvalidPayload(
+                "SubDL rejected the search request".into(),
+            ));
+        }
         let mut candidates = Vec::new();
         if let Some(arr) = val.get("subtitles").and_then(Value::as_array) {
             for item in arr.iter().take(50) {
@@ -3059,6 +3361,10 @@ impl SubtitleProvider for SubdlProvider {
                     metadata_json: json!({}),
                 });
             }
+        } else {
+            return Err(ProviderError::InvalidPayload(
+                "SubDL search returned no subtitles array".into(),
+            ));
         }
 
         Ok(ProviderSearchOutput {
@@ -3109,16 +3415,12 @@ impl SubtitleProvider for SubdlProvider {
     }
 
     async fn test_connection(&self) -> std::result::Result<ProviderHealth, ProviderError> {
-        let configured = self.current_api_key().is_some();
+        self.search(&SubtitleSearchQuery::provider_probe()).await?;
         Ok(ProviderHealth {
             provider: "subdl".to_string(),
-            ok: configured,
-            detail: if configured {
-                "Subdl API key configured".into()
-            } else {
-                "Subdl API key missing".into()
-            },
-            authenticated: configured,
+            ok: true,
+            detail: "API key verified by search".into(),
+            authenticated: true,
         })
     }
 }
@@ -3137,11 +3439,13 @@ pub struct PodnapisiProvider {
 
 impl PodnapisiProvider {
     pub fn new(pool: HttpClientPool) -> Self {
+        let override_base = loopback_test_override_url("MONARR_TEST_PODNAPISI_BASE");
+        let allow_private_endpoints = override_base.is_some();
         Self {
             pool,
             rate_limiter: HostRateLimiter::new(60, 5),
-            base_url: DEFAULT_PODNAPISI_BASE.to_string(),
-            allow_private_endpoints: false,
+            base_url: override_base.unwrap_or_else(|| DEFAULT_PODNAPISI_BASE.to_string()),
+            allow_private_endpoints,
         }
     }
 
@@ -3362,11 +3666,13 @@ pub struct GestdownProvider {
 
 impl GestdownProvider {
     pub fn new(pool: HttpClientPool) -> Self {
+        let override_base = loopback_test_override_url("MONARR_TEST_GESTDOWN_BASE");
+        let allow_private_endpoints = override_base.is_some();
         Self {
             pool,
             rate_limiter: HostRateLimiter::new(60, 10),
-            base_url: DEFAULT_GESTDOWN_BASE.to_string(),
-            allow_private_endpoints: false,
+            base_url: override_base.unwrap_or_else(|| DEFAULT_GESTDOWN_BASE.to_string()),
+            allow_private_endpoints,
             show_cache: Arc::new(std::sync::Mutex::new(monarr_kernel::memory::LruCache::new(
                 GESTDOWN_SHOW_CACHE_CAP,
             ))),
@@ -3780,10 +4086,34 @@ impl EmbeddedTrackExtractor {
         language: &str,
     ) -> Result<DownloadedSubtitle> {
         let _permit = self.admission.acquire_subtitle_transcode().await?;
+        self.extract_admitted(video_path, stream_index, language)
+            .await
+    }
+
+    /// Sync already holds the subtitle permit while inspecting the inventory.
+    pub(crate) async fn extract_admitted(
+        &self,
+        video_path: &Path,
+        stream_index: u32,
+        language: &str,
+    ) -> Result<DownloadedSubtitle> {
+        if !tokio::fs::metadata(video_path).await?.is_file() {
+            return Err(MonarrError::Policy("expected a local media file".into()));
+        }
         let map_arg = format!("0:{stream_index}");
         let mut child = Command::new(&self.ffmpeg_bin)
-            .args(["-v", "error", "-i"])
-            .arg(video_path)
+            .args([
+                "-v",
+                "error",
+                "-xerror",
+                "-nostdin",
+                "-threads",
+                "1",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(std::path::absolute(video_path)?)
             .args(["-map", &map_arg, "-f", "srt", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -3912,23 +4242,29 @@ pub struct ProviderSearchSummary {
     pub diagnostics: Vec<(String, String)>,
     pub searched_count: usize,
     pub deferred_backoff_until: Option<DateTime<Utc>>,
+    pub opensubtitles_wait_until: Option<DateTime<Utc>>,
 }
 
-/// Parallel multi-provider search fan-out with configuration gating, persisted cooldown
-/// backoff tracking, per-provider timeout, and blacklist filtering.
-pub async fn search_providers_parallel_with_status(
+struct SearchWindow {
+    active: Vec<Arc<dyn SubtitleProvider>>,
+    deferred_backoff_until: Option<DateTime<Utc>>,
+    opensubtitles_wait_until: Option<DateTime<Utc>>,
+}
+
+// The queue and actual search must agree on credentials, supported kinds,
+// enabled providers, transient backoff and the OpenSubtitles daily reset.
+async fn search_window(
     db: &Database,
     providers: &[Arc<dyn SubtitleProvider>],
-    query: &SubtitleSearchQuery,
-    profile: Option<&SubtitleLanguageProfile>,
-) -> ProviderSearchSummary {
+    is_movie: bool,
+) -> SearchWindow {
     let states = list_subtitle_provider_states(db).await.unwrap_or_default();
     let now = Utc::now();
-    let is_movie = matches!(query.media_kind, MediaKind::Movie);
 
     let mut active: Vec<Arc<dyn SubtitleProvider>> = Vec::new();
     let mut deferred_backoff_until: Option<DateTime<Utc>> = None;
 
+    let mut opensubtitles_wait_until = None;
     for p in providers {
         if !p.is_configured() {
             continue;
@@ -3943,7 +4279,14 @@ pub async fn search_providers_parallel_with_status(
             if !st.enabled {
                 continue;
             }
-            if let Some(until) = st.backoff_until.filter(|u| *u > now) {
+            let mut hold = st.backoff_until;
+            if p.id() == "opensubtitles" {
+                if st.daily_remaining.is_some_and(|left| left <= 0) {
+                    hold = hold.max(st.daily_reset_at);
+                }
+                opensubtitles_wait_until = hold.filter(|u| *u > now);
+            }
+            if let Some(until) = hold.filter(|u| *u > now) {
                 deferred_backoff_until =
                     Some(deferred_backoff_until.map_or(until, |cur| cur.min(until)));
                 continue;
@@ -3951,6 +4294,40 @@ pub async fn search_providers_parallel_with_status(
         }
         active.push(Arc::clone(p));
     }
+
+    SearchWindow {
+        active,
+        deferred_backoff_until,
+        opensubtitles_wait_until,
+    }
+}
+
+pub(crate) async fn all_providers_deferred_until(
+    db: &Database,
+    providers: &[Arc<dyn SubtitleProvider>],
+    is_movie: bool,
+) -> Option<DateTime<Utc>> {
+    let window = search_window(db, providers, is_movie).await;
+    if window.active.is_empty() {
+        window.deferred_backoff_until
+    } else {
+        None
+    }
+}
+
+/// Parallel multi-provider search fan-out with configuration gating, persisted cooldown
+/// backoff tracking, per-provider timeout, and blacklist filtering.
+pub async fn search_providers_parallel_with_status(
+    db: &Database,
+    providers: &[Arc<dyn SubtitleProvider>],
+    query: &SubtitleSearchQuery,
+    profile: Option<&SubtitleLanguageProfile>,
+) -> ProviderSearchSummary {
+    let SearchWindow {
+        active,
+        mut deferred_backoff_until,
+        mut opensubtitles_wait_until,
+    } = search_window(db, providers, matches!(query.media_kind, MediaKind::Movie)).await;
 
     let futs = active.into_iter().map(|prov| {
         let q = query.clone();
@@ -3994,7 +4371,10 @@ pub async fn search_providers_parallel_with_status(
                 });
                 let until = if pid == "opensubtitles" {
                     // OpenSubtitlesV1Provider already persists quota state on 406/429.
-                    explicit.unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(15))
+                    let deadline =
+                        explicit.unwrap_or_else(|| Utc::now() + ChronoDuration::minutes(15));
+                    opensubtitles_wait_until = Some(deadline);
+                    deadline
                 } else {
                     record_subtitle_provider_failure(db, &pid, &msg, explicit)
                         .await
@@ -4042,6 +4422,7 @@ pub async fn search_providers_parallel_with_status(
         diagnostics,
         searched_count,
         deferred_backoff_until,
+        opensubtitles_wait_until,
     }
 }
 
@@ -4208,7 +4589,7 @@ mod tests {
         let strong = SubtitleCandidate {
             provider: "opensubtitles".into(),
             provider_sub_id: "2".into(),
-            language: "en".into(),
+            language: "eng".into(),
             format: "srt".into(),
             forced: false,
             hearing_impaired: false,
@@ -4249,7 +4630,18 @@ mod tests {
             created_at: Utc::now(),
         }];
 
-        let ranked = rank_candidates(&q, vec![weak, wrong_ep, strong, hash_hit], None, &blacklist);
+        let wrong_language = SubtitleCandidate {
+            provider_sub_id: "5".into(),
+            language: "fr-CA".into(),
+            ..hash_hit.clone()
+        };
+        let ranked = rank_candidates(
+            &q,
+            vec![weak, wrong_ep, strong, hash_hit, wrong_language],
+            None,
+            &blacklist,
+        );
+        assert!(ranked.iter().all(|r| r.candidate.provider_sub_id != "5"));
         // Non-blacklisted strong candidate ranks #1; wrong_ep disqualified; hash_hit is blacklisted so pushed down & threshold false.
         assert_eq!(ranked[0].candidate.provider_sub_id, "2");
         assert!(ranked[0].breakdown.score_pct > ranked[1].breakdown.score_pct);
@@ -4486,7 +4878,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let srv = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..3 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -4501,6 +4893,7 @@ mod tests {
                             .to_string(),
                     )
                 } else if first.starts_with("GET /subtitles") {
+                    assert_eq!(first, "GET /subtitles?episode_number=1&foreign_parts_only=exclude&hearing_impaired=exclude&languages=en&moviebytesize=100000&moviehash=0000000000000001&parent_imdb_id=903747&season_number=1&type=episode HTTP/1.1");
                     (
                         "200 OK",
                         json!({
@@ -4512,14 +4905,17 @@ mod tests {
                                     "download_count": 500,
                                     "files": [{ "file_id": 77, "file_name": "Show.S01E01.srt" }]
                                 }
-                            }]
+                            },
+                            { "attributes": { "files": [{ "file_id": 78 }] } },
+                            { "attributes": { "language": "und", "files": [{ "file_id": 79 }] } },
+                            { "attributes": { "language": "fr", "files": [{ "file_id": 80 }] } }]
                         })
                         .to_string(),
                     )
                 } else if first.starts_with("POST /download") {
                     (
                         "406 Not Acceptable",
-                        json!({ "message": "daily limit reached", "reset_time_utc": "2026-12-05T00:00:00Z" }).to_string(),
+                        json!({ "message": "daily limit reached", "reset_time_utc": (Utc::now() + ChronoDuration::hours(1)).to_rfc3339() }).to_string(),
                     )
                 } else {
                     ("404 Not Found", "{}".to_string())
@@ -4548,7 +4944,7 @@ mod tests {
             year: None,
             season: Some(1),
             episode: Some(1),
-            imdb_id: None,
+            imdb_id: Some("tt0903747".into()),
             tmdb_id: None,
             tvdb_id: None,
             language: "en".into(),
@@ -4562,6 +4958,29 @@ mod tests {
             edition: None,
             quality_label: None,
         };
+        let mut movie = q.clone();
+        movie.media_kind = MediaKind::Movie;
+        movie.hi_policy = HearingImpairedPolicy::Include;
+        movie.moviehash = None;
+        movie.moviebytesize = None;
+        movie.imdb_id = Some("tt0133093".into());
+        movie.tmdb_id = Some(603);
+        assert_eq!(
+            opensubtitles::search_url(DEFAULT_OPENSUBTITLES_BASE, &movie)
+                .unwrap()
+                .query(),
+            Some("foreign_parts_only=exclude&imdb_id=133093&languages=en&tmdb_id=603&type=movie")
+        );
+        movie.tmdb_id = None;
+        movie.imdb_id = None;
+        movie.title = " Test Show ".into();
+        assert_eq!(
+            opensubtitles::search_url(DEFAULT_OPENSUBTITLES_BASE, &movie)
+                .unwrap()
+                .query(),
+            Some("foreign_parts_only=exclude&languages=en&query=test+show&type=movie")
+        );
+        let start = std::time::Instant::now();
         let res = prov.search(&q).await.unwrap();
         assert_eq!(res.candidates.len(), 1);
         assert!(res.candidates[0].moviehash_match);
@@ -4576,9 +4995,94 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(st.daily_remaining, Some(0));
-        assert!(st.backoff_until.is_some());
+        let until = st.backoff_until.unwrap();
+        assert!(until > Utc::now() + ChronoDuration::minutes(59));
+        assert!(start.elapsed() >= Duration::from_millis(980));
+        srv.await.unwrap();
+        record_subtitle_provider_success(&db, "opensubtitles")
+            .await
+            .unwrap();
+        let retry = OpenSubtitlesV1Provider::new(db.clone(), HttpClientPool::new().unwrap())
+            .with_credentials(Some("key".into()), None, None)
+            .with_base_url(format!("http://{addr}"), true);
+        // No listener remains. Another provider instance must refuse the POST locally.
+        assert!(
+            matches!(retry.download(&res.candidates[0], Some(1), Some(1)).await,
+            Err(ProviderError::RateLimited { daily_reset_at: Some(t), .. }) if t == until)
+        );
+    }
 
-        srv.abort();
+    #[tokio::test]
+    async fn opensubtitles_last_download_finishes_before_cooldown_and_login_429_stops_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let raw_subtitle = "1\n00:00:01,000 --> 00:00:03,000\nHello, world!\n";
+            let last = json!({"remaining":0,"link":"/file","reset_time_utc":"bad"}).to_string();
+            for (path, status, body) in [
+                ("POST /login ", "429 Too Many Requests", "{}"),
+                ("POST /download ", "200 OK", last.as_str()),
+                ("GET /file ", "200 OK", raw_subtitle),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                assert!(request.starts_with(&path.to_lowercase()));
+                assert_eq!(request.contains("api-key:"), path != "GET /file ");
+                let response = format!("HTTP/1.1 {status}\r\nRetry-After: 120\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let candidate = SubtitleCandidate {
+            provider: "opensubtitles".into(),
+            provider_sub_id: "77".into(),
+            language: "en".into(),
+            format: "srt".into(),
+            forced: false,
+            hearing_impaired: false,
+            release_name: "Example".into(),
+            uploader: None,
+            download_count: 1,
+            moviehash_match: true,
+            imdb_match: false,
+            tmdb_match: false,
+            season: None,
+            episode: None,
+            year: None,
+            download_ref: "77".into(),
+            metadata_json: Value::Null,
+        };
+        let base = format!("http://{addr}");
+        let login_db = Database::open_in_memory().unwrap();
+        let login = OpenSubtitlesV1Provider::new(login_db.clone(), HttpClientPool::new().unwrap())
+            .with_base_url(&base, true)
+            .with_credentials(Some("key".into()), Some("user".into()), Some("pass".into()));
+        assert!(matches!(login.download(&candidate,None,None).await,
+            Err(ProviderError::RateLimited { retry_after: Some(d),.. }) if d.as_secs() >= 118 && d.as_secs() <= 120));
+        let limited = get_subtitle_provider_state(&login_db, "opensubtitles")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(limited.daily_remaining, None);
+        let db = Database::open_in_memory().unwrap();
+        let key_only = OpenSubtitlesV1Provider::new(db.clone(), HttpClientPool::new().unwrap())
+            .with_base_url(&base, true)
+            .with_credentials(Some("key".into()), None, None);
+        let file = key_only.download(&candidate, None, None).await.unwrap();
+        assert!(file.content.contains("Hello, world!"));
+        server.await.unwrap();
+        assert!(matches!(
+            key_only.download(&candidate, None, None).await,
+            Err(ProviderError::RateLimited { .. })
+        ));
+        let saved = get_subtitle_provider_state(&db, "opensubtitles")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.daily_remaining, Some(0));
+        assert!(saved.daily_reset_at.unwrap() > Utc::now());
     }
 
     #[tokio::test]
@@ -5118,6 +5622,748 @@ mod tests {
         assert!(
             matches!(err, MonarrError::Policy(_)),
             "expected Policy cap error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_subtitle_history_filters_restricted_catalog_and_file_links_before_pagination() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("sub_hist_visibility.db")).unwrap();
+        let now = Utc::now();
+
+        db.with_conn({
+            let now_s = fmt_utc(now);
+            move |conn| {
+                for (id, kind, title, root) in [
+                    ("ci-pub", "movie", "Public Movie", "/movies"),
+                    ("ci-adult", "adult", "Adult Item", "/adult"),
+                    ("ci-xxx", " XXX ", "XXX Item", "/xxx"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO catalog_items (id, kind, title, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 1, 'default', ?4, 'available', '{}', ?5, ?5)",
+                        params![id, kind, title, root, now_s],
+                    )
+                    .unwrap();
+                }
+                for (id, cid, path, ino) in [
+                    ("mf-pub", "ci-pub", "/movies/Public.mkv", 1_i64),
+                    ("mf-adult", "ci-adult", "/adult/Adult.mkv", 2_i64),
+                    ("mf-xxx", "ci-xxx", "/xxx/Xxx.mkv", 3_i64),
+                ] {
+                    conn.execute(
+                        "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, imported_at)
+                         VALUES (?1, ?2, ?3, 1000, 1, ?4, '1080p', 100, ?5)",
+                        params![id, cid, path, ino, now_s],
+                    )
+                    .unwrap();
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let mk_row = |id: &str,
+                      cid: Option<&str>,
+                      mfid: Option<&str>,
+                      offset_secs: i64,
+                      secret: Option<&str>| SubtitleHistoryRow {
+            id: id.into(),
+            catalog_item_id: cid.map(str::to_string),
+            media_file_id: mfid.map(str::to_string),
+            action: "downloaded".into(),
+            language: "en".into(),
+            forced: false,
+            hearing_impaired: false,
+            provider: Some("opensubtitles".into()),
+            provider_sub_id: Some(format!("sub-{id}")),
+            score: Some(90),
+            sync_engine: Some("none".into()),
+            detail_json: match secret {
+                Some(s) => json!({ "secret": s }),
+                None => json!({ "note": id }),
+            },
+            created_at: now - ChronoDuration::seconds(offset_secs),
+        };
+
+        for row in [
+            mk_row("h-pub-direct", Some("ci-pub"), Some("mf-pub"), 1, None),
+            mk_row(
+                "h-adult-direct",
+                Some("ci-adult"),
+                None,
+                2,
+                Some("leak-adult-direct"),
+            ),
+            mk_row("h-pub-file-only", None, Some("mf-pub"), 3, None),
+            mk_row(
+                "h-adult-file-only",
+                None,
+                Some("mf-adult"),
+                4,
+                Some("leak-adult-file"),
+            ),
+            mk_row(
+                "h-xxx-file-only",
+                None,
+                Some("mf-xxx"),
+                5,
+                Some("leak-xxx-file"),
+            ),
+            mk_row(
+                "h-conflict",
+                Some("ci-pub"),
+                Some("mf-adult"),
+                6,
+                Some("leak-conflict"),
+            ),
+            mk_row("h-orphan", None, None, 7, None),
+        ] {
+            record_subtitle_history(&db, &row).await.unwrap();
+        }
+
+        let all_visible = list_subtitle_history(&db, None, 50, 0).await.unwrap();
+        let all_ids: Vec<&str> = all_visible.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(all_ids, vec!["h-pub-direct", "h-pub-file-only", "h-orphan"]);
+        for row in &all_visible {
+            assert!(!row.detail_json.to_string().contains("leak-"));
+        }
+
+        let page1 = list_subtitle_history(&db, None, 2, 0).await.unwrap();
+        let page2 = list_subtitle_history(&db, None, 2, 2).await.unwrap();
+        assert_eq!(
+            page1.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["h-pub-direct", "h-pub-file-only"]
+        );
+        assert_eq!(
+            page2.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["h-orphan"]
+        );
+
+        let pub_direct = list_subtitle_history(&db, Some("ci-pub"), 50, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            pub_direct.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["h-pub-direct"]
+        );
+
+        let hidden_direct = list_subtitle_history(&db, Some("ci-adult"), 50, 0)
+            .await
+            .unwrap();
+        let unknown_direct = list_subtitle_history(&db, Some("ci-unknown"), 50, 0)
+            .await
+            .unwrap();
+        assert!(hidden_direct.is_empty());
+        assert_eq!(hidden_direct.len(), unknown_direct.len());
+    }
+
+    async fn seed_track_sync_fixture(
+        db: &Database,
+        catalog_item_id: &str,
+        kind: &str,
+        media_file_id: &str,
+        track_id: &str,
+        track_path: &str,
+        ts: DateTime<Utc>,
+    ) -> SubtitleTrackRow {
+        let ts_s = fmt_utc(ts);
+        let cid = catalog_item_id.to_string();
+        let kind_s = kind.to_string();
+        let mfid = media_file_id.to_string();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                 VALUES (?1, ?2, 'Test Movie', 1, 'default', '/movies', 'available', '{}', ?3, ?3)",
+                params![cid, kind_s, ts_s],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, imported_at)
+                 VALUES (?1, ?2, '/movies/Test.mkv', 1000, 1, 42, '1080p', 100, ?3)",
+                params![mfid, cid, ts_s],
+            )
+            .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let track = SubtitleTrackRow {
+            id: track_id.to_string(),
+            media_file_id: media_file_id.to_string(),
+            catalog_item_id: catalog_item_id.to_string(),
+            path: track_path.to_string(),
+            language: "en".to_string(),
+            format: "srt".to_string(),
+            forced: false,
+            hearing_impaired: false,
+            provider: Some("opensubtitles".to_string()),
+            provider_sub_id: Some("sub-1".to_string()),
+            release_name: Some("Test.2025".to_string()),
+            score: Some(90),
+            hash_matched: false,
+            synced: false,
+            sync_engine: "none".to_string(),
+            sync_offset_ms: None,
+            sync_error: None,
+            size_bytes: 128,
+            sha256: Some("abc".to_string()),
+            created_at: ts,
+            updated_at: ts,
+        };
+        upsert_subtitle_track(db, &track).await.unwrap();
+        track
+    }
+
+    #[tokio::test]
+    async fn subtitle_track_sync_records_state_history_and_receipt_updated_at_on_success() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("track_sync_ok.db")).unwrap();
+        let old_ts = Utc::now() - ChronoDuration::hours(1);
+        let old_ts_s = fmt_utc(old_ts);
+        let track = seed_track_sync_fixture(
+            &db,
+            "ci-sync-ok",
+            "movie",
+            "mf-sync-ok",
+            "tr-sync-ok",
+            "/movies/Test.en.srt",
+            old_ts,
+        )
+        .await;
+
+        let receipt_key = format!("publication.subtitle.v1.{}", track.path);
+        db.set_kv(
+            &receipt_key,
+            &json!({
+                "job_id": "job-1",
+                "owner": "worker-1",
+                "media_file_id": track.media_file_id,
+                "catalog_item_id": track.catalog_item_id,
+                "video_path": "/movies/Test.mkv",
+                "video_revision": "rev-1",
+                "dest_path": track.path,
+                "track_id": track.id,
+                "state": "committed",
+                "old_existed": true,
+                "old_revision": "rev-old",
+                "old_sha256": "sha-old",
+                "backup_path": null,
+                "backup_revision": null,
+                "staged_path": "/movies/.tmp.srt",
+                "staged_revision": "rev-staged",
+                "staged_sha256": "sha-staged",
+                "hold_reason": null,
+                "updated_at": old_ts_s,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let outcome = crate::SyncOutcome {
+            synced: true,
+            sync_engine: "rust_ref".to_string(),
+            sync_offset_ms: Some(125),
+            confidence: Some(0.95),
+            error: None,
+        };
+        let hist = SubtitleHistoryRow {
+            id: "sh-sync-ok-1".to_string(),
+            catalog_item_id: Some(track.catalog_item_id.clone()),
+            media_file_id: Some(track.media_file_id.clone()),
+            action: "synced".to_string(),
+            language: track.language.clone(),
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
+            provider: track.provider.clone(),
+            provider_sub_id: track.provider_sub_id.clone(),
+            score: track.score,
+            sync_engine: Some(outcome.sync_engine.clone()),
+            detail_json: json!({
+                "offset_ms": outcome.sync_offset_ms,
+                "error": outcome.error,
+            }),
+            created_at: Utc::now(),
+        };
+
+        record_track_sync_result(&db, &track, &outcome, &hist)
+            .await
+            .unwrap();
+
+        let updated = get_subtitle_track(&db, &track.id).await.unwrap().unwrap();
+        assert!(updated.synced);
+        assert_eq!(updated.sync_engine, "rust_ref");
+        assert_eq!(updated.sync_offset_ms, Some(125));
+        assert_eq!(updated.sync_error, None);
+        assert!(updated.updated_at > old_ts);
+
+        let history = list_subtitle_history(&db, Some(&track.catalog_item_id), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, hist.id);
+        assert_eq!(history[0].action, "synced");
+        assert_eq!(history[0].sync_engine.as_deref(), Some("rust_ref"));
+        assert_eq!(history[0].detail_json, hist.detail_json);
+
+        let receipt = db.get_kv(&receipt_key).await.unwrap().unwrap();
+        assert_eq!(
+            receipt["updated_at"].as_str(),
+            Some(fmt_utc(updated.updated_at).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_track_sync_rolls_back_when_history_insert_fails() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("track_sync_fail_hist.db")).unwrap();
+        let old_ts = Utc::now() - ChronoDuration::hours(1);
+        let old_ts_s = fmt_utc(old_ts);
+        let track = seed_track_sync_fixture(
+            &db,
+            "ci-sync-fail",
+            "movie",
+            "mf-sync-fail",
+            "tr-sync-fail",
+            "/movies/Fail.en.srt",
+            old_ts,
+        )
+        .await;
+
+        let receipt_key = format!("publication.subtitle.v1.{}", track.path);
+        db.set_kv(
+            &receipt_key,
+            &json!({
+                "track_id": track.id,
+                "media_file_id": track.media_file_id,
+                "catalog_item_id": track.catalog_item_id,
+                "state": "committed",
+                "updated_at": old_ts_s,
+            }),
+        )
+        .await
+        .unwrap();
+
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_sub_hist BEFORE INSERT ON subtitle_history
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected history failure');
+                 END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let outcome = crate::SyncOutcome {
+            synced: true,
+            sync_engine: "rust_ref".to_string(),
+            sync_offset_ms: Some(250),
+            confidence: Some(0.9),
+            error: None,
+        };
+        let hist = SubtitleHistoryRow {
+            id: "sh-sync-fail-1".to_string(),
+            catalog_item_id: Some(track.catalog_item_id.clone()),
+            media_file_id: Some(track.media_file_id.clone()),
+            action: "synced".to_string(),
+            language: track.language.clone(),
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
+            provider: track.provider.clone(),
+            provider_sub_id: track.provider_sub_id.clone(),
+            score: track.score,
+            sync_engine: Some(outcome.sync_engine.clone()),
+            detail_json: json!({ "offset_ms": 250 }),
+            created_at: Utc::now(),
+        };
+
+        let err = record_track_sync_result(&db, &track, &outcome, &hist)
+            .await
+            .expect_err("injected history failure must fail transaction");
+        assert!(err.to_string().contains("injected history failure"));
+
+        let unchanged = get_subtitle_track(&db, &track.id).await.unwrap().unwrap();
+        assert!(!unchanged.synced);
+        assert_eq!(unchanged.sync_engine, "none");
+        assert_eq!(unchanged.sync_offset_ms, None);
+        assert_eq!(fmt_utc(unchanged.updated_at), old_ts_s);
+
+        let receipt = db.get_kv(&receipt_key).await.unwrap().unwrap();
+        assert_eq!(receipt["updated_at"].as_str(), Some(old_ts_s.as_str()));
+
+        let history = list_subtitle_history(&db, Some(&track.catalog_item_id), 10, 0)
+            .await
+            .unwrap();
+        assert!(history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subtitle_track_sync_rejects_stale_ownership_and_visibility() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("track_sync_stale.db")).unwrap();
+        let old_ts = Utc::now() - ChronoDuration::hours(1);
+        let track = seed_track_sync_fixture(
+            &db,
+            "ci-sync-stale",
+            "movie",
+            "mf-sync-stale",
+            "tr-sync-stale",
+            "/movies/Stale.en.srt",
+            old_ts,
+        )
+        .await;
+
+        let outcome = crate::SyncOutcome {
+            synced: true,
+            sync_engine: "rust_ref".to_string(),
+            sync_offset_ms: Some(50),
+            confidence: Some(0.9),
+            error: None,
+        };
+        let make_hist = |id: &str, cid: &str, mfid: &str| SubtitleHistoryRow {
+            id: id.to_string(),
+            catalog_item_id: Some(cid.to_string()),
+            media_file_id: Some(mfid.to_string()),
+            action: "synced".to_string(),
+            language: "en".to_string(),
+            forced: false,
+            hearing_impaired: false,
+            provider: Some("opensubtitles".to_string()),
+            provider_sub_id: Some("sub-1".to_string()),
+            score: Some(90),
+            sync_engine: Some("rust_ref".to_string()),
+            detail_json: json!({}),
+            created_at: Utc::now(),
+        };
+
+        // 1. History row ownership mismatch.
+        let bad_hist = make_hist("sh-bad-owner", "ci-other", &track.media_file_id);
+        assert!(record_track_sync_result(&db, &track, &outcome, &bad_hist)
+            .await
+            .is_err());
+
+        // 2. Stale track path.
+        let mut stale_path_track = track.clone();
+        stale_path_track.path = "/movies/Other.en.srt".to_string();
+        let hist_ok = make_hist(
+            "sh-stale-path",
+            &track.catalog_item_id,
+            &track.media_file_id,
+        );
+        assert!(
+            record_track_sync_result(&db, &stale_path_track, &outcome, &hist_ok)
+                .await
+                .is_err()
+        );
+
+        // 3. Superseded media_file.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE media_files SET superseded = 1 WHERE id = 'mf-sync-stale'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(record_track_sync_result(&db, &track, &outcome, &hist_ok)
+            .await
+            .is_err());
+
+        // 4. Restricted catalog_item visibility.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE media_files SET superseded = 0 WHERE id = 'mf-sync-stale'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "UPDATE catalog_items SET kind = 'adult' WHERE id = 'ci-sync-stale'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(record_track_sync_result(&db, &track, &outcome, &hist_ok)
+            .await
+            .is_err());
+
+        let unchanged = get_subtitle_track(&db, &track.id).await.unwrap().unwrap();
+        assert!(!unchanged.synced);
+        assert_eq!(unchanged.sync_engine, "none");
+        let hist_count: i64 = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM subtitle_history", [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(hist_count, 0);
+    }
+
+    #[tokio::test]
+    async fn subtitle_track_sync_tx_updates_sha256_and_size_on_success_and_preserves_on_failure() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("track_sync_tx_hash.db")).unwrap();
+        let old_ts = Utc::now() - ChronoDuration::hours(1);
+        let track = seed_track_sync_fixture(
+            &db,
+            "ci-sync-tx-hash",
+            "movie",
+            "mf-sync-tx-hash",
+            "tr-sync-tx-hash",
+            "/movies/TxHash.en.srt",
+            old_ts,
+        )
+        .await;
+        let new_sha = "a".repeat(64);
+
+        let fail_outcome = crate::SyncOutcome {
+            synced: false,
+            sync_engine: "rust_ref".to_string(),
+            sync_offset_ms: None,
+            confidence: None,
+            error: Some("alignment failed".to_string()),
+        };
+        let fail_hist = SubtitleHistoryRow {
+            id: "sh-tx-fail-1".to_string(),
+            catalog_item_id: Some(track.catalog_item_id.clone()),
+            media_file_id: Some(track.media_file_id.clone()),
+            action: "sync_failed".to_string(),
+            language: track.language.clone(),
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
+            provider: track.provider.clone(),
+            provider_sub_id: track.provider_sub_id.clone(),
+            score: track.score,
+            sync_engine: Some(fail_outcome.sync_engine.clone()),
+            detail_json: json!({ "error": fail_outcome.error }),
+            created_at: Utc::now(),
+        };
+
+        db.with_conn({
+            let t = track.clone();
+            let o = fail_outcome.clone();
+            let h = fail_hist.clone();
+            let sha = new_sha.clone();
+            move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                record_track_sync_result_tx(&tx, &t, &o, &h, Some((&sha, 999)))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let after_fail = get_subtitle_track(&db, &track.id).await.unwrap().unwrap();
+        assert!(!after_fail.synced);
+        assert_eq!(after_fail.sync_error.as_deref(), Some("alignment failed"));
+        assert_eq!(after_fail.sha256, track.sha256);
+        assert_eq!(after_fail.size_bytes, track.size_bytes);
+
+        let ok_outcome = crate::SyncOutcome {
+            synced: true,
+            sync_engine: "rust_ref".to_string(),
+            sync_offset_ms: Some(150),
+            confidence: Some(0.95),
+            error: None,
+        };
+        let ok_hist = SubtitleHistoryRow {
+            id: "sh-tx-ok-1".to_string(),
+            catalog_item_id: Some(after_fail.catalog_item_id.clone()),
+            media_file_id: Some(after_fail.media_file_id.clone()),
+            action: "synced".to_string(),
+            language: after_fail.language.clone(),
+            forced: after_fail.forced,
+            hearing_impaired: after_fail.hearing_impaired,
+            provider: after_fail.provider.clone(),
+            provider_sub_id: after_fail.provider_sub_id.clone(),
+            score: after_fail.score,
+            sync_engine: Some(ok_outcome.sync_engine.clone()),
+            detail_json: json!({ "offset_ms": 150 }),
+            created_at: Utc::now(),
+        };
+
+        // Pass `after_fail` whose `updated_at` matches the current row in DB.
+        db.with_conn({
+            let t = after_fail.clone();
+            let o = ok_outcome.clone();
+            let h = ok_hist.clone();
+            let sha = new_sha.clone();
+            move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                record_track_sync_result_tx(&tx, &t, &o, &h, Some((&sha, 512)))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let after_ok = get_subtitle_track(&db, &track.id).await.unwrap().unwrap();
+        assert!(after_ok.synced);
+        assert_eq!(after_ok.sync_error, None);
+        assert_eq!(after_ok.sync_offset_ms, Some(150));
+        assert_eq!(after_ok.sha256.as_deref(), Some(new_sha.as_str()));
+        assert_eq!(after_ok.size_bytes, 512);
+
+        let history = list_subtitle_history(&db, Some(&track.catalog_item_id), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn subtitle_track_sync_tx_rejects_stale_updated_at_and_rolls_back() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("track_sync_tx_stale.db")).unwrap();
+        let old_ts = Utc::now() - ChronoDuration::hours(2);
+        let newer_ts = Utc::now() - ChronoDuration::hours(1);
+        let newer_ts_s = fmt_utc(newer_ts);
+        let track = seed_track_sync_fixture(
+            &db,
+            "ci-sync-tx-stale",
+            "movie",
+            "mf-sync-tx-stale",
+            "tr-sync-tx-stale",
+            "/movies/TxStale.en.srt",
+            old_ts,
+        )
+        .await;
+        let new_sha = "b".repeat(64);
+
+        // Simulate concurrent/manual edit advancing `updated_at`.
+        db.with_conn({
+            let tid = track.id.clone();
+            let ts_s = newer_ts_s.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE subtitle_tracks SET updated_at = ?2 WHERE id = ?1",
+                    params![tid, ts_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        let ok_outcome = crate::SyncOutcome {
+            synced: true,
+            sync_engine: "rust_ref".to_string(),
+            sync_offset_ms: Some(75),
+            confidence: Some(0.9),
+            error: None,
+        };
+        let hist = SubtitleHistoryRow {
+            id: "sh-tx-stale-1".to_string(),
+            catalog_item_id: Some(track.catalog_item_id.clone()),
+            media_file_id: Some(track.media_file_id.clone()),
+            action: "synced".to_string(),
+            language: track.language.clone(),
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
+            provider: track.provider.clone(),
+            provider_sub_id: track.provider_sub_id.clone(),
+            score: track.score,
+            sync_engine: Some("rust_ref".to_string()),
+            detail_json: json!({}),
+            created_at: Utc::now(),
+        };
+
+        let stale_err = db
+            .with_conn({
+                let t = track.clone();
+                let o = ok_outcome.clone();
+                let h = hist.clone();
+                let sha = new_sha.clone();
+                move |conn| {
+                    let tx = conn
+                        .transaction_with_behavior(
+                            monarr_db::rusqlite::TransactionBehavior::Immediate,
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    record_track_sync_result_tx(&tx, &t, &o, &h, Some((&sha, 512)))?;
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("stale track.updated_at must be rejected");
+        assert!(stale_err
+            .to_string()
+            .contains("no longer matches active visible media file"));
+
+        let after_stale = get_subtitle_track(&db, &track.id).await.unwrap().unwrap();
+        assert!(!after_stale.synced);
+        assert_eq!(after_stale.sha256, track.sha256);
+        assert_eq!(after_stale.size_bytes, track.size_bytes);
+        assert_eq!(fmt_utc(after_stale.updated_at), newer_ts_s);
+
+        // Also verify full rollback (including sha256/size_bytes) if history insert fails.
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_sub_hist_tx BEFORE INSERT ON subtitle_history
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected tx history failure');
+                 END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let rollback_err = db
+            .with_conn({
+                let t = after_stale.clone();
+                let o = ok_outcome.clone();
+                let h = hist.clone();
+                let sha = new_sha.clone();
+                move |conn| {
+                    let tx = conn
+                        .transaction_with_behavior(
+                            monarr_db::rusqlite::TransactionBehavior::Immediate,
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    record_track_sync_result_tx(&tx, &t, &o, &h, Some((&sha, 512)))?;
+                    tx.commit()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect_err("injected history failure must roll back tx");
+        assert!(rollback_err
+            .to_string()
+            .contains("injected tx history failure"));
+
+        let after_rb = get_subtitle_track(&db, &track.id).await.unwrap().unwrap();
+        assert!(!after_rb.synced);
+        assert_eq!(after_rb.sha256, track.sha256);
+        assert_eq!(after_rb.size_bytes, track.size_bytes);
+        assert_eq!(fmt_utc(after_rb.updated_at), newer_ts_s);
+        assert!(
+            list_subtitle_history(&db, Some(&track.catalog_item_id), 10, 0)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 }

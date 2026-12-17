@@ -1,0 +1,44 @@
+# Optional isolated worker for hosts without unprivileged user namespaces.
+# Create the dedicated, empty host directory with mode 0700 and the configured
+# UID/GID first. Only the per-job scratch copy and the Unix socket live here.
+services:
+  monarr:
+    depends_on:
+      usenet-worker:
+        condition: service_healthy
+    volumes:
+      - type: bind
+        source: ${MONARR_USENET_WORK_DIR:-./usenet-work}
+        target: /jobs
+        bind:
+          create_host_path: false
+
+  usenet-worker:
+    # BuildKit shares the binary builder with the main service. The feature
+    # list must include usenet. The old docker/usenet image remains a reference.
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: usenet-worker
+      args:
+        MONARR_FEATURES: ${MONARR_FEATURES:-full}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    mem_limit: 768m
+    pids_limit: 32
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "test", "-S", "/jobs/worker.sock"]
+      interval: 5s
+      timeout: 2s
+      retries: 3
+    volumes:
+      - type: bind
+        source: ${MONARR_USENET_WORK_DIR:-./usenet-work}
+        target: /jobs
+        bind:
+          create_host_path: false

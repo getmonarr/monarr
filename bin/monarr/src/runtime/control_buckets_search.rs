@@ -5,9 +5,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const UNIFIED_SOURCE_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(all(feature = "media-feeds", feature = "media-library"))]
 const INTERACTIVE_YOUTUBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_ITUNES_BODY_BYTES: usize = 512 * 1024;
 
+#[cfg(feature = "media-feeds")]
 fn parse_http_url(raw: &str, field: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -23,6 +25,81 @@ fn parse_http_url(raw: &str, field: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(any(feature = "media-tv", feature = "media-movies"))]
+fn search_metadata(kind: MediaKind, row: &Value) -> Result<(Option<String>, AddItemMetadataHints)> {
+    let mut hints: AddItemMetadataHints = serde_json::from_value(row.clone())
+        .map_err(|e| MonarrError::Parse(format!("invalid search metadata: {e}")))?;
+    if [hints.tvdb_id, hints.tmdb_id, hints.tvmaze_id].contains(&Some(0))
+        || (kind == MediaKind::Movie && (hints.tvdb_id.is_some() || hints.tvmaze_id.is_some()))
+    {
+        return Err(MonarrError::Parse(
+            "invalid provider ID for media kind".into(),
+        ));
+    }
+    let raw = match row.get("external_id") {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(Value::Number(n)) if n.is_u64() => n.to_string(),
+        Some(Value::Null) | None => String::new(),
+        _ => return Err(MonarrError::Parse("invalid external_id".into())),
+    };
+    if !raw.is_empty() {
+        // The existing UI forwards only external_id. Older results used bare
+        // numbers, prioritizing TVDB for TV shows and TMDB for movies.
+        let (provider, value) = raw.split_once(':').unwrap_or_else(|| {
+            let n = raw.parse::<u64>().ok();
+            let provider = if raw.starts_with("tt") {
+                "imdb"
+            } else if n.is_some() && hints.tmdb_id == n {
+                "tmdb"
+            } else if n.is_some() && hints.tvmaze_id == n {
+                "tvmaze"
+            } else if kind == MediaKind::Movie {
+                "tmdb"
+            } else {
+                "tvdb"
+            };
+            (provider, raw.as_str())
+        });
+        let invalid = || MonarrError::Parse("invalid or conflicting external_id".into());
+        if provider == "imdb" {
+            if !value
+                .strip_prefix("tt")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                || hints
+                    .imdb_id
+                    .as_deref()
+                    .is_some_and(|id| !id.eq_ignore_ascii_case(value))
+            {
+                return Err(invalid());
+            }
+            hints.imdb_id = Some(value.to_owned());
+        } else {
+            let field = match provider {
+                "tmdb" => &mut hints.tmdb_id,
+                "tvdb" if kind == MediaKind::Tv => &mut hints.tvdb_id,
+                "tvmaze" if kind == MediaKind::Tv => &mut hints.tvmaze_id,
+                _ => return Err(invalid()),
+            };
+            let id = value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(invalid)?;
+            if field.is_some_and(|old| old != id) {
+                return Err(invalid());
+            }
+            *field = Some(id);
+        }
+    }
+    let external = hints
+        .tvdb_id
+        .map(|id| format!("tvdb:{id}"))
+        .or_else(|| hints.tmdb_id.map(|id| format!("tmdb:{id}")))
+        .or_else(|| hints.tvmaze_id.map(|id| format!("tvmaze:{id}")))
+        .or_else(|| hints.imdb_id.as_ref().map(|id| format!("imdb:{id}")));
+    Ok((external, hints))
+}
+
 impl MonarrRuntime {
     pub(super) async fn cp_list_buckets(&self) -> Result<Value> {
         let buckets = self.db.list_library_buckets().await?;
@@ -30,6 +107,7 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn cp_create_bucket(&self, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("create_bucket").await?;
         let name = req
             .get("name")
             .and_then(Value::as_str)
@@ -77,6 +155,7 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn cp_update_bucket(&self, id: &str, req: Value) -> Result<Value> {
+        self.ensure_mutations_allowed("update_bucket").await?;
         let obj = req
             .as_object()
             .ok_or_else(|| MonarrError::Parse("bucket patch must be a JSON object".into()))?;
@@ -140,6 +219,7 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn cp_delete_bucket(&self, id: &str) -> Result<Value> {
+        self.ensure_mutations_allowed("delete_bucket").await?;
         let deleted = self.db.delete_library_bucket(id).await?;
         if !deleted {
             return Err(MonarrError::NotFound(format!("bucket '{id}' not found")));
@@ -147,7 +227,7 @@ impl MonarrRuntime {
         Ok(json!({ "deleted": true, "id": id }))
     }
 
-    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    #[cfg(feature = "media-library")]
     pub(super) async fn cp_update_library_item(&self, id: &str, req: Value) -> Result<Value> {
         let obj = req
             .as_object()
@@ -157,6 +237,7 @@ impl MonarrRuntime {
             .get_catalog_item(id)
             .await?
             .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{id}' not found")))?;
+        self.gate_media_kind(Some(item.kind))?;
         self.ensure_mutations_allowed_for_kind(item.kind, "update_library_item")
             .await?;
 
@@ -242,44 +323,14 @@ impl MonarrRuntime {
         let want_youtube = selected.contains("youtube");
         let want_podcast = selected.contains("podcast");
 
-        // Preload existing items/channels/feeds to annotate `already_in_library` + `existing_bucket_id`.
-        let item_buckets = self
-            .db
-            .list_catalog_item_buckets()
-            .await
-            .unwrap_or_default();
-        let catalog_items = self.db.list_catalog_items(None).await.unwrap_or_default();
-        let mut tv_by_ext: HashMap<String, (String, Option<String>)> = HashMap::new();
-        let mut tv_by_title: HashMap<String, (String, Option<String>)> = HashMap::new();
-        let mut mv_by_ext: HashMap<String, (String, Option<String>)> = HashMap::new();
-        let mut mv_by_title: HashMap<String, (String, Option<String>)> = HashMap::new();
-        for it in &catalog_items {
-            let b = item_buckets.get(&it.id).cloned();
-            let entry = (it.id.clone(), b);
-            match it.kind {
-                MediaKind::Tv => {
-                    tv_by_title.insert(it.title.to_ascii_lowercase(), entry.clone());
-                    if let Some(ref e) = it.external_id {
-                        tv_by_ext.insert(e.to_ascii_lowercase(), entry.clone());
-                    }
-                    for key in ["tmdb_id", "tvdb_id", "tvmaze_id"] {
-                        if let Some(v) = it.metadata_json.get(key).and_then(Value::as_u64) {
-                            tv_by_ext.insert(v.to_string(), entry.clone());
-                        }
-                    }
-                }
-                MediaKind::Movie => {
-                    mv_by_title.insert(it.title.to_ascii_lowercase(), entry.clone());
-                    if let Some(ref e) = it.external_id {
-                        mv_by_ext.insert(e.to_ascii_lowercase(), entry.clone());
-                    }
-                    if let Some(v) = it.metadata_json.get("tmdb_id").and_then(Value::as_u64) {
-                        mv_by_ext.insert(v.to_string(), entry.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
+        // Metadata lookup resolves provider identities. Only bucket annotations
+        // are needed here, keyed by the resulting catalog item ID.
+        #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+        let item_buckets = if want_tv || want_movie {
+            self.db.list_catalog_item_buckets().await?
+        } else {
+            HashMap::new()
+        };
 
         let mut yt_by_id: HashMap<String, (String, Option<String>)> = HashMap::new();
         if let Ok((channels, _)) = self
@@ -333,33 +384,10 @@ impl MonarrRuntime {
                             if title.is_empty() {
                                 continue;
                             }
-                            let tmdb_s = c
-                                .get("tmdb_id")
-                                .and_then(Value::as_u64)
-                                .map(|n| n.to_string());
-                            let tvdb_s = c
-                                .get("tvdb_id")
-                                .and_then(Value::as_u64)
-                                .map(|n| n.to_string());
-                            let maze_s = c
-                                .get("tvmaze_id")
-                                .and_then(Value::as_u64)
-                                .map(|n| n.to_string());
-                            let imdb_s = c
-                                .get("imdb_id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                            let ext_id = tvdb_s
-                                .clone()
-                                .or_else(|| tmdb_s.clone())
-                                .or_else(|| maze_s.clone())
-                                .or_else(|| imdb_s.clone())
-                                .unwrap_or_default();
-                            let existing = [&tvdb_s, &tmdb_s, &maze_s, &imdb_s]
-                                .into_iter()
-                                .flatten()
-                                .find_map(|k| tv_by_ext.get(&k.to_ascii_lowercase()))
-                                .or_else(|| tv_by_title.get(&title.to_ascii_lowercase()));
+                            let Ok((ext_id, hints)) = search_metadata(MediaKind::Tv, &c) else {
+                                continue;
+                            };
+                            let existing = c.get("catalog_item_id").and_then(Value::as_str);
                             let network = c
                                 .get("network_or_studio")
                                 .or_else(|| c.get("network"))
@@ -373,7 +401,11 @@ impl MonarrRuntime {
                             };
                             items.push(json!({
                                 "source": "tv",
-                                "external_id": ext_id,
+                                "external_id": ext_id.unwrap_or_default(),
+                                "tmdb_id": hints.tmdb_id,
+                                "tvdb_id": hints.tvdb_id,
+                                "tvmaze_id": hints.tvmaze_id,
+                                "imdb_id": hints.imdb_id,
                                 "title": title,
                                 "subtitle": subtitle,
                                 "year": year,
@@ -382,8 +414,8 @@ impl MonarrRuntime {
                                 "feed_url": Value::Null,
                                 "channel_url": Value::Null,
                                 "already_in_library": existing.is_some(),
-                                "existing_item_id": existing.map(|(id, _)| id.clone()),
-                                "existing_bucket_id": existing.and_then(|(_, b)| b.clone()),
+                                "existing_item_id": existing,
+                                "existing_bucket_id": existing.and_then(|id| item_buckets.get(id)),
                             }));
                         }
                         let count = items.len();
@@ -475,23 +507,10 @@ impl MonarrRuntime {
                             if title.is_empty() {
                                 continue;
                             }
-                            let tmdb_s = c
-                                .get("tmdb_id")
-                                .and_then(Value::as_u64)
-                                .map(|n| n.to_string());
-                            let imdb_s = c
-                                .get("imdb_id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                            let ext_id = tmdb_s
-                                .clone()
-                                .or_else(|| imdb_s.clone())
-                                .unwrap_or_default();
-                            let existing = [&tmdb_s, &imdb_s]
-                                .into_iter()
-                                .flatten()
-                                .find_map(|k| mv_by_ext.get(&k.to_ascii_lowercase()))
-                                .or_else(|| mv_by_title.get(&title.to_ascii_lowercase()));
+                            let Ok((ext_id, hints)) = search_metadata(MediaKind::Movie, &c) else {
+                                continue;
+                            };
+                            let existing = c.get("catalog_item_id").and_then(Value::as_str);
                             let year = c.get("year").and_then(Value::as_u64);
                             let subtitle = match year {
                                 Some(yr) => format!("Movie · {yr}"),
@@ -499,7 +518,11 @@ impl MonarrRuntime {
                             };
                             items.push(json!({
                                 "source": "movie",
-                                "external_id": ext_id,
+                                "external_id": ext_id.unwrap_or_default(),
+                                "tmdb_id": hints.tmdb_id,
+                                "tvdb_id": hints.tvdb_id,
+                                "tvmaze_id": hints.tvmaze_id,
+                                "imdb_id": hints.imdb_id,
                                 "title": title,
                                 "subtitle": subtitle,
                                 "year": year,
@@ -508,8 +531,8 @@ impl MonarrRuntime {
                                 "feed_url": Value::Null,
                                 "channel_url": Value::Null,
                                 "already_in_library": existing.is_some(),
-                                "existing_item_id": existing.map(|(id, _)| id.clone()),
-                                "existing_bucket_id": existing.and_then(|(_, b)| b.clone()),
+                                "existing_item_id": existing,
+                                "existing_bucket_id": existing.and_then(|id| item_buckets.get(id)),
                             }));
                         }
                         let count = items.len();
@@ -860,6 +883,14 @@ impl MonarrRuntime {
             )));
         }
 
+        #[cfg_attr(
+            not(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-feeds"
+            )),
+            allow(unused_variables)
+        )]
         let title = req
             .get("title")
             .and_then(Value::as_str)
@@ -894,11 +925,23 @@ impl MonarrRuntime {
         if let Some(ref rp) = explicit_root {
             monarr_db::validate_safe_root_path(rp)?;
         }
+        #[cfg_attr(
+            not(any(
+                feature = "media-tv",
+                feature = "media-movies",
+                feature = "media-feeds"
+            )),
+            allow(unused_variables)
+        )]
         let effective_root = explicit_root.or_else(|| {
             bucket_row
                 .as_ref()
                 .and_then(|b| b.default_root_path.clone())
         });
+        #[cfg_attr(
+            not(any(feature = "media-tv", feature = "media-movies")),
+            allow(unused_variables)
+        )]
         let effective_profile = req
             .get("quality_profile")
             .and_then(Value::as_str)
@@ -920,19 +963,29 @@ impl MonarrRuntime {
                     } else {
                         MediaKind::Movie
                     };
-                    self.gate(Self::media_kind_module(kind))?;
+                    self.gate(kind.catalog_module()?)?;
                     self.ensure_mutations_allowed_for_kind(kind, "unified_search_add")
                         .await?;
                     let year = req
                         .get("year")
                         .and_then(Value::as_u64)
                         .and_then(|y| u16::try_from(y).ok());
-                    let external_id = req
-                        .get("external_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
+                    let (external_id, hints) = search_metadata(kind, &req)?;
+                    let mut expected = None;
+                    for key in ["catalog_item_id", "existing_item_id"] {
+                        if let Some(id) = req
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if expected.as_deref().is_some_and(|prev| prev != id) {
+                                return Err(MonarrError::Policy(
+                                    "conflicting catalog item IDs".into(),
+                                ));
+                            }
+                            expected = Some(id.to_owned());
+                        }
+                    }
                     let monitored = req
                         .get("monitored")
                         .and_then(Value::as_bool)
@@ -946,17 +999,16 @@ impl MonarrRuntime {
                         monitored,
                         root_path: effective_root.map(PathBuf::from),
                     };
-                    let hints: AddItemMetadataHints =
-                        serde_json::from_value(req).unwrap_or_default();
-                    let item = self.media.add_item_with_hints(add_req, hints).await?;
-                    if let Some(ref bid) = bucket_id {
-                        self.db.set_catalog_item_bucket(&item.id, Some(bid)).await?;
-                    }
+                    let (id, bucket_id, already_in_library) = self
+                        .media
+                        .add_search_item(add_req, hints, bucket_id, expected)
+                        .await?;
                     Ok(json!({
                         "ok": true,
                         "source": source,
-                        "id": item.id,
+                        "id": id,
                         "bucket_id": bucket_id,
+                        "already_in_library": already_in_library,
                     }))
                 }
                 #[cfg(not(any(feature = "media-tv", feature = "media-movies")))]
@@ -1070,10 +1122,7 @@ impl MonarrRuntime {
         }
     }
 
-    #[cfg(all(
-        feature = "media-feeds",
-        any(feature = "media-tv", feature = "media-movies")
-    ))]
+    #[cfg(all(feature = "media-feeds", feature = "media-library"))]
     pub(super) async fn fetch_interactive_youtube_fallback(
         &self,
         query: &str,
@@ -1090,6 +1139,13 @@ impl MonarrRuntime {
         else {
             return Vec::new();
         };
+        Self::interactive_videos(rows)
+    }
+
+    #[cfg(all(feature = "media-feeds", feature = "media-library"))]
+    pub(super) fn interactive_videos(
+        rows: Vec<Value>,
+    ) -> Vec<monarr_media::sonarr_radarr::YouTubeSearchCandidate> {
         rows.into_iter()
             .filter_map(|v| {
                 let video_id = v.get("video_id").and_then(Value::as_str)?.to_string();
@@ -1117,11 +1173,107 @@ impl MonarrRuntime {
                     video_id,
                     title,
                     channel,
+                    channel_id: v
+                        .get("channel_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                     duration_secs,
                     thumbnail_url,
                     url,
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(feature = "media-tv", feature = "media-movies"))]
+    #[test]
+    fn unified_search_preserves_provider_namespace_through_ui_and_legacy_add() {
+        for (kind, row, expected) in [
+            (MediaKind::Tv, json!({"tvmaze_id": 77}), "tvmaze:77"),
+            (MediaKind::Tv, json!({"tmdb_id": 77}), "tmdb:77"),
+            (MediaKind::Tv, json!({"external_id": "77"}), "tvdb:77"),
+            (MediaKind::Movie, json!({"external_id": "77"}), "tmdb:77"),
+            (MediaKind::Movie, json!({"imdb_id": "tt123"}), "imdb:tt123"),
+        ] {
+            let (primary, hints) = search_metadata(kind, &row).unwrap();
+            assert_eq!(primary.as_deref(), Some(expected));
+            let (_, restored) = search_metadata(kind, &json!({"external_id": primary})).unwrap();
+            assert_eq!(
+                serde_json::to_value(hints).unwrap(),
+                serde_json::to_value(restored).unwrap()
+            );
+        }
+        assert!(search_metadata(
+            MediaKind::Movie,
+            &json!({"tmdb_id": 8, "external_id": "tmdb:7"})
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn unified_search_add_preserves_validation_across_minimal_builds() {
+        struct TempDirGuard(PathBuf);
+        impl TempDirGuard {
+            fn new(prefix: &str) -> Self {
+                let p = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir_all(&p).expect("create temp dir");
+                Self(p)
+            }
+        }
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempDirGuard::new("monarr-unified-search-add-val");
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = tmp.0.clone();
+        cfg.general.db_path = Some(tmp.0.join("monarr.db"));
+        cfg.general.lock_runtime_mutations = false;
+        cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+
+        assert!(matches!(
+            rt.cp_unified_search_add(json!({ "source": "invalid", "title": "Test" }))
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(matches!(
+            rt.cp_unified_search_add(json!({ "source": "tv", "title": "   " }))
+                .await,
+            Err(MonarrError::Parse(_))
+        ));
+        assert!(rt
+            .cp_unified_search_add(json!({
+                "source": "youtube",
+                "title": "Test",
+                "root_path": "relative/unsafe"
+            }))
+            .await
+            .is_err());
+
+        #[cfg(not(any(
+            feature = "media-tv",
+            feature = "media-movies",
+            feature = "media-feeds"
+        )))]
+        {
+            assert!(matches!(
+                rt.cp_unified_search_add(json!({ "source": "tv", "title": "Valid" }))
+                    .await,
+                Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
+            ));
+            assert!(matches!(
+                rt.cp_unified_search_add(json!({ "source": "youtube", "title": "Valid" }))
+                    .await,
+                Err(MonarrError::ModuleNotCompiled(ModuleId::MediaFeeds))
+            ));
+        }
     }
 }

@@ -1,0 +1,1521 @@
+{
+  "date": "2026-12-12",
+  "scope": "Synthetic plain-file library trials in isolated Linux containers and focused Rust tests on macOS. No installation qualified. Builds and test selector counts have different scopes.",
+  "previous": "first-library-2026-12-12.json",
+  "workers": {
+    "cli": "agy-guard",
+    "requested_model": "gemini-4-neon-medium",
+    "effort": "medium",
+    "batches": 12,
+    "returned": 47,
+    "access": {
+      "edit": 20,
+      "review": 27
+    },
+    "assignments": [
+      {
+        "batch": 13,
+        "assignment": "seasonEvidence",
+        "task": "P08-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 13,
+        "assignment": "txReal",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 13,
+        "assignment": "externalPackNZB",
+        "task": "P06-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 13,
+        "assignment": "externalPackSAB",
+        "task": "P06-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 13,
+        "assignment": "policyEvidence",
+        "task": "P07-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 13,
+        "assignment": "restoreEvidence",
+        "task": "P07-E",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 13,
+        "assignment": "remakeCheck",
+        "task": "P07-A",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 14,
+        "assignment": "rankDurable",
+        "task": "P07-B",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 14,
+        "assignment": "backupsApi",
+        "task": "P07-E",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 14,
+        "assignment": "backupWiring",
+        "task": "P07-E",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 14,
+        "assignment": "backupRisks",
+        "task": "P07-E",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 14,
+        "assignment": "rankReadback",
+        "task": "P07-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 14,
+        "assignment": "txAudit2",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 14,
+        "assignment": "peerArchivePlan",
+        "task": "P09-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 15,
+        "assignment": "backupRestore",
+        "task": "P07-E",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 15,
+        "assignment": "sessionReview",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 15,
+        "assignment": "catalogWatch",
+        "task": "P08-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 15,
+        "assignment": "trialScope",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 16,
+        "assignment": "backupStorageReview",
+        "task": "P07-E",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 16,
+        "assignment": "backupDenial",
+        "task": "P07-E",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 16,
+        "assignment": "scriptChecks",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 16,
+        "assignment": "p07commands",
+        "task": "P07-E",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 17,
+        "assignment": "nzClient",
+        "task": "P07-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 17,
+        "assignment": "sabClient",
+        "task": "P07-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 17,
+        "assignment": "newsFixture",
+        "task": "P07-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 17,
+        "assignment": "externalReceipt",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 18,
+        "assignment": "sabPause",
+        "task": "P07-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 18,
+        "assignment": "nzPause",
+        "task": "P07-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 18,
+        "assignment": "qbReceipt",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 18,
+        "assignment": "externalSlots",
+        "task": "P07-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 18,
+        "assignment": "backupRisk",
+        "task": "P04-A",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 19,
+        "assignment": "qbitDelayed",
+        "task": "P07-C",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 20,
+        "assignment": "backupClean",
+        "task": "P07-C",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 20,
+        "assignment": "backupDomain",
+        "task": "P07-C",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 21,
+        "assignment": "nativeProfile",
+        "task": "P07-C",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 21,
+        "assignment": "nativePaused",
+        "task": "P07-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 21,
+        "assignment": "staleLibrary",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 21,
+        "assignment": "profilePin",
+        "task": "P07-B",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 21,
+        "assignment": "preflightGrants",
+        "task": "P06-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 22,
+        "assignment": "stalePackRecheck",
+        "task": "P07-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 22,
+        "assignment": "staleTorrentRecheck",
+        "task": "P07-D",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 22,
+        "assignment": "sabFaultReview",
+        "task": "P06-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 22,
+        "assignment": "cliRoutesRepro",
+        "task": "P07-D",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 23,
+        "assignment": "grantRefusal",
+        "task": "P06-C",
+        "access": "edit",
+        "exit_code": 0
+      },
+      {
+        "batch": 23,
+        "assignment": "sabCorruptionTrace",
+        "task": "P06-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 23,
+        "assignment": "grantBackward",
+        "task": "P06-C",
+        "access": "review",
+        "exit_code": 0
+      },
+      {
+        "batch": 24,
+        "assignment": "sabFaultClient",
+        "task": "P06-C",
+        "access": "edit",
+        "exit_code": 0
+      }
+    ]
+  },
+  "task_counts": {
+    "scoped_pass": 4,
+    "partial": 51,
+    "no_new_evidence": 37
+  },
+  "task_results": {
+    "P00-A": "scoped_pass",
+    "P00-B": "partial",
+    "P00-C": "partial",
+    "P00-D": "no_new_evidence",
+    "P01-A": "partial",
+    "P01-B": "partial",
+    "P01-C": "partial",
+    "P01-D": "partial",
+    "P02-A": "scoped_pass",
+    "P02-B": "partial",
+    "P02-C": "partial",
+    "P02-D": "partial",
+    "P03-A": "partial",
+    "P03-B": "partial",
+    "P03-C": "partial",
+    "P03-D": "partial",
+    "P04-A": "scoped_pass",
+    "P04-B": "partial",
+    "P04-C": "partial",
+    "P04-D": "partial",
+    "P04-E": "no_new_evidence",
+    "P04-F": "partial",
+    "P05-A": "partial",
+    "P05-B": "partial",
+    "P05-C": "partial",
+    "P05-D": "partial",
+    "P05-E": "partial",
+    "P05-F": "partial",
+    "P06-A": "partial",
+    "P06-B": "scoped_pass",
+    "P06-C": "partial",
+    "P06-D": "partial",
+    "P07-A": "partial",
+    "P07-B": "partial",
+    "P07-C": "partial",
+    "P07-D": "partial",
+    "P07-E": "partial",
+    "P08-A": "partial",
+    "P08-B": "partial",
+    "P08-C": "no_new_evidence",
+    "P08-D": "partial",
+    "P08-E": "partial",
+    "P08-F": "no_new_evidence",
+    "P09-A": "partial",
+    "P09-B": "no_new_evidence",
+    "P09-C": "partial",
+    "P09-D": "no_new_evidence",
+    "P09-E": "no_new_evidence",
+    "P10-A": "partial",
+    "P10-B": "no_new_evidence",
+    "P10-C": "no_new_evidence",
+    "P10-D": "no_new_evidence",
+    "P10-E": "no_new_evidence",
+    "P11-A": "partial",
+    "P11-B": "no_new_evidence",
+    "P11-C": "no_new_evidence",
+    "P11-D": "no_new_evidence",
+    "P12-A": "partial",
+    "P12-B": "no_new_evidence",
+    "P12-C": "no_new_evidence",
+    "P12-D": "no_new_evidence",
+    "P13-A": "partial",
+    "P13-B": "no_new_evidence",
+    "P13-C": "no_new_evidence",
+    "P13-D": "no_new_evidence",
+    "P13-E": "no_new_evidence",
+    "P14-A": "partial",
+    "P14-B": "partial",
+    "P14-C": "partial",
+    "P14-D": "no_new_evidence",
+    "P14-E": "no_new_evidence",
+    "P15-A": "partial",
+    "P15-B": "partial",
+    "P15-C": "no_new_evidence",
+    "P15-D": "no_new_evidence",
+    "P15-E": "no_new_evidence",
+    "P15-F": "no_new_evidence",
+    "P16-A": "partial",
+    "P16-B": "no_new_evidence",
+    "P16-C": "partial",
+    "P16-D": "no_new_evidence",
+    "P16-E": "no_new_evidence",
+    "P17-A": "no_new_evidence",
+    "P17-B": "no_new_evidence",
+    "P17-C": "partial",
+    "P17-D": "no_new_evidence",
+    "P17-E": "no_new_evidence",
+    "P18-A": "partial",
+    "P18-B": "partial",
+    "P18-C": "no_new_evidence",
+    "P18-D": "no_new_evidence",
+    "P18-E": "no_new_evidence"
+  },
+  "newly_partial": [
+    "P07-D"
+  ],
+  "new_scoped_passes": [
+    "P06-B"
+  ],
+  "phases_fully_accepted": 0,
+  "checkpoint": {
+    "api": 1015,
+    "baseline_path_candidates": 196,
+    "candidate": {
+      "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+      "declared_features": {
+        "arr-ecosystem": [
+          "arr-ecosystem",
+          "collections",
+          "integrity",
+          "live-tv",
+          "media-feeds",
+          "notifications",
+          "policy-sync",
+          "requests",
+          "retention",
+          "transcode"
+        ],
+        "default": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "default",
+          "full",
+          "guardian",
+          "horizon",
+          "indexers",
+          "integrity",
+          "live-tv",
+          "maker",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "mediaserver",
+          "notifications",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "transcode",
+          "usenet",
+          "web"
+        ],
+        "nas-mediacenter": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "guardian",
+          "horizon",
+          "indexers",
+          "live-tv",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "nas-mediacenter",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "web"
+        ],
+        "web": [
+          "web"
+        ]
+      },
+      "dirty": true,
+      "lock_sha256": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+      "rustc": [
+        "rustc 1.88.0 (6b00bc388 2025-06-23)",
+        "binary: rustc",
+        "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+        "commit-date: 2025-06-23",
+        "host: aarch64-apple-darwin",
+        "release: 1.88.0",
+        "LLVM version: 20.1.5"
+      ],
+      "source_sha256": "cda5653cd21a9c48e23a064a3a8a547b7e86846bffc261aff456ba52c0abc131"
+    },
+    "case_sensitive": 207,
+    "discovered": 25,
+    "path_candidates": 207,
+    "unmatched": 808,
+    "workflows": 95,
+    "workflows_with_tests": 52
+  },
+  "previous_source_sha256": "32ce2b67e086acacdc2e4dd7cb514e7cd94393c496beee3841559c908953b737",
+  "input_sha256": {
+    "docs/arr-rebuild/evidence/fixtures.csv": "c3cc1320d5e993c22b4bcff168e008f1f5099b544f34916c1e7b8ef4c0ec04e7",
+    "docs/arr-rebuild/evidence/workflows.csv": "d9ef392107906d06ce92cca2d11275766f8b65a4aa7f19dffe99e4297e70f0d5",
+    "docs/arr-rebuild/evidence/API-matrix.csv": "dde8d9cdc05e8d3b9128a60014401c72d905cbdcedbbf59339240a54c1c31d8c",
+    "docs/arr-rebuild/evidence/specs.json": "798a2e446c877c4fc7891c13cd7742efb7d5ab42caba421859a913e7d9634f58",
+    "docs/arr-rebuild/delivery.csv": "1bced0959980a6d927d693878cf545c5f976ef5cd6cfd299c5af1d619b9f9c4b",
+    "scripts/arr_coverage.py": "73de08d469bb8f215f9affff99351ca0ce2a38c41d804647de8f14024ad4757d",
+    "Cargo.lock": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+    "crates/monarr-arr/src/ops/seerr.rs": "ee66f8840028cf274f132669d366ff4caed1d84b31c4726ad123ff7ee3aadf82",
+    "bin/monarr/src/runtime/tests/verified_pack.rs": "a9c9af2339137f7f624a047f07de2b6c9dc0aee5af91726cda011377d3b36207",
+    "bin/monarr/src/runtime/tests/verified_pack/first_library.rs": "208efcd396eb54c8fd7467813b2b6574b1a07dff96acc3ab1296ebdbe91d21b5",
+    "crates/monarr-web/src/auth.rs": "b1a1056d61949e7e06f750e7088e84455b9b123e1eeb8ad82ff3b972a3956ee1",
+    "crates/monarr-web/src/lib.rs": "b15efce008ebf9554393da8824ad0f49ee8dd42b0978f8aca98458e85684ad99",
+    "crates/monarr-web/src/tests.rs": "cd6f538da289f7de98493cbd04524226400c9b39ea95f34a1c76db3a9729697b",
+    "crates/monarr-usenet/src/processing.rs": "4bab43dfa078834278cbc5725e3bcd1b008eac6f8bc1959fd16cc25d2c91dad7",
+    "crates/monarr-usenet/src/real_tools_test.rs": "044b89e94f5236cb2681ab35ee4d9b15b77f4799a8c8478b89139f9b64c12ae1",
+    "crates/monarr-db/src/arr_backup.rs": "b543cd5e437517e15d3c72e174ce7e449c7a81ad10e940ca5432c81cfd701753",
+    "crates/monarr-clients/src/submission.rs": "a6b7654589f12179ea4d0906396f2f4d0b99a7b265aa2337c167e662e0154957",
+    "crates/monarr-clients/src/usenet_queue.rs": "6f0452cdffd2ee6a2bb90bf91cf03de98a380e60bec1438611564b2f88fe8bec",
+    "crates/monarr-clients/src/usenet_queue/tests.rs": "aee30f57444b35861b5752c1ae633d01a35ae89d8a367ace96b3c36336bf6336",
+    "crates/monarr-media/src/usenet_tests.rs": "7101fc5760268c77cb46a5121d21b8c7cff4490ab155fe0ca6e458aee7c8cded",
+    "crates/monarr-media/src/torrent_recovery_tests.rs": "e3b101f4505f847045942433ad54a108ad7d7131fea78ca096352d47628707b0",
+    "crates/monarr-media/src/metadata/mod.rs": "8a0054ea66334e2d6dbd65222358824a972dafd8cf181829e15377473882639d",
+    "crates/monarr-media/src/sonarr_radarr.rs": "aecbe2b3e95cc0325124689adc867fae40fc11276a2aee14879d2b25e393eb25",
+    "crates/monarr-media/src/domain_automation.rs": "fa1aa4da077d89d6d0044e8abd5ff6deebd124ab99b736c2e5cd4f556993a5f9",
+    "crates/monarr-media/src/domain_automation/backup_tests.rs": "3d0830c9ef5e875f6623bb7c07790c0379325739ae58fadd4204d1f13e2847ca",
+    "crates/monarr-web/src/arr_compat.rs": "297a1cb5f6662b34012e980ee7cb113ae1a208ace7a028299690f308144df22d",
+    "bin/monarr/src/runtime/control.rs": "593075eafc86da6b53665691f2f40b0e1402f9f5bf7dd356e9643f9b3c9571e2",
+    "crates/monarr-kernel/src/control.rs": "45dc91e3766459d941b65bcce35bab68e9bfb6b08327065a2135146623e0cdd7",
+    "crates/monarr-db/src/lib.rs": "831e791bd9b918123d107279057ef85b3ec62216e8764ecb31f0a6ac19ac70f2",
+    "scripts/verify_nzbget_retry.py": "267a73180abf124c71a3c022f3801fa4cb376888cd5bc590d2702b308b9f1321"
+  },
+  "fixture_links": 421,
+  "added_links": 12,
+  "evaluator": "Both coverage implementations agreed on every field for the frozen Linux input. Source inventory matched immediately before and after compilation.",
+  "linux": {
+    "command": "cargo build --release --offline --locked --target x86_64-unknown-linux-musl --no-default-features --features nas-mediacenter,usenet,transcode,mediaserver,notifications --bin monarr",
+    "toolchain": "rustc 1.88.0, rust-lld and repository zig-cc/zig-ar x86_64-musl wrappers, static PIE",
+    "isolation": "Fresh read-only root, no network or host mounts, no capabilities, no-new-privileges, nonroot, tmpfs work and data, local loopback only. Each route has a separate database, ports, credentials and queue.",
+    "references": {
+      "qbittorrent_image": "0559e046e87c95613bc5207ff9244c545a3653033361d432b4db176eaa36d046",
+      "transmission_donor_image": "3088e06bd9e45494b106e9bb923646ac919f3e315f86772294ba352af6b49b72",
+      "sab_base_image_prefix": "076be80fcab2",
+      "payload_sha256": {
+        "python.tgz": "909e57108e11d5d7da092095fc6dc00e0950d91b6e0ad2f5181d74729a9e976d",
+        "sab10.tgz": "77e108d722712d7fbac8f58e5bdf3b7da3fe18840a5649f0c381b682375d89c4",
+        "nzbget": "ad1f6777d0d10d6acdcfb00c5caa301eea33c961b633a5ce8cdaaead604d3499",
+        "7zz": "3f7e4ac8e874a9c8fc09dfd711ecc9f004eb12206f4db02ccc5f702d9b7483b9"
+      }
+    },
+    "builds": {
+      "initial": {
+        "source_sha256": "32ce2b67e086acacdc2e4dd7cb514e7cd94393c496beee3841559c908953b737",
+        "elf_sha256": "17e23303c607a2ae651a808cf5af81c407c3976aa76f23122f60a978cbf30c1d"
+      },
+      "intermediate": {
+        "source_sha256": "5f93144e8944a37e35f7ea269f85ceadc8fcc73037a1e9cdf2cec974ec363708",
+        "elf_sha256": "9733972464b13d931f3df134a3e8f67788fd7d5ee61ddd1f953bb0bdccdc1530"
+      },
+      "frozen": {
+        "source_sha256": "7f231cbd11dc9e09c5eeb32ec9e542594b751fdc3b1e6393871f891593ff1738",
+        "elf_sha256": "8b42f45b8f69914678cd8c13f111c7a256160491b1cb8a5ec0d287914c087161"
+      },
+      "grant": {
+        "source_sha256": "cda5653cd21a9c48e23a064a3a8a547b7e86846bffc261aff456ba52c0abc131",
+        "elf_sha256": "4137412b7cb068bde426f1e25149fc52d85b58fc3df60e0a6c8d1eeaaaa2947f"
+      }
+    },
+    "fixture_generator": "python3 scripts/generate_first_library.py samples",
+    "generator_sha256": "7a68d35dfc057b52c4aa39e2eab1e248c8c5907565ad76a9ddf76365271c4a4c",
+    "fixture_sha256": {
+      "better.mkv": "ddc503dc17fd8a50d1496506ecb5e8d45baa401f1518d685ffeb6ed50c547800",
+      "e1.mkv": "67c306cd33d34eca9e242cee8e2d0e2b9aebf5becf3530e842f7342a68939b7b",
+      "e2.mkv": "a9d62ac11cf9123ab65d5095264a8855e2258905003b0bf758cf871951bcbb15",
+      "hd.mkv": "b46145a5b57b6dac0b31b6835887c6e68a9ee57e21cdf809cc96acaad2fcd85d",
+      "late.mkv": "6d1706b17c56f6c36081051e6926025b8881ac169be629d2c69fd1a7f4baa44a",
+      "uhd.mkv": "1bcfc3b9ee82f357c18cf10dd68efd51a1381d7d05b5ad573cb6e3e54fe5388e"
+    },
+    "trials": [
+      {
+        "id": "qbA",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "3666a7aae14d17be1bb9680db742e018bea02467e1bddf41e75fc7e7f88881a0"
+        },
+        "exit_code": 1,
+        "failure": "FAIL isolation AssertionError line 29"
+      },
+      {
+        "id": "qbB",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "f86899f17fdee49fa144e1051db5c05144381cdbedf26c914969227151084a16"
+        },
+        "exit_code": 1,
+        "failure": "FAIL mirror TimeoutError line 85"
+      },
+      {
+        "id": "qbC",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "a7db5505ef669b4f7a04ca0f3a8f4741de11158b3ed88788b71485324f47eb82"
+        },
+        "exit_code": 1,
+        "failure": "FAIL episode one OperationalError line 108"
+      },
+      {
+        "id": "qbD",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "ffeb0cb2f838c8bf7f0d76006fb4de78172503b2726b2594484ccd4be529a6f0"
+        },
+        "exit_code": 1,
+        "failure": "FAIL episode two TimeoutError line 85"
+      },
+      {
+        "id": "qbE",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "78a82cd9ba3003abc420d253a2c2e8f2ea1a70f3d1c19f5e52145fb633a9cd52"
+        },
+        "exit_code": 0,
+        "confirmed": [
+          "disconnected nonroot sandbox, two qBittorrent 5.0.4 profiles",
+          "one accepted add without a confirmed receipt",
+          "lost reply left durable unconfirmed origin, mirror paused",
+          "late movie held, unchanged source",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "qbF",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "fa62eeb13a9f2a5cd2041276ebe3196c23acd511a2dbd2c9b798b6f304fb7096"
+        },
+        "exit_code": 0,
+        "confirmed": [
+          "disconnected nonroot sandbox, two qBittorrent 5.0.4 profiles",
+          "one accepted add without a confirmed receipt",
+          "lost reply left durable unconfirmed origin, mirror paused",
+          "late movie held, unchanged source",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "txA",
+        "profile": "Transmission 4.0.6",
+        "command": "python3 -Bu verify_first_library.py --transmission",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "c79b737a3c7cd0b86f5f265d417dd888ceab27ac18a1621fd64c709f43c89ce1",
+          "first_library_transmission.py": "5390e255e972cbbd3468dd45aa842ef81cba9a174a75169441c6ad7429f2ce2b"
+        },
+        "exit_code": 1,
+        "failure": "FAIL session change TimeoutError line 99"
+      },
+      {
+        "id": "txB",
+        "profile": "Transmission 4.0.6",
+        "command": "python3 -Bu verify_first_library.py --transmission",
+        "build": "initial",
+        "script_sha256": {
+          "verify_first_library.py": "60209c8ca057d09b1084ff769b8afa5f8d32fddd053f5a03f372ce2a01e8aef6",
+          "first_library_transmission.py": "10f2f7f628611402fedb2767f40216d527f750311e9ea66cb9aabb94cd4a95d2"
+        },
+        "exit_code": 0,
+        "confirmed": [
+          "disconnected nonroot sandbox, two Transmission 4.0.6 profiles",
+          "one accepted add without a confirmed receipt",
+          "same numeric ID, different hashes on independent Transmission profiles",
+          "lost reply left durable unconfirmed origin, mirror paused",
+          "unavailable sibling held the original submission",
+          "Transmission session rotated, renewed on challenge",
+          "late movie held, unchanged source",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "qbG",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "intermediate",
+        "script_sha256": {
+          "verify_first_library.py": "dc9e73e1c3829179c304f2781b89cea1611dd4f348ebc1a026678d4e4c0679fd"
+        },
+        "exit_code": 1,
+        "failure": "FAIL movie hd AssertionError line 136"
+      },
+      {
+        "id": "txC",
+        "profile": "Transmission 4.0.6",
+        "command": "python3 -Bu verify_first_library.py --transmission",
+        "build": "intermediate",
+        "script_sha256": {
+          "verify_first_library.py": "dc9e73e1c3829179c304f2781b89cea1611dd4f348ebc1a026678d4e4c0679fd",
+          "first_library_transmission.py": "8f776a6d1ff4cdb3a6bc06771b062401e69a186979b95114299b01e369662168"
+        },
+        "exit_code": 0,
+        "confirmed": [
+          "disconnected nonroot sandbox, two Transmission 4.0.6 profiles",
+          "one accepted add without a confirmed receipt",
+          "same numeric ID, different hashes on independent Transmission profiles",
+          "lost reply left durable unconfirmed origin, mirror paused",
+          "unavailable sibling held the original submission",
+          "Transmission session rotated, renewed on challenge",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "nzLibA",
+        "profile": "NZBGet 26.3",
+        "command": "python3 -Bu verify_first_library.py --nzbget",
+        "build": "intermediate",
+        "script_sha256": {
+          "verify_first_library.py": "b5a8418a4978ccedafc2b44d9e7b4196a4d08b7603e869a661c94bebbae3cc8d",
+          "first_library_news.py": "518f2cd1b33e61736005dd6ec0e0a19180159eb6f091ccd12f8c9e962421d476",
+          "first_library_nzbget.py": "b8de4a3862a92c07d0c1b1b41875ecbbb3925e4dfc15fdb481d73b0b27d5bcfc"
+        },
+        "exit_code": 0,
+        "confirmed": [
+          "disconnected nonroot sandbox, nzbget and paused control",
+          "one accepted add without a confirmed receipt",
+          "lost reply left durable unconfirmed origin, mirror paused",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "sabLibA",
+        "profile": "SABnzbd 5.1.3",
+        "command": "python3 -Bu verify_first_library.py --sabnzbd",
+        "build": "intermediate",
+        "script_sha256": {
+          "verify_first_library.py": "b5a8418a4978ccedafc2b44d9e7b4196a4d08b7603e869a661c94bebbae3cc8d",
+          "first_library_news.py": "518f2cd1b33e61736005dd6ec0e0a19180159eb6f091ccd12f8c9e962421d476",
+          "first_library_sab.py": "9d64d79e3f5bef0f4101c986b9219aea4b353740d4cdd86e7833f8d186e8a096"
+        },
+        "exit_code": 0,
+        "confirmed": [
+          "disconnected nonroot sandbox, sabnzbd and paused control",
+          "one accepted add without a confirmed receipt",
+          "lost reply left durable unconfirmed origin, mirror paused",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "nativeLibA",
+        "profile": "Monarr NNTP",
+        "command": "python3 -Bu verify_first_library.py --native",
+        "build": "frozen",
+        "script_sha256": {
+          "verify_first_library.py": "a9a206c0870707320d18baa7513fa1d9c42e5d09023754e657d222d217021baa",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_native.py": "cf564a64de1d498190b45cde0c87b118074972e33c73215a6c4386b1e18f3107"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "38beb673fb0f06b0869e9fce8375cfcc8048f36106ddb53d048c6f6fe620c669",
+        "confirmed": [
+          "disconnected nonroot sandbox, native and paused control",
+          "durable native intent before provider access and untouched paused sibling",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "one missing E02 article, backup supplied only E02",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "qbH",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "frozen",
+        "script_sha256": {
+          "verify_first_library.py": "a9a206c0870707320d18baa7513fa1d9c42e5d09023754e657d222d217021baa"
+        },
+        "exit_code": 1,
+        "policy_inputs_sha256": "38beb673fb0f06b0869e9fce8375cfcc8048f36106ddb53d048c6f6fe620c669",
+        "failure": "FAIL check publications AssertionError verify_first_library.py line 649"
+      },
+      {
+        "id": "txD",
+        "profile": "Transmission 4.0.6",
+        "command": "python3 -Bu verify_first_library.py --transmission",
+        "build": "frozen",
+        "script_sha256": {
+          "verify_first_library.py": "a9a206c0870707320d18baa7513fa1d9c42e5d09023754e657d222d217021baa",
+          "first_library_transmission.py": "8f776a6d1ff4cdb3a6bc06771b062401e69a186979b95114299b01e369662168"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "38beb673fb0f06b0869e9fce8375cfcc8048f36106ddb53d048c6f6fe620c669",
+        "confirmed": [
+          "disconnected nonroot sandbox, two Transmission 4.0.6 profiles",
+          "same numeric ID, different hashes on independent Transmission profiles",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "unavailable sibling held the original submission",
+          "Transmission session rotated, renewed on challenge",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "nzLibB",
+        "profile": "NZBGet 26.3",
+        "command": "python3 -Bu verify_first_library.py --nzbget",
+        "build": "frozen",
+        "script_sha256": {
+          "verify_first_library.py": "a9a206c0870707320d18baa7513fa1d9c42e5d09023754e657d222d217021baa",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_nzbget.py": "b8de4a3862a92c07d0c1b1b41875ecbbb3925e4dfc15fdb481d73b0b27d5bcfc"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "38beb673fb0f06b0869e9fce8375cfcc8048f36106ddb53d048c6f6fe620c669",
+        "confirmed": [
+          "disconnected nonroot sandbox, nzbget and paused control",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "sabLibB",
+        "profile": "SABnzbd 5.1.3",
+        "command": "python3 -Bu verify_first_library.py --sabnzbd",
+        "build": "frozen",
+        "script_sha256": {
+          "verify_first_library.py": "a9a206c0870707320d18baa7513fa1d9c42e5d09023754e657d222d217021baa",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_sab.py": "9d64d79e3f5bef0f4101c986b9219aea4b353740d4cdd86e7833f8d186e8a096"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "38beb673fb0f06b0869e9fce8375cfcc8048f36106ddb53d048c6f6fe620c669",
+        "confirmed": [
+          "disconnected nonroot sandbox, sabnzbd and paused control",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "nativeLibB",
+        "profile": "Monarr NNTP",
+        "command": "python3 -Bu verify_first_library.py --native",
+        "build": "frozen",
+        "script_sha256": {
+          "verify_first_library.py": "47602dedb8f92aff84e851ace8daa4cd8788ecf18b12ec1e7a40f0c3f68e4890",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_native.py": "cf564a64de1d498190b45cde0c87b118074972e33c73215a6c4386b1e18f3107"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "38beb673fb0f06b0869e9fce8375cfcc8048f36106ddb53d048c6f6fe620c669",
+        "copy_check_boot_playback_seconds": {
+          "sonarr": 0.801,
+          "radarr": 0.862
+        },
+        "confirmed": [
+          "disconnected nonroot sandbox, native and paused control",
+          "durable native intent before provider access and untouched paused sibling",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "one missing E02 article, backup supplied only E02",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "sonarr-restored copy, integrity, boot and playback seconds 0.801",
+          "radarr-restored copy, integrity, boot and playback seconds 0.862",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "qbI",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "frozen",
+        "script_sha256": {
+          "verify_first_library.py": "47602dedb8f92aff84e851ace8daa4cd8788ecf18b12ec1e7a40f0c3f68e4890"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "38beb673fb0f06b0869e9fce8375cfcc8048f36106ddb53d048c6f6fe620c669",
+        "copy_check_boot_playback_seconds": {
+          "sonarr": 0.581,
+          "radarr": 0.124
+        },
+        "confirmed": [
+          "disconnected nonroot sandbox, two qBittorrent 5.0.4 profiles",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "sonarr-restored copy, integrity, boot and playback seconds 0.581",
+          "radarr-restored copy, integrity, boot and playback seconds 0.124",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "nativeLibC",
+        "profile": "Monarr NNTP",
+        "command": "python3 -Bu verify_first_library.py --native",
+        "build": "grant",
+        "script_sha256": {
+          "verify_first_library.py": "20d1fbda54833a7bb724cd701edf720bfe257d15f56e9da924581cf002c5eae8",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_native.py": "cf564a64de1d498190b45cde0c87b118074972e33c73215a6c4386b1e18f3107"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "9850f96e743c1217cbb83f0889bae748d08d39b67d0b0181f7fdc2f94268f058",
+        "copy_check_boot_playback_seconds": {
+          "sonarr": 0.125,
+          "radarr": 0.121
+        },
+        "confirmed": [
+          "disconnected nonroot sandbox, native and paused control",
+          "durable native intent before provider access and untouched paused sibling",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "one missing E02 article, backup supplied only E02",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "sonarr-restored copy, integrity, boot and playback seconds 0.125",
+          "radarr-restored copy, integrity, boot and playback seconds 0.121",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "txE",
+        "profile": "Transmission 4.0.6",
+        "command": "python3 -Bu verify_first_library.py --transmission",
+        "build": "grant",
+        "script_sha256": {
+          "verify_first_library.py": "20d1fbda54833a7bb724cd701edf720bfe257d15f56e9da924581cf002c5eae8",
+          "first_library_transmission.py": "8f776a6d1ff4cdb3a6bc06771b062401e69a186979b95114299b01e369662168"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "9850f96e743c1217cbb83f0889bae748d08d39b67d0b0181f7fdc2f94268f058",
+        "copy_check_boot_playback_seconds": {
+          "sonarr": 0.193,
+          "radarr": 0.189
+        },
+        "confirmed": [
+          "disconnected nonroot sandbox, two Transmission 4.0.6 profiles",
+          "same numeric ID, different hashes on independent Transmission profiles",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "unavailable sibling held the original submission",
+          "Transmission session rotated, renewed on challenge",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "sonarr-restored copy, integrity, boot and playback seconds 0.193",
+          "radarr-restored copy, integrity, boot and playback seconds 0.189",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "nzLibC",
+        "profile": "NZBGet 26.3",
+        "command": "python3 -Bu verify_first_library.py --nzbget",
+        "build": "grant",
+        "script_sha256": {
+          "verify_first_library.py": "20d1fbda54833a7bb724cd701edf720bfe257d15f56e9da924581cf002c5eae8",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_nzbget.py": "b8de4a3862a92c07d0c1b1b41875ecbbb3925e4dfc15fdb481d73b0b27d5bcfc"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "9850f96e743c1217cbb83f0889bae748d08d39b67d0b0181f7fdc2f94268f058",
+        "copy_check_boot_playback_seconds": {
+          "sonarr": 0.156,
+          "radarr": 0.141
+        },
+        "confirmed": [
+          "disconnected nonroot sandbox, nzbget and paused control",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "sonarr-restored copy, integrity, boot and playback seconds 0.156",
+          "radarr-restored copy, integrity, boot and playback seconds 0.141",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "sabLibC",
+        "profile": "SABnzbd 5.1.3",
+        "command": "python3 -Bu verify_first_library.py --sabnzbd",
+        "build": "grant",
+        "script_sha256": {
+          "verify_first_library.py": "20d1fbda54833a7bb724cd701edf720bfe257d15f56e9da924581cf002c5eae8",
+          "first_library_news.py": "e56a6a1e7ed7adcc16817b1a8bcd33cd84b1d73903507a40f3550f191631e00c",
+          "first_library_sab.py": "c081863a1746142f3c5dd232d0b6546c1b86bf22b875534ab0a0e9659753c45c"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "9850f96e743c1217cbb83f0889bae748d08d39b67d0b0181f7fdc2f94268f058",
+        "copy_check_boot_playback_seconds": {
+          "sonarr": 0.175,
+          "radarr": 0.154
+        },
+        "confirmed": [
+          "disconnected nonroot sandbox, sabnzbd and paused control",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "changed single-file grant held across three directory observations",
+          "substituted root held despite unchanged file, restored original root",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "sonarr-restored copy, integrity, boot and playback seconds 0.175",
+          "radarr-restored copy, integrity, boot and playback seconds 0.154",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      },
+      {
+        "id": "qbJ",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "grant",
+        "script_sha256": {
+          "verify_first_library.py": "20d1fbda54833a7bb724cd701edf720bfe257d15f56e9da924581cf002c5eae8"
+        },
+        "exit_code": 1,
+        "policy_inputs_sha256": "9850f96e743c1217cbb83f0889bae748d08d39b67d0b0181f7fdc2f94268f058",
+        "failure": "FAIL upgrade AssertionError verify_first_library.py line 144"
+      },
+      {
+        "id": "qbK",
+        "profile": "qBittorrent 5.0.4",
+        "command": "python3 -Bu verify_first_library.py",
+        "build": "grant",
+        "script_sha256": {
+          "verify_first_library.py": "90c4c2ac4a3745e6c2ec424f1fc2010086c485046d72a9a500d5282ecb37e474"
+        },
+        "exit_code": 0,
+        "policy_inputs_sha256": "9850f96e743c1217cbb83f0889bae748d08d39b67d0b0181f7fdc2f94268f058",
+        "copy_check_boot_playback_seconds": {
+          "sonarr": 0.129,
+          "radarr": 0.124
+        },
+        "confirmed": [
+          "disconnected nonroot sandbox, two qBittorrent 5.0.4 profiles",
+          "lost reply left durable unconfirmed origin, sibling paused",
+          "late movie held, unchanged source",
+          "two domain-scoped listings, private snapshot copies and recovered library",
+          "file slots, ownership markers, reviewed scores, history and effects",
+          "sonarr-restored copy, integrity, boot and playback seconds 0.129",
+          "radarr-restored copy, integrity, boot and playback seconds 0.124",
+          "replay with four matching videos, seed controls and five receipts"
+        ]
+      }
+    ],
+    "plain_routes_passed": 5,
+    "observations_per_passing_frozen_route": {
+      "episodes": 2,
+      "film_tiers": 2,
+      "ordered_acceptances": [
+        "pack",
+        "hd",
+        "uhd",
+        "better"
+      ],
+      "active_files_after_upgrade": 4,
+      "history_records": 4,
+      "deliveries_confirmed": 4,
+      "deliveries_uncertain": 1,
+      "total_delivery_attempts": 5,
+      "protected_seed_links": 2,
+      "scoped_database_copies_checked": 2,
+      "late_downgrades_accepted": 0
+    },
+    "restore_metric": "When reported, includes isolated copy, checks, startup and four full and range playbacks. No production restore.",
+    "current_routes_passed": 5,
+    "controls": [
+      {
+        "id": "sabFault6",
+        "build": "grant",
+        "command": "python3 -Bu verify_sab_paused.py --disposable --failed-unpack --prowlarr",
+        "exit_code": 1,
+        "script_sha256": {
+          "verify_sab_paused.py": "21f1c49a5405dfd9dc6d63f6979846d542913cacd5ce845610e3f7f1607b8ac3",
+          "verify_prowlarr_delivery.py": "b949627dd21e4b31efd07b8f393d7f7d8c68ef4a0e4ad12cba88b473f60a757d",
+          "queue_mcp.py": "74a731646c093bbbec1ce5f347eb5b208c30924770bd4b964383f4ea92026908"
+        },
+        "observations": [
+          "FAIL ModuleNotFoundError fixture unavailable at line 303"
+        ]
+      },
+      {
+        "id": "sabFault6b",
+        "build": "grant",
+        "command": "python3 -Bu verify_sab_paused.py --disposable --failed-unpack --prowlarr",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_sab_paused.py": "21f1c49a5405dfd9dc6d63f6979846d542913cacd5ce845610e3f7f1607b8ac3",
+          "verify_nzbget_retry.py": "e3017785ab5f13144059281749d876fb359d6ca49de624873686d824fc91e184",
+          "verify_prowlarr_delivery.py": "b949627dd21e4b31efd07b8f393d7f7d8c68ef4a0e4ad12cba88b473f60a757d",
+          "queue_mcp.py": "74a731646c093bbbec1ce5f347eb5b208c30924770bd4b964383f4ea92026908"
+        },
+        "observations": [
+          "PASS one authenticated Newznab search, forged GUID refused, delivery to selected numeric client ID",
+          "PASS terminal SABnzbd unpack CRC failure after one body, no queued jobs",
+          "PASS stable statistics, history and download identity across retry and restart, expired GUID refused",
+          "PASS REST and MCP expose no actions, retry refused before and after restart, one addfile and one BODY, unchanged failed history",
+          "addfile attempts 1 read requests 29 safety violations 0",
+          "article bodies 1 blocked NNTP requests 0"
+        ]
+      },
+      {
+        "id": "nzFault6",
+        "build": "grant",
+        "command": "python3 -Bu verify_nzbget_retry.py --disposable --mcp",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_nzbget_retry.py": "e3017785ab5f13144059281749d876fb359d6ca49de624873686d824fc91e184",
+          "verify_prowlarr_delivery.py": "b949627dd21e4b31efd07b8f393d7f7d8c68ef4a0e4ad12cba88b473f60a757d",
+          "queue_mcp.py": "74a731646c093bbbec1ce5f347eb5b208c30924770bd4b964383f4ea92026908"
+        },
+        "observations": [
+          "PASS verified failed unpack, one article, wrong ID refused, corrected fixture CRC",
+          "PASS HTTP MCP {'auth_denials': 2, 'identity_denials': 2, 'previews': 1, 'confirmed': 1, 'replay_denied': True, 'state': 'checking'}",
+          "PASS one append, one HistoryProcess, one article, one verified output, restart replay refused payload_sha256 7c134c473f14cb73c35100850ffd81a944026e7e8995323270c9ab6320b3a150",
+          "attempted writes ['append', 'HistoryProcess'] article bodies 1 blocked []"
+        ]
+      },
+      {
+        "id": "nzInter7",
+        "build": "grant",
+        "command": "python3 -Bu verify_nzbget_retry.py --disposable --interrupt-retry",
+        "exit_code": 0,
+        "script_sha256": {
+          "verify_nzbget_retry.py": "267a73180abf124c71a3c022f3801fa4cb376888cd5bc590d2702b308b9f1321",
+          "verify_prowlarr_delivery.py": "b949627dd21e4b31efd07b8f393d7f7d8c68ef4a0e4ad12cba88b473f60a757d",
+          "queue_mcp.py": "74a731646c093bbbec1ce5f347eb5b208c30924770bd4b964383f4ea92026908"
+        },
+        "observations": [
+          "PASS verified failed unpack, one article, wrong ID refused, corrected fixture CRC",
+          "PASS stopped Monarr before retry reply, retained claim without manifest",
+          "PASS one append, one HistoryProcess, one article, one verified output, restart replay refused payload_sha256 7c134c473f14cb73c35100850ffd81a944026e7e8995323270c9ab6320b3a150",
+          "attempted writes ['append', 'HistoryProcess'] article bodies 1 blocked []"
+        ]
+      }
+    ]
+  },
+  "test_scope": "Focused staggered test builds. a14a initially failed two scoring assertions and a shared anonymous rate limit. a14b passed after fixes. a16a used a history lookup for live state. a16b checked active rows and deliverability. a17a selected zero cases with the optional feature off. a17b reproduced the SAB directory expansion. a17c passed after retaining the original file grant. Commands require the workspace target cache and local helper binaries.",
+  "batches": [
+    {
+      "id": "a13a",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-arr -p monarr-media --lib -- --test-threads=2 tv_nonconsecutive_seasons_reconcile remakes_with_same_title_and_different_years",
+      "exit_code": 0,
+      "passed_count": 2,
+      "failed_count": 0,
+      "test_seconds": 0.53,
+      "passed": [
+        "ops::seerr::tests::tv_nonconsecutive_seasons_reconcile_across_restart_and_missing_file",
+        "metadata::tests::remakes_with_same_title_and_different_years_do_not_cross_wire_under_partial_refresh_or_lookup"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_arr-5fb526c0570ca393",
+        "target/debug/deps/monarr_media-91faf2a11994d518"
+      ]
+    },
+    {
+      "id": "a14a",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr -p monarr-media -p monarr-web -p monarr-db --lib --bin monarr -- --include-ignored --test-threads=2 native_first_library_ backup_command_persists_ f072_arr_v3_discovery_ compat_history_pagination_quality_queue_ arr_compat_command_outcome_classification_ backup_into_is_atomic_",
+      "exit_code": 101,
+      "passed_count": 4,
+      "failed_count": 3,
+      "test_seconds": 1.95,
+      "passed": [
+        "tests::backup_into_is_atomic_0600_and_preserves_existing_backup_on_error",
+        "domain_automation::tests::arr_compat_command_outcome_classification_prevents_false_success_and_preserves_sync_success",
+        "domain_automation::backup_tests::backup_command_persists_isolated_snapshots_and_rejects_preview_and_caller_path",
+        "domain_automation::tests::compat_history_pagination_quality_queue_and_path_containment_work"
+      ],
+      "failed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member",
+        "tests::f072_arr_v3_discovery_pagination_grab_and_episode_monitor"
+      ],
+      "targets": [
+        "target/debug/deps/monarr-5be2de8ccee86e3e",
+        "target/debug/deps/monarr_db-6783e7352c99cd7f",
+        "target/debug/deps/monarr_media-88f43accb5714817",
+        "target/debug/deps/monarr_web-c0a8500525328356"
+      ]
+    },
+    {
+      "id": "a14b",
+      "command": "PATH=\"$FIXTURE_BIN:$PATH\" MONARR_TEST_WORKER_BIN=\"$PWD/target/debug/monarr\" cargo test --offline --locked --no-fail-fast -p monarr -p monarr-media -p monarr-web -p monarr-db --lib --bin monarr --test sonarr_radarr_fidelity -- --include-ignored --test-threads=2 native_first_library_ domain_automation::backup_tests:: f072_arr_v3_discovery_ compat_history_pagination_quality_queue_ arr_compat_command_outcome_classification_ backup_into_is_atomic_ interactive_search_ranks_candidates_ sonarr_wanted_cutoff_matches_ public_tv_import_retains_shared_episode_file_ api_and_mcp_hardening_enforces_host_guard_",
+      "exit_code": 0,
+      "passed_count": 12,
+      "failed_count": 0,
+      "test_seconds": 6.31,
+      "passed": [
+        "runtime::tests::verified_pack::first_library::native_first_library_zip_with_damaged_second_member",
+        "runtime::tests::verified_pack::first_library::native_first_library_playback_after_restarts",
+        "tests::backup_into_is_atomic_0600_and_preserves_existing_backup_on_error",
+        "domain_automation::backup_tests::backup_refuses_symlink_dir_and_replaced_inode_without_path_leaks",
+        "domain_automation::backup_tests::backup_command_persists_isolated_snapshots_and_rejects_preview_and_caller_path",
+        "domain_automation::tests::arr_compat_command_outcome_classification_prevents_false_success_and_preserves_sync_success",
+        "domain_automation::tests::compat_history_pagination_quality_queue_and_path_containment_work",
+        "interactive_search_ranks_candidates_and_explains_rejections",
+        "public_tv_import_retains_shared_episode_file_when_only_one_episode_upgrades",
+        "sonarr_wanted_cutoff_matches_quality_cutoff_not_cf_cutoff",
+        "tests::api_and_mcp_hardening_enforces_host_guard_rate_limit_headers_and_payload_limits",
+        "tests::f072_arr_v3_discovery_pagination_grab_and_episode_monitor"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr-5be2de8ccee86e3e",
+        "target/debug/deps/monarr_db-6783e7352c99cd7f",
+        "target/debug/deps/monarr_media-88f43accb5714817",
+        "target/debug/deps/sonarr_radarr_fidelity-2f9930c9c818267b",
+        "target/debug/deps/monarr_web-c0a8500525328356"
+      ]
+    },
+    {
+      "id": "a15a",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-clients -p monarr-media -p monarr-db --lib -- --test-threads=3 submission::tests::bound_submission_ domain_automation::backup_tests:: arr_backup::local::tests:: arr_compat_command_outcome_classification_",
+      "exit_code": 0,
+      "passed_count": 8,
+      "failed_count": 0,
+      "test_seconds": 1.36,
+      "passed": [
+        "submission::tests::bound_submission_transmission_lost_reply_is_unknown_and_never_resent",
+        "submission::tests::bound_submission_transmission_refuses_duplicate_and_roundtrips_exact_labels",
+        "submission::tests::bound_submission_qbit_requires_one_receipt_or_exact_inventory_marker",
+        "submission::tests::bound_submission_qbit_rechecks_when_ok_precedes_fresh_inventory",
+        "arr_backup::local::tests::rollback_unlinks_matching_inode_and_keeps_differing_inode",
+        "domain_automation::tests::arr_compat_command_outcome_classification_prevents_false_success_and_preserves_sync_success",
+        "domain_automation::backup_tests::backup_refuses_symlink_dir_and_replaced_inode_without_path_leaks",
+        "domain_automation::backup_tests::backup_command_persists_isolated_snapshots_and_rejects_preview_and_caller_path"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_clients-085b93a5f12f12cf",
+        "target/debug/deps/monarr_db-031c0a030a9a9373",
+        "target/debug/deps/monarr_media-3dc4eefe1c121f29"
+      ]
+    },
+    {
+      "id": "a16a",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-media --lib -- --test-threads=2 scoped_grabs_recover_two_independent_owners_and_ignore_stale_readd stale_terminal_usenet_completion_replay_after_e01_upgrade",
+      "exit_code": 101,
+      "passed_count": 1,
+      "failed_count": 1,
+      "test_seconds": 0.7,
+      "passed": [
+        "torrent_recovery_tests::scoped_grabs_recover_two_independent_owners_and_ignore_stale_readd"
+      ],
+      "failed": [
+        "usenet_tests::stale_terminal_usenet_completion_replay_after_e01_upgrade"
+      ],
+      "targets": [
+        "target/debug/deps/monarr_media-3dc4eefe1c121f29"
+      ]
+    },
+    {
+      "id": "a16b",
+      "command": "cargo test --offline --locked --no-fail-fast -p monarr-media --lib -- --test-threads=2 stale_terminal_usenet_completion_replay_after_e01_upgrade",
+      "exit_code": 0,
+      "passed_count": 1,
+      "failed_count": 0,
+      "test_seconds": 1.23,
+      "passed": [
+        "usenet_tests::stale_terminal_usenet_completion_replay_after_e01_upgrade"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_media-3dc4eefe1c121f29"
+      ]
+    },
+    {
+      "id": "a17a",
+      "command": "cargo test --offline --locked -p monarr-clients --lib -- sab_single_file_grant_cannot_expand_after_reopen",
+      "exit_code": 0,
+      "passed_count": 0,
+      "failed_count": 0,
+      "test_seconds": 0.0,
+      "passed": [],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_clients-e42a4b7d98bec177"
+      ]
+    },
+    {
+      "id": "a17b",
+      "command": "cargo test --offline --locked -p monarr-clients --features usenet --lib -- sab_single_file_grant_cannot_expand_after_reopen",
+      "exit_code": 101,
+      "passed_count": 0,
+      "failed_count": 1,
+      "test_seconds": 0.25,
+      "passed": [],
+      "failed": [
+        "usenet_queue::tests::sab_single_file_grant_cannot_expand_after_reopen"
+      ],
+      "targets": [
+        "target/debug/deps/monarr_clients-398c84638afc5107"
+      ]
+    },
+    {
+      "id": "a17c",
+      "command": "cargo test --offline --locked -p monarr-clients --features usenet --lib -- usenet_queue::tests:: --test-threads=4",
+      "exit_code": 0,
+      "passed_count": 30,
+      "failed_count": 0,
+      "test_seconds": 12.8,
+      "passed": [
+        "usenet_queue::tests::edits_test::queue_edit_rejects_foreign_members_and_unverified_changes",
+        "usenet_queue::tests::edits_test::queue_edit_paused_sab_never_sends_an_implicit_resume",
+        "usenet_queue::tests::edits_test::queue_edit_inspection_and_owned_file_pause_require_readback",
+        "usenet_queue::tests::edits_test::queue_edit_retry_processing_refuses_redownload_ambiguity_and_unsafe_targets",
+        "usenet_queue::tests::edits_test::queue_edit_sab_failed_history_requires_fresh_owner_and_never_retries",
+        "usenet_queue::tests::both_queues_require_verified_history_and_stable_mapped_output",
+        "usenet_queue::tests::edits_test::queue_edit_retry_processing_requires_readback_and_never_replays_after_restart",
+        "usenet_queue::tests::edits_test::queue_mount_replacement_holds_before_confirmation_and_offline_replay",
+        "usenet_queue::tests::edits_test::queue_edit_scopes_order_priority_files_and_category_across_lost_replies",
+        "usenet_queue::tests::lost_reply_never_resubmits_and_recovers_by_marker",
+        "usenet_queue::tests::external_usenet_replay_requires_the_accepted_receipt_and_exact_catalog_owner",
+        "usenet_queue::tests::explicit_rejection_allows_retry_but_contradictory_replies_hold",
+        "usenet_queue::tests::ordinary_inventory_refuses_borrowed_links_and_restarts_after_same_stamp_rewrite",
+        "usenet_queue::tests::incomplete_and_failed_history_cannot_publish_output",
+        "usenet_queue::tests::nzbget_large_progress_warning_and_hidden_duplicate_are_distinct",
+        "usenet_queue::tests::public_version_cannot_authorize_sends_and_control_requires_exact_readback",
+        "usenet_queue::tests::refusals_prevent_credentials_or_unscoped_mutations",
+        "usenet_queue::tests::nzbget_lost_reply_reconciles_by_marker_without_aliasing_a_shared_remote_id",
+        "usenet_queue::tests::sab_contradictory_auth_error_does_not_reissue_the_submission",
+        "usenet_queue::tests::ordinary_queue_batches_final_history_and_holds_only_changed_owners",
+        "usenet_queue::tests::shared_mount_archive_only_and_symlinks_are_not_outputs",
+        "usenet_queue::tests::sab_propagation_delay_keeps_ownership_and_does_not_fail_the_job",
+        "usenet_queue::tests::sab_single_file_grant_cannot_expand_after_reopen",
+        "usenet_queue::tests::usenet_inventory_rechecks_late_episode_without_widening_single_file_scope",
+        "usenet_queue::tests::sab_storage_requires_stable_scope_live_history_and_the_original_mount",
+        "usenet_queue::tests::two_queues_same_remote_id_route_independently_without_bt",
+        "usenet_queue::tests::verified_handoff_only_reads_declared_media_and_rechecks_content",
+        "usenet_queue::tests::verified_handoff_never_falls_back_to_a_directory_on_mode_change",
+        "usenet_queue::tests::usenet_queue_throttling_survives_reopen_without_reserving_or_blocking_siblings",
+        "usenet_queue::tests::verified_handoff_rechecks_authority_after_hash_before_offline_receipt"
+      ],
+      "failed": [],
+      "targets": [
+        "target/debug/deps/monarr_clients-398c84638afc5107"
+      ]
+    }
+  ],
+  "unique_passing_selectors": 51,
+  "selectors_new_to_delivery_registers": [
+    "arr_backup::local::tests::rollback_unlinks_matching_inode_and_keeps_differing_inode",
+    "domain_automation::backup_tests::backup_command_persists_isolated_snapshots_and_rejects_preview_and_caller_path",
+    "domain_automation::backup_tests::backup_refuses_symlink_dir_and_replaced_inode_without_path_leaks",
+    "domain_automation::tests::compat_history_pagination_quality_queue_and_path_containment_work",
+    "metadata::tests::remakes_with_same_title_and_different_years_do_not_cross_wire_under_partial_refresh_or_lookup",
+    "ops::seerr::tests::tv_nonconsecutive_seasons_reconcile_across_restart_and_missing_file",
+    "submission::tests::bound_submission_qbit_rechecks_when_ok_precedes_fresh_inventory",
+    "submission::tests::bound_submission_qbit_requires_one_receipt_or_exact_inventory_marker",
+    "submission::tests::bound_submission_transmission_lost_reply_is_unknown_and_never_resent",
+    "submission::tests::bound_submission_transmission_refuses_duplicate_and_roundtrips_exact_labels",
+    "tests::api_and_mcp_hardening_enforces_host_guard_rate_limit_headers_and_payload_limits",
+    "tests::backup_into_is_atomic_0600_and_preserves_existing_backup_on_error",
+    "tests::f072_arr_v3_discovery_pagination_grab_and_episode_monitor",
+    "usenet_queue::tests::sab_single_file_grant_cannot_expand_after_reopen",
+    "usenet_tests::stale_terminal_usenet_completion_replay_after_e01_upgrade"
+  ],
+  "distinct_passing_across_registers": 331,
+  "pre_grant_checkpoint": {
+    "api": 1015,
+    "baseline_path_candidates": 196,
+    "candidate": {
+      "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+      "declared_features": {
+        "arr-ecosystem": [
+          "arr-ecosystem",
+          "collections",
+          "integrity",
+          "live-tv",
+          "media-feeds",
+          "notifications",
+          "policy-sync",
+          "requests",
+          "retention",
+          "transcode"
+        ],
+        "default": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "default",
+          "full",
+          "guardian",
+          "horizon",
+          "indexers",
+          "integrity",
+          "live-tv",
+          "maker",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "mediaserver",
+          "notifications",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "transcode",
+          "usenet",
+          "web"
+        ],
+        "nas-mediacenter": [
+          "bt-external",
+          "collections",
+          "crossseed",
+          "guardian",
+          "horizon",
+          "indexers",
+          "live-tv",
+          "mcp",
+          "media-feeds",
+          "media-movies",
+          "media-subtitles",
+          "media-tv",
+          "nas-mediacenter",
+          "plex",
+          "policy-sync",
+          "racer",
+          "requests",
+          "retention",
+          "web"
+        ],
+        "web": [
+          "web"
+        ]
+      },
+      "dirty": true,
+      "lock_sha256": "f3274c46a29725200c5498a103e75fd450b00ef2cb21ecc89ed13d1778001d3c",
+      "rustc": [
+        "rustc 1.88.0 (6b00bc388 2025-06-23)",
+        "binary: rustc",
+        "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+        "commit-date: 2025-06-23",
+        "host: aarch64-apple-darwin",
+        "release: 1.88.0",
+        "LLVM version: 20.1.5"
+      ],
+      "source_sha256": "7f231cbd11dc9e09c5eeb32ec9e542594b751fdc3b1e6393871f891593ff1738"
+    },
+    "case_sensitive": 207,
+    "discovered": 25,
+    "path_candidates": 207,
+    "unmatched": 808,
+    "workflows": 95,
+    "workflows_with_tests": 52
+  }
+}

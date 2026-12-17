@@ -2464,21 +2464,33 @@ async fn postprocess_claim_query_plan_and_keyset_chunking_scale_without_temp_btr
     drop(db);
     let db = Database::open(&db_path).unwrap();
 
-    // Verify EXPLAIN QUERY PLAN uses partial covering claim index without TEMP B-TREE,
-    // find_sibling_hashes_by_inode uses idx_media_files_dev_ino, and keyset listings omit sorts.
+    // Exercise both branches of the worker's claim selector. The due-time
+    // probe must not replace the ordered priority walk for runnable jobs.
+    const CLAIM: &str = "SELECT CASE WHEN EXISTS (
+                 SELECT 1 FROM postprocess_jobs INDEXED BY idx_postprocess_jobs_ready_module
+                 WHERE module_id IN ('subtitles', 'collections') AND status IN ('queued', 'retry_wait')
+                   AND dry_run = 0 AND next_run_at <= ?1
+             ) THEN (
+                 SELECT cand.id FROM postprocess_jobs cand INDEXED BY idx_postprocess_jobs_claim_due_v2
+                 WHERE cand.status IN ('queued', 'retry_wait')
+                   AND cand.dry_run = 0
+                   AND cand.next_run_at <= ?1
+                   AND cand.module_id IN ('subtitles', 'collections')
+                   AND NOT (
+                       json_valid(cand.detail_json)
+                       AND json_type(cand.detail_json, '$._p09_provenance.depends_on_job_ids') = 'array'
+                       AND EXISTS (
+                           SELECT 1
+                           FROM json_each(cand.detail_json, '$._p09_provenance.depends_on_job_ids') dep
+                           JOIN postprocess_jobs pj ON pj.id = dep.value
+                           WHERE pj.status IN ('planned', 'queued', 'running', 'retry_wait')
+                       )
+                   )
+                 ORDER BY cand.priority DESC, cand.created_at ASC
+                 LIMIT 1
+             ) END";
     db.with_conn(|conn| {
-        let mut stmt = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT id FROM postprocess_jobs
-                 WHERE status IN ('queued', 'retry_wait')
-                   AND dry_run = 0
-                   AND next_run_at <= ?1
-                   AND module_id IN ('subtitles', 'collections')
-                 ORDER BY priority DESC, created_at ASC
-                 LIMIT 1",
-            )
-            .unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {CLAIM}")).unwrap();
         let details: Vec<String> = stmt
             .query_map(params!["2026-12-06T00:00:00Z"], |r| r.get::<_, String>(3))
             .unwrap()
@@ -2486,7 +2498,8 @@ async fn postprocess_claim_query_plan_and_keyset_chunking_scale_without_temp_btr
             .collect();
         let joined = details.join(" | ");
         assert!(
-            joined.contains("idx_postprocess_jobs_claim_due_v2")
+            joined.contains("idx_postprocess_jobs_ready_module")
+                && joined.contains("idx_postprocess_jobs_claim_due_v2")
                 && !joined.contains("TEMP B-TREE"),
             "claim query plan unexpected: {joined}"
         );
@@ -2518,18 +2531,8 @@ async fn postprocess_claim_query_plan_and_keyset_chunking_scale_without_temp_btr
     let now_arg = now_s.clone();
     let claimed: String = db
         .with_conn(move |conn| {
-            conn.query_row(
-                "SELECT id FROM postprocess_jobs
-                 WHERE status IN ('queued', 'retry_wait')
-                   AND dry_run = 0
-                   AND next_run_at <= ?1
-                   AND module_id IN ('subtitles')
-                 ORDER BY priority DESC, created_at ASC
-                 LIMIT 1",
-                params![now_arg],
-                |r| r.get(0),
-            )
-            .map_err(|e| MonarrError::Database(e.to_string()))
+            conn.query_row(CLAIM, params![now_arg], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
         .unwrap();
@@ -2540,19 +2543,8 @@ async fn postprocess_claim_query_plan_and_keyset_chunking_scale_without_temp_btr
     let empty_started = std::time::Instant::now();
     let none_due: Option<String> = db
         .with_conn(|conn| {
-            conn.query_row(
-                "SELECT id FROM postprocess_jobs
-                 WHERE status IN ('queued', 'retry_wait')
-                   AND dry_run = 0
-                   AND next_run_at <= '1999-01-01T00:00:00Z'
-                   AND module_id IN ('subtitles')
-                 ORDER BY priority DESC, created_at ASC
-                 LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| MonarrError::Database(e.to_string()))
+            conn.query_row(CLAIM, params!["1999-01-01T00:00:00Z"], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))
         })
         .await
         .unwrap();
@@ -4099,4 +4091,3125 @@ async fn database_open_waits_for_transient_exclusive_lock_via_early_busy_timeout
     assert_eq!(locking.to_ascii_lowercase(), "exclusive");
     assert_eq!(sync_mode, 2);
     assert!(!dir.path().join("monarr.db-shm").exists());
+}
+
+#[tokio::test]
+async fn music_compat_id_migration_0058_to_0059_reopen_preserves_legacy_and_isolates_lidarr() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("v58.db");
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA locking_mode = EXCLUSIVE;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        Database::run_migrations_up_to(&mut conn, 58).unwrap();
+        assert!(migration_applied(&conn, 58).unwrap());
+        assert!(!migration_applied(&conn, 59).unwrap());
+
+        conn.execute(
+            "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+             VALUES (101, 'sonarr', 'item', 'show-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+             VALUES (202, 'sonarr', 'node', 'ep-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+             VALUES (101, 'radarr', 'item', 'movie-1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+             VALUES (7, 'radarr', 'collection', 'col-1')",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (1, 'lidarr', 'artist', 'artist-pre')",
+                [],
+            )
+            .is_err());
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    let has_59 = db
+        .with_conn(|conn| migration_applied(conn, 59))
+        .await
+        .unwrap();
+    assert!(has_59);
+
+    // Existing stable legacy mappings remain unchanged after 0058 -> 0059 reopen.
+    assert_eq!(
+        db.get_or_assign_compat_id("sonarr", "item", "show-1", Some(999))
+            .await
+            .unwrap(),
+        101
+    );
+    assert_eq!(
+        db.get_or_assign_compat_id("sonarr", "node", "ep-1", None)
+            .await
+            .unwrap(),
+        202
+    );
+    assert_eq!(
+        db.get_or_assign_compat_id("radarr", "item", "movie-1", Some(888))
+            .await
+            .unwrap(),
+        101
+    );
+    assert_eq!(
+        db.get_or_assign_compat_id("radarr", "collection", "col-1", None)
+            .await
+            .unwrap(),
+        7
+    );
+
+    // Lidarr entities are independent across artist/album/edition/track/track_file even with
+    // identical internal_ids and compat_ids.
+    for entity_kind in ["artist", "album", "edition", "track", "track_file"] {
+        assert_eq!(
+            db.get_or_assign_compat_id("lidarr", entity_kind, "shared-node-1", Some(1))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    // Same-entity preferred ID collision falls back to next available ID without affecting other entities.
+    assert_eq!(
+        db.get_or_assign_compat_id("lidarr", "artist", "artist-2", Some(1))
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.get_or_assign_compat_id("lidarr", "album", "album-2", Some(1))
+            .await
+            .unwrap(),
+        2
+    );
+
+    // Batch assignment works for lidarr entities and preserves existing mappings.
+    let artist_batch = db
+        .get_or_assign_compat_ids_batch(
+            "lidarr",
+            "artist",
+            &[
+                ("shared-node-1".to_string(), Some(50)),
+                ("artist-3".to_string(), Some(10)),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(artist_batch.get("shared-node-1"), Some(&1));
+    assert_eq!(artist_batch.get("artist-3"), Some(&10));
+
+    // Invalid domain/entity combinations and duplicate IDs/keys must be rejected.
+    db.with_conn(|conn| {
+        for (domain, entity_kind, internal_id) in [
+            ("lidarr", "item", "bad-1"),
+            ("lidarr", "node", "bad-2"),
+            ("lidarr", "file", "bad-3"),
+            ("lidarr", "profile", "bad-4"),
+            ("lidarr", "unknown", "bad-5"),
+            ("sonarr", "artist", "bad-6"),
+            ("radarr", "album", "bad-7"),
+            ("radarr", "track_file", "bad-8"),
+            ("other", "artist", "bad-9"),
+        ] {
+            let res = conn.execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (500, ?1, ?2, ?3)",
+                params![domain, entity_kind, internal_id],
+            );
+            assert!(
+                res.is_err(),
+                "expected CHECK rejection for ({domain}, {entity_kind})"
+            );
+        }
+
+        // Duplicate compat_id within same (domain, entity_kind)
+        assert!(conn
+            .execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (1, 'lidarr', 'artist', 'artist-dup-cid')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (101, 'sonarr', 'item', 'show-dup-cid')",
+                [],
+            )
+            .is_err());
+
+        // Duplicate primary key (domain, entity_kind, internal_id)
+        assert!(conn
+            .execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (999, 'lidarr', 'artist', 'shared-node-1')",
+                [],
+            )
+            .is_err());
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Reopen again and verify idempotency and unchanged mappings.
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    reopened.run_migrations().await.unwrap();
+    assert_eq!(
+        reopened
+            .get_or_assign_compat_id("sonarr", "item", "show-1", Some(777))
+            .await
+            .unwrap(),
+        101
+    );
+    assert_eq!(
+        reopened
+            .get_or_assign_compat_id("radarr", "collection", "col-1", Some(777))
+            .await
+            .unwrap(),
+        7
+    );
+    for entity_kind in ["artist", "album", "edition", "track", "track_file"] {
+        assert_eq!(
+            reopened
+                .get_or_assign_compat_id("lidarr", entity_kind, "shared-node-1", Some(777))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        reopened
+            .get_or_assign_compat_id("lidarr", "artist", "artist-3", None)
+            .await
+            .unwrap(),
+        10
+    );
+}
+
+#[tokio::test]
+async fn upsert_postprocess_job_v2_protects_active_running_lease_and_differentiates_conflicts() {
+    let db = Database::open_in_memory().unwrap();
+    let now = Utc::now();
+    let now_s = now.to_rfc3339();
+    let lease_exp = now + chrono::Duration::seconds(90);
+
+    db.upsert_catalog_item(&CatalogItem {
+        id: "mv-pp-lease".into(),
+        kind: MediaKind::Movie,
+        title: "Lease Guard Movie".into(),
+        year: Some(2026),
+        external_id: None,
+        monitored: true,
+        quality_profile: "HD-1080p".into(),
+        root_path: PathBuf::from("/movies/lease-guard"),
+        status: "available".into(),
+        metadata_json: serde_json::json!({}),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    db.insert_media_file(&MediaFileEntry {
+        id: "mf-pp-lease".into(),
+        catalog_item_id: "mv-pp-lease".into(),
+        path: PathBuf::from("/movies/lease-guard/movie.mkv"),
+        size_bytes: 4096,
+        dev: 1,
+        ino: 99,
+        quality_label: "Bluray-1080p".into(),
+        score: 100,
+        source_info_hash: None,
+        imported_at: now,
+    })
+    .await
+    .unwrap();
+
+    db.with_conn({
+        let now_s = now_s.clone();
+        move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                 VALUES ('adult-pp-1', 'adult', 'Restricted', 2026, NULL, 0, 'default', '/restricted', 'available', '{}', ?1, ?1)",
+                params![now_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                 VALUES ('mf-adult-1', 'adult-pp-1', '/restricted/file.mkv', 1024, 1, 100, 'HD', 10, NULL, ?1, 0)",
+                params![now_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let base_job = PostprocessJobV2Row {
+        id: "pp-claimed-1".into(),
+        module_id: "subtitles".into(),
+        catalog_item_id: Some("mv-pp-lease".into()),
+        media_file_id: Some("mf-pp-lease".into()),
+        job_kind: "subtitle_fetch".into(),
+        status: "queued".into(),
+        priority: 50,
+        attempts: 0,
+        max_attempts: 5,
+        next_run_at: now - chrono::Duration::seconds(10),
+        started_at: None,
+        finished_at: None,
+        lease_owner: None,
+        lease_expires_at: None,
+        last_error: None,
+        inode_lock_checked: true,
+        dry_run: false,
+        detail_json: serde_json::json!({ "pass": "initial" }),
+        result_json: serde_json::json!({ "stage": "queued" }),
+        created_at: now,
+        updated_at: now,
+    };
+    db.insert_postprocess_job_v2(&base_job).await.unwrap();
+
+    // Intentional unclaimed replay / idempotency still updates cleanly.
+    let replayed = PostprocessJobV2Row {
+        priority: 60,
+        detail_json: serde_json::json!({ "pass": "unclaimed-replay" }),
+        ..base_job.clone()
+    };
+    db.insert_postprocess_job_v2(&replayed).await.unwrap();
+
+    // Real claim transitions the row to 'running' with lease_owner and lease_expires_at.
+    let claim_now_s = now.to_rfc3339();
+    let claim_exp_s = lease_exp.to_rfc3339();
+    let claimed_id: Option<String> = db
+        .with_conn(move |conn| {
+            conn.query_row(
+                "UPDATE postprocess_jobs
+                 SET status = 'running',
+                     attempts = attempts + 1,
+                     started_at = COALESCE(started_at, ?1),
+                     lease_owner = 'boot-a#claim-1',
+                     lease_expires_at = ?2,
+                     updated_at = ?1
+                 WHERE id = (
+                     SELECT id FROM postprocess_jobs
+                     WHERE status IN ('queued', 'retry_wait')
+                       AND dry_run = 0
+                       AND next_run_at <= ?1
+                       AND module_id IN ('subtitles')
+                     ORDER BY priority DESC, created_at ASC
+                     LIMIT 1
+                 )
+                 RETURNING id",
+                params![claim_now_s, claim_exp_s],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(claimed_id.as_deref(), Some("pp-claimed-1"));
+
+    // Competing single enqueue (v2 and v1) must be rejected without clobbering the claim.
+    let competing_v2 = PostprocessJobV2Row {
+        status: "queued".into(),
+        priority: 10,
+        dry_run: true,
+        detail_json: serde_json::json!({ "pass": "clobber-single" }),
+        result_json: serde_json::json!({ "stage": "clobbered" }),
+        lease_owner: None,
+        lease_expires_at: None,
+        ..base_job.clone()
+    };
+    let single_err = db
+        .insert_postprocess_job_v2(&competing_v2)
+        .await
+        .unwrap_err();
+    match single_err {
+        MonarrError::Policy(msg) => assert!(
+            msg.contains("actively claimed"),
+            "unexpected active lease conflict message: {msg}"
+        ),
+        other => panic!("expected Policy error for active lease conflict, got {other:?}"),
+    }
+
+    let competing_v1 = PostprocessJobRow {
+        id: "pp-claimed-1".into(),
+        module_id: "subtitles".into(),
+        catalog_item_id: "mv-pp-lease".into(),
+        media_file_id: Some("mf-pp-lease".into()),
+        job_kind: "subtitle_fetch".into(),
+        status: "planned".into(),
+        inode_lock_checked: true,
+        dry_run: true,
+        detail_json: serde_json::json!({ "pass": "clobber-v1" }),
+        created_at: now,
+        updated_at: now,
+    };
+    assert!(matches!(
+        db.insert_postprocess_job(&competing_v1).await,
+        Err(MonarrError::Policy(_))
+    ));
+
+    // Competing batch skips the actively claimed job, writes non-conflicting jobs, and reports exact accepted count.
+    let fresh_job = PostprocessJobV2Row {
+        id: "pp-fresh-2".into(),
+        module_id: "integrity".into(),
+        detail_json: serde_json::json!({ "pass": "fresh-2" }),
+        ..base_job.clone()
+    };
+    let batch_written = db
+        .insert_postprocess_jobs_v2_batch(&[competing_v2.clone(), fresh_job])
+        .await
+        .unwrap();
+    assert_eq!(batch_written, 1);
+
+    let all_conflict_written = db
+        .insert_postprocess_jobs_v2_batch(&[competing_v2])
+        .await
+        .unwrap();
+    assert_eq!(all_conflict_written, 0);
+
+    // Preserved claim and payload check.
+    let jobs = db
+        .list_postprocess_jobs_v2(Some("mv-pp-lease".into()))
+        .await
+        .unwrap();
+    let claimed = jobs.iter().find(|j| j.id == "pp-claimed-1").unwrap();
+    assert_eq!(claimed.status, "running");
+    assert_eq!(claimed.lease_owner.as_deref(), Some("boot-a#claim-1"));
+    assert!(claimed.lease_expires_at.is_some());
+    assert_eq!(claimed.attempts, 1);
+    assert_eq!(claimed.priority, 60);
+    assert!(!claimed.dry_run);
+    assert_eq!(
+        claimed.detail_json,
+        serde_json::json!({ "pass": "unclaimed-replay" })
+    );
+    assert_eq!(
+        claimed.result_json,
+        serde_json::json!({ "stage": "queued" })
+    );
+
+    // Competing claim is denied while the row remains running.
+    let claim_now_2 = (now + chrono::Duration::seconds(5)).to_rfc3339();
+    let claim_exp_2 = (now + chrono::Duration::seconds(95)).to_rfc3339();
+    let competing_claim: Option<String> = db
+        .with_conn(move |conn| {
+            conn.query_row(
+                "UPDATE postprocess_jobs
+                 SET status = 'running',
+                     attempts = attempts + 1,
+                     started_at = COALESCE(started_at, ?1),
+                     lease_owner = 'boot-b#claim-2',
+                     lease_expires_at = ?2,
+                     updated_at = ?1
+                 WHERE id = (
+                     SELECT id FROM postprocess_jobs
+                     WHERE status IN ('queued', 'retry_wait')
+                       AND dry_run = 0
+                       AND next_run_at <= ?1
+                       AND module_id IN ('subtitles')
+                     ORDER BY priority DESC, created_at ASC
+                     LIMIT 1
+                 )
+                 RETURNING id",
+                params![claim_now_2, claim_exp_2],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert!(competing_claim.is_none());
+
+    // Ownership-aware update by the current lease owner is allowed.
+    let owner_update = PostprocessJobV2Row {
+        status: "running".into(),
+        lease_owner: Some("boot-a#claim-1".into()),
+        lease_expires_at: Some(lease_exp),
+        result_json: serde_json::json!({ "progress": 50 }),
+        ..replayed.clone()
+    };
+    db.insert_postprocess_job_v2(&owner_update).await.unwrap();
+
+    // Same-owner queued/planned replays and stale-expiry generation updates must be rejected
+    // without clearing the lease or mutating the running job's payload/schedule.
+    let same_owner_queued = PostprocessJobV2Row {
+        status: "queued".into(),
+        priority: 99,
+        next_run_at: now + chrono::Duration::seconds(300),
+        lease_owner: Some("boot-a#claim-1".into()),
+        lease_expires_at: Some(lease_exp),
+        detail_json: serde_json::json!({ "pass": "same-owner-queued" }),
+        result_json: serde_json::json!({ "stage": "requeued" }),
+        ..replayed.clone()
+    };
+    assert!(matches!(
+        db.insert_postprocess_job_v2(&same_owner_queued).await,
+        Err(MonarrError::Policy(ref msg)) if msg.contains("actively claimed")
+    ));
+
+    let same_owner_planned = PostprocessJobV2Row {
+        status: "planned".into(),
+        lease_owner: Some("boot-a#claim-1".into()),
+        lease_expires_at: Some(lease_exp),
+        detail_json: serde_json::json!({ "pass": "same-owner-planned" }),
+        ..replayed.clone()
+    };
+    assert!(matches!(
+        db.insert_postprocess_job_v2(&same_owner_planned).await,
+        Err(MonarrError::Policy(ref msg)) if msg.contains("actively claimed")
+    ));
+
+    let same_owner_stale_expiry = PostprocessJobV2Row {
+        status: "running".into(),
+        priority: 5,
+        lease_owner: Some("boot-a#claim-1".into()),
+        lease_expires_at: Some(lease_exp - chrono::Duration::seconds(30)),
+        detail_json: serde_json::json!({ "pass": "stale-expiry" }),
+        result_json: serde_json::json!({ "progress": 99 }),
+        ..replayed.clone()
+    };
+    assert!(matches!(
+        db.insert_postprocess_job_v2(&same_owner_stale_expiry).await,
+        Err(MonarrError::Policy(ref msg)) if msg.contains("actively claimed")
+    ));
+
+    let same_owner_batch_written = db
+        .insert_postprocess_jobs_v2_batch(&[
+            same_owner_queued,
+            same_owner_planned,
+            same_owner_stale_expiry,
+        ])
+        .await
+        .unwrap();
+    assert_eq!(same_owner_batch_written, 0);
+
+    let still_running = db
+        .list_postprocess_jobs_v2(Some("mv-pp-lease".into()))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == "pp-claimed-1")
+        .unwrap();
+    assert_eq!(still_running.status, "running");
+    assert_eq!(still_running.lease_owner.as_deref(), Some("boot-a#claim-1"));
+    assert_eq!(still_running.lease_expires_at, Some(lease_exp));
+    assert_eq!(still_running.priority, 60);
+    assert_eq!(
+        still_running.detail_json,
+        serde_json::json!({ "pass": "unclaimed-replay" })
+    );
+    assert_eq!(
+        still_running.result_json,
+        serde_json::json!({ "progress": 50 })
+    );
+
+    // Original owner can still finish the job.
+    let finish_now = (now + chrono::Duration::seconds(10)).to_rfc3339();
+    let finished_changed = db
+        .with_conn(move |conn| {
+            conn.execute(
+                "UPDATE postprocess_jobs
+                 SET status = 'succeeded',
+                     finished_at = ?1,
+                     lease_owner = NULL,
+                     lease_expires_at = NULL,
+                     last_error = NULL,
+                     result_json = '{\"done\":true}',
+                     updated_at = ?1
+                 WHERE id = 'pp-claimed-1'
+                   AND status != 'blocked'
+                   AND status = 'running'
+                   AND lease_owner = 'boot-a#claim-1'",
+                params![finish_now],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+    assert_eq!(finished_changed, 1);
+
+    let after_finish = db
+        .list_postprocess_jobs_v2(Some("mv-pp-lease".into()))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|j| j.id == "pp-claimed-1")
+        .unwrap();
+    assert_eq!(after_finish.status, "succeeded");
+    assert!(after_finish.lease_owner.is_none());
+    assert!(after_finish.lease_expires_at.is_none());
+    assert_eq!(
+        after_finish.result_json,
+        serde_json::json!({ "done": true })
+    );
+
+    // Once no longer running, an intentional unclaimed replay succeeds.
+    db.insert_postprocess_job_v2(&PostprocessJobV2Row {
+        detail_json: serde_json::json!({ "pass": "post-finish-replay" }),
+        ..base_job.clone()
+    })
+    .await
+    .unwrap();
+
+    // Policy hold remains differentiated from active lease conflict in both single and batch paths.
+    let policy_held = PostprocessJobV2Row {
+        id: "pp-policy-hold".into(),
+        catalog_item_id: Some("adult-pp-1".into()),
+        media_file_id: Some("mf-adult-1".into()),
+        ..base_job.clone()
+    };
+    let policy_single_err = db
+        .insert_postprocess_job_v2(&policy_held)
+        .await
+        .unwrap_err();
+    match policy_single_err {
+        MonarrError::Policy(msg) => assert!(
+            msg.contains("media file unavailable for processing"),
+            "unexpected policy hold message: {msg}"
+        ),
+        other => panic!("expected Policy error for policy hold, got {other:?}"),
+    }
+    let policy_batch_err = db
+        .insert_postprocess_jobs_v2_batch(&[
+            PostprocessJobV2Row {
+                id: "pp-fresh-3".into(),
+                ..base_job
+            },
+            policy_held,
+        ])
+        .await
+        .unwrap_err();
+    match policy_batch_err {
+        MonarrError::Policy(msg) => assert!(
+            msg.contains("media file unavailable for processing"),
+            "unexpected batch policy hold message: {msg}"
+        ),
+        other => panic!("expected Policy error for batch policy hold, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn migration_0059_to_0060_invitation_grants_and_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("invite_grants.db");
+
+    let now = "2026-12-13T00:00:00Z";
+    let expires_at = "2026-12-20T00:00:00Z";
+
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Database::run_migrations_up_to(&mut conn, 59).unwrap();
+        assert!(migration_applied(&conn, 59).unwrap());
+        assert!(!migration_applied(&conn, 60).unwrap());
+
+        conn.execute(
+            "INSERT INTO users (id, username, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["usr-1", "alice", now, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO user_invites (id, code, created_by_label, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params!["inv-1", "INVITE-1", "admin", expires_at, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO user_invite_redemptions (id, invite_id, user_id, redeemed_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["red-1", "inv-1", "usr-1", now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO user_invite_redemptions (id, invite_id, user_id, redeemed_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params!["red-2", "inv-1", "usr-1", now],
+        )
+        .unwrap();
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    db.with_conn(move |conn| {
+        assert!(migration_applied(conn, 60)?);
+
+        // Preexisting data preserved and no implicit grants created.
+        let user_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM users WHERE id = 'usr-1'", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let invite_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM user_invites WHERE id = 'inv-1'", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let redemption_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM user_invite_redemptions", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let grant_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM invitation_grants", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(user_count, 1);
+        assert_eq!(invite_count, 1);
+        assert_eq!(redemption_count, 2);
+        assert_eq!(grant_count, 0);
+
+        // Empty identifiers rejected.
+        for (col_idx, bad_val) in [
+            (0usize, ""),
+            (1, "   "),
+            (2, ""),
+            (3, " "),
+            (4, ""),
+            (5, "  "),
+            (6, ""),
+        ] {
+            let mut vals = [
+                "grant-empty",
+                "red-1",
+                "inv-1",
+                "usr-1",
+                "srv-1",
+                "rem-1",
+                "lib-1",
+            ];
+            vals[col_idx] = bad_val;
+            let res = conn.execute(
+                "INSERT INTO invitation_grants (
+                    id, redemption_id, invite_id, user_id, server_id, remote_user_id, library_id,
+                    expires_at, state, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
+                params![vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], expires_at, now],
+            );
+            assert!(res.is_err(), "expected empty identifier at col {col_idx} to be rejected");
+        }
+
+        // Invalid state rejected on insert.
+        let bad_state_insert = conn.execute(
+            "INSERT INTO invitation_grants (
+                id, redemption_id, invite_id, user_id, server_id, remote_user_id, library_id,
+                expires_at, state, created_at, updated_at
+             ) VALUES ('grant-bad', 'red-1', 'inv-1', 'usr-1', 'srv-1', 'rem-1', 'lib-1', ?1, 'active', ?2, ?2)",
+            params![expires_at, now],
+        );
+        assert!(bad_state_insert.is_err());
+
+        // Insert active grant on srv-1.
+        conn.execute(
+            "INSERT INTO invitation_grants (
+                id, redemption_id, invite_id, user_id, server_id, remote_user_id, library_id,
+                expires_at, state, created_at, updated_at
+             ) VALUES ('grant-1', 'red-1', 'inv-1', 'usr-1', 'srv-1', 'rem-1', 'lib-1', ?1, 'pending', ?2, ?2)",
+            params![expires_at, now],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        // Invalid state rejected on update.
+        let bad_state_update = conn.execute(
+            "UPDATE invitation_grants SET state = 'invalid' WHERE id = 'grant-1'",
+            [],
+        );
+        assert!(bad_state_update.is_err());
+
+        // Duplicate active scope on same server rejected even with different redemption_id.
+        let dup_active_scope = conn.execute(
+            "INSERT INTO invitation_grants (
+                id, redemption_id, invite_id, user_id, server_id, remote_user_id, library_id,
+                expires_at, state, created_at, updated_at
+             ) VALUES ('grant-dup', 'red-2', 'inv-1', 'usr-1', 'srv-1', 'rem-1', 'lib-1', ?1, 'owned', ?2, ?2)",
+            params![expires_at, now],
+        );
+        assert!(dup_active_scope.is_err());
+
+        // Same remote identifiers on a different server remain distinct.
+        conn.execute(
+            "INSERT INTO invitation_grants (
+                id, redemption_id, invite_id, user_id, server_id, remote_user_id, library_id,
+                expires_at, state, created_at, updated_at
+             ) VALUES ('grant-srv2', 'red-1', 'inv-1', 'usr-1', 'srv-2', 'rem-1', 'lib-1', ?1, 'owned', ?2, ?2)",
+            params![expires_at, now],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        // Immutable scope: mutating scope or identity columns via UPDATE is rejected.
+        for stmt in [
+            "UPDATE invitation_grants SET server_id = 'srv-3' WHERE id = 'grant-1'",
+            "UPDATE invitation_grants SET remote_user_id = 'rem-2' WHERE id = 'grant-1'",
+            "UPDATE invitation_grants SET library_id = 'lib-2' WHERE id = 'grant-1'",
+            "UPDATE invitation_grants SET redemption_id = 'red-2' WHERE id = 'grant-1'",
+            "UPDATE invitation_grants SET invite_id = 'inv-2' WHERE id = 'grant-1'",
+            "UPDATE invitation_grants SET user_id = 'usr-2' WHERE id = 'grant-1'",
+            "UPDATE invitation_grants SET id = 'grant-1b' WHERE id = 'grant-1'",
+        ] {
+            assert!(conn.execute(stmt, []).is_err(), "expected immutable scope failure for: {stmt}");
+        }
+
+        // Valid state transitions succeed, and revoking frees active scope while preserving history.
+        conn.execute(
+            "UPDATE invitation_grants SET state = 'revoked', updated_at = '2026-12-13T01:00:00Z' WHERE id = 'grant-1'",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        // Re-inserting with the same redemption_id + scope still fails due to UNIQUE(redemption_id, server_id, remote_user_id, library_id).
+        let dup_redemption = conn.execute(
+            "INSERT INTO invitation_grants (
+                id, redemption_id, invite_id, user_id, server_id, remote_user_id, library_id,
+                expires_at, state, created_at, updated_at
+             ) VALUES ('grant-1-re', 'red-1', 'inv-1', 'usr-1', 'srv-1', 'rem-1', 'lib-1', ?1, 'claimed', ?2, ?2)",
+            params![expires_at, now],
+        );
+        assert!(dup_redemption.is_err());
+
+        // New redemption on the now-revoked scope succeeds while grant-1 history stays intact.
+        conn.execute(
+            "INSERT INTO invitation_grants (
+                id, redemption_id, invite_id, user_id, server_id, remote_user_id, library_id,
+                expires_at, state, created_at, updated_at
+             ) VALUES ('grant-2', 'red-2', 'inv-1', 'usr-1', 'srv-1', 'rem-1', 'lib-1', ?1, 'claimed', ?2, ?2)",
+            params![expires_at, now],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        // Deleting invite and user cascades user_invite_redemptions, but invitation_grants survive.
+        conn.execute("DELETE FROM user_invites WHERE id = 'inv-1'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute("DELETE FROM users WHERE id = 'usr-1'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let redemptions_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM user_invite_redemptions", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(redemptions_after, 0);
+
+        let grants_after_delete: i64 =
+            conn.query_row("SELECT COUNT(*) FROM invitation_grants", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(grants_after_delete, 3);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Reopen database and verify durable retention of all grant receipts.
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    reopened
+        .with_conn(|conn| {
+            assert!(migration_applied(conn, 60)?);
+            let mut stmt = conn
+                .prepare("SELECT id, server_id, state FROM invitation_grants ORDER BY id ASC")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(
+                rows,
+                vec![
+                    (
+                        "grant-1".to_string(),
+                        "srv-1".to_string(),
+                        "revoked".to_string()
+                    ),
+                    (
+                        "grant-2".to_string(),
+                        "srv-1".to_string(),
+                        "claimed".to_string()
+                    ),
+                    (
+                        "grant-srv2".to_string(),
+                        "srv-2".to_string(),
+                        "owned".to_string()
+                    ),
+                ]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn migration_0045_to_0060_real_offline_upgrade_preserves_tv_auth_and_transfers() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("historical_v45_upgrade.db");
+
+    let now = "2026-10-15T12:00:00+00:00";
+    let expires_at = "2026-12-31T23:59:59+00:00";
+    let info_hash_active = "0123456789abcdef0123456789abcdef01234567";
+    let info_hash_held = "fedcba9876543210fedcba9876543210fedcba98";
+    let secret_ciphertext = vec![10u8, 20, 30, 40, 50];
+    let secret_nonce = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Database::run_migrations_up_to(&mut conn, 45).unwrap();
+
+        let (max_ver, applied_count): (i64, i64) = conn
+            .query_row(
+                "SELECT MAX(version), COUNT(*) FROM schema_migrations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(max_ver, 45);
+        assert_eq!(applied_count, 44);
+        assert!(migration_applied(&conn, 45).unwrap());
+        assert!(!migration_applied(&conn, 46).unwrap());
+        assert!(!migration_applied(&conn, 60).unwrap());
+
+        // Ordinary TV catalog, external ID, episode nodes, and imported media file.
+        conn.execute(
+            "INSERT INTO catalog_items (
+                id, kind, title, year, external_id, monitored, quality_profile,
+                root_path, status, metadata_json, created_at, updated_at
+             ) VALUES (
+                'tv-hist-1', 'tv', 'Andor', 2022, 'tt9253284', 1, 'HD-1080p',
+                '/media/tv/Andor', 'partial', '{\"network\":\"Disney+\"}', ?1, ?1
+             )",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO external_ids (id, catalog_item_id, scheme, value)
+             VALUES ('ext-hist-1', 'tv-hist-1', 'tvdb', '393189')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO catalog_nodes (
+                id, catalog_item_id, parent_node_id, node_kind, index_number, secondary_index,
+                title, monitored, air_or_release_at, status, cutoff_met, domain_meta_json,
+                created_at, updated_at
+             ) VALUES
+             (
+                'tv-hist-1:s01e01', 'tv-hist-1', NULL, 'episode', 1, 1,
+                'Kassa', 1, ?1, 'available', 1, '{\"episode_file_id\":\"mf-hist-1\"}', ?1, ?1
+             ),
+             (
+                'tv-hist-1:s01e02', 'tv-hist-1', NULL, 'episode', 1, 2,
+                'That Would Be Me', 1, ?1, 'wanted', 0, '{}', ?1, ?1
+             )",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_files (
+                id, catalog_item_id, path, size_bytes, dev, ino, quality_label,
+                score, source_info_hash, imported_at, superseded
+             ) VALUES (
+                'mf-hist-1', 'tv-hist-1', '/media/tv/Andor/Season 01/S01E01.mkv',
+                2147483648, 1, 4242, 'WEBDL-1080p', 210, ?1, ?2, 0
+             )",
+            params![info_hash_active, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO media_file_details (
+                media_file_id, node_ids_json, quality_json, custom_formats_json,
+                release_group, scene_name, edition, languages_json, original_file_path, updated_at
+             ) VALUES (
+                'mf-hist-1', '[\"tv-hist-1:s01e01\"]', '{\"quality\":\"WEBDL-1080p\"}', '[]',
+                'NTb', NULL, NULL, '[\"eng\"]', NULL, ?1
+             )",
+            params![now],
+        )
+        .unwrap();
+
+        // Persisted vault secret and auth/user session metadata.
+        conn.execute(
+            "INSERT INTO secrets_vault (key, ciphertext, nonce, label, hint, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                "indexer:nzbgeek:api_key",
+                secret_ciphertext,
+                secret_nonce,
+                "NZBgeek API Key",
+                "...9f3a",
+                now
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO users (
+                id, username, email, display_name, role, auth_provider, enabled, created_at, updated_at
+             ) VALUES (
+                'usr-hist-1', 'operator', 'operator@example.local', 'Operator',
+                'admin', 'local', 1, ?1, ?1
+             )",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO user_sessions (
+                id, user_id, token_hash, user_agent, ip_hint, created_at, last_seen_at, expires_at, revoked_at
+             ) VALUES (
+                'sess-hist-1', 'usr-hist-1', 'sha256-hist-token', 'monarr-test', '127.0.0.1',
+                ?1, ?1, ?2, NULL
+             )",
+            params![now, expires_at],
+        )
+        .unwrap();
+
+        // Minimal valid transfer attempt, active ready_to_import binding, held binding + resolution hold, and snapshot.
+        let target_json = serde_json::json!({
+            "id": "bind-hist-1",
+            "info_hash": info_hash_active,
+            "catalog_item_id": "tv-hist-1",
+            "node_ids": ["tv-hist-1:s01e02"]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO torrent_attempts (
+                job_id, driver, instance_id, info_hash, category, target_json,
+                remote_id, created_at, accepted_at, generation
+             ) VALUES (
+                'bind-hist-1', 'qbittorrent', 'qbit-main', ?1, 'tv-sonarr', ?2,
+                'rem-qbit-1', ?3, ?3, 1
+             )",
+            params![info_hash_active, target_json, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transfer_bindings (
+                id, info_hash, catalog_item_id, node_ids_json, indexer_id, release_title,
+                grab_score, grab_explanation_json, state, hnr_protected, blocklisted,
+                blocklist_reason, created_at, updated_at, grab_cf_score, attempt_id
+             ) VALUES
+             (
+                'bind-hist-1', ?1, 'tv-hist-1', '[\"tv-hist-1:s01e02\"]', 'btn',
+                'Andor.S01E02.1080p.WEB-DL-NTb', 180, '{}', 'ready_to_import',
+                0, 0, NULL, ?2, ?2, 25, 'bind-hist-1'
+             ),
+             (
+                'bind-hist-hold', ?3, 'tv-hist-1', '[\"tv-hist-1:s01e02\"]', 'btn',
+                'Andor.S01E02.720p.HDTV-OLD', 40, '{}', 'held',
+                0, 0, NULL, ?2, ?2, 0, ''
+             )",
+            params![info_hash_active, now, info_hash_held],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transfer_resolution_holds (source, row_key, reason)
+             VALUES ('binding', 'bind-hist-hold', 'no unique verified owner in legacy ledger')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO transfers (
+                info_hash, name, backend, state, is_private, tracker_domain, tracker_status,
+                category, save_path, total_bytes, downloaded_bytes, uploaded_bytes, ratio,
+                seed_time_secs, added_at, completed_at, updated_at, tags_json, instance_id, remote_id
+             ) VALUES (
+                ?1, 'Andor.S01E02.1080p.WEB-DL-NTb', 'qbittorrent', 'Completed', 1,
+                'broadcasthe.net', 'working', 'tv-sonarr', '/downloads/tv', 1073741824,
+                1073741824, 536870912, 0.5, 3600, ?2, ?2, ?2, '[]', 'qbit-main', 'rem-qbit-1'
+             )",
+            params![info_hash_active, now],
+        )
+        .unwrap();
+    }
+
+    // First normal Database::open migrates v45 -> v60 offline.
+    let db = Database::open(&db_path).unwrap();
+
+    let item = db.get_catalog_item("tv-hist-1").await.unwrap().unwrap();
+    assert_eq!(item.kind, MediaKind::Tv);
+    assert_eq!(item.title, "Andor");
+    assert_eq!(item.year, Some(2022));
+    assert_eq!(item.external_id.as_deref(), Some("tt9253284"));
+    assert_eq!(item.quality_profile, "HD-1080p");
+    assert_eq!(item.status, "partial");
+
+    let ext_ids = db.list_external_ids("tv-hist-1").await.unwrap();
+    assert_eq!(ext_ids.len(), 1);
+    assert_eq!(ext_ids[0].scheme, ExternalIdScheme::Tvdb);
+    assert_eq!(ext_ids[0].value, "393189");
+
+    let tv_nodes = db.list_catalog_nodes_for_kind(MediaKind::Tv).await.unwrap();
+    assert_eq!(tv_nodes.len(), 2);
+    let ep1 = tv_nodes
+        .iter()
+        .find(|n| n.id == "tv-hist-1:s01e01")
+        .unwrap();
+    let ep2 = tv_nodes
+        .iter()
+        .find(|n| n.id == "tv-hist-1:s01e02")
+        .unwrap();
+    assert_eq!(ep1.status, NodeStatus::Available);
+    assert!(ep1.cutoff_met);
+    assert_eq!(ep2.status, NodeStatus::Wanted);
+    assert!(!ep2.cutoff_met);
+
+    let vault_blob = db
+        .get_vault_secret_blob("indexer:nzbgeek:api_key")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(vault_blob.ciphertext, secret_ciphertext);
+    assert_eq!(vault_blob.nonce, secret_nonce);
+    assert_eq!(vault_blob.label, "NZBgeek API Key");
+    assert_eq!(vault_blob.hint, "...9f3a");
+    let vault_meta = db.list_vault_secrets_meta().await.unwrap();
+    assert_eq!(vault_meta.len(), 1);
+    assert_eq!(vault_meta[0].key, "indexer:nzbgeek:api_key");
+
+    let bindings = db
+        .list_transfer_bindings_for_item("tv-hist-1")
+        .await
+        .unwrap();
+    assert_eq!(bindings.len(), 2);
+    let active_binding = bindings.iter().find(|b| b.id == "bind-hist-1").unwrap();
+    let held_binding = bindings.iter().find(|b| b.id == "bind-hist-hold").unwrap();
+    assert_eq!(active_binding.state.as_str(), "ready_to_import");
+    assert_eq!(held_binding.state.as_str(), "held");
+
+    let persisted_transfers = db.list_persisted_transfers().await.unwrap();
+    assert_eq!(persisted_transfers.len(), 1);
+    assert_eq!(persisted_transfers[0].info_hash, info_hash_active);
+    assert_eq!(persisted_transfers[0].instance_id, "qbit-main");
+    assert_eq!(persisted_transfers[0].id, "rem-qbit-1");
+    assert_eq!(
+        persisted_transfers[0].state,
+        monarr_core::TransferState::Completed
+    );
+
+    let recovery_work = db.transfer_work(true).await.unwrap();
+    assert_eq!(recovery_work.len(), 1);
+    assert_eq!(recovery_work[0].id, "bind-hist-1");
+    assert_eq!(recovery_work[0].info_hash, info_hash_active);
+    assert!(!recovery_work[0].receipt);
+
+    assert!(db.list_postprocess_jobs_v2(None).await.unwrap().is_empty());
+
+    let ledger_after_first: Vec<(i64, String)> = db
+        .with_conn(|conn| {
+            assert!(migration_applied(conn, 60)?);
+            assert!(migration_applied(conn, 61)?);
+            assert!(migration_applied(conn, 62)?);
+            assert!(migration_applied(conn, 63)?);
+            assert!(migration_applied(conn, 64)?);
+            assert!(migration_applied(conn, 68)?);
+            assert!(migration_applied(conn, 69)?);
+            assert!(migration_applied(conn, 70)?);
+            assert!(migration_applied(conn, 71)?);
+            assert!(migration_applied(conn, 72)?);
+            let max_ver: i64 = conn
+                .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(max_ver, 72);
+
+            let mut stmt = conn
+                .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let ledger = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ledger.len(), 70);
+
+            // Auth/session & resolution hold preserved.
+            let (username, role): (String, String) = conn
+                .query_row(
+                    "SELECT username, role FROM users WHERE id = 'usr-hist-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(username, "operator");
+            assert_eq!(role, "admin");
+
+            let active_sessions: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM user_sessions WHERE id = 'sess-hist-1' AND revoked_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(active_sessions, 1);
+
+            let hold_reason: String = conn
+                .query_row(
+                    "SELECT reason FROM transfer_resolution_holds WHERE source = 'binding' AND row_key = 'bind-hist-hold'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(hold_reason, "no unique verified owner in legacy ledger");
+
+            let claim_rev: i64 = conn
+                .query_row(
+                    "SELECT revision FROM transfer_claim_clock WHERE singleton = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(claim_rev, 0);
+
+            // No unexpected writes or jobs created by migration.
+            for table in [
+                "outbox_events",
+                "arr_commands",
+                "external_usenet_submissions",
+                "request_reservations",
+                "request_provision_jobs",
+                "invitation_grants",
+                "reader_pages",
+                "requester_suggestion_prefs",
+                "requester_watched_requests",
+                "requester_dismissed_titles",
+                "local_playback_stops",
+            ] {
+                let count: i64 = conn
+                    .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                assert_eq!(count, 0, "unexpected rows in {table} after upgrade");
+            }
+
+            // SQLite integrity_check and foreign_key_check both pass.
+            let mut ic_stmt = conn
+                .prepare("PRAGMA integrity_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let ic_rows: Vec<String> = ic_stmt
+                .query_map([], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ic_rows, vec!["ok".to_string()]);
+
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let fk_violations: Vec<String> = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+
+            Ok(ledger)
+        })
+        .await
+        .unwrap();
+
+    // Second open must be completely stable: ledger unchanged, no extra writes/jobs, checks pass.
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    assert!(reopened
+        .list_postprocess_jobs_v2(None)
+        .await
+        .unwrap()
+        .is_empty());
+    reopened
+        .with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let ledger_after_second: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ledger_after_second, ledger_after_first);
+
+            let ic: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ic, "ok");
+
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let fk_violations: Vec<String> = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert!(
+                fk_violations.is_empty(),
+                "FK violations on reopen: {fk_violations:?}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn wanted_cutoff_tv_nodes_and_page_resolve_native_packs_and_isolate_conflicts() {
+    let db = Database::open_in_memory().unwrap();
+    let now = Utc::now();
+
+    for (id, title, root) in [
+        ("tv-main", "Main Show", "/media/tv/Main Show"),
+        ("tv-other", "Other Show", "/media/tv/Other Show"),
+    ] {
+        db.upsert_catalog_item(&CatalogItem {
+            id: id.into(),
+            kind: MediaKind::Tv,
+            title: title.into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from(root),
+            status: "partial".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    }
+
+    let make_ep = |id: &str, item_id: &str, ep: i32, cutoff_met: bool, domain_meta| CatalogNode {
+        id: id.into(),
+        catalog_item_id: item_id.into(),
+        parent_node_id: None,
+        node_kind: CatalogNodeKind::Episode,
+        index_number: Some(1),
+        secondary_index: Some(ep),
+        title: format!("Episode {ep}"),
+        monitored: true,
+        air_or_release_at: Some(now - chrono::Duration::days(i64::from(ep))),
+        status: NodeStatus::Available,
+        cutoff_met,
+        domain_meta,
+        created_at: now,
+        updated_at: now,
+    };
+
+    db.upsert_catalog_nodes_batch(&[
+        make_ep("tv-main:s01e01", "tv-main", 1, false, serde_json::json!({})),
+        make_ep("tv-main:s01e02", "tv-main", 2, false, serde_json::json!({})),
+        make_ep("tv-main:s01e03", "tv-main", 3, false, serde_json::json!({})),
+        make_ep("tv-main:s01e04", "tv-main", 4, false, serde_json::json!({})),
+        make_ep("tv-main:s01e05", "tv-main", 5, false, serde_json::json!({})),
+        make_ep(
+            "tv-main:s01e06",
+            "tv-main",
+            6,
+            false,
+            serde_json::json!({ "episode_file_id": "mf-legacy" }),
+        ),
+        make_ep(
+            "tv-other:s01e01",
+            "tv-other",
+            1,
+            true,
+            serde_json::json!({}),
+        ),
+    ])
+    .await
+    .unwrap();
+
+    let make_mf =
+        |id: &str, item_id: &str, path: &str, ino: u64, quality: &str, score: i32| MediaFileEntry {
+            id: id.into(),
+            catalog_item_id: item_id.into(),
+            path: PathBuf::from(path),
+            size_bytes: 1_000_000 + ino,
+            dev: 1,
+            ino,
+            quality_label: quality.into(),
+            score,
+            source_info_hash: None,
+            imported_at: now,
+        };
+
+    db.insert_media_files_batch(&[
+        make_mf(
+            "mf-pack",
+            "tv-main",
+            "/media/tv/Main Show/S01E01E02.mkv",
+            101,
+            "WEBDL-720p",
+            120,
+        ),
+        make_mf(
+            "mf-old-superseded",
+            "tv-main",
+            "/media/tv/Main Show/S01E03.old.mkv",
+            102,
+            "SDTV",
+            40,
+        ),
+        make_mf(
+            "mf-active-replacement",
+            "tv-main",
+            "/media/tv/Main Show/S01E03.new.mkv",
+            103,
+            "WEBDL-1080p",
+            210,
+        ),
+        make_mf(
+            "mf-ambig-a",
+            "tv-main",
+            "/media/tv/Main Show/S01E05.a.mkv",
+            104,
+            "WEBDL-720p",
+            100,
+        ),
+        make_mf(
+            "mf-ambig-b",
+            "tv-main",
+            "/media/tv/Main Show/S01E05.b.mkv",
+            105,
+            "Bluray-1080p",
+            300,
+        ),
+        make_mf(
+            "mf-legacy",
+            "tv-main",
+            "/media/tv/Main Show/S01E06.mkv",
+            106,
+            "HDTV-720p",
+            75,
+        ),
+        make_mf(
+            "mf-other-malicious",
+            "tv-other",
+            "/media/tv/Other Show/S01E01.mkv",
+            201,
+            "Bluray-2160p",
+            999,
+        ),
+    ])
+    .await
+    .unwrap();
+
+    let make_details = |mf_id: &str, node_ids: Vec<&str>| MediaFileDetailsRow {
+        media_file_id: mf_id.into(),
+        node_ids: node_ids.into_iter().map(str::to_string).collect(),
+        quality_json: serde_json::json!({}),
+        custom_formats_json: serde_json::json!([]),
+        release_group: None,
+        scene_name: None,
+        edition: None,
+        languages_json: serde_json::json!([]),
+        original_file_path: None,
+        updated_at: now,
+    };
+
+    db.upsert_media_file_details_batch(&[
+        make_details("mf-pack", vec!["tv-main:s01e01", "tv-main:s01e02"]),
+        make_details("mf-old-superseded", vec!["tv-main:s01e03"]),
+        make_details("mf-active-replacement", vec!["tv-main:s01e03"]),
+        make_details("mf-ambig-a", vec!["tv-main:s01e05"]),
+        make_details("mf-ambig-b", vec!["tv-main:s01e05"]),
+        make_details(
+            "mf-other-malicious",
+            vec!["tv-other:s01e01", "tv-main:s01e01", "tv-main:s01e04"],
+        ),
+    ])
+    .await
+    .unwrap();
+
+    db.mark_media_file_superseded("mf-old-superseded")
+        .await
+        .unwrap();
+
+    let cutoff_rows = db.list_wanted_cutoff_tv_nodes().await.unwrap();
+    assert_eq!(cutoff_rows.len(), 6);
+    let unique_cutoff_ids: std::collections::HashSet<&str> =
+        cutoff_rows.iter().map(|r| r.node_id.as_str()).collect();
+    assert_eq!(unique_cutoff_ids.len(), 6);
+
+    let by_node: std::collections::HashMap<&str, &WantedCutoffTvNodeRow> = cutoff_rows
+        .iter()
+        .map(|r| (r.node_id.as_str(), r))
+        .collect();
+
+    assert_eq!(
+        (
+            by_node["tv-main:s01e01"].current_quality.as_deref(),
+            by_node["tv-main:s01e01"].current_score,
+        ),
+        (Some("WEBDL-720p"), Some(120))
+    );
+    assert_eq!(
+        (
+            by_node["tv-main:s01e02"].current_quality.as_deref(),
+            by_node["tv-main:s01e02"].current_score,
+        ),
+        (Some("WEBDL-720p"), Some(120))
+    );
+    assert_eq!(
+        (
+            by_node["tv-main:s01e03"].current_quality.as_deref(),
+            by_node["tv-main:s01e03"].current_score,
+        ),
+        (Some("WEBDL-1080p"), Some(210))
+    );
+    assert_eq!(
+        (
+            by_node["tv-main:s01e04"].current_quality.as_deref(),
+            by_node["tv-main:s01e04"].current_score,
+        ),
+        (None, None)
+    );
+    assert_eq!(
+        (
+            by_node["tv-main:s01e05"].current_quality.as_deref(),
+            by_node["tv-main:s01e05"].current_score,
+        ),
+        (None, None)
+    );
+    assert_eq!(
+        (
+            by_node["tv-main:s01e06"].current_quality.as_deref(),
+            by_node["tv-main:s01e06"].current_score,
+        ),
+        (Some("HDTV-720p"), Some(75))
+    );
+
+    let (total, page_all) = db
+        .list_sonarr_compat_wanted_page(true, now, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(total, 6);
+    assert_eq!(page_all.len(), 6);
+    let unique_page_ids: std::collections::HashSet<&str> =
+        page_all.iter().map(|r| r.node_id.as_str()).collect();
+    assert_eq!(unique_page_ids.len(), 6);
+
+    let page_by_node: std::collections::HashMap<&str, &SonarrCompatWantedRow> =
+        page_all.iter().map(|r| (r.node_id.as_str(), r)).collect();
+    assert_eq!(
+        page_by_node["tv-main:s01e01"].current_quality.as_deref(),
+        Some("WEBDL-720p")
+    );
+    assert_eq!(
+        page_by_node["tv-main:s01e02"].current_quality.as_deref(),
+        Some("WEBDL-720p")
+    );
+    assert_eq!(
+        page_by_node["tv-main:s01e03"].current_quality.as_deref(),
+        Some("WEBDL-1080p")
+    );
+    assert_eq!(page_by_node["tv-main:s01e04"].current_quality, None);
+    assert_eq!(page_by_node["tv-main:s01e05"].current_quality, None);
+    assert_eq!(
+        page_by_node["tv-main:s01e06"].current_quality.as_deref(),
+        Some("HDTV-720p")
+    );
+
+    let (total_p2, page_2) = db
+        .list_sonarr_compat_wanted_page(true, now, 3, 3)
+        .await
+        .unwrap();
+    assert_eq!(total_p2, 6);
+    assert_eq!(page_2.len(), 3);
+    assert_eq!(
+        page_2
+            .iter()
+            .map(|r| (&r.node_id, &r.current_quality))
+            .collect::<Vec<_>>(),
+        page_all[3..6]
+            .iter()
+            .map(|r| (&r.node_id, &r.current_quality))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn migration_0060_to_0061_seerr_request_ids_backfill_and_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("seerr_request_ids.db");
+    let now = "2026-12-13T00:00:00Z";
+
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Database::run_migrations_up_to(&mut conn, 60).unwrap();
+        assert!(migration_applied(&conn, 60).unwrap());
+        assert!(!migration_applied(&conn, 61).unwrap());
+
+        // Sibling compat_id_map entries must survive 0061 intact.
+        for (cid, domain, kind, iid) in [
+            (101i64, "sonarr", "item", "show-1"),
+            (101, "radarr", "item", "movie-1"),
+            (1, "lidarr", "artist", "artist-1"),
+        ] {
+            conn.execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![cid, domain, kind, iid],
+            )
+            .unwrap();
+        }
+        assert!(conn
+            .execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (1, 'seerr', 'request', 'pre-seerr')",
+                [],
+            )
+            .is_err());
+
+        // Catalog items including restricted kinds for exclusion checks.
+        for (id, kind, title) in [
+            ("cat-movie-1", "movie", "Allowed Movie"),
+            ("cat-adult-1", "adult", "Restricted Adult"),
+            ("cat-xxx-1", "xxx", "Restricted XXX"),
+        ] {
+            conn.execute(
+                "INSERT INTO catalog_items (
+                    id, kind, title, year, external_id, monitored, quality_profile,
+                    root_path, status, metadata_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, 2026, NULL, 1, 'default', '/media', 'available', '{}', ?4, ?4)",
+                params![id, kind, title, now],
+            )
+            .unwrap();
+        }
+
+        // Seed populated media_requests with out-of-order timestamps, tie-breakers,
+        // non-movie/tv kinds, and restricted catalog references.
+        for (id, kind, title, catalog_item_id, created_at) in [
+            ("req-tv-b", "tv", "Show B", None, "2026-12-01T00:00:02Z"),
+            (
+                "req-movie-a",
+                "movie",
+                "Movie A",
+                Some("cat-movie-1"),
+                "2026-12-01T00:00:01Z",
+            ),
+            ("req-tv-a", "tv", "Show A", None, "2026-12-01T00:00:01Z"),
+            (
+                "req-music-ignored",
+                "music",
+                "Album Ignored",
+                None,
+                "2026-12-01T00:00:00Z",
+            ),
+            (
+                "req-adult-kind",
+                "adult",
+                "Adult Ignored",
+                None,
+                "2026-12-01T00:00:00Z",
+            ),
+            (
+                "req-restricted-cat",
+                "movie",
+                "Restricted Movie",
+                Some("cat-adult-1"),
+                "2026-12-01T00:00:00Z",
+            ),
+            (
+                "req-xxx-cat",
+                "tv",
+                "Restricted TV",
+                Some("cat-xxx-1"),
+                "2026-12-01T00:00:00Z",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO media_requests (
+                    id, kind, title, external_id, requested_by, status,
+                    catalog_item_id, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, NULL, 'alice', 'pending', ?4, ?5, ?5)",
+                params![id, kind, title, catalog_item_id, created_at],
+            )
+            .unwrap();
+        }
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    db.with_conn(|conn| {
+        assert!(migration_applied(conn, 61)?);
+
+        // Verify deterministic backfill order (created_at ASC, id ASC) and exclusions.
+        let mut stmt = conn
+            .prepare(
+                "SELECT internal_id, compat_id
+                 FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'request'
+                 ORDER BY compat_id ASC",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let backfilled: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(
+            backfilled,
+            vec![
+                ("req-movie-a".to_string(), 1),
+                ("req-tv-a".to_string(), 2),
+                ("req-tv-b".to_string(), 3),
+            ]
+        );
+
+        // Sibling domain mappings remain intact.
+        for (domain, kind, iid, expected) in [
+            ("sonarr", "item", "show-1", 101i64),
+            ("radarr", "item", "movie-1", 101),
+            ("lidarr", "artist", "artist-1", 1),
+        ] {
+            let cid: i64 = conn
+                .query_row(
+                    "SELECT compat_id FROM compat_id_map
+                     WHERE domain = ?1 AND entity_kind = ?2 AND internal_id = ?3",
+                    params![domain, kind, iid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(cid, expected);
+        }
+
+        // New movie and tv inserts allocate MAX(compat_id) + 1 atomically via trigger.
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES ('req-movie-new', 'movie', 'Movie New', NULL, 'bob', 'pending', NULL, '2026-12-13T00:01:00Z', '2026-12-13T00:01:00Z')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES ('req-tv-new', 'tv', 'TV New', NULL, 'bob', 'pending', NULL, '2026-12-13T00:02:00Z', '2026-12-13T00:02:00Z')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        // Non-movie/tv and restricted inserts do not allocate Seerr compat IDs.
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES ('req-music-new', 'music', 'Music New', NULL, 'bob', 'pending', NULL, '2026-12-13T00:03:00Z', '2026-12-13T00:03:00Z')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES ('req-xxx-new', 'movie', 'XXX New', NULL, 'bob', 'pending', 'cat-xxx-1', '2026-12-13T00:03:00Z', '2026-12-13T00:03:00Z')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        // Existing UPSERT updates media_requests without allocating a new compat_id.
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES ('req-movie-a', 'movie', 'Movie A Updated', NULL, 'alice', 'approved', 'cat-movie-1', '2026-12-01T00:00:01Z', '2026-12-13T00:04:00Z')
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                status = excluded.status,
+                updated_at = excluded.updated_at",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let req_movie_a_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'request' AND internal_id = 'req-movie-a'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(req_movie_a_cid, 1);
+
+        // Deleting a request preserves its mapping and never reuses the deleted number.
+        conn.execute("DELETE FROM media_requests WHERE id = 'req-tv-new'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let deleted_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'request' AND internal_id = 'req-tv-new'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(deleted_cid, 5);
+
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES ('req-movie-after-del', 'movie', 'After Delete', NULL, 'carol', 'pending', NULL, '2026-12-13T00:05:00Z', '2026-12-13T00:05:00Z')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let after_del_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'request' AND internal_id = 'req-movie-after-del'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(after_del_cid, 6);
+
+        // Immutability: updating a seerr mapping in compat_id_map is rejected.
+        for stmt in [
+            "UPDATE compat_id_map SET compat_id = 999 WHERE domain = 'seerr' AND internal_id = 'req-movie-a'",
+            "UPDATE compat_id_map SET internal_id = 'req-other' WHERE domain = 'seerr' AND internal_id = 'req-movie-a'",
+            "UPDATE compat_id_map SET domain = 'sonarr' WHERE domain = 'seerr' AND internal_id = 'req-movie-a'",
+            "UPDATE compat_id_map SET entity_kind = 'item' WHERE domain = 'seerr' AND internal_id = 'req-movie-a'",
+        ] {
+            assert!(
+                conn.execute(stmt, []).is_err(),
+                "expected immutable mapping rejection for: {stmt}"
+            );
+        }
+
+        // Validation constraints: non-positive, > 9007199254740991, invalid entity_kind, and blank internal_id are rejected.
+        for (cid, entity_kind, iid) in [
+            (0i64, "request", "bad-zero"),
+            (-1i64, "request", "bad-neg"),
+            (9007199254740992i64, "request", "bad-over-max"),
+            (77i64, "item", "bad-kind"),
+            (78i64, "request", "   "),
+        ] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                     VALUES (?1, 'seerr', ?2, ?3)",
+                    params![cid, entity_kind, iid],
+                )
+                .is_err(),
+                "expected CHECK rejection for ({cid}, seerr, {entity_kind}, {iid:?})"
+            );
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Reopen database and verify durable retention of all seerr & sibling mappings.
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    reopened
+        .with_conn(|conn| {
+            assert!(migration_applied(conn, 61)?);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT internal_id, compat_id
+                     FROM compat_id_map
+                     WHERE domain = 'seerr' AND entity_kind = 'request'
+                     ORDER BY compat_id ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let rows: Vec<(String, i64)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(
+                rows,
+                vec![
+                    ("req-movie-a".to_string(), 1),
+                    ("req-tv-a".to_string(), 2),
+                    ("req-tv-b".to_string(), 3),
+                    ("req-movie-new".to_string(), 4),
+                    ("req-tv-new".to_string(), 5),
+                    ("req-movie-after-del".to_string(), 6),
+                ]
+            );
+
+            let ic: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ic, "ok");
+
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let fk_violations: Vec<String> = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert!(
+                fk_violations.is_empty(),
+                "FK violations on reopen: {fk_violations:?}"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn restricted_kind_alias_visibility_hides_padded_unicode_aliases_across_catalog_media_jobs_and_readonly(
+) {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("restricted_alias_visibility.db");
+    let db = Database::open(&db_path).unwrap();
+    let now = Utc::now();
+    let now_s = now.to_rfc3339();
+
+    // Seed ordinary neighbors: 1 TV show, 1 primary movie, and >100 additional movies
+    // so keyset pagination in list_catalog_items(None) spans multiple chunks.
+    let mut ordinary_items = vec![
+        CatalogItem {
+            id: "pub-tv-1".into(),
+            kind: MediaKind::Tv,
+            title: "Ordinary Show".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/media/tv/Ordinary Show"),
+            status: "partial".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogItem {
+            id: "pub-movie-1".into(),
+            kind: MediaKind::Movie,
+            title: "Ordinary Movie".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/media/movies/Ordinary Movie"),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+    ];
+    for i in 0..104usize {
+        ordinary_items.push(CatalogItem {
+            id: format!("pub-movie-pad-{i:03}"),
+            kind: MediaKind::Movie,
+            title: format!("Pad Movie {i:03}"),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from(format!("/media/movies/Pad-{i:03}")),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        });
+    }
+    db.upsert_catalog_items_batch(&ordinary_items)
+        .await
+        .unwrap();
+
+    db.upsert_catalog_nodes_batch(&[
+        CatalogNode {
+            id: "pub-tv-1:s01e01".into(),
+            catalog_item_id: "pub-tv-1".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Pilot".into(),
+            monitored: true,
+            air_or_release_at: Some(now),
+            status: NodeStatus::Available,
+            cutoff_met: true,
+            domain_meta: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+        CatalogNode {
+            id: "pub-movie-1:edition".into(),
+            catalog_item_id: "pub-movie-1".into(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Edition,
+            index_number: Some(1),
+            secondary_index: None,
+            title: "Theatrical".into(),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Available,
+            cutoff_met: true,
+            domain_meta: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        },
+    ])
+    .await
+    .unwrap();
+
+    db.insert_media_files_batch(&[
+        MediaFileEntry {
+            id: "mf-pub-tv-1".into(),
+            catalog_item_id: "pub-tv-1".into(),
+            path: PathBuf::from("/media/tv/Ordinary Show/S01E01.mkv"),
+            size_bytes: 1_000_000,
+            dev: 1,
+            ino: 101,
+            quality_label: "WEBDL-1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        },
+        MediaFileEntry {
+            id: "mf-pub-movie-1".into(),
+            catalog_item_id: "pub-movie-1".into(),
+            path: PathBuf::from("/media/movies/Ordinary Movie/Ordinary.mkv"),
+            size_bytes: 2_000_000,
+            dev: 1,
+            ino: 102,
+            quality_label: "Bluray-1080p".into(),
+            score: 200,
+            source_info_hash: None,
+            imported_at: now,
+        },
+    ])
+    .await
+    .unwrap();
+
+    let make_job =
+        |id: &str, cat_id: Option<&str>, mf_id: Option<&str>, status: &str, prio: i32| {
+            PostprocessJobV2Row {
+                id: id.into(),
+                module_id: "subtitles".into(),
+                catalog_item_id: cat_id.map(str::to_string),
+                media_file_id: mf_id.map(str::to_string),
+                job_kind: "subtitle_fetch".into(),
+                status: status.into(),
+                priority: prio,
+                attempts: 0,
+                max_attempts: 5,
+                next_run_at: now,
+                started_at: None,
+                finished_at: None,
+                lease_owner: None,
+                lease_expires_at: None,
+                last_error: None,
+                inode_lock_checked: true,
+                dry_run: false,
+                detail_json: serde_json::json!({}),
+                result_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            }
+        };
+
+    db.insert_postprocess_job_v2(&make_job(
+        "job-pub-active",
+        Some("pub-movie-1"),
+        Some("mf-pub-movie-1"),
+        "queued",
+        60,
+    ))
+    .await
+    .unwrap();
+    db.insert_postprocess_job_v2(&make_job(
+        "job-pub-inactive",
+        Some("pub-tv-1"),
+        Some("mf-pub-tv-1"),
+        "succeeded",
+        50,
+    ))
+    .await
+    .unwrap();
+
+    // Synthetic restricted rows with whitespace-padded mixed-case aliases including
+    // Unicode U+2003 (EM SPACE), tab, and CR/LF, sorting before/between/after ordinary rows.
+    let restricted_specs: [(&str, &str, &str, &str); 4] = [
+        (
+            "res-adult-em",
+            "\u{2003}AdUlT\u{2003}",
+            "Aaa Restricted EmSpace",
+            "mf-res-adult-em",
+        ),
+        (
+            "res-adult-tab-crlf",
+            "\t\r\n aDuLt \r\n\t",
+            "Mmm Restricted TabCrLf",
+            "mf-res-adult-tab-crlf",
+        ),
+        (
+            "res-xxx-em-tab",
+            "\t\u{2003}XxX\r\n",
+            "Zzz Restricted Xxx",
+            "mf-res-xxx-em-tab",
+        ),
+        (
+            "res-xxx-crlf",
+            "\r\n xXx \u{2003}\t",
+            "Bbb Restricted Xxx2",
+            "mf-res-xxx-crlf",
+        ),
+    ];
+
+    db.with_conn({
+        let now_s = now_s.clone();
+        move |conn| {
+            for (idx, (cat_id, kind_alias, title, mf_id)) in restricted_specs.iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO catalog_items (
+                        id, kind, title, year, external_id, monitored, quality_profile,
+                        root_path, status, metadata_json, created_at, updated_at
+                     ) VALUES (?1, ?2, ?3, 2025, NULL, 1, 'default', ?4, 'available', '{}', ?5, ?5)",
+                    params![cat_id, kind_alias, title, format!("/restricted/{cat_id}"), now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                conn.execute(
+                    "INSERT INTO catalog_nodes (
+                        id, catalog_item_id, parent_node_id, node_kind, index_number, secondary_index,
+                        title, monitored, air_or_release_at, status, cutoff_met, domain_meta_json,
+                        created_at, updated_at
+                     ) VALUES (?1, ?2, NULL, 'episode', 1, 1, 'Hidden Node', 1, ?3, 'available', 0, '{}', ?3, ?3)",
+                    params![format!("node-{cat_id}"), cat_id, now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                conn.execute(
+                    "INSERT INTO media_files (
+                        id, catalog_item_id, path, size_bytes, dev, ino, quality_label,
+                        score, source_info_hash, imported_at, superseded
+                     ) VALUES (?1, ?2, ?3, 4096, 1, ?4, 'HD', 10, NULL, ?5, 0),
+                              (?6, ?2, ?7, 4096, 1, ?8, 'SD', 5, NULL, ?5, 1)",
+                    params![
+                        mf_id,
+                        cat_id,
+                        format!("/restricted/{cat_id}/active.mkv"),
+                        (900 + idx * 2) as i64,
+                        now_s,
+                        format!("{mf_id}-sup"),
+                        format!("/restricted/{cat_id}/sup.mkv"),
+                        (901 + idx * 2) as i64,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+                conn.execute(
+                    "INSERT INTO postprocess_jobs (
+                        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     ) VALUES (?1, 'subtitles', ?2, ?3, 'subtitle_fetch', 'succeeded', 99, 0, 3, ?4, 1, 0, '{}', '{}', ?4, ?4)",
+                    params![format!("job-sql-inactive-{cat_id}"), cat_id, mf_id, now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let ordinary_ids: Vec<String> = ordinary_items.iter().map(|i| i.id.clone()).collect();
+    let restricted_ids: Vec<String> = restricted_specs
+        .iter()
+        .map(|(id, _, _, _)| (*id).to_string())
+        .collect();
+    let ordinary_mf_ids = vec!["mf-pub-tv-1".to_string(), "mf-pub-movie-1".to_string()];
+    let restricted_mf_ids: Vec<String> = restricted_specs
+        .iter()
+        .flat_map(|(_, _, _, mf)| [(*mf).to_string(), format!("{mf}-sup")])
+        .collect();
+
+    async fn assert_withheld(
+        db: &Database,
+        ordinary_ids: &[String],
+        restricted_ids: &[String],
+        ordinary_mf_ids: &[String],
+        restricted_mf_ids: &[String],
+    ) {
+        assert_eq!(db.count_catalog_items().await.unwrap(), (1, 105));
+        assert_eq!(db.count_all_catalog_items().await.unwrap(), 106);
+
+        let all_listed = db.list_catalog_items(None).await.unwrap();
+        assert_eq!(all_listed.len(), 106);
+        let listed_ids: std::collections::HashSet<&str> =
+            all_listed.iter().map(|i| i.id.as_str()).collect();
+        for oid in ordinary_ids {
+            assert!(listed_ids.contains(oid.as_str()), "missing ordinary {oid}");
+        }
+        for rid in restricted_ids {
+            assert!(
+                !listed_ids.contains(rid.as_str()),
+                "leaked restricted {rid}"
+            );
+        }
+        assert!(db
+            .list_catalog_items(Some(MediaKind::Adult))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_catalog_items(Some(MediaKind::Tv))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.list_catalog_items(Some(MediaKind::Movie))
+                .await
+                .unwrap()
+                .len(),
+            105
+        );
+
+        for rid in restricted_ids {
+            assert!(db.get_catalog_item(rid).await.unwrap().is_none());
+        }
+        assert!(db.get_catalog_item("pub-tv-1").await.unwrap().is_some());
+        assert!(db.get_catalog_item("pub-movie-1").await.unwrap().is_some());
+
+        let mut mixed_ids = vec!["pub-tv-1".to_string(), "pub-movie-1".to_string()];
+        mixed_ids.extend_from_slice(restricted_ids);
+        let by_ids = db.get_catalog_items_by_ids(&mixed_ids).await.unwrap();
+        let by_ids_set: std::collections::HashSet<&str> =
+            by_ids.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(by_ids.len(), 2);
+        assert!(by_ids_set.contains("pub-tv-1"));
+        assert!(by_ids_set.contains("pub-movie-1"));
+
+        for rid in restricted_ids {
+            assert!(db.list_catalog_nodes(rid).await.unwrap().is_empty());
+        }
+        assert!(db
+            .list_catalog_nodes_for_kind(MediaKind::Adult)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(db.list_catalog_nodes("pub-tv-1").await.unwrap().len(), 1);
+        assert_eq!(db.list_catalog_nodes("pub-movie-1").await.unwrap().len(), 1);
+        assert_eq!(
+            db.list_catalog_nodes_for_kind(MediaKind::Tv)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        for rmf in restricted_mf_ids {
+            assert!(db.get_media_file(rmf).await.unwrap().is_none());
+        }
+        for omf in ordinary_mf_ids {
+            assert!(db.get_media_file(omf).await.unwrap().is_some());
+        }
+        let active_mfs = db.list_media_files(None).await.unwrap();
+        assert_eq!(active_mfs.len(), ordinary_mf_ids.len());
+        assert!(active_mfs
+            .iter()
+            .all(|m| !restricted_mf_ids.contains(&m.id)));
+        let all_mfs = db
+            .list_media_files_including_superseded(None)
+            .await
+            .unwrap();
+        assert_eq!(all_mfs.len(), ordinary_mf_ids.len());
+        assert!(all_mfs.iter().all(|m| !restricted_mf_ids.contains(&m.id)));
+        for rid in restricted_ids {
+            assert!(db
+                .list_media_files(Some(rid.clone()))
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(db
+                .list_media_files_including_superseded(Some(rid.clone()))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        let for_items_mfs = db.list_media_files_for_items(&mixed_ids).await.unwrap();
+        assert_eq!(for_items_mfs.len(), ordinary_mf_ids.len());
+        assert!(for_items_mfs
+            .iter()
+            .all(|m| !restricted_mf_ids.contains(&m.id)));
+        assert!(db
+            .list_media_files_for_kind(MediaKind::Adult)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let jobs_v2: Vec<String> = db
+            .list_postprocess_jobs_v2(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(jobs_v2, vec!["job-pub-active", "job-pub-inactive"]);
+        let jobs_v1: Vec<String> = db
+            .list_postprocess_jobs(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(jobs_v1, vec!["job-pub-active", "job-pub-inactive"]);
+        for rid in restricted_ids {
+            assert!(db
+                .list_postprocess_jobs_v2(Some(rid.clone()))
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(db
+                .list_postprocess_jobs(Some(rid.clone()))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    assert_withheld(
+        &db,
+        &ordinary_ids,
+        &restricted_ids,
+        &ordinary_mf_ids,
+        &restricted_mf_ids,
+    )
+    .await;
+
+    // Inactive and active job writes cannot reference restricted aliases or their media files.
+    for (idx, (cat_id, _, _, mf_id)) in restricted_specs.iter().enumerate() {
+        let inactive_v2 = make_job(
+            &format!("job-reject-inactive-v2-{idx}"),
+            Some(cat_id),
+            Some(mf_id),
+            "succeeded",
+            50,
+        );
+        assert!(matches!(
+            db.insert_postprocess_job_v2(&inactive_v2).await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            db.insert_postprocess_jobs_v2_batch(&[inactive_v2]).await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        let inactive_cat_only = make_job(
+            &format!("job-reject-inactive-cat-{idx}"),
+            Some(cat_id),
+            None,
+            "failed",
+            50,
+        );
+        assert!(matches!(
+            db.insert_postprocess_job_v2(&inactive_cat_only).await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        let inactive_v1 = PostprocessJobRow {
+            id: format!("job-reject-inactive-v1-{idx}"),
+            module_id: "integrity".into(),
+            catalog_item_id: (*cat_id).to_string(),
+            media_file_id: Some((*mf_id).to_string()),
+            job_kind: "integrity_check".into(),
+            status: "healthy".into(),
+            inode_lock_checked: true,
+            dry_run: true,
+            detail_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(matches!(
+            db.insert_postprocess_job(&inactive_v1).await,
+            Err(MonarrError::Policy(_))
+        ));
+    }
+
+    // Reopening read-only must still withhold all restricted aliases and jobs.
+    drop(db);
+    let ro = Database::open_with_options(
+        &db_path,
+        DatabaseOpenOptions {
+            read_only: true,
+            allow_corrupt_readonly: false,
+        },
+    )
+    .unwrap();
+    assert_withheld(
+        &ro,
+        &ordinary_ids,
+        &restricted_ids,
+        &ordinary_mf_ids,
+        &restricted_mf_ids,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn migration_0062_to_0063_requester_suggestions_consent_and_cascades() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("requester_suggestions.db");
+    let now = "2026-12-13T04:00:00Z";
+
+    fn insert_user(conn: &Connection, id: &str, username: &str, ts: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO users (id, username, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, username, ts, ts],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn insert_request(
+        conn: &Connection,
+        id: &str,
+        kind: &str,
+        title: &str,
+        requested_by: &str,
+        ts: &str,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, NULL, ?4, 'available', NULL, ?5, ?5)",
+            params![id, kind, title, requested_by, ts],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn count_rows(conn: &Connection, table: &str, user_id: Option<&str>) -> Result<i64> {
+        let count = match user_id {
+            Some(uid) => conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE user_id = ?1"),
+                    params![uid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?,
+            None => conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?,
+        };
+        Ok(count)
+    }
+
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Database::run_migrations_up_to(&mut conn, 62).unwrap();
+        assert!(migration_applied(&conn, 62).unwrap());
+        assert!(!migration_applied(&conn, 63).unwrap());
+
+        insert_user(&conn, "usr-1", "alice", now).unwrap();
+        insert_user(&conn, "usr-2", "bob", now).unwrap();
+        insert_request(&conn, "req-1", "movie", "Movie One", "alice", now).unwrap();
+        insert_request(&conn, "req-2", "tv", "Show Two", "alice", now).unwrap();
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    db.with_conn(|conn| {
+        assert!(migration_applied(conn, 63)?);
+
+        // Exact schema columns with no extra columns.
+        assert_eq!(
+            existing_table_columns(conn, "requester_suggestion_prefs")?,
+            std::collections::HashSet::from(["user_id".to_string()])
+        );
+        assert_eq!(
+            existing_table_columns(conn, "requester_watched_requests")?,
+            std::collections::HashSet::from(["user_id".to_string(), "request_id".to_string()])
+        );
+        assert_eq!(
+            existing_table_columns(conn, "requester_dismissed_titles")?,
+            std::collections::HashSet::from([
+                "user_id".to_string(),
+                "kind".to_string(),
+                "provider_id".to_string(),
+            ])
+        );
+
+        let idx_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index'
+                   AND name = 'idx_requester_watched_requests_request_id'
+                   AND tbl_name = 'requester_watched_requests'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(idx_exists, 1);
+
+        // Consent starts off and no private rows exist.
+        assert_eq!(count_rows(conn, "requester_suggestion_prefs", None)?, 0);
+        assert_eq!(count_rows(conn, "requester_watched_requests", None)?, 0);
+        assert_eq!(count_rows(conn, "requester_dismissed_titles", None)?, 0);
+
+        // Child rows cannot exist without consent row in requester_suggestion_prefs.
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_watched_requests (user_id, request_id) VALUES ('usr-1', 'req-1')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_dismissed_titles (user_id, kind, provider_id) VALUES ('usr-1', 'movie', 101)",
+                [],
+            )
+            .is_err());
+
+        // NOT NULL and CHECK constraints enforced.
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_suggestion_prefs (user_id) VALUES (NULL)",
+                [],
+            )
+            .is_err());
+
+        conn.execute(
+            "INSERT INTO requester_suggestion_prefs (user_id) VALUES ('usr-1'), ('usr-2')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_watched_requests (user_id, request_id) VALUES ('usr-1', NULL)",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_dismissed_titles (user_id, kind, provider_id) VALUES ('usr-1', 'music', 101)",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_dismissed_titles (user_id, kind, provider_id) VALUES ('usr-1', 'movie', 0)",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_dismissed_titles (user_id, kind, provider_id) VALUES ('usr-1', 'tv', -5)",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_dismissed_titles (user_id, kind, provider_id) VALUES ('usr-1', 'movie', 'abc')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO requester_dismissed_titles (user_id, kind, provider_id) VALUES ('usr-1', 'movie', 1.5)",
+                [],
+            )
+            .is_err());
+
+        // Valid opt-in watched requests and dismissed titles.
+        conn.execute(
+            "INSERT INTO requester_watched_requests (user_id, request_id)
+             VALUES ('usr-1', 'req-1'), ('usr-1', 'req-2'), ('usr-2', 'req-1')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO requester_dismissed_titles (user_id, kind, provider_id)
+             VALUES ('usr-1', 'movie', 101), ('usr-1', 'tv', 202), ('usr-2', 'movie', 101)",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        // Deleting a media_request cascades only matching requester_watched_requests rows.
+        conn.execute("DELETE FROM media_requests WHERE id = 'req-1'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(count_rows(conn, "requester_watched_requests", Some("usr-1"))?, 1);
+        assert_eq!(count_rows(conn, "requester_watched_requests", Some("usr-2"))?, 0);
+        assert_eq!(count_rows(conn, "requester_suggestion_prefs", None)?, 2);
+        assert_eq!(count_rows(conn, "requester_dismissed_titles", None)?, 3);
+
+        // Opting out (deleting consent row) cascades all private suggestion state for that user.
+        conn.execute(
+            "DELETE FROM requester_suggestion_prefs WHERE user_id = 'usr-1'",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(count_rows(conn, "requester_suggestion_prefs", Some("usr-1"))?, 0);
+        assert_eq!(count_rows(conn, "requester_watched_requests", Some("usr-1"))?, 0);
+        assert_eq!(count_rows(conn, "requester_dismissed_titles", Some("usr-1"))?, 0);
+        assert_eq!(count_rows(conn, "requester_suggestion_prefs", Some("usr-2"))?, 1);
+        assert_eq!(count_rows(conn, "requester_dismissed_titles", Some("usr-2"))?, 1);
+
+        // Deleting user cascades consent and remaining suggestion state.
+        conn.execute("DELETE FROM users WHERE id = 'usr-2'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(count_rows(conn, "requester_suggestion_prefs", None)?, 0);
+        assert_eq!(count_rows(conn, "requester_watched_requests", None)?, 0);
+        assert_eq!(count_rows(conn, "requester_dismissed_titles", None)?, 0);
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    reopened
+        .with_conn(|conn| {
+            assert!(migration_applied(conn, 63)?);
+            let ic: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ic, "ok");
+
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let fk_violations: Vec<String> = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn migration_0063_to_0064_local_playback_stops_no_backfill_cascade_and_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("local_playback_stops.db");
+    let now = "2026-12-13T05:00:00Z";
+
+    fn insert_catalog_item(conn: &Connection, id: &str, ts: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO catalog_items (
+                id, kind, title, year, external_id, monitored, quality_profile,
+                root_path, status, metadata_json, created_at, updated_at
+             ) VALUES (?1, 'movie', 'Test Movie', 2026, NULL, 1, 'default', '/movies/test', 'available', '{}', ?2, ?2)",
+            params![id, ts],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn insert_watch_event(
+        conn: &Connection,
+        id: &str,
+        catalog_item_id: &str,
+        profile_name: &str,
+        ts: &str,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO watch_events (
+                id, catalog_item_id, media_file_id, profile_name,
+                position_secs, duration_secs, completed, watched_at
+             ) VALUES (?1, ?2, 'mf-1', ?3, 120.0, 120.0, 1, ?4)",
+            params![id, catalog_item_id, profile_name, ts],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Database::run_migrations_up_to(&mut conn, 63).unwrap();
+        assert!(migration_applied(&conn, 63).unwrap());
+        assert!(!migration_applied(&conn, 64).unwrap());
+
+        insert_catalog_item(&conn, "cat-1", now).unwrap();
+        insert_watch_event(&conn, "we-hist-1", "cat-1", "alice", now).unwrap();
+        insert_watch_event(&conn, "we-hist-2", "cat-1", "default", now).unwrap();
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    db.with_conn(|conn| {
+        assert!(migration_applied(conn, 64)?);
+
+        // Exact schema columns: only event_id on local_playback_stops and no new columns on watch_events.
+        assert_eq!(
+            existing_table_columns(conn, "local_playback_stops")?,
+            std::collections::HashSet::from(["event_id".to_string()])
+        );
+        assert_eq!(
+            existing_table_columns(conn, "watch_events")?,
+            std::collections::HashSet::from([
+                "id".to_string(),
+                "catalog_item_id".to_string(),
+                "media_file_id".to_string(),
+                "profile_name".to_string(),
+                "position_secs".to_string(),
+                "duration_secs".to_string(),
+                "completed".to_string(),
+                "watched_at".to_string(),
+            ])
+        );
+
+        // Historical watch_events are retained and NOT backfilled/elevated into local_playback_stops.
+        let we_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watch_events", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let stops_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(we_count, 2);
+        assert_eq!(stops_count, 0);
+
+        // NOT NULL and foreign key constraints enforced.
+        assert!(conn
+            .execute("INSERT INTO local_playback_stops (event_id) VALUES (NULL)", [])
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO local_playback_stops (event_id) VALUES ('we-missing')",
+                [],
+            )
+            .is_err());
+
+        // Explicitly tagging a local stop records only that event_id.
+        insert_watch_event(conn, "we-local-1", "cat-1", "alice", now)?;
+        conn.execute(
+            "INSERT INTO local_playback_stops (event_id) VALUES ('we-local-1')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        let tagged: Vec<String> = conn
+            .prepare("SELECT event_id FROM local_playback_stops ORDER BY event_id ASC")
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .query_map([], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(tagged, vec!["we-local-1".to_string()]);
+
+        // Deleting watch_events row cascades to local_playback_stops while retaining historical rows.
+        conn.execute("DELETE FROM watch_events WHERE id = 'we-local-1'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let stops_after_we_del: i64 = conn
+            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let we_after_del: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watch_events", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(stops_after_we_del, 0);
+        assert_eq!(we_after_del, 2);
+
+        // Deleting catalog_item cascades through watch_events to local_playback_stops.
+        insert_watch_event(conn, "we-local-2", "cat-1", "alice", now)?;
+        conn.execute(
+            "INSERT INTO local_playback_stops (event_id) VALUES ('we-local-2')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute("DELETE FROM catalog_items WHERE id = 'cat-1'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let stops_after_cat_del: i64 = conn
+            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let we_after_cat_del: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watch_events", [], |r| r.get(0))
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(stops_after_cat_del, 0);
+        assert_eq!(we_after_cat_del, 0);
+
+        // Seed a surviving tagged local stop to verify persistence across reopen.
+        insert_catalog_item(conn, "cat-2", now)?;
+        insert_watch_event(conn, "we-survive", "cat-2", "alice", now)?;
+        conn.execute(
+            "INSERT INTO local_playback_stops (event_id) VALUES ('we-survive')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Idempotent reopen preserves migration state, rows, integrity, and FK validity.
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    reopened.run_migrations().await.unwrap();
+    reopened
+        .with_conn(|conn| {
+            assert!(migration_applied(conn, 64)?);
+            let surviving: Vec<String> = conn
+                .prepare("SELECT event_id FROM local_playback_stops ORDER BY event_id ASC")
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .query_map([], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(surviving, vec!["we-survive".to_string()]);
+
+            let ic: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ic, "ok");
+
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let fk_violations: Vec<String> = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn migration_0064_to_0065_seerr_user_ids_and_lidarr_history() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("seerr_user_ids.db");
+
+    fn insert_user(conn: &Connection, id: &str, username: &str, enabled: i64, ts: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO users (id, username, enabled, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id, username, enabled, ts],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    fn insert_request(conn: &Connection, id: &str, kind: &str, title: &str, ts: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO media_requests (
+                id, kind, title, external_id, requested_by, status,
+                catalog_item_id, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, NULL, 'alice', 'pending', NULL, ?4, ?4)",
+            params![id, kind, title, ts],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(())
+    }
+
+    {
+        let mut conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        Database::run_migrations_up_to(&mut conn, 64).unwrap();
+        assert!(migration_applied(&conn, 64).unwrap());
+        assert!(!migration_applied(&conn, 65).unwrap());
+
+        // Pre-0065 rejects ('seerr', 'user') and ('lidarr', 'history').
+        assert!(conn
+            .execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (1, 'seerr', 'user', 'pre-user')",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (1, 'lidarr', 'history', 'pre-history')",
+                [],
+            )
+            .is_err());
+
+        // Sibling compat_id_map entries must survive 0065 intact.
+        for (cid, domain, kind, iid) in [
+            (101i64, "sonarr", "item", "show-1"),
+            (101, "radarr", "item", "movie-1"),
+            (1, "lidarr", "artist", "artist-1"),
+        ] {
+            conn.execute(
+                "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![cid, domain, kind, iid],
+            )
+            .unwrap();
+        }
+
+        // Preexisting Seerr requests populated before 0065.
+        insert_request(&conn, "req-movie-1", "movie", "Movie 1", "2026-12-01T00:00:01Z").unwrap();
+        insert_request(&conn, "req-tv-1", "tv", "TV 1", "2026-12-01T00:00:02Z").unwrap();
+
+        // Seed users out of order with tie-breaker and one blank key.
+        insert_user(&conn, "usr-b", "bob", 1, "2026-12-01T00:00:02Z").unwrap();
+        insert_user(&conn, "usr-a", "alice", 1, "2026-12-01T00:00:01Z").unwrap();
+        insert_user(&conn, "usr-c", "carol", 0, "2026-12-01T00:00:01Z").unwrap();
+        insert_user(&conn, "   ", "blank", 1, "2026-12-01T00:00:00Z").unwrap();
+    }
+
+    let db = Database::open(&db_path).unwrap();
+    db.with_conn(|conn| {
+        assert!(migration_applied(conn, 65)?);
+
+        // Preexisting numeric request mappings and sibling domain mappings remain intact.
+        let req_rows: Vec<(String, i64)> = conn
+            .prepare(
+                "SELECT internal_id, compat_id
+                 FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'request'
+                 ORDER BY compat_id ASC",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(
+            req_rows,
+            vec![("req-movie-1".to_string(), 1), ("req-tv-1".to_string(), 2)]
+        );
+
+        for (domain, kind, iid, expected) in [
+            ("sonarr", "item", "show-1", 101i64),
+            ("radarr", "item", "movie-1", 101),
+            ("lidarr", "artist", "artist-1", 1),
+        ] {
+            let cid: i64 = conn
+                .query_row(
+                    "SELECT compat_id FROM compat_id_map
+                     WHERE domain = ?1 AND entity_kind = ?2 AND internal_id = ?3",
+                    params![domain, kind, iid],
+                    |r| r.get(0),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(cid, expected);
+        }
+
+        // Deterministic user backfill order (created_at ASC, id ASC) excluding blank keys.
+        let backfilled_users: Vec<(String, i64)> = conn
+            .prepare(
+                "SELECT internal_id, compat_id
+                 FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'user'
+                 ORDER BY compat_id ASC",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(
+            backfilled_users,
+            vec![
+                ("usr-a".to_string(), 1),
+                ("usr-c".to_string(), 2),
+                ("usr-b".to_string(), 3),
+            ]
+        );
+
+        // Cross-table media_requests trigger still assigns new request IDs cleanly after table swap.
+        insert_request(conn, "req-movie-after", "movie", "Movie After", "2026-12-13T00:01:00Z")?;
+        let req_after_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'request' AND internal_id = 'req-movie-after'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(req_after_cid, 3);
+
+        // New user insert allocates MAX(compat_id) + 1 independently from requests.
+        insert_user(conn, "usr-d", "dave", 1, "2026-12-13T00:02:00Z")?;
+        let usr_d_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-d'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(usr_d_cid, 4);
+
+        // Deleting a user retains its retired alias; subsequent inserts never recycle it.
+        conn.execute("DELETE FROM users WHERE id = 'usr-d'", [])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let retired_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-d'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(retired_cid, 4);
+
+        insert_user(conn, "usr-e", "eve", 1, "2026-12-13T00:03:00Z")?;
+        let usr_e_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-e'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(usr_e_cid, 5);
+
+        // Reinserting the same user id succeeds and preserves its original alias.
+        insert_user(conn, "usr-d", "dave", 1, "2026-12-13T00:04:00Z")?;
+        let reinserted_cid: i64 = conn
+            .query_row(
+                "SELECT compat_id FROM compat_id_map
+                 WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-d'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        assert_eq!(reinserted_cid, 4);
+
+        // Immutability: updating seerr user or request mappings is rejected.
+        for stmt in [
+            "UPDATE compat_id_map SET compat_id = 999 WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-a'",
+            "UPDATE compat_id_map SET internal_id = 'usr-other' WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-a'",
+            "UPDATE compat_id_map SET domain = 'sonarr' WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-a'",
+            "UPDATE compat_id_map SET entity_kind = 'request' WHERE domain = 'seerr' AND entity_kind = 'user' AND internal_id = 'usr-a'",
+            "UPDATE compat_id_map SET compat_id = 888 WHERE domain = 'seerr' AND entity_kind = 'request' AND internal_id = 'req-movie-1'",
+        ] {
+            assert!(
+                conn.execute(stmt, []).is_err(),
+                "expected immutable mapping rejection for: {stmt}"
+            );
+        }
+
+        // Domain bounds for ('seerr', 'user') and ('lidarr', 'history').
+        for (cid, domain, entity_kind, iid) in [
+            (0i64, "seerr", "user", "bad-zero"),
+            (-1i64, "seerr", "user", "bad-neg"),
+            (9007199254740992i64, "seerr", "user", "bad-over-max"),
+            (77i64, "seerr", "other", "bad-kind"),
+            (78i64, "seerr", "user", "   "),
+            (0i64, "lidarr", "history", "hist-zero"),
+            (-1i64, "lidarr", "history", "hist-neg"),
+            (2147483648i64, "lidarr", "history", "hist-over-max"),
+            (1i64, "lidarr", "history", "   "),
+        ] {
+            assert!(
+                conn.execute(
+                    "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![cid, domain, entity_kind, iid],
+                )
+                .is_err(),
+                "expected CHECK rejection for ({cid}, {domain}, {entity_kind}, {iid:?})"
+            );
+        }
+
+        // Valid upper/lower bounds for ('seerr', 'user') and ('lidarr', 'history').
+        conn.execute(
+            "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+             VALUES (9007199254740991, 'seerr', 'user', 'usr-max-bound')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+        conn.execute(
+            "INSERT INTO compat_id_map (compat_id, domain, entity_kind, internal_id)
+             VALUES (1, 'lidarr', 'history', 'hist-min'), (2147483647, 'lidarr', 'history', 'hist-max')",
+            [],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // Reopen database and verify idempotent migration state, persistence, and integrity.
+    drop(db);
+    let reopened = Database::open(&db_path).unwrap();
+    reopened.run_migrations().await.unwrap();
+    reopened
+        .with_conn(|conn| {
+            assert!(migration_applied(conn, 65)?);
+
+            let user_rows: Vec<(String, i64)> = conn
+                .prepare(
+                    "SELECT internal_id, compat_id
+                     FROM compat_id_map
+                     WHERE domain = 'seerr' AND entity_kind = 'user'
+                     ORDER BY compat_id ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(
+                user_rows,
+                vec![
+                    ("usr-a".to_string(), 1),
+                    ("usr-c".to_string(), 2),
+                    ("usr-b".to_string(), 3),
+                    ("usr-d".to_string(), 4),
+                    ("usr-e".to_string(), 5),
+                    ("usr-max-bound".to_string(), 9007199254740991),
+                ]
+            );
+
+            let hist_rows: Vec<(String, i64)> = conn
+                .prepare(
+                    "SELECT internal_id, compat_id
+                     FROM compat_id_map
+                     WHERE domain = 'lidarr' AND entity_kind = 'history'
+                     ORDER BY compat_id ASC",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(
+                hist_rows,
+                vec![
+                    ("hist-min".to_string(), 1),
+                    ("hist-max".to_string(), 2147483647),
+                ]
+            );
+
+            let ic: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert_eq!(ic, "ok");
+
+            let mut fk_stmt = conn
+                .prepare("PRAGMA foreign_key_check;")
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let fk_violations: Vec<String> = fk_stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            assert!(fk_violations.is_empty(), "FK violations: {fk_violations:?}");
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

@@ -655,7 +655,7 @@ fn parse_irc_notice(line: &str) -> Option<(String, String, String)> {
     Some((nick, target.to_string(), msg.to_string()))
 }
 
-fn redact_irc_line(line: &str, spec: &SupervisedNetworkSpec) -> String {
+pub(crate) fn redact_irc_line(line: &str, spec: &SupervisedNetworkSpec) -> String {
     let mut out = line.to_string();
     for secret in [
         spec.config
@@ -680,7 +680,7 @@ fn redact_irc_line(line: &str, spec: &SupervisedNetworkSpec) -> String {
             out = out.replace(s, "[REDACTED]");
         }
     }
-    out
+    crate::actions::redact_racer_preview_text(&out)
 }
 
 pub fn jittered_backoff(secs: u64) -> Duration {

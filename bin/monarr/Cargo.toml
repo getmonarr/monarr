@@ -18,6 +18,9 @@ full = [
     "media-movies",
     "media-subtitles",
     "media-feeds",
+    "media-music",
+    "media-books",
+    "media-illustrated",
     "crossseed",
     "guardian",
     "racer",
@@ -35,14 +38,19 @@ full = [
     "plex",
     "web",
     "mcp",
+    "reader-check",
 ]
 nas-mediacenter = [
+    "archive",
     "indexers",
     "bt-external",
     "media-tv",
     "media-movies",
     "media-subtitles",
     "media-feeds",
+    "media-music",
+    "media-books",
+    "media-illustrated",
     "crossseed",
     "guardian",
     "racer",
@@ -55,6 +63,7 @@ nas-mediacenter = [
     "horizon",
     "web",
     "mcp",
+    "reader-check",
 ]
 arr-ecosystem = [
     "media-feeds",
@@ -67,22 +76,27 @@ arr-ecosystem = [
     "notifications",
     "live-tv",
 ]
+archive = ["dep:monarr-archive"]
 indexers = ["dep:monarr-indexers"]
-bt-external = ["dep:monarr-clients"]
-usenet = ["dep:monarr-usenet", "dep:monarr-clients"]
-media-tv = ["dep:monarr-media", "monarr-media/tv", "dep:monarr-arr", "monarr-arr/sonarr", "indexers", "bt-external"]
-media-movies = ["dep:monarr-media", "monarr-media/movies", "dep:monarr-arr", "monarr-arr/radarr", "indexers", "bt-external"]
+bt-external = ["archive", "dep:monarr-clients"]
+usenet = ["archive", "dep:monarr-usenet", "dep:monarr-clients"]
+media-library = ["archive", "dep:monarr-media", "dep:monarr-indexers", "dep:monarr-clients"]
+media-tv = ["media-library", "monarr-media/tv", "dep:monarr-arr", "monarr-arr/sonarr"]
+media-movies = ["media-library", "monarr-media/movies", "dep:monarr-arr", "monarr-arr/radarr"]
 media-subtitles = ["dep:monarr-postprocess", "monarr-postprocess/subtitles"]
 media-feeds = ["dep:monarr-arr", "monarr-arr/feeds", "dep:monarr-postprocess"]
+media-music = ["media-library", "dep:monarr-arr", "monarr-arr/media-music"]
+media-books = ["media-library", "reader-check", "dep:monarr-arr", "monarr-arr/media-books"]
+media-illustrated = ["media-library", "reader-check", "dep:monarr-arr", "monarr-arr/media-illustrated"]
 crossseed = ["dep:monarr-crossseed", "dep:monarr-clients"]
 guardian = ["dep:monarr-guardian", "dep:monarr-clients"]
 racer = ["dep:monarr-racer"]
 maker = ["dep:monarr-maker"]
-transcode = ["dep:monarr-arr", "monarr-arr/tdarr"]
-integrity = ["dep:monarr-arr", "monarr-arr/checkrr"]
+transcode = ["dep:monarr-arr", "monarr-arr/tdarr", "dep:monarr-postprocess"]
+integrity = ["dep:monarr-arr", "monarr-arr/checkrr", "dep:monarr-postprocess"]
 collections = ["dep:monarr-arr", "monarr-arr/kometa", "dep:monarr-postprocess"]
 policy-sync = ["dep:monarr-arr", "monarr-arr/recyclarr"]
-requests = ["dep:monarr-arr", "monarr-arr/seerr"]
+requests = ["dep:monarr-arr", "monarr-arr/seerr", "dep:monarr-plex"]
 retention = ["dep:monarr-arr", "monarr-arr/maintainerr"]
 notifications = ["dep:monarr-arr", "monarr-arr/notifiarr"]
 live-tv = ["dep:monarr-livetv"]
@@ -91,6 +105,7 @@ plex = ["dep:monarr-plex"]
 horizon = ["dep:monarr-horizon"]
 web = ["dep:monarr-web"]
 mcp = ["dep:monarr-mcp"]
+reader-check = ["dep:monarr-arr", "archive"]
 
 [dependencies]
 anyhow.workspace = true
@@ -121,6 +136,7 @@ uuid.workspace = true
 webpki-roots.workspace = true
 
 # Optional modular capability crates
+monarr-archive = { workspace = true, optional = true }
 monarr-arr = { workspace = true, optional = true, default-features = false }
 monarr-clients = { workspace = true, optional = true }
 monarr-crossseed = { workspace = true, optional = true }
@@ -140,6 +156,10 @@ monarr-web = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_env = "musl")'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
+
+[dev-dependencies]
+monarr-clients = { workspace = true, features = ["protocol-fixture"] }

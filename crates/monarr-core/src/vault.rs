@@ -42,7 +42,7 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "PassThePopcorn ApiUser",
         description: "Authenticates direct native PassThePopcorn JSON searches alongside `ptp.api_key`.",
         setup_hint: "Found in PTP Edit Profile -> Security (ApiUser).",
-        verifies_live: false,
+        verifies_live: true,
     },
     KnownSecretSpec {
         key: "ptp.api_key",
@@ -56,7 +56,7 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "HDBits Username",
         description: "Username paired with `hdbits.passkey` for native HDBits JSON API queries.",
         setup_hint: "Your HDBits account username.",
-        verifies_live: false,
+        verifies_live: true,
     },
     KnownSecretSpec {
         key: "hdbits.passkey",
@@ -84,7 +84,7 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "FileList Username",
         description: "Username paired with `filelist.passkey` for native FileList `api.php` searches.",
         setup_hint: "Your FileList account username.",
-        verifies_live: false,
+        verifies_live: true,
     },
     KnownSecretSpec {
         key: "filelist.passkey",
@@ -147,7 +147,7 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "TheTVDB v4 API Key",
         description: "Optional TVDB metadata key used by Horizon release verification.",
         setup_hint: "Create a project API key on thetvdb.com if desired.",
-        verifies_live: false,
+        verifies_live: true,
     },
     KnownSecretSpec {
         key: "irc.nickserv_password",
@@ -161,6 +161,20 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "Monarr Web & API Bearer Token",
         description: "Protects non-loopback Web UI, REST API, and compatibility endpoints.",
         setup_hint: "Required when `bind_addr` is not loopback unless `allow_unauthenticated_non_loopback = true`.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "usenet.primary.password",
+        label: "Primary Usenet provider password",
+        description: "NNTP login password for the primary download server.",
+        setup_hint: "Use `${secret:usenet.primary.password}` in the provider's password field and restart Monarr. Use a separate key for incoming queue requests.",
+        verifies_live: false,
+    },
+    KnownSecretSpec {
+        key: "web.usenet_compat.api_key",
+        label: "Native Usenet queue key",
+        description: "Dedicated credential for the opt-in SABnzbd and NZBGet queue interfaces.",
+        setup_hint: "Use a separate random key. Select allowed categories in web.usenet_compat.",
         verifies_live: false,
     },
     KnownSecretSpec {
@@ -181,26 +195,26 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         key: "media.opensubtitles_api_key",
         label: "OpenSubtitles.com API Key",
         description: "Authenticates OpenSubtitles REST API v1 searches and subtitle downloads.",
-        setup_hint: "Create a REST API consumer key on opensubtitles.com.",
+        setup_hint: "Use the consumer key from OpenSubtitles.com. Free and paid API plans use this field. Personal VIP membership uses your account login.",
         verifies_live: true,
     },
     KnownSecretSpec {
         key: "media.opensubtitles_username",
         label: "OpenSubtitles.com Username",
         description: "Optional OpenSubtitles account username paired with `media.opensubtitles_password` for higher daily quota.",
-        setup_hint: "Your OpenSubtitles.com account username.",
-        verifies_live: false,
+        setup_hint: "Use your OpenSubtitles.com username and password for personal VIP benefits. Test either field to check membership and the daily limit.",
+        verifies_live: true,
     },
     KnownSecretSpec {
         key: "media.opensubtitles_password",
         label: "OpenSubtitles.com Password",
         description: "OpenSubtitles account password paired with `media.opensubtitles_username`.",
-        setup_hint: "Your OpenSubtitles.com account password.",
-        verifies_live: false,
+        setup_hint: "Use your OpenSubtitles.com account password. A paid API plan belongs to the application key and does not require a VIP login.",
+        verifies_live: true,
     },
     KnownSecretSpec {
         key: "media.subdl_api_key",
-        label: "Subdl API Key",
+        label: "SubDL API key",
         description: "Authenticates Subdl subtitle searches and downloads.",
         setup_hint: "Found in your Subdl account settings.",
         verifies_live: true,
@@ -238,7 +252,7 @@ pub const KNOWN_SECRETS: &[KnownSecretSpec] = &[
         label: "GitHub Token (TRaSH Guides)",
         description: "Optional GitHub PAT raising rate limits when syncing TRaSH Guides policy trees.",
         setup_hint: "Fine-grained read-only public_repo token if hitting anonymous GitHub API limits.",
-        verifies_live: false,
+        verifies_live: true,
     },
 ];
 
@@ -351,14 +365,38 @@ impl SecretVault {
         vault_key_file: Option<&str>,
         vault_key: Option<&str>,
     ) -> Result<Self> {
+        if let Some(vault) = Self::load_from_env_overrides(vault_key_file, vault_key)? {
+            return Ok(vault);
+        }
+        Self::load_or_init_at_path(&Self::key_path_for(data_dir))
+    }
+
+    /// Load an existing master 256-bit key from explicit overrides (`MONARR_VAULT_KEY_FILE`,
+    /// `MONARR_VAULT_KEY`) or `<data_dir>/.vault.key` without creating directories or key
+    /// files and without modifying filesystem permissions.
+    pub fn load_existing_with_overrides(
+        data_dir: &Path,
+        vault_key_file: Option<&str>,
+        vault_key: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(vault) = Self::load_from_env_overrides(vault_key_file, vault_key)? {
+            return Ok(vault);
+        }
+        Self::load_from_key_file(&Self::key_path_for(data_dir))
+    }
+
+    fn load_from_env_overrides(
+        vault_key_file: Option<&str>,
+        vault_key: Option<&str>,
+    ) -> Result<Option<Self>> {
         if let Some(raw_path) = vault_key_file.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self::load_from_key_file(Path::new(raw_path));
+            return Self::load_from_key_file(Path::new(raw_path)).map(Some);
         }
         if let Some(trimmed) = vault_key.map(str::trim).filter(|s| !s.is_empty()) {
             let decoded = decode_master_key_material(trimmed)?;
-            return Ok(Self::from_raw_key(*decoded));
+            return Ok(Some(Self::from_raw_key(*decoded)));
         }
-        Self::load_or_init_at_path(&data_dir.join(VAULT_KEY_FILENAME))
+        Ok(None)
     }
 
     /// Load an existing master key from a read-only regular file without modifying its
@@ -919,6 +957,47 @@ mod tests {
         assert_eq!(
             eph.open("eph.key", &ct, &nonce).unwrap().expose_secret(),
             "ephemeral-secret"
+        );
+    }
+
+    #[test]
+    fn vault_load_existing_never_creates_key_and_ignores_stray_vault_key() {
+        let dir = tempdir().unwrap();
+        let hex_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        // Missing .vault.key must fail without creating it.
+        assert!(SecretVault::load_existing_with_overrides(dir.path(), None, None).is_err());
+        assert!(!dir.path().join(".vault.key").exists());
+
+        // Stray plaintext vault.key must be ignored when .vault.key is absent.
+        let stray_key = dir.path().join("vault.key");
+        fs::write(&stray_key, hex_key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&stray_key, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(SecretVault::load_existing_with_overrides(dir.path(), None, None).is_err());
+        assert!(!dir.path().join(".vault.key").exists());
+
+        // Explicit env key works without creating .vault.key.
+        let from_env =
+            SecretVault::load_existing_with_overrides(dir.path(), None, Some(hex_key)).unwrap();
+        let (ct, nonce) = from_env.seal("slot", "secret").unwrap();
+        assert!(!dir.path().join(".vault.key").exists());
+
+        // Canonical .vault.key with 0o600 succeeds.
+        let canonical = dir.path().join(".vault.key");
+        fs::write(&canonical, hex_key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&canonical, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let loaded = SecretVault::load_existing_with_overrides(dir.path(), None, None).unwrap();
+        assert_eq!(
+            loaded.open("slot", &ct, &nonce).unwrap().expose_secret(),
+            "secret"
         );
     }
 }

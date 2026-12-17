@@ -1,6 +1,10 @@
+use monarr_core::ModuleId;
 use serde_json::{json, Value};
 
 pub fn toolset_for_tool(name: &str) -> &'static str {
+    if matches!(name, "monarr_operations" | "monarr_query" | "monarr_action") {
+        return "operations";
+    }
     if name.starts_with("monarr_bt_")
         || name.starts_with("monarr_qbit_")
         || matches!(
@@ -21,6 +25,11 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
     if matches!(
         name,
         "monarr_transfers_list"
+            | "monarr_transfer_recovery"
+            | "monarr_usenet_queue"
+            | "monarr_usenet_job"
+            | "monarr_usenet_job_edit"
+            | "monarr_usenet_policy"
             | "monarr_transfers_batch"
             | "monarr_transfer_add"
             | "monarr_transfer_control"
@@ -33,6 +42,7 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
         return "transfers";
     }
     if name.starts_with("monarr_guardian_")
+        || matches!(name, "monarr_retention_recovery" | "monarr_retention_queue")
         || name.starts_with("monarr_secret")
         || name.starts_with("monarr_crossseed_")
         || name.starts_with("monarr_cleanuperr_")
@@ -58,9 +68,12 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
     if matches!(
         name,
         "monarr_status"
+            | "monarr_maintenance_triage"
+            | "monarr_recovery_status"
             | "monarr_modules_list"
             | "monarr_module_toggle"
             | "monarr_config_get"
+            | "monarr_settings"
             | "monarr_config_patch"
             | "monarr_arr_discover"
             | "monarr_arr_port"
@@ -70,6 +83,7 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
             | "monarr_transition_shadow"
             | "monarr_transition_cutover"
             | "monarr_transition_rollback"
+            | "monarr_transition_offline_import"
     ) {
         return "core";
     }
@@ -82,6 +96,8 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
         || name.starts_with("monarr_indexer")
         || name.starts_with("monarr_subtitles_")
         || name.starts_with("monarr_postprocess_")
+        || name.starts_with("monarr_music_")
+        || matches!(name, "monarr_books_catalog" | "monarr_comics_catalog")
         || matches!(
             name,
             "monarr_search"
@@ -105,14 +121,21 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
 fn annotations_for_tool(name: &str) -> Value {
     let read_only = matches!(
         name,
-        "monarr_status"
+        "monarr_operations"
+            | "monarr_query"
+            | "monarr_status"
+            | "monarr_maintenance_triage"
+            | "monarr_indexer_diagnose"
             | "monarr_modules_list"
             | "monarr_config_get"
+            | "monarr_settings"
             | "monarr_indexer_list"
-            | "monarr_indexer_test"
             | "monarr_indexer_telemetry"
             | "monarr_search"
             | "monarr_transfers_list"
+            | "monarr_usenet_queue"
+            | "monarr_recovery_status"
+            | "monarr_usenet_job"
             | "monarr_library_list"
             | "monarr_library_wall"
             | "monarr_delete_preview"
@@ -127,6 +150,9 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_plex_status"
             | "monarr_plex_sessions"
             | "monarr_plex_drift"
+            | "monarr_plex_test"
+            | "monarr_plex_history"
+            | "monarr_plex_library_enrichment"
             | "monarr_secrets_status"
             | "monarr_secret_request"
             | "monarr_btn_intel"
@@ -134,8 +160,6 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_crossseed_status"
             | "monarr_arr_discover"
             | "monarr_transition_status"
-            | "monarr_transition_discover"
-            | "monarr_transition_parity"
             | "monarr_metadata_status"
             | "monarr_metadata_lookup"
             | "monarr_artwork_candidates"
@@ -145,6 +169,7 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_qbit_instances"
             | "monarr_qbit_fleet_ip_audit"
             | "monarr_qbit_preferences_get"
+            | "monarr_qbit_instance"
             | "monarr_qbit_logs"
             | "monarr_qbit_verify_paths"
             | "monarr_qbit_diagnose"
@@ -192,14 +217,43 @@ fn annotations_for_tool(name: &str) -> Value {
     );
     let destructive = matches!(
         name,
-        "monarr_config_patch"
+        "monarr_action"
+            | "monarr_books_catalog"
+            | "monarr_comics_catalog"
+            | "monarr_music_catalog"
+            | "monarr_library_add"
+            | "monarr_transition_offline_import"
+            | "monarr_transition_discover"
+            | "monarr_transition_parity"
+            | "monarr_transition_shadow"
+            | "monarr_transition_cutover"
+            | "monarr_transition_rollback"
+            | "monarr_config_patch"
+            | "monarr_plex_settings"
+            | "monarr_plex_sync"
+            | "monarr_plex_scan"
+            | "monarr_transfer_recovery"
+            | "monarr_retention_recovery"
+            | "monarr_library_update"
+            | "monarr_library_bulk_delete"
+            | "monarr_usenet_policy"
+            | "monarr_library_files_edit"
+            | "monarr_indexer_test"
+            | "monarr_usenet_job_edit"
             | "monarr_transfer_control"
             | "monarr_transfers_batch"
             | "monarr_guardian_prune"
             | "monarr_retention_evaluate"
+            | "monarr_retention_queue"
             | "monarr_transfer_blocklist"
             | "monarr_bt_peers_ban"
             | "monarr_qbit_preferences_patch"
+            | "monarr_qbit_speed_limits"
+            | "monarr_qbit_rotate_api_key"
+            | "monarr_transfer_add"
+            | "monarr_invite_create"
+            | "monarr_request_submit"
+            | "monarr_issue_report"
             | "monarr_qbit_db_compact"
             | "monarr_qbit_managed_action"
             | "monarr_qbit_tuner"
@@ -241,6 +295,15 @@ fn annotations_for_tool(name: &str) -> Value {
     let open_world = matches!(
         name,
         "monarr_indexer_test"
+            | "monarr_transition_discover"
+            | "monarr_transition_shadow"
+            | "monarr_transition_cutover"
+            | "monarr_plex_settings"
+            | "monarr_plex_sync"
+            | "monarr_plex_test"
+            | "monarr_plex_scan"
+            | "monarr_usenet_job"
+            | "monarr_usenet_job_edit"
             | "monarr_search"
             | "monarr_transfer_add"
             | "monarr_transfer_reannounce"
@@ -299,6 +362,138 @@ pub fn normalize_toolset_name(raw: &str) -> String {
     }
 }
 
+/// Returns `(all_required_modules, any_required_modules)` gating `name`, including explicit
+/// cross-module dependencies (e.g. `CrossSeed`/`Guardian` require `BtExternal`).
+pub fn required_modules_for_tool(name: &str) -> (&'static [ModuleId], &'static [ModuleId]) {
+    if name.starts_with("monarr_bt_")
+        || name.starts_with("monarr_qbit_")
+        || matches!(
+            name,
+            "monarr_transfer_inspect"
+                | "monarr_transfer_tune"
+                | "monarr_transfer_limits"
+                | "monarr_transfer_route"
+                | "monarr_transfer_migrate"
+                | "monarr_transfer_bind"
+                | "monarr_transfer_reannounce"
+                | "monarr_transfer_pieces"
+                | "monarr_transfer_queue_priority"
+        )
+    {
+        return (&[ModuleId::BtExternal], &[]);
+    }
+    if name.starts_with("monarr_usenet_") {
+        return (&[ModuleId::Usenet], &[]);
+    }
+    if name == "monarr_transfer_recovery" {
+        return (&[], &[ModuleId::BtExternal, ModuleId::Guardian]);
+    }
+    if matches!(name, "monarr_library_update" | "monarr_library_bulk_delete") {
+        return (
+            &[],
+            &[
+                ModuleId::MediaTv,
+                ModuleId::MediaMovies,
+                ModuleId::MediaFeeds,
+                ModuleId::MediaMusic,
+                ModuleId::MediaBooks,
+                ModuleId::MediaIllustrated,
+            ],
+        );
+    }
+    if name == "monarr_library_files_edit" {
+        return (
+            &[],
+            &[
+                ModuleId::MediaTv,
+                ModuleId::MediaMovies,
+                ModuleId::MediaMusic,
+            ],
+        );
+    }
+    if matches!(
+        name,
+        "monarr_transfers_list"
+            | "monarr_transfers_batch"
+            | "monarr_transfer_add"
+            | "monarr_transfer_control"
+            | "monarr_transfer_blocklist"
+            | "monarr_diagnose_transfer"
+            | "monarr_queue_hygiene"
+            | "monarr_queue_list"
+            | "monarr_blocklist_list"
+    ) {
+        return (&[], &[ModuleId::BtExternal, ModuleId::Usenet]);
+    }
+    if name.starts_with("monarr_crossseed_") {
+        return (&[ModuleId::CrossSeed, ModuleId::BtExternal], &[]);
+    }
+    if name.starts_with("monarr_guardian_") || name.starts_with("monarr_cleanuperr_") {
+        return (&[ModuleId::Guardian, ModuleId::BtExternal], &[]);
+    }
+    if name.starts_with("monarr_racer_") {
+        return (&[ModuleId::Racer], &[]);
+    }
+    if name.starts_with("monarr_indexer") || name == "monarr_search" {
+        return (&[ModuleId::Indexers], &[]);
+    }
+    if name.starts_with("monarr_horizon_") {
+        return (&[ModuleId::Horizon], &[]);
+    }
+    if name.starts_with("monarr_tv_") {
+        return (&[ModuleId::MediaTv], &[]);
+    }
+    if name.starts_with("monarr_movie_") {
+        return (&[ModuleId::MediaMovies], &[]);
+    }
+    if name == "monarr_books_catalog" {
+        return (&[ModuleId::MediaBooks], &[]);
+    }
+    if name == "monarr_comics_catalog" {
+        return (&[ModuleId::MediaIllustrated], &[]);
+    }
+    if name.starts_with("monarr_music_") {
+        return (&[ModuleId::MediaMusic], &[]);
+    }
+    if name.starts_with("monarr_subtitles_") {
+        return (&[ModuleId::MediaSubtitles], &[]);
+    }
+    if name.starts_with("monarr_transcode_") {
+        return (&[ModuleId::Transcode], &[]);
+    }
+    if name.starts_with("monarr_integrity_") {
+        return (&[ModuleId::Integrity], &[]);
+    }
+    if name.starts_with("monarr_collections_") {
+        return (&[ModuleId::Collections], &[]);
+    }
+    if name.starts_with("monarr_policy_") || name == "monarr_import_recyclarr_yaml" {
+        return (&[ModuleId::PolicySync], &[]);
+    }
+    if name.starts_with("monarr_request")
+        || name == "monarr_issue_report"
+        || matches!(name, "monarr_invites_list" | "monarr_invite_create")
+    {
+        return (&[ModuleId::Requests], &[]);
+    }
+    if name.starts_with("monarr_retention_") {
+        return (&[ModuleId::Retention], &[]);
+    }
+    if name.starts_with("monarr_livetv_") {
+        return (&[ModuleId::LiveTv], &[]);
+    }
+    if name.starts_with("monarr_mediaserver_") {
+        return (&[ModuleId::MediaServer], &[]);
+    }
+    if name.starts_with("monarr_plex_") {
+        return (&[ModuleId::Plex], &[]);
+    }
+    if name.starts_with("monarr_youtube_") {
+        return (&[ModuleId::MediaFeeds], &[]);
+    }
+    (&[], &[])
+}
+
 pub fn is_tool_allowed_for_sets(name: &str, toolsets: &[String]) -> bool {
     let wanted: Vec<String> = toolsets
         .iter()
@@ -315,9 +510,20 @@ pub fn is_tool_allowed_for_sets(name: &str, toolsets: &[String]) -> bool {
 /// Returns `true` when `name` is destructive in its default/unconditional invocation mode
 /// (used to exclude unconditionally-destructive tools from `tools/list` when `allow_destructive == false`).
 pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
+    if name == "monarr_action" {
+        return true;
+    }
     matches!(
         name,
-        "monarr_config_patch"
+        "monarr_library_add"
+            | "monarr_transition_discover"
+            | "monarr_transition_parity"
+            | "monarr_config_patch"
+            | "monarr_invite_create"
+            | "monarr_request_submit"
+            | "monarr_issue_report"
+            | "monarr_indexer_test"
+            | "monarr_usenet_job_edit"
             | "monarr_module_toggle"
             | "monarr_transfer_blocklist"
             | "monarr_bt_peers_ban"
@@ -346,6 +552,43 @@ pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
 /// configuration-mutating, or high-impact control-plane state change.
 pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
     match name {
+        // A preview that supplies a URL contacts an external observer.
+        "monarr_transition_cutover" if args.get("observer_url").is_some() => true,
+        "monarr_transfer_add" => crate::qbit::has_add_options(args),
+        "monarr_plex_settings" => {
+            !matches!(args["action"].as_str(), Some("list" | "get" | "preview"))
+        }
+        "monarr_plex_sync"
+        | "monarr_plex_scan"
+        | "monarr_qbit_speed_limits"
+        | "monarr_qbit_rotate_api_key"
+        | "monarr_transfer_recovery"
+        | "monarr_retention_recovery"
+        | "monarr_library_update"
+        | "monarr_library_bulk_delete" => {
+            args.get("dry_run").and_then(Value::as_bool) == Some(false)
+        }
+        "monarr_usenet_policy" => !args["action"].as_str().is_some_and(|a| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "status" | "quotas_get" | "schedule_get"
+            )
+        }),
+        "monarr_library_files_edit" => !args["action"].as_str().is_some_and(|a| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "list" | "verify_audio"
+            )
+        }),
+        "monarr_music_catalog" | "monarr_books_catalog" | "monarr_comics_catalog" => {
+            crate::catalog::is_write(args)
+        }
+        "monarr_transition_offline_import" => !args["action"].as_str().is_some_and(|a| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "books_preview" | "comics_preview" | "evaluate_variants"
+            )
+        }),
         "monarr_delete_catalog_item" | "monarr_qbit_preferences_patch" => {
             // Live mutation unless explicitly called with dry_run=true.
             args.get("dry_run").and_then(Value::as_bool) != Some(true)
@@ -357,7 +600,7 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
             .map(str::trim)
             .is_some_and(|a| a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")),
         "monarr_transfers_batch" => {
-            if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
+            if args.get("dry_run").and_then(Value::as_bool) != Some(false) {
                 return false;
             }
             let act_name = args
@@ -411,6 +654,7 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
         }
         "monarr_guardian_prune"
         | "monarr_retention_evaluate"
+        | "monarr_retention_queue"
         | "monarr_cleanuperr_execute"
         | "monarr_queue_hygiene"
         | "monarr_transfer_migrate"
@@ -452,17 +696,17 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_modules_list",
-            "description": "List every Monarr capability module with compiled status, runtime enabled flag, and live state.",
+            "description": "List all 26 Monarr capability modules with compiled status, enabled flag, healthy flag, operational qualification, restart requirements, cross-module dependencies, and live state.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "monarr_module_toggle",
-            "description": "Enable or disable a compiled Monarr module at runtime without restarting other modules.",
+            "description": "Enable or disable a compiled Monarr module at runtime without restarting unrelated modules. Core 'web' cannot be disabled at runtime (requires daemon shutdown or [modules] web = false before boot); disabling a dependency blocks dependent workflow dispatches while preserving catalog ownership.",
             "inputSchema": {
                 "type": "object",
                 "required": ["module", "enabled"],
                 "properties": {
-                    "module": { "type": "string", "description": "Module slug (e.g. indexers, bt-external, media-tv, crossseed, guardian, mediaserver)" },
+                    "module": { "type": "string", "description": "Module slug or alias (e.g. indexers, bt-external, media-tv, media-music, media-books, media-illustrated, cross-seed, guardian, media-server)" },
                     "enabled": { "type": "boolean" }
                 }
             }
@@ -474,14 +718,30 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_config_patch",
-            "description": "Apply a JSON merge-patch to Monarr runtime configuration (preserves redacted secrets automatically). Requires confirm_token when explicit confirmation is enabled.",
+            "description": "Apply a JSON merge-patch to Monarr runtime configuration (preserves redacted secrets and rolls back failed module toggles atomically). Changing mcp.http_path, static mcp.auth_token, weakening MCP security flags, assistant backend/model, or usenet settings requires daemon restart; web cannot be disabled at runtime. Requires confirm_token when explicit confirmation is enabled.",
             "inputSchema": {
                 "type": "object",
                 "required": ["patch"],
+                "additionalProperties": false,
                 "properties": {
-                    "patch": { "type": "object" },
+                    "patch": { "type": "object", "minProperties": 1, "description": "Use nested keys from monarr_settings. Agent grants must be edited offline. Keep credentials out of chat." },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by a dry-run preview call" }
                 }
+            }
+        },
+        {
+            "name": "monarr_maintenance_triage",
+            "description": "Start a passive maintenance investigation. Summarize enabled module faults and scoped local queue counts with evidence gaps and safe next steps. No provider calls, retries or repairs.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "monarr_indexer_diagnose",
+            "description": "Explain one indexer's recorded search, RSS and authentication outcomes, age, circuit state and next checks. Local evidence only. Never probes the provider or resets backoff.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["indexer_id"],
+                "properties": { "indexer_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_.:-]+$" } }
             }
         },
         {
@@ -491,11 +751,15 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_indexer_test",
-            "description": "Test connectivity to a specific configured indexer.",
+            "description": "Actively probe one configured indexer. Requires write access and previews first when confirmation is enabled. A live call can contact the provider, record telemetry and change the circuit breaker. Use monarr_indexer_diagnose for passive checks.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["indexer_id"],
-                "properties": { "indexer_id": { "type": "string" } }
+                "properties": {
+                    "indexer_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9_.:-]+$" },
+                    "confirm_token": { "type": "string", "minLength": 1, "description": "Single-use confirmation from the preview for this indexer." }
+                }
             }
         },
         {
@@ -531,11 +795,12 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfer_add",
-            "description": "Add a magnet link or base64-encoded .torrent to qBittorrent / TransferRouter (routed per tracker policy or explicit instance_id).",
+            "description": "Add one magnet, base64 .torrent or base64 .nzb (up to 8 MiB decoded). For NZBs use category, paused and an optional Usenet instance_id. qBittorrent share_limits_mode, forced, or downloader require a confirmed torrent add.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "magnet": { "type": "string" },
+                    "nzb_base64": { "type": "string", "minLength": 4, "maxLength": 11184812 },
                     "torrent_base64": { "type": "string" },
                     "instance_id": { "type": "string" },
                     "save_path": { "type": "string" },
@@ -544,6 +809,10 @@ pub fn all_tool_definitions() -> Value {
                     "paused": { "type": "boolean" },
                     "auto_tmm": { "type": "boolean" },
                     "content_layout": { "type": "string", "enum": ["Original", "Subfolder", "NoSubfolder"] },
+                    "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
+                    "forced": { "type": "boolean" },
+                    "downloader": { "type": "string", "minLength": 1 },
+                    "confirm_token": { "type": "string" },
                     "tracker_hint": { "type": "string" }
                 }
             }
@@ -558,6 +827,8 @@ pub fn all_tool_definitions() -> Value {
                     "info_hash": { "type": "string" },
                     "action": { "type": "string", "enum": ["pause", "resume", "recheck", "remove"] },
                     "delete_policy": { "type": "string", "enum": ["safe_hardlink", "torrent_only", "force_delete"] },
+                    "review_digest": { "type": "string", "description": "Optional preview review_digest binding removal to reviewed target state" },
+                    "policy_digest": { "type": "string", "description": "Optional preview policy_digest binding removal to reviewed policy state" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for destructive remove operations" }
                 }
             }
@@ -572,9 +843,14 @@ pub fn all_tool_definitions() -> Value {
                 }
             }
         },
+    ]) {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+    if let Value::Array(library_ops) = json!([
         {
             "name": "monarr_library_add",
-            "description": "Add a new TV series, movie, music album, book, audiobook, comic, manga, adult scene, or feed to the unified catalog (auto-hydrates native metadata & artwork when TMDB/TVMaze IDs or title match).",
+            "description": "Add a new TV series, movie, music artist, book, audiobook, comic, manga or feed to the unified catalog (auto-hydrates native metadata & artwork when TMDB/TVMaze IDs or title match).",
             "inputSchema": {
                 "type": "object",
                 "required": ["kind", "title"],
@@ -621,6 +897,9 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "dry_run": { "type": "boolean", "default": true },
                     "delete_policy": { "type": "string", "enum": ["safe_hardlink", "torrent_only", "force_delete"] },
+                    "info_hashes": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "\\S" }, "description": "Select specific transfer hashes. Omit only to evaluate every eligible transfer." },
+                    "review_digest": { "type": "string", "description": "Review digest returned by preview to bind live prune to reviewed targets" },
+                    "policy_digest": { "type": "string", "description": "Policy digest returned by preview to bind live prune to reviewed policy state" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required when dry_run=false" }
                 }
             }
@@ -658,9 +937,10 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_plex_scan",
-            "description": "Trigger a targeted path-scoped Plex library scan (defaults to dry_run=true; pass dry_run=false with confirm_token when required).",
+            "description": "Preview a Plex scan of a configured section or a path within a synced library. Operators may run the scan with dry_run=false and confirm_token when required.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "path": { "type": "string", "description": "Monarr or Plex folder path to scan" },
                     "section_key": { "type": "string", "description": "Optional Plex library section key (auto-resolved from path if omitted)" },
@@ -750,9 +1030,8 @@ pub fn all_tool_definitions() -> Value {
             }
         }
     ]) {
-        Value::Array(a) => a,
-        _ => Vec::new(),
-    };
+        base.extend(library_ops);
+    }
     if let Value::Array(meta_ops) = json!([
         {
             "name": "monarr_metadata_status",
@@ -900,22 +1179,27 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfer_limits",
-            "description": "Read or update global BitTorrent download/upload speed limits and alt-speed mode.",
+            "description": "Read or update global BitTorrent download/upload speed limits and alt-speed mode. Changes preview by default. Use dry_run=false and confirm the current limits.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
-                    "download_limit_bps": { "type": "integer" },
-                    "upload_limit_bps": { "type": "integer" },
+                    "dry_run":{"type":"boolean","default":true},
+                    "confirm_token":{"type":"string"},
+                    "instance_id":{"type":"string","minLength":1},
+                    "download_limit_bps": { "type": "integer", "minimum":0 },
+                    "upload_limit_bps": { "type": "integer", "minimum":0 },
                     "alt_speed_enabled": { "type": "boolean" }
                 }
             }
         },
         {
             "name": "monarr_transfer_route",
-            "description": "View or update per-tracker BitTorrent backend routing (e.g. route trackers between qBittorrent instances, Transmission, or Usenet).",
+            "description": "View or update per-tracker BitTorrent backend routing (e.g. route trackers between qBittorrent instances, Transmission, or Usenet). Changes preview by default. Use dry_run=false and confirm the current routes.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
+                    "dry_run":{"type":"boolean","default":true},
+                    "confirm_token":{"type":"string"},
                     "tracker": { "type": "string" },
                     "backend": { "type": "string", "enum": ["qbittorrent", "transmission", "usenet"] },
                     "remove_tracker": { "type": "string" },
@@ -925,13 +1209,15 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfer_migrate",
-            "description": "Losslessly migrate transfers between download backends (dry-run by default; set dry_run=false to execute).",
+            "description": "Preview a torrent handoff. Staging a checked copy requires both instance IDs, hashes, start_paused=true and dry_run=false. The source is retained. Removal, skipped verification and route changes are refused.",
             "inputSchema": {
                 "type": "object",
                 "required": ["source_backend", "target_backend"],
                 "properties": {
                     "source_backend": { "type": "string", "enum": ["qbittorrent", "transmission"] },
                     "target_backend": { "type": "string", "enum": ["qbittorrent", "transmission"] },
+                    "source_instance_id": { "type": "string", "minLength": 1 },
+                    "target_instance_id": { "type": "string", "minLength": 1 },
                     "tracker_filter": { "type": "string" },
                     "info_hashes": { "type": "array", "items": { "type": "string" } },
                     "dry_run": { "type": "boolean" },
@@ -950,7 +1236,7 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_transfers_batch",
-            "description": "Execute a batched qBittorrent transfer operation across multiple info_hashes in one RPC (pause, resume, recheck, reannounce, remove, set_category, add_tags, remove_tags, set_tags, set_force_start, set_auto_tmm, set_share_limits, set_speed_limits, set_location, queue_priority). Remove requires two-phase confirm_token and previews hardlink-safe cleanup counts.",
+            "description": "Execute a batched qBittorrent transfer operation across multiple info_hashes in one RPC (pause, resume, recheck, reannounce, remove, set_category, add_tags, remove_tags, set_tags, set_force_start, set_auto_tmm, set_share_limits, set_speed_limits, set_location, queue_priority). Defaults to dry_run=true; remove requires dry_run=false, confirm_token, and review_digest when provided.",
             "inputSchema": {
                 "type": "object",
                 "required": ["hashes", "action"],
@@ -958,8 +1244,10 @@ pub fn all_tool_definitions() -> Value {
                     "hashes": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "instance_id": { "type": "string" },
                     "action": { "description": "Either a QbitBatchTransferAction tagged object (e.g. {\"action\":\"set_category\",\"category\":\"tv\"}) or action name string when action fields are top-level" },
-                    "dry_run": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": true },
                     "delete_policy": { "type": "string", "enum": ["safe_hardlink", "torrent_only", "force_delete"] },
+                    "review_digest": { "type": "string", "description": "Review digest returned by preview to bind batch removal to reviewed targets" },
+                    "policy_digest": { "type": "string", "description": "Policy digest returned by preview to bind batch removal to reviewed policy state" },
                     "category": { "type": "string" },
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "enabled": { "type": "boolean" },
@@ -973,12 +1261,13 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_qbit_preferences_get",
-            "description": "Read the curated safe-allowlist qBittorrent preferences for an instance (excludes auth/web_ui/autorun keys).",
+            "description": "Read safe qBittorrent preferences and per-instance available/unavailable keys. Use include_schema for the full typed edit schema. Credentials and unsafe settings are excluded.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "required": ["instance_id"],
                 "properties": {
-                    "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" }
+                    "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" },
+                    "include_schema": { "type": "boolean", "default": false }
                 }
             }
         },
@@ -986,11 +1275,11 @@ pub fn all_tool_definitions() -> Value {
             "name": "monarr_qbit_preferences_patch",
             "description": "Patch safe-allowlisted qBittorrent preferences on an instance (strictly blocks web_ui_*, autorun_*, bypass_*, ssl_*, and path traversal). Supports dry_run=true preview and requires two-phase confirm_token for live writes.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "required": ["instance_id", "patch"],
                 "properties": {
                     "instance_id": { "type": "string", "description": "Configured qBittorrent instance_id" },
-                    "patch": { "type": "object", "description": "Allowlisted qBittorrent preference key/value patch" },
+                    "patch": (crate::qbit::patch_schema()),
                     "dry_run": { "type": "boolean", "default": false },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live preferences patch" }
                 }
@@ -1171,15 +1460,15 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_qbit_tuner",
-            "description": "Inspect or control the optional Discounted-UCB external adaptive speed tuner for a qBittorrent instance (status, enable, disable, set_dry_run, step, apply, rollback). Live apply requires two-phase confirm_token.",
+            "description": "Inspect or control the optional Discounted-UCB external adaptive speed tuner for a qBittorrent instance (status, enable, disable, set_dry_run, step, apply, rollback, abandon). Abandon discards local trial state without writing client preferences. Live step, apply, rollback and abandon require a two-phase confirm_token.",
             "inputSchema": {
                 "type": "object",
                 "required": ["instance_id", "action"],
                 "properties": {
                     "instance_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["status", "enable", "disable", "set_dry_run", "step", "apply", "rollback"] },
+                    "action": { "type": "string", "enum": ["status", "enable", "disable", "set_dry_run", "step", "apply", "rollback", "abandon"] },
                     "dry_run": { "type": "boolean", "description": "Optional dry-run toggle for set_dry_run or apply preview" },
-                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live apply" }
+                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for live step, apply, rollback and abandon" }
                 }
             }
         },
@@ -1258,12 +1547,17 @@ pub fn all_tool_definitions() -> Value {
     if let Value::Array(eco) = json!([
         {
             "name": "monarr_ecosystem_overview",
-            "description": "Inspect all 24 *arr ecosystem modules grouped by the 6 structural archetypes, showing shared foundations, dissimilar axes, and live compiled/running state.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Inspect all 26 *arr ecosystem modules grouped by the 6 structural archetypes (including music, books, and illustrated media), showing shared foundations, dissimilar axes, aliases, cross-module dependencies, operational qualification, restart requirements, and live compiled/enabled/healthy state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional case-insensitive filter across module ID, alias, display name, archetype, or upstream project" }
+                }
+            }
         },
         {
             "name": "monarr_item_provenance",
-            "description": "Inspect unified Catalog <-> ExternalIds <-> Nodes <-> Transfers <-> Files/Hardlink nlink <-> Guardian HnR safety provenance for a catalog item.",
+            "description": "Inspect catalog IDs, nodes, transfers, files, hardlinks and Guardian safety. Each file's read-only monarr_verified flag reports current checksum evidence. It grants no permission to delete or stop seeding.",
             "inputSchema": {
                 "type": "object",
                 "required": ["item_id"],
@@ -1320,7 +1614,13 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "bundle_id": { "type": "string", "description": "Policy bundle ID or policy_sync_configs ID" },
                     "config_id": { "type": "string", "description": "Alias for policy_sync_configs ID" },
-                    "dry_run": { "type": "boolean", "default": true }
+                    "dry_run": { "type": "boolean", "default": true },
+                    "review_id": { "type": "string", "description": "64-hex review_id returned by a dry_run=true preview" },
+                    "expected_review_id": { "type": "string", "description": "Alias for review_id" },
+                    "local_preview_revision": { "type": "string", "description": "64-hex local_preview_revision returned by preview" },
+                    "expected_preview_revision": { "type": "string", "description": "Alias for local_preview_revision" },
+                    "content_digest": { "type": "string", "description": "64-hex content_digest returned by preview" },
+                    "expected_content_digest": { "type": "string", "description": "Alias for content_digest" }
                 }
             }
         },
@@ -1328,18 +1628,29 @@ pub fn all_tool_definitions() -> Value {
             "name": "monarr_requests_list",
             "description": "List user media requests and fulfillment status (Seerr).",
             "inputSchema": { "type": "object", "properties": {} }
-        },
+        }
+    ]) {
+        base.extend(eco);
+    }
+    if let Value::Array(eco) = json!([
         {
             "name": "monarr_request_submit",
-            "description": "Submit a media request with per-user weekly quota checking (Seerr).",
+            "description": "Submit a media request as service:mcp. Only a signed-in user session can make a personal request. Confirm the exact submission when prompted.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "required": ["kind", "title"],
                 "properties": {
                     "kind": { "type": "string" },
                     "title": { "type": "string" },
-                    "requested_by": { "type": "string" },
-                    "external_id": { "type": "string" }
+                    "external_id": { "type": "string" },
+                    "poster_url": { "type": "string" },
+                    "year": { "type": "integer", "minimum":0, "maximum":65535 },
+                    "tmdb_id": { "type": "integer", "minimum":0 },
+                    "tvdb_id": { "type": "integer", "minimum":0 },
+                    "season_numbers": { "type":"array", "items":{"type":"integer","minimum":0} },
+                    "is_4k": { "type":"boolean" },
+                    "idempotency_key": { "type":"string","minLength":1,"maxLength":255 },
+                    "confirm_token": { "type":"string" }
                 }
             }
         },
@@ -1360,6 +1671,8 @@ pub fn all_tool_definitions() -> Value {
                 "properties": {
                     "min_unwatched_days": { "type": "integer" },
                     "dry_run": { "type": "boolean", "default": true },
+                    "review_digest": { "type": "string", "description": "Review digest returned by preview to bind retention apply to reviewed targets" },
+                    "policy_digest": { "type": "string", "description": "Policy digest returned by preview to bind retention apply to reviewed policy state" },
                     "confirm_token": { "type": "string", "description": "Confirmation token returned by the preview call to authorize this action." }
                 }
             }
@@ -1371,20 +1684,13 @@ pub fn all_tool_definitions() -> Value {
         },
         {
             "name": "monarr_invites_list",
-            "description": "List user onboarding invites.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Operator only. List onboarding roles, quotas, usage, expiry and verified provider or library scopes. Codes and notes stay private.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
         },
         {
             "name": "monarr_invite_create",
-            "description": "Create an expiring user onboarding invite token.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "created_by": { "type": "string" },
-                    "max_uses": { "type": "integer" },
-                    "expiry_hours": { "type": "integer" }
-                }
-            }
+            "description": "Operator only. Preview and confirm a role, quotas and optional verified Plex or Jellyfin scope. Use assigned_role or its legacy alias role. Library-scoped invites cannot grant global playback. Retrieve the code in the authenticated admin portal.",
+            "inputSchema": (crate::invites::schema())
         },
         {
             "name": "monarr_livetv_channels",
@@ -1641,54 +1947,29 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_email_configure",
-            "description": "Configure Monarr email settings manually using POP3/IMAP + SMTP credentials or MuddleMail settings (persists to DB).",
+            "description": "Update notifications for the saved mail account. Configure the provider, account, recipient list and credentials privately.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "properties": {
                     "enabled": { "type": "boolean" },
-                    "mode": { "type": "string", "enum": ["muddlemail", "imap_pop"] },
-                    "address": { "type": "string" },
                     "display_name": { "type": "string" },
-                    "notify_to": { "type": "array", "items": { "type": "string" } },
                     "notify_on_events": { "type": "boolean" },
-                    "incoming_protocol": { "type": "string", "enum": ["imap", "pop3"] },
-                    "imap_host": { "type": "string" },
-                    "imap_port": { "type": "integer" },
-                    "imap_tls": { "type": "boolean" },
-                    "pop3_host": { "type": "string" },
-                    "pop3_port": { "type": "integer" },
-                    "pop3_tls": { "type": "boolean" },
-                    "smtp_host": { "type": "string" },
-                    "smtp_port": { "type": "integer" },
-                    "smtp_tls": { "type": "boolean" },
-                    "username": { "type": "string" },
-                    "password": { "type": "string" },
-                    "muddlemail_url": { "type": "string" },
-                    "muddlemail_mcp_url": { "type": "string" },
-                    "muddlemail_domain": { "type": "string" },
-                    "muddlemail_provision_token": { "type": "string" },
-                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                    "confirm_token": { "type": "string" }
                 }
             }
         }),
         json!({
             "name": "monarr_email_provision_muddlemail",
-            "description": "Self-provision a domain and/or mailbox against a MuddleMail MCP server, store SMTP/IMAPS credentials in DB, and return required DNS records.",
+            "description": "Provision a mailbox using the privately configured MuddleMail service and stored provisioning credential. Never pass credentials or an endpoint.",
             "inputSchema": {
-                "type": "object",
-                "required": ["muddlemail_url", "address"],
+                "type": "object", "additionalProperties": false,
+                "required": ["address"],
                 "properties": {
-                    "muddlemail_url": { "type": "string" },
-                    "muddlemail_mcp_url": { "type": "string" },
-                    "domain": { "type": "string" },
                     "address": { "type": "string" },
                     "display_name": { "type": "string" },
-                    "provision_token": { "type": "string" },
-                    "password": { "type": "string" },
                     "is_agent": { "type": "boolean" },
-                    "notify_to": { "type": "array", "items": { "type": "string" } },
                     "notify_on_events": { "type": "boolean" },
-                    "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
+                    "confirm_token": { "type": "string" }
                 }
             }
         }),
@@ -1847,7 +2128,7 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_indexer_telemetry",
-            "description": "Inspect Prowlarr-parity indexer telemetry summary (queries, grabs, latency, failure rates, and circuit-breaker health).",
+            "description": "Read aggregate indexer health, latency, failure rates and quota pressure without contacting providers. Use monarr_indexer_list for per-indexer details.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
@@ -1888,11 +2169,13 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_subtitles_profiles",
-            "description": "List Bazarr-parity subtitle language profiles, recent subtitle history, and optional per-item subtitle tracks/sidecars (read-only).",
+            "description": "Read subtitle profiles, history and per-file language flags. Search the language catalog by name or ISO code without changing download preferences.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "item_id": { "type": "string", "description": "Optional catalog item ID to inspect tracks and sidecars for" },
+                    "language_query": { "type": "string", "description": "Search by name or language code. Empty string lists all languages, 50 at a time." },
+                    "language_offset": { "type": "integer", "minimum": 0, "default": 0 },
                     "history_limit": { "type": "integer", "default": 25 }
                 }
             }
@@ -1903,8 +2186,8 @@ pub fn all_tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "status": { "type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"] },
-                    "limit": { "type": "integer", "default": 50 }
+                    "status": { "type": "string", "enum": ["planned", "queued", "running", "retry_wait", "succeeded", "dead_letter", "cancelled", "blocked"] },
+                    "limit": { "type": "integer", "minimum":1, "maximum":500, "default": 50 }
                 }
             }
         }),
@@ -1957,6 +2240,7 @@ pub fn all_tool_definitions() -> Value {
                     "add_import_exclusion": { "type": "boolean", "default": false },
                     "force_delete_protected": { "type": "boolean", "default": false },
                     "dry_run": { "type": "boolean", "default": false, "description": "Set true to only return catalog_delete_preview without deleting" },
+                    "review_digest": { "type": "string", "description": "Echo the current catalog preview digest to bind deletion to the reviewed safety state" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
@@ -2071,7 +2355,8 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["request_id"],
                 "properties": {
                     "request_id": { "type": "string" },
-                    "approved_by": { "type": "string" },
+                    "expected_revision": { "type": "string", "description": "Optional RFC3339 timestamp from request.updated_at for optimistic concurrency check." },
+                    "approved_by": { "type": "string", "description": "Deprecated legacy compatibility field (ignored; server always records fixed actor 'mcp')." },
                     "quality_profile": { "type": "string" },
                     "root_path": { "type": "string" },
                     "override_exclusion": { "type": "boolean", "default": false },
@@ -2083,7 +2368,7 @@ pub fn all_tool_definitions() -> Value {
             "name": "monarr_issue_report",
             "description": "Report a new Seerr media issue (video, audio, subtitle, or other). Requires confirm_token when explicit confirmation is enabled.",
             "inputSchema": {
-                "type": "object",
+                "type": "object", "additionalProperties": false,
                 "required": ["kind", "title", "issue_type", "message"],
                 "properties": {
                     "catalog_item_id": { "type": "string" },
@@ -2094,8 +2379,6 @@ pub fn all_tool_definitions() -> Value {
                     "episode_number": { "type": "integer" },
                     "issue_type": { "type": "string", "enum": ["video", "audio", "subtitle", "other"] },
                     "message": { "type": "string" },
-                    "reported_by_user_id": { "type": "string" },
-                    "reported_by_name": { "type": "string", "default": "mcp" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
@@ -2108,7 +2391,7 @@ pub fn all_tool_definitions() -> Value {
                 "required": ["issue_id"],
                 "properties": {
                     "issue_id": { "type": "string" },
-                    "resolved_by": { "type": "string", "default": "mcp" },
+                    "resolved_by": { "type": "string", "description": "Compatibility field ignored. The server records mcp as the resolver." },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }
                 }
             }
@@ -2159,24 +2442,30 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_transition_discover",
-            "description": "Run read-only multi-source discovery (Docker socket, docker-compose, Unraid XML, local configs, SQLite snapshots, localhost probes) and seal harvested secrets into the AES-256-GCM vault.",
+            "description": "Start a new transition session. Discovery probes configured sources, saves inventory and seals discovered credentials in the vault. Requires write access and confirmation when configured. For inspection use monarr_transition_status.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "search_roots": { "type": "array", "items": { "type": "string" } },
                     "compose_files": { "type": "array", "items": { "type": "string" } },
-                    "probe_localhost": { "type": "boolean", "default": true }
+                    "probe_localhost": { "type": "boolean", "default": true },
+                    "use_default_paths": { "type": "boolean", "default": true },
+                    "docker_socket": { "type": "string" },
+                    "docker_host": { "type": "string" },
+                    "remote_apps": { "type": "array", "items": { "type": "object", "required": ["kind", "url"] } },
+                    "confirm_token": { "type": "string" }
                 }
             }
         }),
         json!({
             "name": "monarr_transition_parity",
-            "description": "Compute the weighted Parity Scorecard comparing discovered upstream *arr stacks against Monarr's imported state, hardlink proof, and strict-whitelist safety.",
-            "inputSchema": { "type": "object", "properties": {} }
+            "description": "Recompute and save parity checks and update the transition phase. Requires write access and confirmation when configured. Use monarr_transition_status for the saved scorecard.",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": { "confirm_token": { "type": "string" } } }
         }),
         json!({
             "name": "monarr_transition_shadow",
-            "description": "Apply synthesized shadow config (read_only/dry_run/listen_only), persist native indexers, and run read-only upstream syncs.",
+            "description": "Preview proposed shadow configuration by default. Set dry_run=false to save a snapshot, apply settings and sync the library. Requires confirmation for changes when configured.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2191,13 +2480,19 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_transition_cutover",
-            "description": "Progressively cut over selected domains to active Monarr control, returning stop commands for legacy services and reverse-proxy snippets (dry_run=true by default).",
+            "description": "Preview a transition for whole domains. Folder, category and individual item filters are unsupported. Live cutover requires dry_run=false, an explicit selection including every active domain and fresh independent evidence that former writers are stopped. An observer URL contacts that service even during preview and requires write access and confirmation when configured.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
-                    "domains": { "type": "array", "items": { "type": "string" } },
+                    "domains": { "type": "array", "items": { "type": "string", "minLength": 1 }, "description": "All domains to retain or enable. Omission or an empty selection previews all discovered domains and is rejected for live changes." },
                     "enable_compat_shims": { "type": "boolean", "default": true },
                     "migrate_non_whitelist_transfers": { "type": "boolean", "default": false },
+                    "generation": { "type": "integer", "minimum": 1, "description": "Expected writer_fence.next_generation from the preview." },
+                    "intended_owner": { "type": "string", "minLength": 1 },
+                    "actor": { "type": "string", "minLength": 1 },
+                    "observer_url": { "type": "string", "format": "uri", "description": "Trusted independent writer observer. Omit for a local preview." },
+                    "fence_evidence": { "type": "object", "description": "Independent observer attestation bound to the preview plan digest and next generation. Supply instead of observer_url." },
                     "dry_run": { "type": "boolean", "default": true },
                     "confirm_token": { "type": "string" }
                 }
@@ -2205,7 +2500,7 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_transition_rollback",
-            "description": "Restore Monarr to a pre-cutover snapshot (shadow/dry_run) and emit legacy restart commands (dry_run=true by default).",
+            "description": "Preview a local rollback. Pin the snapshot_id before applying with dry_run=false. Keep writers stopped until external jobs and changed files are reconciled separately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2325,6 +2620,121 @@ pub fn all_tool_definitions() -> Value {
                 }
             }
         }),
+        json!({
+            "name": "monarr_requests_manage",
+            "description": "Manage native Requests workflows directly (edit/retry requests, manage user watchlists, moderation override rules, and TMDB blocklist) without external compatibility modes. Mutating actions require 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "edit",
+                            "retry",
+                            "watchlist_list",
+                            "watchlist_add",
+                            "watchlist_remove",
+                            "rules_list",
+                            "rule_create",
+                            "rule_update",
+                            "rule_delete",
+                            "blocklist_list",
+                            "blocklist_add",
+                            "blocklist_remove"
+                        ]
+                    },
+                    "request_id": { "type": "string" },
+                    "user_id": { "type": "string" },
+                    "tmdb_id": { "type": "integer", "minimum": 1 },
+                    "rule_id": { "type": "integer", "minimum": 1 },
+                    "kind": { "type": "string", "enum": ["tv", "movie"] },
+                    "payload": { "type": "object" },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_usenet_policy",
+            "description": "Inspect and configure native Usenet engine status, UTC provider quotas, recurring schedules, pause/resume state (preserving manual pause), and global speed limits. Mutating actions require 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "status",
+                            "quotas_get",
+                            "quotas_put",
+                            "schedule_get",
+                            "schedule_put",
+                            "pause",
+                            "resume",
+                            "speed_limit"
+                        ]
+                    },
+                    "body": { "type": "object" },
+                    "duration_secs": { "type": "integer", "minimum": 1 },
+                    "clear_manual": { "type": "boolean" },
+                    "bytes_per_second": { "type": ["integer", "null"], "minimum": 1, "description": "A positive rate or explicit null to clear the cap" },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "monarr_library_files_edit",
+            "description": "List TV, movie and music files with read-only monarrVerified status, atomically edit non-path metadata or run middle-frame audio verification. File metadata edits require 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "edit", "verify_audio"]
+                    },
+                    "catalog_item_id": { "type": "string" },
+                    "file_id": { "type": "string" },
+                    "domain": { "type": "string", "enum": ["tv", "movie", "music"] },
+                    "updates": { "type": "array", "items": { "type": "object" } },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
+        crate::catalog::definition(crate::catalog::MUSIC),
+        crate::catalog::definition(crate::catalog::BOOKS),
+        crate::catalog::definition(crate::catalog::COMICS),
+        json!({
+            "name": "monarr_transition_offline_import",
+            "description": "Preview or stage offline Books and Comics SQLite library snapshots with zero disk file moves, or evaluate Books edition/variant satisfaction rules. Staging writes require 2-phase confirm_token.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "books_preview",
+                            "books_stage",
+                            "comics_preview",
+                            "comics_stage",
+                            "evaluate_variants"
+                        ]
+                    },
+                    "app": { "type": "string" },
+                    "snapshot_path": { "type": "string" },
+                    "payload": { "type": "object" },
+                    "confirm_token": { "type": "string" }
+                }
+            }
+        }),
     ]);
+    base.extend(crate::qbit::definitions());
+    base.push(crate::retention_queue::definition());
+    base.push(crate::settings::definition());
+    base.extend(crate::usenet::definitions());
+    base.extend(crate::plex::definitions());
+    base.extend(crate::recovery::definitions());
+    base.extend(crate::operations::definitions());
     Value::Array(base)
 }

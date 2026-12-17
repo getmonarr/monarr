@@ -1,0 +1,989 @@
+// Loaded on demand. Native media requests use same-origin cookies so seeking,
+// subtitles and HLS segments never need an administrator token in the URL.
+function token() {
+  try {
+    for (const key of ['monarr_token', 'monarr_bearer']) {
+      const value = localStorage.getItem(key) || sessionStorage.getItem(key);
+      if (value) return value;
+    }
+  } catch (_) {
+    // Storage may be disabled. Cookie sessions still work.
+  }
+}
+
+class PlaybackApiError extends Error {
+  constructor(message, status, code = '') {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers);
+  const bearer = token();
+  if (bearer) headers.set('Authorization', 'Bearer ' + bearer);
+  const method = String(options.method || 'GET').toUpperCase();
+  const isMutation = method !== 'GET' && method !== 'HEAD';
+  const response = await fetch(path, {
+    ...options,
+    ...(isMutation ? {referrerPolicy: 'origin'} : {}),
+    headers,
+    mode: 'same-origin',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    redirect: 'error',
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new PlaybackApiError(
+      data.error || 'Playback request failed (' + response.status + ')',
+      response.status,
+      typeof data.code === 'string' ? data.code : '',
+    );
+  }
+  return data;
+}
+
+function element(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined && text !== null) el.textContent = String(text);
+  return el;
+}
+
+function appendQueryParams(rawUrl, params) {
+  const url = new URL(rawUrl, location.origin);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && value !== '') {
+      url.searchParams.set(key, String(value));
+    }
+  }
+  return url.pathname + url.search;
+}
+
+function measureClientCapabilities(probeEl, audioIndex) {
+  const can = mime => {
+    try {
+      const res = probeEl.canPlayType(mime);
+      return res === 'probably' || res === 'maybe';
+    } catch (_) {
+      return false;
+    }
+  };
+  const containers = [];
+  if (can('video/mp4')) containers.push('mp4');
+  if (can('video/webm')) containers.push('webm');
+  if (can('video/x-matroska')) containers.push('mkv');
+  if (!containers.length) containers.push('mp4');
+
+  const videoCodecs = [];
+  if (can('video/mp4; codecs="avc1.42E01E"')) videoCodecs.push('h264');
+  if (can('video/mp4; codecs="hvc1.1.6.L93.B0"') || can('video/mp4; codecs="hev1.1.6.L93.B0"')) {
+    videoCodecs.push('hevc');
+  }
+  if (can('video/mp4; codecs="av01.0.04M.08"')) videoCodecs.push('av1');
+  if (can('video/webm; codecs="vp9"')) videoCodecs.push('vp9');
+  if (!videoCodecs.length) videoCodecs.push('h264');
+
+  const audioCodecs = [];
+  if (can('audio/mp4; codecs="mp4a.40.2"') || can('video/mp4; codecs="avc1.42E01E,mp4a.40.2"')) {
+    audioCodecs.push('aac');
+  }
+  if (can('audio/mpeg')) audioCodecs.push('mp3');
+  if (can('audio/webm; codecs="opus"')) audioCodecs.push('opus');
+  if (can('audio/flac')) audioCodecs.push('flac');
+  if (can('audio/mp4; codecs="ac-3"')) audioCodecs.push('ac3');
+  if (can('audio/mp4; codecs="ec-3"')) audioCodecs.push('eac3');
+  if (!audioCodecs.length) audioCodecs.push('aac');
+
+  const supportsNativeHls = can('application/vnd.apple.mpegurl') || can('application/x-mpegURL');
+  const mseType = 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"';
+  const supportsMseHls = typeof window.MediaSource === 'function' &&
+    typeof window.MediaSource.isTypeSupported === 'function' &&
+    window.MediaSource.isTypeSupported(mseType);
+  const supportsProgressiveMp4 = can('video/mp4; codecs="avc1.42E01E,mp4a.40.2"') || can('video/mp4');
+
+  return {
+    containers,
+    video_codecs: videoCodecs,
+    audio_codecs: audioCodecs,
+    max_width: Math.max(window.screen?.width || 1920, 1920),
+    max_height: Math.max(window.screen?.height || 1080, 1080),
+    max_audio_channels: 2,
+    supports_native_hls: supportsNativeHls,
+    supports_hls_fmp4: supportsNativeHls || supportsMseHls,
+    supports_mse_hls: supportsMseHls,
+    supports_progressive_mp4: supportsProgressiveMp4,
+    audio: audioIndex,
+  };
+}
+
+function deliveryLabel(negotiated) {
+  const mode = negotiated?.mode;
+  if (mode === 'direct_play') return 'Direct Play';
+  if (mode === 'direct_stream') return 'Direct Stream';
+  if (mode === 'hls_fmp4') return 'HLS fMP4';
+  if (mode === 'hls_ts') return 'HLS TS';
+  if (mode === 'progressive_mp4_transcode') return 'Progressive MP4';
+  return 'Playback';
+}
+
+function detectInitMime(initBuf, fallbackContainer) {
+  const bytes = new Uint8Array(initBuf);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let vCodec = fallbackContainer === 'hevc' ? 'hvc1.1.6.L93.B0' : 'avc1.42E01E';
+  let aCodec = 'mp4a.40.2';
+  let sawVideo = false;
+  let sawAudio = false;
+  const tagAt = off => String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+  const containers = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl']);
+  const walk = (start, end) => {
+    let pos = start;
+    while (pos + 8 <= end) {
+      let size = view.getUint32(pos);
+      if (size === 0) size = end - pos;
+      if (size < 8 || pos + size > end) break;
+      const boxType = tagAt(pos + 4);
+      const body = pos + 8;
+      if (containers.has(boxType)) {
+        walk(body, pos + size);
+      } else if (boxType === 'stsd' && body + 8 <= pos + size) {
+        let ep = body + 8;
+        const count = Math.min(view.getUint32(body + 4), 16);
+        for (let i = 0; i < count && ep + 8 <= pos + size; i++) {
+          const es = view.getUint32(ep);
+          if (es < 8 || ep + es > pos + size) break;
+          const entry = tagAt(ep + 4);
+          if (entry === 'hvc1' || entry === 'hev1') {
+            vCodec = entry + '.1.6.L93.B0';
+            sawVideo = true;
+          } else if (entry === 'avc1' || entry === 'avc3') {
+            vCodec = entry + '.42E01E';
+            sawVideo = true;
+          } else if (entry === 'av01') {
+            vCodec = 'av01.0.04M.08';
+            sawVideo = true;
+          } else if (entry === 'mp4a') {
+            aCodec = 'mp4a.40.2';
+            sawAudio = true;
+          } else if (entry === 'Opus') {
+            aCodec = 'opus';
+            sawAudio = true;
+          } else if (entry === 'ac-3' || entry === 'ec-3') {
+            aCodec = entry;
+            sawAudio = true;
+          }
+          ep += es;
+        }
+      }
+      pos += size;
+    }
+  };
+  walk(0, bytes.length);
+  const codecs = sawVideo || !sawAudio ? (sawAudio || !sawVideo ? vCodec + ',' + aCodec : vCodec) : aCodec;
+  const candidate = 'video/mp4; codecs="' + codecs + '"';
+  if (typeof window.MediaSource?.isTypeSupported === 'function' && window.MediaSource.isTypeSupported(candidate)) {
+    return candidate;
+  }
+  return 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"';
+}
+
+function parsePlaylistLines(baseUrl, text, rev) {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  let initUri = null;
+  let variantUri = null;
+  let ended = false;
+  const segments = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === '#EXT-X-ENDLIST') {
+      ended = true;
+      continue;
+    }
+    if (line.startsWith('#EXT-X-MAP:')) {
+      const m = /URI="([^"]+)"/.exec(line);
+      if (m) initUri = appendQueryParams(new URL(m[1], baseUrl).href, {rev});
+      continue;
+    }
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      const next = lines[i + 1];
+      if (next && !next.startsWith('#')) {
+        variantUri = appendQueryParams(new URL(next, baseUrl).href, {rev});
+      }
+      continue;
+    }
+    if (!line.startsWith('#')) {
+      segments.push(appendQueryParams(new URL(line, baseUrl).href, {rev}));
+    }
+  }
+  return {initUri, variantUri, segments, ended};
+}
+
+let current;
+export async function openPlayer({play, file}) {
+  const state = window.__monarrPlayback;
+  if (!state) throw new Error('Playback is unavailable. Reload the dashboard.');
+  if (current) current();
+  const dialog = element('dialog');
+  dialog.style.cssText = 'border:0;padding:0;background:transparent;color:var(--ink-1);width:min(920px,95vw);margin:auto';
+  dialog.setAttribute('aria-label', 'Media player');
+  const card = element('div', 'modal-card wide');
+  const head = element('div', 'modal-head');
+  const titleWrap = element('div', 'flex g-8');
+  const title = element('strong', 'sensitive-text', 'Media player');
+  const modeBadge = element('span', 'badge', 'Probing');
+  titleWrap.append(title, modeBadge);
+  const close = element('button', 'btn sm', 'Close');
+  close.onclick = closePlayer;
+  head.append(titleWrap, close);
+  const body = element('div', 'modal-body');
+  const status = element('div', 'field-hint', 'Loading media…');
+  status.setAttribute('role', 'status');
+  const picker = element('select', 'sensitive-text');
+  picker.setAttribute('aria-label', 'Media file');
+  picker.hidden = true;
+  const slot = element('div');
+  body.append(picker, slot, status);
+  card.append(head, body);
+  dialog.append(card);
+  document.body.append(dialog);
+  dialog.showModal();
+
+  let dispose = () => {};
+  // Dialog close events are queued. Release the old file synchronously
+  // before another dialog takes over, even on a rapid second click.
+  function closePlayer() {
+    if (current !== closePlayer) return;
+    current = null;
+    dispose();
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  }
+  current = closePlayer;
+  dialog.onclose = closePlayer;
+  function error(e) {
+    if (dialog.open) status.textContent = e?.message || 'Could not play this file.';
+  }
+  const stop = sid => api('/media/hls/sessions/' + encodeURIComponent(sid) + '/stop',
+    {method: 'POST', keepalive: true}).catch(() => {});
+
+  async function select(id, resumeSecs = null, audioIndex = null) {
+    dispose();
+    const turn = state.begin();
+    if (!turn) throw new Error('Another media file is still open.');
+    const active = () => dialog.open && state.current(turn);
+    let release = () => {};
+    dispose = () => {
+      release();
+      const owned = state.finish(turn);
+      if (owned) stop(owned);
+    };
+    slot.replaceChildren();
+    status.textContent = 'Loading media…';
+    const probeEl = document.createElement('video');
+    const measuredCaps = measureClientCapabilities(probeEl, audioIndex);
+    // Sonarr/Radarr IDs use literal colons in the server's stream and cookie paths.
+    const base = '/media/Videos/' + encodeURIComponent(id).replaceAll('%3A', ':');
+    const infoUrl = () => appendQueryParams(base + '/media-info', {
+      containers: measuredCaps.containers.join(','),
+      video_codecs: measuredCaps.video_codecs.join(','),
+      audio_codecs: measuredCaps.audio_codecs.join(','),
+      max_width: measuredCaps.max_width,
+      max_height: measuredCaps.max_height,
+      max_audio_channels: measuredCaps.max_audio_channels,
+      native_hls: measuredCaps.supports_native_hls,
+      hls_fmp4: measuredCaps.supports_hls_fmp4,
+      mse_hls: measuredCaps.supports_mse_hls,
+      progressive_mp4: measuredCaps.supports_progressive_mp4,
+      audio: audioIndex,
+    });
+    let lastGrantMs = 0;
+    const info = async () => {
+      const res = await api(infoUrl(), {headers: {'X-Monarr-Playback': '1'}});
+      lastGrantMs = performance.now();
+      return res;
+    };
+    try {
+      const media = await info();
+      if (!active()) return;
+      if (!media.web_player_enabled) throw new Error('Web playback is disabled in Media Server settings.');
+      if (!media.direct_play_url) throw new Error('This file has no playback URL.');
+      if (file) title.textContent = media.name || 'Media player';
+      const rev = typeof media.revision === 'string' ? media.revision : '';
+      state.sync_policy(turn, '', '', 3, lastGrantMs, rev);
+      const negotiation = media.negotiation && typeof media.negotiation === 'object' ? media.negotiation : null;
+      const audioOnly = media.mime_type.startsWith('audio/');
+      if (!audioOnly && negotiation?.supported === false) {
+        const [, , msg] = state.classify_api_failure(
+          turn,
+          422,
+          'unsupported_combination',
+          negotiation.reason || 'incompatible',
+        ).split('|');
+        modeBadge.textContent = 'Unsupported';
+        status.dataset.failureKind = 'unsupported';
+        status.textContent = msg;
+        return;
+      }
+      status.dataset.failureKind = '';
+      modeBadge.textContent = deliveryLabel(negotiation);
+
+      const video = element(audioOnly ? 'audio' : 'video');
+      video.style.cssText = 'width:100%;max-height:65dvh;display:block;background:#000';
+      video.controls = true;
+      video.playsInline = true;
+      const directRevUrl = appendQueryParams(media.direct_play_url, {rev});
+      const progressiveRevUrl = appendQueryParams(
+        media.progressive_play_url || (base + '/stream?mode=transcode'),
+        {rev, audio: negotiation?.audio_ordinal},
+      );
+      const fallback = element('a', 'btn sm', 'Download original');
+      fallback.href = directRevUrl;
+      fallback.download = media.name || '';
+      const controls = element('div', 'flex wrap');
+      controls.style.marginTop = '12px';
+      controls.append(fallback);
+      slot.append(video, controls);
+
+      const speed = element('select');
+      speed.setAttribute('aria-label', 'Playback speed');
+      speed.disabled = true;
+      for (let i = 0; ; i++) {
+        const rate = state.speed_option(i);
+        if (!rate) break;
+        const option = element('option', '', rate + '× speed');
+        option.value = String(rate);
+        speed.append(option);
+      }
+      speed.value = '1';
+      controls.append(speed);
+
+      const audioTracks = Array.isArray(media.audio_tracks) ? media.audio_tracks : [];
+      let audioSelect = null;
+      if (!audioOnly && audioTracks.length > 1) {
+        audioSelect = element('select');
+        audioSelect.setAttribute('aria-label', 'Audio track');
+        for (const tr of audioTracks) {
+          const lang = tr.language || 'und';
+          const desc = (tr.title ? tr.title + ' · ' : '') + lang + ' (' + tr.codec + ' ' + tr.channels + 'ch)';
+          const opt = element('option', '', desc);
+          opt.value = String(tr.index);
+          if (negotiation && tr.index === negotiation.audio_stream_index) opt.selected = true;
+          audioSelect.append(opt);
+        }
+        audioSelect.onchange = () => {
+          const pos = state.playback_time(video.currentTime);
+          const nextIdx = Number(audioSelect.value);
+          if (Number.isFinite(nextIdx)) select(id, pos, nextIdx);
+        };
+        controls.append(audioSelect);
+      }
+
+      const syncSpeed = requested => {
+        if (!active()) return;
+        const rate = state.choose_speed(turn, requested);
+        if (!rate) return;
+        try {
+          if (video.playbackRate !== rate) video.playbackRate = rate;
+          speed.value = String(rate);
+        } catch {
+          speed.value = String(state.choose_speed(turn, video.playbackRate));
+          status.textContent = 'This browser does not support that playback speed.';
+        }
+      };
+      speed.onchange = () => syncSpeed(Number(speed.value));
+      video.onratechange = () => syncSpeed(video.playbackRate);
+
+      const tracks = [];
+      const captions = element('select');
+      captions.setAttribute('aria-label', 'Subtitles');
+      captions.append(element('option', '', 'Subtitles off'));
+      captions.disabled = true;
+      const showingSlot = () => tracks.findIndex(t => t.track.mode === 'showing') + 1;
+      const cueOrigins = new WeakMap();
+      const trackBaseCues = new WeakMap();
+      const syncTrack = track => {
+        const textTrack = track.track;
+        const cues = textTrack?.cues;
+        if (!cues) return;
+        let baseList = trackBaseCues.get(track);
+        if (!baseList) {
+          baseList = [];
+          trackBaseCues.set(track, baseList);
+        }
+        const present = new Set(cues);
+        for (const cue of cues) {
+          if (!cueOrigins.has(cue)) {
+            const origin = {cue, start: cue.startTime, end: cue.endTime};
+            cueOrigins.set(cue, origin);
+            baseList.push(origin);
+          }
+        }
+        const rawOffset = state.playback_time(0);
+        const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0;
+        for (const {cue, start, end} of baseList) {
+          const clippedEnd = end - offset;
+          if (clippedEnd <= 0) {
+            if (present.has(cue)) textTrack.removeCue(cue);
+            continue;
+          }
+          const clippedStart = Math.max(0, start - offset);
+          if (cue.startTime !== clippedStart || cue.endTime !== clippedEnd) {
+            if (clippedStart > cue.endTime) {
+              cue.endTime = clippedEnd;
+              cue.startTime = clippedStart;
+            } else {
+              cue.startTime = clippedStart;
+              cue.endTime = clippedEnd;
+            }
+          }
+          if (!present.has(cue)) textTrack.addCue(cue);
+        }
+      };
+      const syncCaptionsOffset = () => {
+        if (!active()) return;
+        for (const track of tracks) syncTrack(track);
+      };
+      const syncCaptions = () => {
+        if (!active()) return;
+        const selected = state.subtitle(turn);
+        captions.selectedIndex = selected;
+        tracks.forEach((track, index) => {
+          const mode = index + 1 === selected ? 'showing' : 'disabled';
+          if (track.track.mode !== mode) track.track.mode = mode;
+          if (mode === 'showing') syncTrack(track);
+        });
+      };
+      for (const sub of Array.isArray(media.subtitles) ? media.subtitles : []) {
+        if (typeof sub?.index !== 'number') continue;
+        const lang = state.register_subtitle(turn, sub.index,
+          typeof sub.language === 'string' ? sub.language : '');
+        if (!lang) continue;
+        const track = element('track');
+        track.kind = 'subtitles';
+        track.src = appendQueryParams(sub.url || (base + '/subtitles/' + sub.index), {rev});
+        track.label = (lang === 'und' ? 'Track' : lang) + ' · ' + (sub.index + 1);
+        track.srclang = lang;
+        tracks.push(track);
+        const slotIdx = tracks.length;
+        track.onload = () => {
+          if (active()) syncTrack(track);
+        };
+        track.onerror = () => {
+          if (!active() || state.subtitle(turn) !== slotIdx || !state.choose_subtitle(turn, 0)) return;
+          syncCaptions();
+          status.textContent = 'Could not load this subtitle track.';
+        };
+        captions.append(element('option', '', track.label));
+        video.append(track);
+      }
+      if (!audioOnly && tracks.length) {
+        controls.append(captions);
+        captions.onchange = () => {
+          if (state.choose_subtitle(turn, captions.selectedIndex)) syncCaptions();
+        };
+        video.textTracks.onchange = () => {
+          if (replacingCaptions) return;
+          const slotIdx = showingSlot();
+          if (state.choose_subtitle(turn, slotIdx)) captions.selectedIndex = slotIdx;
+        };
+      }
+      const hint = 'K play or pause · J/L skip 10s · 0–9 seek · M mute';
+      slot.append(element('div', 'field-hint', hint + (!audioOnly && tracks.length ? ' · C subtitles' : '')));
+
+      const initialPos = resumeSecs !== null ? resumeSecs : (media.progress?.position_secs ?? 0);
+      const initialDone = resumeSecs !== null ? false : !!media.progress?.completed;
+      state.restore(turn, initialPos, initialDone);
+
+      let mseCleanup = () => {};
+      let revoked = false;
+      const haltOnFatal = (msg, failureKind = 'server', badge = null) => {
+        if (revoked) return;
+        revoked = true;
+        mseCleanup();
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        if (active()) {
+          status.dataset.failureKind = failureKind;
+          if (badge) modeBadge.textContent = badge;
+          status.textContent = msg;
+        }
+      };
+      const checkFatalApiError = e => {
+        if (!e) return false;
+        const raw = state.classify_api_failure(
+          turn,
+          Number(e.status) || 0,
+          typeof e.code === 'string' ? e.code : '',
+          e.message || '',
+        );
+        const [kind, fatalFlag, msg] = raw.split('|');
+        if (kind === 'unsupported') {
+          haltOnFatal(msg, 'unsupported', 'Unsupported');
+          return true;
+        }
+        if (kind === 'device') {
+          if (active()) {
+            status.dataset.failureKind = 'device';
+            modeBadge.textContent = 'Device Error';
+            status.textContent = msg;
+          }
+          return true;
+        }
+        if (kind === 'browser') {
+          haltOnFatal(msg, 'browser', 'Browser Error');
+          return true;
+        }
+        if (fatalFlag === '1') {
+          haltOnFatal(msg, 'server', e.status === 409 || e.code === 'revision_mismatch' ? 'Conflict' : 'Revoked');
+          return true;
+        }
+        if (active()) status.dataset.failureKind = 'server';
+        return false;
+      };
+
+      const save = (force = true) => {
+        if (revoked) return;
+        const now = performance.now();
+        const {currentTime, duration, ended} = video;
+        const totalDuration = Number.isFinite(duration)
+          ? state.playback_time(duration)
+          : (media.progress?.duration_secs ?? NaN);
+        const at = state.checkpoint(turn, now, state.playback_time(currentTime), totalDuration, ended, force);
+        if (at < 0) return;
+        api('/media/progress/' + encodeURIComponent(id), {
+          method: 'POST', keepalive: true,
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            position_secs: at,
+            duration_secs: totalDuration,
+            completed: ended,
+            revision: rev || undefined,
+          }),
+        }).catch(e => {
+          if (checkFatalApiError(e)) return;
+          if (state.save_failed(turn, now)) status.textContent = 'Could not save watch progress.';
+        });
+      };
+
+      const renewGrant = async (force = false) => {
+        const [preRevoked, renewNeeded] = state.sync_policy(turn, '', '', force ? 4 : 0, performance.now(), '').split('|');
+        if (revoked || preRevoked === '1' || !active()) return false;
+        if (renewNeeded !== '1') return true;
+        try {
+          const fresh = await info();
+          const [obsRevoked] = state.sync_policy(
+            turn,
+            '',
+            '',
+            2,
+            lastGrantMs,
+            typeof fresh.revision === 'string' ? fresh.revision : '',
+          ).split('|');
+          if (obsRevoked === '1') {
+            haltOnFatal('Media file changed on disk — reload the player to use the updated file.', 'server', 'Conflict');
+            return false;
+          }
+          return true;
+        } catch (e) {
+          if (!checkFatalApiError(e) && active()) error(e);
+          return false;
+        }
+      };
+
+      video.ontimeupdate = () => save(false);
+      video.onpause = video.onended = () => save();
+      video.onseeking = () => {
+        renewGrant(false).catch(() => {});
+      };
+      const hide = event => event.persisted ? save() : closePlayer();
+      window.addEventListener('pagehide', hide);
+      // Renew playback cookies/grants every 4 minutes (< 10-minute server TTL) for both bearer and cookie sessions.
+      const refresh = setInterval(() => {
+        renewGrant(true).catch(() => {});
+      }, 4 * 60 * 1000);
+      const playVideo = () => video.play().catch(() => {
+        if (active() && !revoked) status.textContent = 'Press Play to start.';
+      });
+      dialog.onkeydown = event => {
+        if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.ctrlKey ||
+            event.shiftKey || event.target === video || event.target instanceof HTMLSelectElement ||
+            (event.key === ' ' && event.target.closest('button, a')) ||
+            (event.key === 'c' && audioOnly)) return;
+        const at = state.seek(turn, video.currentTime, video.duration, event.key);
+        const action = at < 0 ? state.shortcut(turn, event.key, event.repeat) : null;
+        if (at < 0 && !action) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (at >= 0) {
+          video.currentTime = at;
+          if (video.paused) save();
+        } else if (action === 'play') {
+          if (video.paused) playVideo();
+          else video.pause();
+        } else if (action === 'mute') {
+          video.muted = !video.muted;
+        } else if (action === 'captions') syncCaptions();
+      };
+
+      let replacingCaptions = false;
+      let directBtn = null;
+      let pendingMseFallback = null;
+      let mseRecovered = false;
+      release = () => {
+        clearInterval(refresh);
+        pendingMseFallback = null;
+        mseRecovered = false;
+        mseCleanup();
+        window.removeEventListener('pagehide', hide);
+        dialog.onkeydown = null;
+        if (directBtn) directBtn.onclick = null;
+        if (audioSelect) audioSelect.onchange = null;
+        video.textTracks.onchange = captions.onchange = null;
+        video.onratechange = speed.onchange = null;
+        for (const track of tracks) track.onerror = track.onload = null;
+        save();
+        video.onpause = video.onended = video.ontimeupdate = video.onseeking =
+          video.onerror = video.onloadedmetadata = null;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      };
+
+      let firstMetadata = true;
+      video.ontimeupdate = () => {
+        if (video.currentTime > 0 && !video.error) pendingMseFallback = null;
+        save(false);
+      };
+      video.onloadedmetadata = () => {
+        const at = state.loaded(turn, video.duration);
+        if (at < 0) {
+          if (mseRecovered) {
+            mseRecovered = false;
+            syncCaptions();
+            replacingCaptions = false;
+            if (!revoked) status.textContent = '';
+            playVideo();
+          }
+          return;
+        }
+        if (at > 0) video.currentTime = at;
+        if (firstMetadata && !audioOnly) state.choose_subtitle(turn, showingSlot());
+        firstMetadata = false;
+        captions.disabled = false;
+        syncCaptions();
+        replacingCaptions = false;
+        if (!speed.hidden) {
+          speed.disabled = false;
+          syncSpeed(video.playbackRate);
+        }
+        if (!revoked) status.textContent = '';
+        playVideo();
+      };
+
+      const startMseFmp4 = (masterUrl, startOffsetSecs) => {
+        mseCleanup();
+        const ctrl = new AbortController();
+        const ms = new MediaSource();
+        const objUrl = URL.createObjectURL(ms);
+        let pollTimer = null;
+        let disposed = false;
+        const clean = () => {
+          if (disposed) return;
+          disposed = true;
+          clearTimeout(pollTimer);
+          ctrl.abort();
+          try {
+            if (ms.readyState === 'open') ms.endOfStream();
+          } catch (_) {}
+          URL.revokeObjectURL(objUrl);
+        };
+        mseCleanup = clean;
+
+        const fetchMse = async (url, asBytes) => {
+          const headers = new Headers();
+          const bearer = token();
+          if (bearer) headers.set('Authorization', 'Bearer ' + bearer);
+          const resp = await fetch(url, {
+            headers,
+            signal: ctrl.signal,
+            mode: 'same-origin',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+          });
+          if (!resp.ok) {
+            const body = await resp.json().catch(() => ({}));
+            throw new PlaybackApiError(
+              body.error || 'HLS segment fetch failed (' + resp.status + ')',
+              resp.status,
+              typeof body.code === 'string' ? body.code : '',
+            );
+          }
+          return asBytes ? resp.arrayBuffer() : resp.text();
+        };
+
+        ms.addEventListener('sourceopen', async () => {
+          if (disposed || !active()) return;
+          let sb = null;
+          const ensureSourceBuffer = initBuf => {
+            if (sb) return sb;
+            const mime = initBuf
+              ? detectInitMime(initBuf, negotiation?.video_codec)
+              : 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"';
+            sb = ms.addSourceBuffer(mime);
+            return sb;
+          };
+
+          const appended = new Set();
+          let initLoaded = false;
+          let playlistUrl = new URL(masterUrl, location.origin).href;
+          const appendBytes = (targetSb, buf) => new Promise((resolve, reject) => {
+            if (disposed) return resolve();
+            const onEnd = () => { cleanupListeners(); resolve(); };
+            const onErr = () => { cleanupListeners(); reject(new Error('SourceBuffer append failed')); };
+            const cleanupListeners = () => {
+              targetSb.removeEventListener('updateend', onEnd);
+              targetSb.removeEventListener('error', onErr);
+            };
+            targetSb.addEventListener('updateend', onEnd, {once: true});
+            targetSb.addEventListener('error', onErr, {once: true});
+            targetSb.appendBuffer(buf);
+          });
+
+          const pump = async () => {
+            if (disposed || !active() || revoked) return;
+            try {
+              const text = await fetchMse(playlistUrl, false);
+              if (disposed || !active()) return;
+              const parsed = parsePlaylistLines(playlistUrl, text, rev);
+              if (parsed.variantUri) {
+                playlistUrl = new URL(parsed.variantUri, location.origin).href;
+                pollTimer = setTimeout(pump, 50);
+                return;
+              }
+              if (parsed.initUri && !initLoaded) {
+                const initBuf = await fetchMse(parsed.initUri, true);
+                if (!disposed && active()) {
+                  const targetSb = ensureSourceBuffer(initBuf);
+                  await appendBytes(targetSb, initBuf);
+                  initLoaded = true;
+                }
+              }
+              for (const segUrl of parsed.segments) {
+                if (disposed || !active() || revoked) return;
+                if (appended.has(segUrl)) continue;
+                const segBuf = await fetchMse(segUrl, true);
+                if (disposed || !active()) return;
+                const targetSb = ensureSourceBuffer(null);
+                await appendBytes(targetSb, segBuf);
+                appended.add(segUrl);
+              }
+              if (parsed.ended) {
+                if (ms.readyState === 'open') ms.endOfStream();
+                return;
+              }
+              pollTimer = setTimeout(pump, 1000);
+            } catch (e) {
+              if (e?.name === 'AbortError' || disposed) return;
+              if (checkFatalApiError(e)) return;
+              clean();
+              if (active()) {
+                // Fall back to progressive fragmented MP4 stream if MSE segment delivery fails mid-start.
+                modeBadge.textContent = 'Progressive MP4';
+                status.textContent = 'Switching to progressive stream fallback…';
+                video.src = appendQueryParams(progressiveRevUrl, {start: startOffsetSecs || undefined});
+              }
+            }
+          };
+          pump();
+        }, {once: true});
+
+        video.src = objUrl;
+      };
+
+      const mode = negotiation?.mode || 'direct_play';
+      const container = negotiation?.container || '';
+      const canPlayHlsNative = Boolean(measuredCaps.supports_native_hls && media.hls_start_url);
+      const canPlayHlsMse = Boolean(measuredCaps.supports_mse_hls && media.hls_start_url);
+      const deliveryFlags = (canPlayHlsNative ? 8 : 0) | (canPlayHlsMse ? 16 : 0) | (audioOnly ? 32 : 0);
+      const [, , selectedDelivery] = state.sync_policy(
+        turn,
+        mode,
+        container,
+        deliveryFlags,
+        performance.now(),
+        '',
+      ).split('|');
+      const autoProgressive = selectedDelivery === 'progressive';
+      const autoHls = selectedDelivery === 'hls_native' || selectedDelivery === 'hls_mse';
+
+      let triedDirect = false;
+      const offerDirectEscape = () => {
+        if ((!autoHls && !autoProgressive) || triedDirect || !active() || directBtn || revoked) return;
+        directBtn = element('button', 'btn sm', 'Try direct play');
+        directBtn.onclick = () => {
+          if (!active() || revoked) return;
+          triedDirect = true;
+          pendingMseFallback = null;
+          mseRecovered = false;
+          directBtn.remove();
+          directBtn = null;
+          mseCleanup();
+          state.direct_source(turn);
+          syncCaptionsOffset();
+          replacingCaptions = tracks.length > 0;
+          modeBadge.textContent = 'Direct Play';
+          status.dataset.failureKind = '';
+          status.textContent = 'Loading media…';
+          video.src = directRevUrl;
+        };
+        controls.append(directBtn);
+      };
+      video.onerror = () => {
+        replacingCaptions = false;
+        if (!active() || revoked) return;
+        const code = video.error?.code || 0;
+        if (code !== 2 && pendingMseFallback) {
+          const fb = pendingMseFallback;
+          pendingMseFallback = null;
+          mseRecovered = true;
+          modeBadge.textContent = 'HLS fMP4 (MSE)';
+          status.dataset.failureKind = '';
+          status.textContent = 'Switching to MSE HLS…';
+          startMseFmp4(fb.masterRevUrl, fb.offset);
+          return;
+        }
+        const errCode = code === 2 ? 'server_network_error' : 'browser_unsupported';
+        const [kind, , msg] = state.classify_api_failure(
+          turn,
+          code === 2 ? 502 : 0,
+          errCode,
+          video.error?.message || '',
+        ).split('|');
+        offerDirectEscape();
+        status.dataset.failureKind = kind;
+        status.textContent = msg;
+      };
+
+      if (canPlayHlsNative || canPlayHlsMse) {
+        const transcode = element('button', 'btn sm', 'Play with HLS');
+        controls.prepend(transcode);
+        const startHls = async () => {
+          if (revoked || !active() || !state.start_hls(turn)) return;
+          const startPos = state.hls_position(
+            turn,
+            video.currentTime,
+            Number.isFinite(video.duration) ? video.duration : (media.progress?.duration_secs ?? NaN),
+          );
+          transcode.disabled = true;
+          status.textContent = 'Starting HLS…';
+          try {
+            const reqCaps = {
+              containers: measuredCaps.containers,
+              video_codecs: measuredCaps.video_codecs,
+              audio_codecs: measuredCaps.audio_codecs,
+              max_width: measuredCaps.max_width,
+              max_height: measuredCaps.max_height,
+              max_audio_channels: measuredCaps.max_audio_channels,
+              supports_native_hls: measuredCaps.supports_native_hls,
+              supports_hls_fmp4: !canPlayHlsNative && canPlayHlsMse ? true : measuredCaps.supports_hls_fmp4,
+              supports_mse_hls: measuredCaps.supports_mse_hls,
+              supports_progressive_mp4: measuredCaps.supports_progressive_mp4,
+            };
+            const stream = await api(media.hls_start_url, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({
+                position_secs: startPos > 0 ? startPos : 0,
+                revision: rev || undefined,
+                audio_stream_index: audioIndex ?? negotiation?.audio_stream_index,
+                capabilities: reqCaps,
+              }),
+            });
+            if (!dialog.open) closePlayer();
+            if (!stream || typeof stream !== 'object' || !stream.session_id || typeof stream.session_id !== 'string' || typeof stream.reused !== 'boolean') {
+              throw new Error('Missing playback session details.');
+            }
+            if (!active()) {
+              if (state.hls_ready(turn, video.currentTime, stream.session_id, stream.reused) < 0) {
+                stop(stream.session_id);
+              }
+              return;
+            }
+            const rawOffset = stream.position_secs;
+            const offset = rawOffset === undefined && !(startPos > 0)
+              ? 0
+              : (typeof rawOffset === 'number' && Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : NaN);
+            if (!Number.isFinite(offset)) {
+              if (!stream.reused) stop(stream.session_id);
+              throw new Error('Invalid playback session offset.');
+            }
+            const action = state.hls_ready(turn, video.currentTime, stream.session_id, stream.reused);
+            if (action < 0) stop(stream.session_id);
+            if (action !== 1) return;
+            if (!state.hls_offset(turn, offset)) {
+              throw new Error('Invalid playback session offset.');
+            }
+            // HLS is paced by the server. Resume at the actual media time.
+            speed.hidden = speed.disabled = true;
+            video.playbackRate = 1;
+            replacingCaptions = tracks.length > 0;
+            syncCaptionsOffset();
+            const masterRevUrl = appendQueryParams(stream.master_url, {rev});
+            if (!canPlayHlsNative && stream.container === 'fmp4' && canPlayHlsMse) {
+              pendingMseFallback = null;
+              modeBadge.textContent = 'HLS fMP4 (MSE)';
+              startMseFmp4(masterRevUrl, offset);
+            } else {
+              pendingMseFallback = stream.container === 'fmp4' && canPlayHlsMse ? {masterRevUrl, offset} : null;
+              modeBadge.textContent = stream.container === 'fmp4' ? 'HLS fMP4' : 'HLS TS';
+              video.src = masterRevUrl;
+            }
+          } catch (e) {
+            if (checkFatalApiError(e)) return;
+            if (!state.hls_failed(turn)) return;
+            transcode.disabled = false;
+            offerDirectEscape();
+            error(e);
+          }
+        };
+        transcode.onclick = startHls;
+        if (autoHls) startHls();
+      }
+
+      if (autoProgressive) {
+        status.textContent = 'Starting progressive transcode…';
+        video.src = appendQueryParams(progressiveRevUrl, {
+          start: initialPos > 0 ? initialPos : undefined,
+        });
+      } else if (!autoHls) {
+        video.src = directRevUrl;
+      }
+    } catch (e) {
+      if (active()) error(e);
+    }
+  }
+
+  try {
+    if (file) return await select(file);
+    const details = await api('/api/v1/library/' + encodeURIComponent(play) + '/provenance');
+    if (!dialog.open) return;
+    title.textContent = details.item?.title || 'Media player';
+    const files = (details.files || []).filter(f => f.media_file_id);
+    if (!files.length) throw new Error('No local files are linked yet. Run library discovery to index existing files.');
+    files.sort((a, b) => a.path.localeCompare(b.path, undefined, {numeric: true}));
+    for (const f of files) {
+      const option = element('option', '', f.path.split(/[\\/]/).pop());
+      option.value = f.media_file_id;
+      picker.append(option);
+    }
+    picker.hidden = files.length < 2;
+    picker.onchange = () => select(picker.value);
+    await select(picker.value);
+  } catch (e) {
+    error(e);
+  }
+}

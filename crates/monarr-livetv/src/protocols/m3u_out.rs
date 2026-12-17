@@ -1,4 +1,6 @@
-use crate::epg::resolve_programmes_for_channels;
+use crate::playout::{
+    resolve_epg_programmes_with_playout, try_open_playout_stream_response, PlayoutStreamOutput,
+};
 use crate::protocols::auth::{
     authenticate_client_token, extract_peer_ip, format_channel_number, is_token_active_and_scoped,
     load_authorized_channel_for_token, load_scoped_channels, normalize_base_url,
@@ -227,8 +229,8 @@ pub async fn render_xmltv_for_channels(
         .saturating_add(i64::from(engine.config().default_retention_future_hours.max(1)) * 3600);
 
     let raw_channels: Vec<_> = channels.iter().map(|sc| sc.channel.clone()).collect();
-    let prog_map = resolve_programmes_for_channels(
-        engine.db(),
+    let (prog_map, _) = resolve_epg_programmes_with_playout(
+        engine,
         &raw_channels,
         window_start,
         window_end,
@@ -405,6 +407,17 @@ async fn serve_live_stream(
                 max_s,
             )
         };
+
+    if let Some(resp) = try_open_playout_stream_response(
+        &engine,
+        &channel,
+        PlayoutStreamOutput::MpegTs,
+        method == Method::HEAD,
+    )
+    .await
+    {
+        return resp;
+    }
 
     // HEAD acquires 0 upstream slots.
     if method == Method::HEAD {

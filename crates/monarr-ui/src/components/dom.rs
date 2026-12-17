@@ -42,6 +42,62 @@ pub fn empty() -> AnyView {
     ().into_any()
 }
 
+/// Display hints only. Never infer a subtitle language or a download preference
+/// from a country. Explicit regions win, and shared flags retain a short code.
+pub fn language_symbol(code: &str, tag: &str) -> String {
+    const REGIONS: &str = "af:za am:et ar:sa az:az be:by bg:bg bn:bd bs:ba ca:es cs:cz cy:gb \
+        da:dk de:de el:gr en:gb es:es et:ee eu:es fa:ir fi:fi fil:ph fr:fr ga:ie gl:es \
+        gu:in he:il hi:in hr:hr hu:hu hy:am id:id is:is it:it ja:jp ka:ge kk:kz km:kh \
+        kn:in ko:kr ky:kg lo:la lt:lt lv:lv mk:mk ml:in mn:mn mr:in ms:my my:mm ne:np \
+        nl:nl no:no nb:no nn:no pa:in pl:pl pt:pt ro:ro ru:ru si:lk sk:sk sl:si sq:al \
+        sr:rs sv:se sw:tz ta:in te:in th:th tl:ph tr:tr uk:ua ur:pk uz:uz vi:vn \
+        zh:cn cmn:cn yue:hk zu:za";
+    let code = code.to_ascii_lowercase();
+    let explicit = tag
+        .split(['-', '_'])
+        .skip(1)
+        .take_while(|part| part.len() > 1)
+        .find(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()));
+    let region = explicit.or_else(|| {
+        REGIONS.split_ascii_whitespace().find_map(|pair| {
+            let (lang, country) = pair.split_once(':')?;
+            (lang == code).then_some(country)
+        })
+    });
+    let Some(country) = region else {
+        return code.to_ascii_uppercase();
+    };
+    let mut symbol: String = country
+        .bytes()
+        .filter_map(|c| char::from_u32(0x1f1e6 + u32::from(c.to_ascii_uppercase() - b'A')))
+        .collect();
+    if explicit.is_some()
+        || matches!(
+            code.as_str(),
+            "ca" | "cy"
+                | "eu"
+                | "gl"
+                | "gu"
+                | "kn"
+                | "ml"
+                | "mr"
+                | "nb"
+                | "nn"
+                | "pa"
+                | "ta"
+                | "te"
+                | "tl"
+                | "zu"
+                | "cmn"
+                | "yue"
+        )
+    {
+        symbol.push(' ');
+        symbol.push_str(&code.to_ascii_uppercase());
+    }
+    symbol
+}
+
 pub fn dyn_v(f: impl Fn() -> AnyView + Send + Sync + 'static) -> AnyView {
     dyn_v_boxed(Box::new(f))
 }

@@ -113,25 +113,6 @@ struct RetentionState {
     bundle_sync_preview: RwSignal<Option<Value>>,
 }
 
-fn tab_btn_kids(
-    selected: Box<dyn Fn() -> bool + Send + Sync>,
-    on_click: Box<dyn Fn()>,
-    kids: Vec<AnyView>,
-) -> AnyView {
-    let sel = Arc::new(selected);
-    let s1 = sel.clone();
-    view! {
-        <button
-            type="button"
-            role="tab"
-            aria-selected=move || if s1() { "true" } else { "false" }
-            class=move || if sel() { "seg-btn active if-c g-6" } else { "seg-btn if-c g-6" }
-            on:click=move |_| on_click()
-        >{kids}</button>
-    }
-    .into_any()
-}
-
 #[derive(Clone, Copy)]
 struct JobCounts {
     total: usize,
@@ -689,7 +670,7 @@ pub fn automation_workspace() -> AnyView {
     let bundle_sync_preview = RwSignal::new(Option::<Value>::None);
 
     // Fetch racer, retention, and policy data
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let mods_empty = app.modules.get().is_empty();
         let racer_ok = mods_empty || app.module_active("racer");
@@ -789,10 +770,10 @@ pub fn automation_workspace() -> AnyView {
         } else {
             let _ = bundles.try_set(Vec::new());
         }
-    });
+    }));
 
     // Fetch notifications & postprocess jobs gated by live module status
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let notif_ok = app.is_module_running("notifications");
         let pp_ok = app.has_postprocess_worker();
@@ -827,7 +808,7 @@ pub fn automation_workspace() -> AnyView {
         } else {
             let _ = jobs.try_set(Vec::new());
         }
-    });
+    }));
 
     let irc_state = IrcState {
         app,
@@ -1064,7 +1045,7 @@ pub fn automation_workspace() -> AnyView {
                         Box::new(|| "IRC Monitor & Filters".to_string()),
                         Box::new(move || active_tab.set(AutoSubTab::Irc)),
                     ),
-                    tab_btn_kids(
+                    super::tab_btn_kids(
                         Box::new(move || active_tab.get() == AutoSubTab::Worker),
                         Box::new(move || active_tab.set(AutoSubTab::Worker)),
                         vec![
@@ -2898,7 +2879,16 @@ fn render_maintenance_output(
                                 .collect();
                             let has_missing = !miss_langs.is_empty();
                             d::tr_cells(vec![
-                                d::td_v("", d::span_t("sensitive-text mono trunc", fname)),
+                                d::td_v(
+                                    "",
+                                    d::el(
+                                        "flex g-4",
+                                        vec![
+                                            crate::components::verification::file_badge(&it),
+                                            d::span_t("sensitive-text mono trunc", fname),
+                                        ],
+                                    ),
+                                ),
                                 d::td_t("mono", if ep.is_empty() { "—".to_string() } else { ep }),
                                 d::td_t("mono", crate::api::fmt_suf(&(present_cnt), " track(s)")),
                                 d::td_v(
@@ -3700,6 +3690,9 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                     crate::api::fmt_wrap("Notification Channels (", &(nlist_len), ")"),
                 ),
                 notif_body,
+                d::btn("btn xs", "Manage notifications", Box::new(move || {
+                    app.navigate(crate::state::Route::Settings(crate::state::SettingsTab::Notifications))
+                })),
             ],
         ));
 

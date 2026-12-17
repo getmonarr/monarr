@@ -8,17 +8,18 @@ use chrono::Utc;
 use monarr_core::config::PolicySyncModuleConfig;
 use monarr_core::{
     ArrModuleMeta, EventBus, MediaKind, Module, ModuleId, MonarrError, MonarrEvent,
-    PolicyBundleSpec, PolicySyncProvider, Result,
+    PolicyBundleSpec, PolicySyncProvider, Result, ScheduledWriteGate,
 };
 use monarr_db::{Database, PolicySyncStateRow, QualityDefinitionRow};
-use monarr_kernel::http::HttpClientPool;
+use monarr_kernel::http::{redact_error, HttpClientPool};
+use monarr_kernel::SharedAdmissionController;
 use monarr_scoring::{
     apply_policy_sync_tx, builtin_trash_naming_json, builtin_trash_quality_definitions,
-    delete_policy_sync_config, get_canonical_policy_sync_state, get_policy_sync_config,
-    list_canonical_custom_formats, list_canonical_policy_sync_states,
-    list_canonical_quality_profiles, list_policy_sync_configs, parse_trash_quality_sizes_json,
-    upsert_canonical_custom_format, upsert_canonical_quality_profile, upsert_policy_sync_config,
-    ArrQuality, ArrQualityProfile, CanonicalCustomFormat, CanonicalCustomFormatRow,
+    delete_policy_sync_config, get_canonical_policy_sync_state, get_policy_sync_config, is_hex64,
+    kind_policy_revision_snapshot, list_canonical_custom_formats,
+    list_canonical_policy_sync_states, list_canonical_quality_profiles, list_policy_sync_configs,
+    next_policy_review_id, parse_trash_quality_sizes_json, upsert_policy_sync_config, ArrQuality,
+    ArrQualityProfile, CanonicalCustomFormat, CanonicalCustomFormatRow, CanonicalPolicySnapshot,
     CanonicalPolicySyncStateRow, CanonicalQualityProfileRow, CustomFormat, CustomFormatRule,
     PolicySyncApplyBatch, PolicySyncApplyStats, PolicySyncConfigRow, QualityDefinition,
     QualityProfile, QualityProfileItem, RadarrNamingConfig, SonarrNamingConfig,
@@ -26,6 +27,7 @@ use monarr_scoring::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -43,6 +45,20 @@ pub struct PolicySyncDiff {
     pub profile_updated: bool,
     pub upstream_etag: Option<String>,
     pub not_modified: bool,
+    #[serde(default)]
+    pub review_id: Option<String>,
+    #[serde(default)]
+    pub content_digest: Option<String>,
+    #[serde(default)]
+    pub local_preview_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PolicyReviewExpectation {
+    pub expected_review_id: Option<String>,
+    pub expected_preview_revision: Option<String>,
+    pub expected_content_digest: Option<String>,
+    pub require_explicit_token: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,6 +79,12 @@ pub struct PolicySyncResult {
     pub custom_format_count: usize,
     pub applied: bool,
     pub drift_summary: String,
+    #[serde(default)]
+    pub review_id: Option<String>,
+    #[serde(default)]
+    pub content_digest: Option<String>,
+    #[serde(default)]
+    pub local_preview_revision: Option<String>,
     #[serde(default)]
     pub diff: Option<PolicySyncDiff>,
 }
@@ -125,6 +147,12 @@ pub struct TrashSyncDiff {
     pub not_modified: bool,
     pub tree_sha: Option<String>,
     pub etag: Option<String>,
+    #[serde(default)]
+    pub review_id: Option<String>,
+    #[serde(default)]
+    pub content_digest: Option<String>,
+    #[serde(default)]
+    pub local_preview_revision: Option<String>,
 }
 
 impl TrashSyncDiff {
@@ -146,6 +174,12 @@ pub struct TrashSyncReport {
     pub dry_run: bool,
     pub applied: bool,
     pub target_revision: String,
+    #[serde(default)]
+    pub review_id: Option<String>,
+    #[serde(default)]
+    pub content_digest: Option<String>,
+    #[serde(default)]
+    pub local_preview_revision: Option<String>,
     pub diff: TrashSyncDiff,
     pub stats: Option<PolicySyncApplyStats>,
 }
@@ -163,10 +197,18 @@ pub struct PolicySyncEngine {
     http_pool: HttpClientPool,
     override_http: Option<reqwest::Client>,
     upstream_base_url: Option<String>,
+    admission: Option<SharedAdmissionController>,
+    write_gate: Option<Arc<dyn ScheduledWriteGate>>,
     sync_lock: Arc<AsyncMutex<()>>,
 }
 
 impl PolicySyncEngine {
+    /// Resolve an explicit optional preview flag against default configuration
+    /// before write-authority checks run.
+    pub fn resolve_effective_preview(requested: Option<bool>, default_preview: bool) -> bool {
+        requested.unwrap_or(default_preview)
+    }
+
     pub fn new(cfg: PolicySyncModuleConfig, db: Database, events: EventBus) -> Self {
         Self {
             cfg: Arc::new(RwLock::new(cfg)),
@@ -175,6 +217,8 @@ impl PolicySyncEngine {
             http_pool: HttpClientPool::default(),
             override_http: None,
             upstream_base_url: None,
+            admission: None,
+            write_gate: None,
             sync_lock: Arc::new(AsyncMutex::new(())),
         }
     }
@@ -194,6 +238,24 @@ impl PolicySyncEngine {
         self
     }
 
+    pub fn with_admission(mut self, admission: SharedAdmissionController) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub fn with_write_gate(mut self, gate: Arc<dyn ScheduledWriteGate>) -> Self {
+        self.write_gate = Some(gate);
+        self
+    }
+
+    async fn acquire_write(
+        &self,
+        action: &str,
+        kind: Option<MediaKind>,
+    ) -> Result<monarr_core::ScheduledWritePermit> {
+        monarr_core::ScheduledWritePermit::acquire(self.write_gate.as_deref(), action, kind).await
+    }
+
     fn http_client(&self) -> &reqwest::Client {
         self.override_http
             .as_ref()
@@ -203,6 +265,9 @@ impl PolicySyncEngine {
     fn trash_client(&self) -> TrashGuidesClient {
         let mut c = TrashGuidesClient::new(self.http_pool.clone())
             .with_upstream_base_url(self.upstream_base_url.clone());
+        if let Some(ref admission) = self.admission {
+            c = c.with_admission(admission.clone());
+        }
         if let Some(ref client) = self.override_http {
             c = c.with_http_client(client.clone());
         }
@@ -325,6 +390,58 @@ impl PolicySyncEngine {
             .collect())
     }
 
+    /// Import approved local snapshots without running SQL or resolving remote references.
+    pub async fn import_policy_profiles(&self, request: Value, dry_run: bool) -> Result<Value> {
+        let _guard = self.sync_lock.lock().await;
+        let kind = request
+            .get("application")
+            .and_then(Value::as_str)
+            .and_then(|s| match s {
+                "sonarr" | "tv" => Some(MediaKind::Tv),
+                "radarr" | "movie" => Some(MediaKind::Movie),
+                "lidarr" | "music" => Some(MediaKind::Music),
+                "readarr" | "book" => Some(MediaKind::Book),
+                "audiobook" => Some(MediaKind::Audiobook),
+                "comic" => Some(MediaKind::Comic),
+                "manga" => Some(MediaKind::Manga),
+                _ => None,
+            });
+        let _permit = if !dry_run {
+            Some(self.acquire_write("policy.import_bundle", kind).await?)
+        } else {
+            None
+        };
+        let out = super::bundle::import(&self.db, request, dry_run).await?;
+        if !dry_run
+            && out
+                .get("applied")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+        {
+            self.events.publish(MonarrEvent::PolicyBundleSynced {
+                bundle_id: out
+                    .get("plan_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("bundle")
+                    .to_string(),
+                dry_run: false,
+                changes: out.get("applied").and_then(Value::as_u64).unwrap_or(0) as usize,
+                at: Utc::now(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// Resolve optional preview flag upfront and import a supplied policy bundle.
+    pub async fn import_policy_profiles_opt(
+        &self,
+        request: Value,
+        dry_run: Option<bool>,
+    ) -> Result<Value> {
+        let effective = Self::resolve_effective_preview(dry_run, self.current_cfg().dry_run);
+        self.import_policy_profiles(request, effective).await
+    }
+
     /// Parse & optionally save a Recyclarr `recyclarr.yml` payload into `policy_sync_configs`.
     pub async fn import_recyclarr_yaml(
         &self,
@@ -332,11 +449,33 @@ impl PolicySyncEngine {
         dry_run: bool,
     ) -> Result<YamlImportResult> {
         let cfg = self.current_cfg();
-        let res = parse_recyclarr_yaml(yaml, &cfg.source_repo, &cfg.source_branch)?;
-        if !dry_run {
-            for row in &res.imported_configs {
-                upsert_policy_sync_config(&self.db, row).await?;
-            }
+        let mut res = parse_recyclarr_yaml(yaml, &cfg.source_repo, &cfg.source_branch)?;
+        if !dry_run && !res.preview_diff_ready {
+            return Err(MonarrError::Policy(
+                "resolve policy warnings before import".into(),
+            ));
+        }
+        let _permit = if !dry_run {
+            Some(
+                self.acquire_write("policy.import_recyclarr_yaml", None)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        res.changed_config_ids = monarr_scoring::trash_sync::import_policy_configs(
+            &self.db,
+            &res.imported_configs,
+            dry_run,
+        )
+        .await?;
+        if !dry_run && !res.changed_config_ids.is_empty() {
+            self.events.publish(MonarrEvent::PolicyBundleSynced {
+                bundle_id: res.changed_config_ids.join(","),
+                dry_run: false,
+                changes: res.changed_config_ids.len(),
+                at: Utc::now(),
+            });
         }
         Ok(res)
     }
@@ -376,25 +515,149 @@ impl PolicySyncEngine {
         force_refresh: bool,
         github_token: Option<&str>,
     ) -> Result<TrashSyncReport> {
+        self.sync_policy_config_inner(
+            config_id,
+            dry_run,
+            force_refresh,
+            github_token,
+            PolicyReviewExpectation::default(),
+            false,
+        )
+        .await
+    }
+
+    pub async fn sync_policy_config_reviewed(
+        &self,
+        config_id: &str,
+        dry_run: Option<bool>,
+        force_refresh: bool,
+        github_token: Option<&str>,
+        expected: PolicyReviewExpectation,
+    ) -> Result<TrashSyncReport> {
+        self.sync_policy_config_inner(
+            config_id,
+            dry_run,
+            force_refresh,
+            github_token,
+            expected,
+            false,
+        )
+        .await
+    }
+
+    pub async fn sync_policy_config_scheduled(
+        &self,
+        config_id: &str,
+        dry_run: Option<bool>,
+        force_refresh: bool,
+        github_token: Option<&str>,
+    ) -> Result<TrashSyncReport> {
+        self.sync_policy_config_inner(
+            config_id,
+            dry_run,
+            force_refresh,
+            github_token,
+            PolicyReviewExpectation::default(),
+            true,
+        )
+        .await
+    }
+
+    async fn sync_policy_config_inner(
+        &self,
+        config_id: &str,
+        dry_run: Option<bool>,
+        force_refresh: bool,
+        github_token: Option<&str>,
+        expected: PolicyReviewExpectation,
+        scheduled: bool,
+    ) -> Result<TrashSyncReport> {
         let _guard = self
             .sync_lock
             .try_lock()
             .map_err(|_| MonarrError::Policy("conflict: policy sync already in progress".into()))?;
 
         let cfg = self.current_cfg();
-        let effective_dry_run = dry_run.unwrap_or(cfg.dry_run);
+        let effective_dry_run = Self::resolve_effective_preview(dry_run, cfg.dry_run);
         let config = get_policy_sync_config(&self.db, config_id)
             .await?
             .ok_or_else(|| {
                 MonarrError::NotFound(format!("policy sync config '{config_id}' not found"))
             })?;
+        if !effective_dry_run {
+            let _preflight = self
+                .acquire_write("policy.sync_policy_config", Some(config.kind))
+                .await?;
+        }
 
+        let revision = monarr_scoring::trash_sync::policy_revision(&self.db, &config).await?;
+        let prior_kind_rev = kind_policy_revision_snapshot(&self.db, config.kind).await?;
         let prev_state = get_canonical_policy_sync_state(&self.db, &config.id).await?;
+        let config_scope_key = format!("config:{}", config.id);
+        let existing_pin = self.db.get_policy_sync_pin(&config_scope_key).await?;
+        let manual_pin = if !effective_dry_run && !scheduled {
+            validate_review_expectation_format(&expected)?;
+            let raw_pin = existing_pin.as_ref().ok_or_else(|| {
+                MonarrError::Policy(
+                    "missing or invalid unapplied policy preview pin; re-run preview before applying"
+                        .into(),
+                )
+            })?;
+            let (pinned_meta, pin_applied) =
+                parse_valid_config_pin(Some(raw_pin), &config.id, None, None).ok_or_else(|| {
+                    MonarrError::Policy(
+                        "missing or invalid unapplied policy preview pin; re-run preview before applying"
+                            .into(),
+                    )
+                })?;
+            let rev_id = match_existing_review_pin(
+                &expected,
+                raw_pin,
+                pin_applied,
+                &pinned_meta.base_kind_rev,
+                &prior_kind_rev,
+            )?;
+            Some((raw_pin.clone(), pinned_meta, rev_id))
+        } else {
+            None
+        };
+        let has_valid_unapplied_pin = manual_pin.is_some();
+        let force_refresh =
+            force_refresh || (!revision.matches_applied && !has_valid_unapplied_pin);
         let is_movie = config.kind == MediaKind::Movie;
         let now = Utc::now();
 
         let requested_cf_blocks = parse_cf_blocks(&config.custom_formats_json);
         let requested_profiles = parse_profile_specs(&config.quality_profiles_json);
+        if config
+            .custom_formats_json
+            .get("templates")
+            .and_then(Value::as_array)
+            .is_some_and(|v| !v.is_empty())
+            || config
+                .custom_formats_json
+                .get("blocks")
+                .unwrap_or(&config.custom_formats_json)
+                .as_array()
+                .is_none_or(|v| v.len() != requested_cf_blocks.len())
+            || config
+                .quality_profiles_json
+                .as_array()
+                .is_none_or(|v| v.len() != requested_profiles.len())
+            || requested_cf_blocks
+                .iter()
+                .flat_map(|b| &b.assign_scores_to)
+                .any(|a| {
+                    !requested_profiles.iter().any(|p| {
+                        p.name.eq_ignore_ascii_case(&a.name)
+                            || (a.trash_id.is_some() && a.trash_id == p.trash_id)
+                    })
+                })
+        {
+            return Err(MonarrError::Policy(
+                "invalid profile, format or unresolved assignment".into(),
+            ));
+        }
 
         let mut desired_trash_ids: Vec<String> = Vec::new();
         for blk in &requested_cf_blocks {
@@ -426,7 +689,7 @@ impl PolicySyncEngine {
             .map(|s| s.file_shas.clone())
             .unwrap_or_default();
         let mut fetched_cfs: HashMap<String, CanonicalCustomFormat> = HashMap::new();
-        let mut fetched_trash_profiles: HashMap<String, Value> = HashMap::new();
+        let mut fetched_trash_profiles: BTreeMap<String, Value> = BTreeMap::new();
         let mut fetched_qdefs: Option<Vec<QualityDefinition>> = None;
         let mut fetched_naming_val: Option<Value> = None;
         let mut target_revision = prev_state
@@ -434,7 +697,9 @@ impl PolicySyncEngine {
             .and_then(|s| s.tree_sha.clone())
             .unwrap_or_else(|| "builtin".to_string());
 
+        let mut hydrated_from_pin = false;
         if config.source_repo.eq_ignore_ascii_case("builtin") {
+            target_revision = "builtin".to_string();
             for cf in monarr_scoring::builtin_trash_custom_formats(config.kind) {
                 if let Some(ref tid) = cf.trash_id {
                     fetched_cfs.insert(tid.clone(), cf);
@@ -456,8 +721,15 @@ impl PolicySyncEngine {
             }
         } else {
             let client = self.trash_client();
-            let prev_etag = prev_state.as_ref().and_then(|s| s.etag.as_deref());
-            let tree = client
+            let prev_etag = prev_state
+                .as_ref()
+                .and_then(|s| s.etag.as_deref())
+                .or_else(|| {
+                    existing_pin
+                        .as_ref()
+                        .and_then(|p| p.get("etag").and_then(Value::as_str))
+                });
+            let mut tree = client
                 .fetch_tree(
                     &config.source_repo,
                     &config.source_branch,
@@ -470,213 +742,285 @@ impl PolicySyncEngine {
             diff.etag = tree.etag.clone();
             if tree.not_modified {
                 diff.not_modified = true;
-                diff.tree_sha = prev_state.as_ref().and_then(|s| s.tree_sha.clone());
-                let diff_json = serde_json::to_value(&diff)
-                    .map_err(|e| MonarrError::Internal(e.to_string()))?;
-                if !effective_dry_run {
-                    self.events.publish(MonarrEvent::PolicyBundleSynced {
-                        bundle_id: config.id.clone(),
-                        dry_run: false,
-                        changes: 0,
-                        at: now,
+                diff.tree_sha = prev_state
+                    .as_ref()
+                    .and_then(|s| s.tree_sha.clone())
+                    .or_else(|| {
+                        existing_pin
+                            .as_ref()
+                            .and_then(|p| p.get("tree_sha").and_then(Value::as_str))
+                            .map(ToOwned::to_owned)
                     });
-                } else {
-                    self.events.publish(MonarrEvent::PolicyBundleSynced {
-                        bundle_id: config.id.clone(),
-                        dry_run: true,
-                        changes: 0,
-                        at: now,
-                    });
+                let resp_etag = tree.etag.as_deref().or(prev_etag);
+                let parsed_pin = parse_valid_config_pin(
+                    existing_pin.as_ref(),
+                    &config.id,
+                    resp_etag,
+                    diff.tree_sha.as_deref(),
+                );
+                match parsed_pin {
+                    Some((pinned, pin_applied)) => {
+                        if scheduled && revision.matches_applied {
+                            revision.ensure_current(&self.db).await?;
+                            let rev_id = existing_pin
+                                .as_ref()
+                                .and_then(|p| p.get("snapshot_json"))
+                                .and_then(|s| s.get("review_id"))
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let dig = existing_pin
+                                .as_ref()
+                                .and_then(|p| p.get("content_digest").and_then(Value::as_str))
+                                .map(ToOwned::to_owned);
+                            let prev_rev = existing_pin
+                                .as_ref()
+                                .and_then(|p| {
+                                    p.get("local_preview_revision").and_then(Value::as_str)
+                                })
+                                .map(ToOwned::to_owned);
+                            diff.review_id = rev_id.clone();
+                            diff.content_digest = dig.clone();
+                            diff.local_preview_revision = prev_rev.clone();
+                            return Ok(TrashSyncReport {
+                                config_id: config.id,
+                                config_name: config.name,
+                                kind: config.kind,
+                                dry_run: effective_dry_run,
+                                applied: !effective_dry_run,
+                                target_revision,
+                                review_id: rev_id,
+                                content_digest: dig,
+                                local_preview_revision: prev_rev,
+                                diff,
+                                stats: (!effective_dry_run).then(PolicySyncApplyStats::default),
+                            });
+                        }
+                        let can_hydrate = if effective_dry_run {
+                            true
+                        } else {
+                            !pin_applied && pinned.base_kind_rev == prior_kind_rev
+                        };
+                        if can_hydrate {
+                            // Promote materialized 200 preview pin across 304 without preset fallback.
+                            target_revision = pinned.target_revision;
+                            diff.tree_sha = pinned.tree_sha.or(diff.tree_sha);
+                            next_file_shas = pinned.file_shas;
+                            for (tid, raw) in pinned.fetched_cfs {
+                                if let Ok(ccf) =
+                                    CustomFormat::from_canonical_or_arr_json(&raw, config.kind)
+                                {
+                                    fetched_cfs.insert(tid, ccf);
+                                }
+                            }
+                            fetched_trash_profiles = pinned.fetched_trash_profiles;
+                            fetched_qdefs = pinned.fetched_qdefs;
+                            fetched_naming_val = pinned.fetched_naming_val;
+                            hydrated_from_pin = true;
+                        } else {
+                            return Err(MonarrError::Policy(
+                                "remote revision unavailable for changed policy".into(),
+                            ));
+                        }
+                    }
+                    None => {
+                        if !effective_dry_run && !scheduled {
+                            return Err(MonarrError::Policy(
+                                "304 Not Modified without valid materialized config pin; re-run preview before applying"
+                                    .into(),
+                            ));
+                        }
+                        // Materialized pin missing or mismatched on 304 (scheduled or dry-run preview) -> 1 bounded unconditional refetch.
+                        tree = client
+                            .fetch_tree(
+                                &config.source_repo,
+                                &config.source_branch,
+                                None,
+                                github_token,
+                                true,
+                            )
+                            .await?;
+                        if tree.not_modified {
+                            return Err(MonarrError::Policy(
+                                "304 Not Modified without valid materialized config pin".into(),
+                            ));
+                        }
+                        diff.not_modified = false;
+                        diff.etag = tree.etag.clone();
+                    }
                 }
-                let next_state = CanonicalPolicySyncStateRow {
-                    bundle_id: config.id.clone(),
-                    etag: diff.etag.clone(),
-                    upstream_sha: prev_state.as_ref().and_then(|s| s.upstream_sha.clone()),
-                    tree_sha: diff.tree_sha.clone(),
-                    file_shas: next_file_shas,
-                    last_checked_at: now,
-                    last_applied_at: if effective_dry_run { None } else { Some(now) },
-                    last_diff_json: diff_json,
+            }
+
+            if !hydrated_from_pin {
+                let tree_ref = if tree.tree_sha.is_empty() {
+                    config.source_branch.as_str()
+                } else {
+                    target_revision = tree.tree_sha.clone();
+                    diff.tree_sha = Some(tree.tree_sha.clone());
+                    tree.tree_sha.as_str()
                 };
-                monarr_scoring::upsert_canonical_policy_sync_state(&self.db, &next_state).await?;
-                return Ok(TrashSyncReport {
-                    config_id: config.id,
-                    config_name: config.name,
-                    kind: config.kind,
-                    dry_run: effective_dry_run,
-                    applied: !effective_dry_run,
-                    target_revision,
-                    diff,
-                    stats: (!effective_dry_run).then(PolicySyncApplyStats::default),
-                });
-            }
 
-            let tree_ref = if tree.tree_sha.is_empty() {
-                config.source_branch.as_str()
-            } else {
-                target_revision = tree.tree_sha.clone();
-                diff.tree_sha = Some(tree.tree_sha.clone());
-                tree.tree_sha.as_str()
-            };
-
-            let metadata = client
-                .fetch_metadata(&config.source_repo, tree_ref, github_token)
-                .await?;
-            let domain_paths = metadata.for_kind(is_movie);
-            if let Some(meta_entry) = tree.entries.iter().find(|e| e.path == "metadata.json") {
-                next_file_shas.insert(meta_entry.path.clone(), meta_entry.sha.clone());
-            }
-
-            // Build targeted list of JSON paths to fetch from the Git tree
-            let mut cf_paths_to_fetch = Vec::new();
-            let existing_cf_by_tid: HashMap<&str, &CanonicalCustomFormatRow> = existing_cfs
-                .iter()
-                .filter_map(|c| c.trash_id.as_deref().map(|t| (t, c)))
-                .collect();
-
-            // First fetch any referenced quality-profiles/*.json so we know their formatItems trash_ids too
-            if !desired_profile_trash_ids.is_empty() {
-                let qp_paths = matching_tree_paths(&tree.entries, &domain_paths.quality_profiles);
-                let qp_fetched = client
-                    .fetch_json_batch(&config.source_repo, tree_ref, &qp_paths, github_token)
+                let metadata = client
+                    .fetch_metadata(&config.source_repo, tree_ref, github_token)
                     .await?;
-                for (path, val) in qp_fetched {
-                    if let Some(tid) = val.get("trash_id").and_then(Value::as_str) {
-                        if desired_profile_trash_ids.iter().any(|d| d == tid) {
-                            if let Some(fitems) = val.get("formatItems").and_then(Value::as_object)
-                            {
-                                for v in fitems.values() {
-                                    if let Some(cf_tid) = v.as_str() {
-                                        if !desired_trash_ids.iter().any(|x| x == cf_tid) {
-                                            desired_trash_ids.push(cf_tid.to_string());
+                let domain_paths = metadata.for_kind(is_movie);
+                if let Some(meta_entry) = tree.entries.iter().find(|e| e.path == "metadata.json") {
+                    next_file_shas.insert(meta_entry.path.clone(), meta_entry.sha.clone());
+                }
+
+                // Build targeted list of JSON paths to fetch from the Git tree
+                let mut cf_paths_to_fetch = Vec::new();
+                let existing_cf_by_tid: HashMap<&str, &CanonicalCustomFormatRow> = existing_cfs
+                    .iter()
+                    .filter_map(|c| c.trash_id.as_deref().map(|t| (t, c)))
+                    .collect();
+
+                // First fetch any referenced quality-profiles/*.json so we know their formatItems trash_ids too
+                if !desired_profile_trash_ids.is_empty() {
+                    let qp_paths =
+                        matching_tree_paths(&tree.entries, &domain_paths.quality_profiles);
+                    let qp_fetched = client
+                        .fetch_json_batch(&config.source_repo, tree_ref, &qp_paths, github_token)
+                        .await?;
+                    for (path, val) in qp_fetched {
+                        if let Some(tid) = val.get("trash_id").and_then(Value::as_str) {
+                            if desired_profile_trash_ids.iter().any(|d| d == tid) {
+                                if let Some(fitems) =
+                                    val.get("formatItems").and_then(Value::as_object)
+                                {
+                                    for v in fitems.values() {
+                                        if let Some(cf_tid) = v.as_str() {
+                                            if !desired_trash_ids.iter().any(|x| x == cf_tid) {
+                                                desired_trash_ids.push(cf_tid.to_string());
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            fetched_trash_profiles.insert(tid.to_string(), val);
-                            if let Some(e) = tree.entries.iter().find(|te| te.path == path) {
-                                next_file_shas.insert(path, e.sha.clone());
-                            }
-                        }
-                    }
-                }
-            }
-
-            let all_cf_entries: Vec<&crate::policy::trash_client::TrashTreeEntry> = tree
-                .entries
-                .iter()
-                .filter(|e| path_under_any(&e.path, &domain_paths.custom_formats))
-                .collect();
-
-            // Check if any desired trash_id is not yet in DB or if any CF blob SHA changed
-            let need_all_cf_scan = !desired_trash_ids.is_empty();
-            if need_all_cf_scan {
-                for entry in all_cf_entries {
-                    let prev_sha = prev_state
-                        .as_ref()
-                        .and_then(|s| s.file_shas.get(&entry.path))
-                        .map(String::as_str);
-                    let missing_in_db = desired_trash_ids
-                        .iter()
-                        .any(|tid| !existing_cf_by_tid.contains_key(tid.as_str()));
-                    if prev_sha != Some(entry.sha.as_str()) || missing_in_db || force_refresh {
-                        cf_paths_to_fetch.push(entry.path.clone());
-                    }
-                }
-            }
-
-            if !cf_paths_to_fetch.is_empty() {
-                let fetched = client
-                    .fetch_json_batch(
-                        &config.source_repo,
-                        tree_ref,
-                        &cf_paths_to_fetch,
-                        github_token,
-                    )
-                    .await?;
-                for (path, val) in fetched {
-                    match CustomFormat::from_canonical_or_arr_json(&val, config.kind) {
-                        Ok(ccf) => {
-                            if let Some(e) = tree.entries.iter().find(|te| te.path == path) {
-                                next_file_shas.insert(path.clone(), e.sha.clone());
-                            }
-                            if let Some(ref tid) = ccf.trash_id {
-                                if desired_trash_ids.is_empty()
-                                    || desired_trash_ids.iter().any(|d| d == tid)
-                                {
-                                    fetched_cfs.insert(tid.clone(), ccf);
+                                fetched_trash_profiles.insert(tid.to_string(), val);
+                                if let Some(e) = tree.entries.iter().find(|te| te.path == path) {
+                                    next_file_shas.insert(path, e.sha.clone());
                                 }
                             }
                         }
-                        Err(err) => {
-                            diff.errors.push(format!("{path}: {err}"));
+                    }
+                }
+
+                let all_cf_entries: Vec<&crate::policy::trash_client::TrashTreeEntry> = tree
+                    .entries
+                    .iter()
+                    .filter(|e| path_under_any(&e.path, &domain_paths.custom_formats))
+                    .collect();
+
+                // Check if any desired trash_id is not yet in DB or if any CF blob SHA changed
+                let need_all_cf_scan = !desired_trash_ids.is_empty();
+                if need_all_cf_scan {
+                    for entry in all_cf_entries {
+                        let prev_sha = prev_state
+                            .as_ref()
+                            .and_then(|s| s.file_shas.get(&entry.path))
+                            .map(String::as_str);
+                        let missing_in_db = desired_trash_ids
+                            .iter()
+                            .any(|tid| !existing_cf_by_tid.contains_key(tid.as_str()));
+                        if prev_sha != Some(entry.sha.as_str()) || missing_in_db || force_refresh {
+                            cf_paths_to_fetch.push(entry.path.clone());
                         }
                     }
                 }
-            }
 
-            // Rehydrate any unchanged desired CFs from existing DB rows if their blob SHA did not change
-            for tid in &desired_trash_ids {
-                if !fetched_cfs.contains_key(tid) {
-                    if let Some(existing) = existing_cf_by_tid.get(tid.as_str()) {
-                        fetched_cfs.insert(tid.clone(), existing.to_canonical_custom_format());
-                    }
-                }
-            }
-
-            // Fetch selected quality definition file
-            if let Some(ref qdef_type) = config.quality_definition_type {
-                let qd_paths = matching_tree_paths(&tree.entries, &domain_paths.qualities);
-                let target_file = format!("{}.json", qdef_type.trim().to_ascii_lowercase());
-                if let Some(path) = qd_paths.iter().find(|p| {
-                    p.rsplit('/')
-                        .next()
-                        .is_some_and(|f| f.eq_ignore_ascii_case(&target_file))
-                }) {
-                    match client
-                        .fetch_raw_json(&config.source_repo, tree_ref, path, github_token)
-                        .await
-                    {
-                        Ok(val) => {
-                            let ratio = config
-                                .naming_preset_json
-                                .get("preferred_ratio")
-                                .and_then(Value::as_f64);
-                            match parse_trash_quality_sizes_json(&val, config.kind, ratio) {
-                                Ok(defs) => {
-                                    fetched_qdefs = Some(defs);
-                                    if let Some(e) = tree.entries.iter().find(|te| te.path == *path)
+                if !cf_paths_to_fetch.is_empty() {
+                    let fetched = client
+                        .fetch_json_batch(
+                            &config.source_repo,
+                            tree_ref,
+                            &cf_paths_to_fetch,
+                            github_token,
+                        )
+                        .await?;
+                    for (path, val) in fetched {
+                        match CustomFormat::from_canonical_or_arr_json(&val, config.kind) {
+                            Ok(ccf) => {
+                                if let Some(e) = tree.entries.iter().find(|te| te.path == path) {
+                                    next_file_shas.insert(path.clone(), e.sha.clone());
+                                }
+                                if let Some(ref tid) = ccf.trash_id {
+                                    if desired_trash_ids.is_empty()
+                                        || desired_trash_ids.iter().any(|d| d == tid)
                                     {
-                                        next_file_shas.insert(path.clone(), e.sha.clone());
+                                        fetched_cfs.insert(tid.clone(), ccf);
                                     }
                                 }
-                                Err(err) => diff.errors.push(format!("{path}: {err}")),
+                            }
+                            Err(err) => {
+                                diff.errors.push(format!("{path}: {err}"));
                             }
                         }
-                        Err(e) => diff.errors.push(format!("{path}: {e}")),
                     }
-                } else {
-                    diff.warnings.push(format!(
-                        "quality_definition '{qdef_type}' not found in upstream paths; skipping"
-                    ));
                 }
-            }
 
-            // Fetch naming scheme JSON if naming presets are requested
-            if has_naming_keys(&config.naming_preset_json) {
-                let naming_paths = matching_tree_paths(&tree.entries, &domain_paths.naming);
-                if let Some(path) = naming_paths.first() {
-                    match client
-                        .fetch_raw_json(&config.source_repo, tree_ref, path, github_token)
-                        .await
-                    {
-                        Ok(val) => {
-                            fetched_naming_val = Some(val);
-                            if let Some(e) = tree.entries.iter().find(|te| te.path == *path) {
-                                next_file_shas.insert(path.clone(), e.sha.clone());
-                            }
+                // Rehydrate any unchanged desired CFs from existing DB rows if their blob SHA did not change
+                for tid in &desired_trash_ids {
+                    if !force_refresh && !fetched_cfs.contains_key(tid) {
+                        if let Some(existing) = existing_cf_by_tid.get(tid.as_str()) {
+                            fetched_cfs.insert(tid.clone(), existing.to_canonical_custom_format());
                         }
-                        Err(e) => diff.errors.push(format!("{path}: {e}")),
+                    }
+                }
+
+                // Fetch selected quality definition file
+                if let Some(ref qdef_type) = config.quality_definition_type {
+                    let qd_paths = matching_tree_paths(&tree.entries, &domain_paths.qualities);
+                    let target_file = format!("{}.json", qdef_type.trim().to_ascii_lowercase());
+                    if let Some(path) = qd_paths.iter().find(|p| {
+                        p.rsplit('/')
+                            .next()
+                            .is_some_and(|f| f.eq_ignore_ascii_case(&target_file))
+                    }) {
+                        match client
+                            .fetch_raw_json(&config.source_repo, tree_ref, path, github_token)
+                            .await
+                        {
+                            Ok(val) => {
+                                let ratio = config
+                                    .naming_preset_json
+                                    .get("preferred_ratio")
+                                    .and_then(Value::as_f64);
+                                match parse_trash_quality_sizes_json(&val, config.kind, ratio) {
+                                    Ok(defs) => {
+                                        fetched_qdefs = Some(defs);
+                                        if let Some(e) =
+                                            tree.entries.iter().find(|te| te.path == *path)
+                                        {
+                                            next_file_shas.insert(path.clone(), e.sha.clone());
+                                        }
+                                    }
+                                    Err(err) => diff.errors.push(format!("{path}: {err}")),
+                                }
+                            }
+                            Err(e) => diff.errors.push(format!("{path}: {e}")),
+                        }
+                    } else {
+                        diff.warnings.push(format!(
+                            "quality_definition '{qdef_type}' not found in upstream paths; skipping"
+                        ));
+                    }
+                }
+
+                // Fetch naming scheme JSON if naming presets are requested
+                if has_naming_keys(&config.naming_preset_json) {
+                    let naming_paths = matching_tree_paths(&tree.entries, &domain_paths.naming);
+                    if let Some(path) = naming_paths.first() {
+                        match client
+                            .fetch_raw_json(&config.source_repo, tree_ref, path, github_token)
+                            .await
+                        {
+                            Ok(val) => {
+                                fetched_naming_val = Some(val);
+                                if let Some(e) = tree.entries.iter().find(|te| te.path == *path) {
+                                    next_file_shas.insert(path.clone(), e.sha.clone());
+                                }
+                            }
+                            Err(e) => diff.errors.push(format!("{path}: {e}")),
+                        }
                     }
                 }
             }
@@ -699,8 +1043,21 @@ impl PolicySyncEngine {
             }
         }
 
+        if desired_profile_trash_ids
+            .iter()
+            .any(|tid| !fetched_trash_profiles.contains_key(tid))
+            || (has_naming_keys(&config.naming_preset_json) && fetched_naming_val.is_none())
+            || !diff.warnings.is_empty()
+        {
+            return Err(MonarrError::Policy(
+                "unresolved policy references, existing revision retained".into(),
+            ));
+        }
         // Build CF diff + upsert rows
-        let mut batch = PolicySyncApplyBatch::default();
+        let mut batch = PolicySyncApplyBatch {
+            guard: Some(revision.clone()),
+            ..Default::default()
+        };
         let mut active_cfs_by_tid: HashMap<String, CanonicalCustomFormat> = HashMap::new();
         for existing in &existing_cfs {
             if let Some(ref tid) = existing.trash_id {
@@ -725,6 +1082,14 @@ impl PolicySyncEngine {
                     }
                 });
 
+            if let Some(prev) = matched {
+                if prev.managed_by == "user" {
+                    return Err(MonarrError::Policy(format!(
+                        "cannot overwrite user-owned custom format '{}'",
+                        prev.name
+                    )));
+                }
+            }
             let target_id = matched
                 .map(|m| m.id.clone())
                 .unwrap_or_else(|| ccf.format.id.clone());
@@ -842,6 +1207,14 @@ impl PolicySyncEngine {
                         .find(|p| p.name.eq_ignore_ascii_case(&qp_spec.name))
                 });
 
+            if let Some(prev) = existing {
+                if prev.managed_by == "user" {
+                    return Err(MonarrError::Policy(format!(
+                        "cannot overwrite user-owned quality profile '{}'",
+                        prev.name
+                    )));
+                }
+            }
             let mut next_profile = if let Some(prev) = existing {
                 prev.profile.clone()
             } else if let Some(val) = qp_spec
@@ -855,7 +1228,7 @@ impl PolicySyncEngine {
                     &cf_ref_map,
                     qp_spec.score_set.as_deref(),
                 )
-                .unwrap_or_else(|_| ArrQualityProfile::preset(&qp_spec.name, config.kind))
+                .map_err(|_| MonarrError::Parse("invalid upstream quality profile".into()))?
             } else {
                 ArrQualityProfile::preset(&qp_spec.name, config.kind)
             };
@@ -1054,7 +1427,7 @@ impl PolicySyncEngine {
         }
 
         // Build Quality Definitions diff + upserts
-        if let Some(defs) = fetched_qdefs {
+        if let Some(ref defs) = fetched_qdefs {
             let is_movie = config.kind == MediaKind::Movie;
             for d in defs {
                 let qid = if is_movie {
@@ -1091,7 +1464,7 @@ impl PolicySyncEngine {
                     batch.upsert_quality_definitions.push(QualityDefinitionRow {
                         kind: config.kind,
                         quality_id: qid,
-                        title: d.title,
+                        title: d.title.clone(),
                         min_size: new_min,
                         max_size: new_max,
                         preferred_size: new_pref,
@@ -1202,26 +1575,116 @@ impl PolicySyncEngine {
         }
 
         let total_changes = diff.total_changes();
+        let serialized_cfs: BTreeMap<String, Value> = fetched_cfs
+            .iter()
+            .filter_map(|(k, v)| serde_json::to_value(v).ok().map(|val| (k.clone(), val)))
+            .collect();
+        let pin_digest = sha256_json(&(
+            &config.id,
+            &config.source_repo,
+            &target_revision,
+            &diff.tree_sha,
+            &next_file_shas,
+            &serialized_cfs,
+            &fetched_trash_profiles,
+            &fetched_qdefs,
+            &fetched_naming_val,
+        ))?;
+        let preview_rev = sha256_json(&(
+            "config-preview-v1",
+            &config_scope_key,
+            &prior_kind_rev,
+            &pin_digest,
+            &target_revision,
+        ))?;
+        let review_id = if effective_dry_run {
+            next_policy_review_id()
+        } else if let Some((ref raw_pin, ref pinned_meta, ref expected_rev_id)) = manual_pin {
+            if pinned_meta.base_kind_rev != prior_kind_rev {
+                return Err(MonarrError::Policy(
+                    "policy changed locally after preview; re-run preview before applying".into(),
+                ));
+            }
+            let same_digest = raw_pin.get("content_digest").and_then(Value::as_str)
+                == Some(pin_digest.as_str())
+                && raw_pin
+                    .get("local_preview_revision")
+                    .and_then(Value::as_str)
+                    == Some(preview_rev.as_str());
+            if !same_digest {
+                return Err(MonarrError::Policy(
+                    "upstream policy content changed since preview; re-run preview before applying"
+                        .into(),
+                ));
+            }
+            expected_rev_id.clone()
+        } else {
+            next_policy_review_id()
+        };
+
+        diff.review_id = Some(review_id.clone());
+        diff.content_digest = Some(pin_digest.clone());
+        diff.local_preview_revision = Some(preview_rev.clone());
         let diff_json =
             serde_json::to_value(&diff).map_err(|e| MonarrError::Internal(e.to_string()))?;
 
+        let pinned_cfg = PinnedConfigSnapshot {
+            config_id: config.id.clone(),
+            source_repo: config.source_repo.clone(),
+            target_revision: target_revision.clone(),
+            tree_sha: diff.tree_sha.clone(),
+            base_kind_rev: prior_kind_rev.clone(),
+            file_shas: next_file_shas.clone(),
+            fetched_cfs: serialized_cfs,
+            fetched_trash_profiles,
+            fetched_qdefs,
+            fetched_naming_val,
+            review_id: Some(review_id.clone()),
+        };
+        let mut pin_val = json!({
+            "scope_key": config_scope_key,
+            "source": if config.source_repo.eq_ignore_ascii_case("builtin") { "builtin" } else { "recyclarr" },
+            "kind": config.kind.as_str(),
+            "etag": diff.etag,
+            "tree_sha": diff.tree_sha,
+            "upstream_revision": target_revision,
+            "content_digest": pin_digest,
+            "local_preview_revision": preview_rev,
+            "snapshot_json": pinned_cfg,
+            "pinned_at": now.to_rfc3339(),
+        });
+
         let stats = if effective_dry_run {
-            let dry_state = CanonicalPolicySyncStateRow {
-                bundle_id: config.id.clone(),
-                etag: prev_state.as_ref().and_then(|s| s.etag.clone()),
-                upstream_sha: prev_state.as_ref().and_then(|s| s.upstream_sha.clone()),
-                tree_sha: prev_state.as_ref().and_then(|s| s.tree_sha.clone()),
-                file_shas: prev_state
-                    .as_ref()
-                    .map(|s| s.file_shas.clone())
-                    .unwrap_or_default(),
-                last_checked_at: now,
-                last_applied_at: None,
-                last_diff_json: diff_json,
-            };
-            monarr_scoring::upsert_canonical_policy_sync_state(&self.db, &dry_state).await?;
+            // Previews validate there were no concurrent edits and only update the pinned upstream snapshot.
+            revision.ensure_current(&self.db).await?;
+            self.db.upsert_policy_sync_pin(&pin_val).await?;
             None
         } else {
+            let _permit = self
+                .acquire_write("policy.sync_policy_config", Some(config.kind))
+                .await?;
+            if let Some(obj) = pin_val.as_object_mut() {
+                obj.insert("applied_revision".into(), json!(target_revision));
+                obj.insert("applied_digest".into(), json!(pin_digest));
+                obj.insert("applied_at".into(), json!(now.to_rfc3339()));
+            }
+            batch.upsert_pin = Some(pin_val);
+            batch.expected_kind_revision = Some((config.kind, prior_kind_rev.clone()));
+            if !scheduled {
+                batch.expected_unapplied_pin = Some((
+                    config_scope_key.clone(),
+                    review_id.clone(),
+                    pin_digest.clone(),
+                    preview_rev.clone(),
+                ));
+            }
+            batch.history_record = Some((
+                config_scope_key,
+                config.kind,
+                "recyclarr".into(),
+                prior_kind_rev,
+                target_revision.clone(),
+            ));
             batch.upsert_sync_state = Some(CanonicalPolicySyncStateRow {
                 bundle_id: config.id.clone(),
                 etag: diff.etag.clone(),
@@ -1232,15 +1695,15 @@ impl PolicySyncEngine {
                 last_applied_at: Some(now),
                 last_diff_json: diff_json,
             });
-            Some(apply_policy_sync_tx(&self.db, &batch).await?)
+            let stats = apply_policy_sync_tx(&self.db, &batch).await?;
+            self.events.publish(MonarrEvent::PolicyBundleSynced {
+                bundle_id: config.id.clone(),
+                dry_run: false,
+                changes: total_changes,
+                at: now,
+            });
+            Some(stats)
         };
-
-        self.events.publish(MonarrEvent::PolicyBundleSynced {
-            bundle_id: config.id.clone(),
-            dry_run: effective_dry_run,
-            changes: total_changes,
-            at: now,
-        });
 
         Ok(TrashSyncReport {
             config_id: config.id,
@@ -1249,6 +1712,9 @@ impl PolicySyncEngine {
             dry_run: effective_dry_run,
             applied: !effective_dry_run,
             target_revision,
+            review_id: Some(review_id),
+            content_digest: Some(pin_digest),
+            local_preview_revision: Some(preview_rev),
             diff,
             stats,
         })
@@ -1260,52 +1726,229 @@ impl PolicySyncEngine {
         force_refresh: bool,
         github_token: Option<&str>,
     ) -> Result<Vec<TrashSyncReport>> {
+        self.sync_all_enabled_configs_inner(dry_run, force_refresh, github_token, false)
+            .await
+    }
+
+    pub async fn sync_all_enabled_configs_scheduled(
+        &self,
+        dry_run: Option<bool>,
+        force_refresh: bool,
+        github_token: Option<&str>,
+    ) -> Result<Vec<TrashSyncReport>> {
+        self.sync_all_enabled_configs_inner(dry_run, force_refresh, github_token, true)
+            .await
+    }
+
+    async fn sync_all_enabled_configs_inner(
+        &self,
+        dry_run: Option<bool>,
+        force_refresh: bool,
+        github_token: Option<&str>,
+        scheduled: bool,
+    ) -> Result<Vec<TrashSyncReport>> {
         let configs = list_policy_sync_configs(&self.db, None).await?;
         let mut reports = Vec::new();
         for cfg in configs.into_iter().filter(|c| c.enabled) {
-            reports.push(
-                self.sync_policy_config(&cfg.id, dry_run, force_refresh, github_token)
-                    .await?,
-            );
+            // Periodic and batch work cannot implicitly approve deletions.
+            let preview = if cfg.delete_old_custom_formats {
+                Some(true)
+            } else {
+                dry_run
+            };
+            let report = if scheduled {
+                self.sync_policy_config_scheduled(&cfg.id, preview, force_refresh, github_token)
+                    .await?
+            } else {
+                self.sync_policy_config(&cfg.id, preview, force_refresh, github_token)
+                    .await?
+            };
+            reports.push(report);
         }
         Ok(reports)
     }
 
-    /// Legacy bundle sync endpoint upgraded to persist canonical `ArrQualityProfile` and
-    /// canonical `Vec<CustomFormatSpecification>` JSON (eliminating silent schema drops).
+    /// Legacy bundle sync endpoint upgraded to resolve a canonical policy snapshot,
+    /// guard 304 responses with a pinned materialized payload (refetching once or holding on miss),
+    /// revalidate write authority, and commit atomically in one SQLite transaction.
     pub async fn sync_bundle(
         &self,
         bundle_id: &str,
         dry_run: Option<bool>,
+    ) -> Result<PolicySyncResult> {
+        self.sync_bundle_inner(
+            bundle_id,
+            dry_run,
+            PolicyReviewExpectation::default(),
+            false,
+        )
+        .await
+    }
+
+    pub async fn sync_bundle_reviewed(
+        &self,
+        bundle_id: &str,
+        dry_run: Option<bool>,
+        expected: PolicyReviewExpectation,
+    ) -> Result<PolicySyncResult> {
+        self.sync_bundle_inner(bundle_id, dry_run, expected, false)
+            .await
+    }
+
+    pub async fn sync_bundle_scheduled(
+        &self,
+        bundle_id: &str,
+        dry_run: Option<bool>,
+    ) -> Result<PolicySyncResult> {
+        self.sync_bundle_inner(bundle_id, dry_run, PolicyReviewExpectation::default(), true)
+            .await
+    }
+
+    async fn sync_bundle_inner(
+        &self,
+        bundle_id: &str,
+        dry_run: Option<bool>,
+        expected: PolicyReviewExpectation,
+        scheduled: bool,
     ) -> Result<PolicySyncResult> {
         let _guard = self
             .sync_lock
             .try_lock()
             .map_err(|_| MonarrError::Policy("conflict: policy sync already in progress".into()))?;
         let cfg = self.current_cfg();
-        let effective_dry_run = dry_run.unwrap_or(cfg.dry_run);
+        let effective_dry_run = Self::resolve_effective_preview(dry_run, cfg.dry_run);
         let (mut spec, mut profile) = Self::builtin_bundles()
             .into_iter()
             .find(|(s, _)| s.id == bundle_id)
             .ok_or_else(|| {
                 MonarrError::NotFound(format!("policy bundle '{bundle_id}' not found"))
             })?;
+        if !effective_dry_run {
+            let _preflight = self
+                .acquire_write("policy.sync_bundle", Some(spec.target_kind))
+                .await?;
+        }
 
+        let scope_key = format!("bundle:{}", spec.id);
+        let prior_kind_rev = kind_policy_revision_snapshot(&self.db, spec.target_kind).await?;
         let existing_bundles = self.db.list_policy_bundles().await?;
         let previous_revision = existing_bundles
             .iter()
             .find(|b| b.id == spec.id)
             .map(|b| b.revision.clone());
 
-        let prev_sync_state = self.db.get_policy_sync_state(&spec.id).await?;
-        let upstream = self
-            .fetch_upstream_bundle(
-                &cfg,
-                &spec,
-                prev_sync_state.as_ref().and_then(|s| s.etag.as_deref()),
-            )
-            .await;
+        let existing_cfs = list_canonical_custom_formats(&self.db, Some(spec.target_kind)).await?;
+        let existing_profile = list_canonical_quality_profiles(&self.db, Some(spec.target_kind))
+            .await?
+            .into_iter()
+            .find(|p| p.name.eq_ignore_ascii_case(&spec.profile_name));
 
+        let prev_sync_state = self.db.get_policy_sync_state(&spec.id).await?;
+        let existing_pin = self.db.get_policy_sync_pin(&scope_key).await?;
+        let manual_pin = if !effective_dry_run && !scheduled {
+            validate_review_expectation_format(&expected)?;
+            let raw_pin = existing_pin.as_ref().ok_or_else(|| {
+                MonarrError::Policy(
+                    "missing or invalid unapplied policy preview pin; re-run preview before applying"
+                        .into(),
+                )
+            })?;
+            let (pinned_meta, pin_applied) =
+                parse_valid_bundle_pin(Some(raw_pin), &spec.id, spec.target_kind, None)
+                    .ok_or_else(|| {
+                        MonarrError::Policy(
+                            "missing or invalid unapplied policy preview pin; re-run preview before applying"
+                                .into(),
+                        )
+                    })?;
+            let rev_id = match_existing_review_pin(
+                &expected,
+                raw_pin,
+                pin_applied,
+                &pinned_meta.base_kind_rev,
+                &prior_kind_rev,
+            )?;
+            Some((raw_pin.clone(), pinned_meta, rev_id))
+        } else {
+            None
+        };
+
+        let prev_etag = existing_pin
+            .as_ref()
+            .and_then(|p| p.get("etag").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .or_else(|| prev_sync_state.as_ref().and_then(|s| s.etag.clone()));
+
+        let mut upstream = self
+            .fetch_upstream_bundle(&cfg, &spec, prev_etag.as_deref(), true)
+            .await?;
+
+        let mut resp_etag_for_diff = upstream
+            .as_ref()
+            .and_then(|u| u.etag.clone())
+            .or_else(|| prev_sync_state.as_ref().and_then(|s| s.etag.clone()));
+        let mut not_modified = false;
+
+        if upstream.as_ref().is_some_and(|u| u.not_modified) {
+            not_modified = true;
+            let resp_etag = upstream
+                .as_ref()
+                .and_then(|u| u.etag.as_deref())
+                .or(prev_etag.as_deref());
+            match parse_valid_bundle_pin(
+                existing_pin.as_ref(),
+                &spec.id,
+                spec.target_kind,
+                resp_etag,
+            ) {
+                Some((pinned, pin_applied)) => {
+                    if !effective_dry_run && !scheduled {
+                        if pin_applied || pinned.base_kind_rev != prior_kind_rev {
+                            return Err(MonarrError::Policy(
+                                "policy changed locally after preview; re-run preview before applying"
+                                    .into(),
+                            ));
+                        }
+                        let mut restored = pinned.upstream_payload;
+                        restored.not_modified = true;
+                        restored.etag = resp_etag.map(ToOwned::to_owned).or(restored.etag);
+                        upstream = Some(restored);
+                    } else if !effective_dry_run
+                        && !pin_applied
+                        && pinned.base_kind_rev != prior_kind_rev
+                    {
+                        return Err(MonarrError::Policy(
+                            "policy changed locally after preview; re-run preview before applying"
+                                .into(),
+                        ));
+                    } else if pin_applied && existing_profile.is_none() {
+                        // Active DB was wiped/missing despite applied pin: force 1 bounded refetch (preview/scheduled only).
+                        upstream = self.refetch_bundle_or_hold(&cfg, &spec).await?;
+                        not_modified = false;
+                        resp_etag_for_diff = upstream.as_ref().and_then(|u| u.etag.clone());
+                    } else {
+                        let mut restored = pinned.upstream_payload;
+                        restored.not_modified = true;
+                        restored.etag = resp_etag.map(ToOwned::to_owned).or(restored.etag);
+                        upstream = Some(restored);
+                    }
+                }
+                None => {
+                    if !effective_dry_run && !scheduled {
+                        return Err(MonarrError::Policy(
+                            "304 Not Modified without valid materialized pin; re-run preview before applying"
+                                .into(),
+                        ));
+                    }
+                    // 304 without valid materialized pin (preview/scheduled) -> 1 bounded unconditional refetch or fail closed.
+                    upstream = self.refetch_bundle_or_hold(&cfg, &spec).await?;
+                    not_modified = false;
+                    resp_etag_for_diff = upstream.as_ref().and_then(|u| u.etag.clone());
+                }
+            }
+        }
+
+        let now = Utc::now();
         let mut extra_cfs: Vec<CanonicalCustomFormat> = Vec::new();
         if let Some(ref up) = upstream {
             if let Some(ref rev) = up.revision {
@@ -1340,24 +1983,14 @@ impl PolicySyncEngine {
         }
         spec.custom_format_count = profile.custom_formats.len();
 
-        let existing_cfs = list_canonical_custom_formats(&self.db, Some(spec.target_kind)).await?;
-        let existing_profile = self
-            .db
-            .get_quality_profile_by_name(spec.target_kind, &spec.profile_name)
-            .await?;
-
-        let now = Utc::now();
+        let mut canonical_cf_rows = Vec::with_capacity(profile.custom_formats.len());
+        let mut format_scores = BTreeMap::new();
         let mut diff = PolicySyncDiff {
-            upstream_etag: upstream
-                .as_ref()
-                .and_then(|u| u.etag.clone())
-                .or_else(|| prev_sync_state.as_ref().and_then(|s| s.etag.clone())),
-            not_modified: upstream.as_ref().is_some_and(|u| u.not_modified),
+            upstream_etag: resp_etag_for_diff,
+            not_modified,
             ..Default::default()
         };
 
-        let mut canonical_cf_rows = Vec::with_capacity(profile.custom_formats.len());
-        let mut format_scores = BTreeMap::new();
         for rule in &profile.custom_formats {
             let slug = slugify_id(&rule.name);
             let cf_id = format!("trash:{}:{slug}", spec.target_kind.as_str());
@@ -1411,6 +2044,12 @@ impl PolicySyncEngine {
             {
                 None => diff.added_custom_formats.push(rule.name.clone()),
                 Some(prev) => {
+                    if prev.managed_by == "user" {
+                        return Err(MonarrError::Policy(format!(
+                            "cannot overwrite user-owned custom format '{}'",
+                            prev.name
+                        )));
+                    }
                     if prev.specifications != row.specifications
                         || prev.include_when_renaming != row.include_when_renaming
                     {
@@ -1421,6 +2060,15 @@ impl PolicySyncEngine {
             canonical_cf_rows.push(row);
         }
 
+        if let Some(ref prev_qp) = existing_profile {
+            if prev_qp.managed_by == "user" {
+                return Err(MonarrError::Policy(format!(
+                    "cannot overwrite user-owned quality profile '{}'",
+                    prev_qp.name
+                )));
+            }
+        }
+
         let qp_id = existing_profile
             .as_ref()
             .map(|p| p.id.clone())
@@ -1428,7 +2076,7 @@ impl PolicySyncEngine {
                 format!("policy:{}:{}", spec.target_kind.as_str(), spec.profile_name)
             });
 
-        // Build canonical ArrQualityProfile from legacy preset + hydrated format_scores
+        // Build canonical ArrQualityProfile from preset + hydrated format_scores
         let legacy_val =
             serde_json::to_value(&profile).map_err(|e| MonarrError::Internal(e.to_string()))?;
         let mut canonical_qp = ArrQualityProfile::from_canonical_or_legacy_json(
@@ -1449,20 +2097,142 @@ impl PolicySyncEngine {
 
         match existing_profile.as_ref() {
             None => diff.profile_created = true,
-            Some(prev) if prev.profile_json != canonical_qp_val => diff.profile_updated = true,
+            Some(prev)
+                if serde_json::to_value(&prev.profile).ok().as_ref() != Some(&canonical_qp_val) =>
+            {
+                diff.profile_updated = true
+            }
             _ => {}
         }
+
+        let mut pinned_payload = upstream.clone().unwrap_or_else(|| UpstreamBundlePayload {
+            etag: diff.upstream_etag.clone(),
+            sha: None,
+            revision: Some(spec.revision.clone()),
+            custom_formats: Vec::new(),
+            not_modified: false,
+        });
+        pinned_payload.not_modified = false;
+        let content_digest =
+            sha256_json(&(&spec.id, spec.target_kind, &spec.revision, &pinned_payload))?;
+        let canonical_snap_cfs: Vec<CanonicalCustomFormat> = canonical_cf_rows
+            .iter()
+            .map(|c| c.to_canonical_custom_format())
+            .collect();
+        let mut snap_model = CanonicalPolicySnapshot {
+            source: spec.source.clone(),
+            source_key: scope_key.clone(),
+            kind: spec.target_kind,
+            content_digest: content_digest.clone(),
+            revision: spec.revision.clone(),
+            local_preview_revision: String::new(),
+            quality_profile: canonical_qp.clone(),
+            custom_formats: canonical_snap_cfs,
+            delay_profiles: Vec::new(),
+            release_profiles: Vec::new(),
+            target_tags: Vec::new(),
+            score_set: None,
+            unrepresentable_fields: Vec::new(),
+            legacy_bundle: Some((spec.clone(), canonical_qp_val.clone())),
+        };
+        snap_model.compute_digests(&prior_kind_rev)?;
+        let review_id = if effective_dry_run {
+            next_policy_review_id()
+        } else if let Some((ref raw_pin, ref pinned_meta, ref expected_rev_id)) = manual_pin {
+            if pinned_meta.base_kind_rev != prior_kind_rev {
+                return Err(MonarrError::Policy(
+                    "policy changed locally after preview; re-run preview before applying".into(),
+                ));
+            }
+            let same_digest = raw_pin.get("content_digest").and_then(Value::as_str)
+                == Some(content_digest.as_str())
+                && raw_pin
+                    .get("local_preview_revision")
+                    .and_then(Value::as_str)
+                    == Some(snap_model.local_preview_revision.as_str());
+            if !same_digest {
+                return Err(MonarrError::Policy(
+                    "upstream policy content changed since preview; re-run preview before applying"
+                        .into(),
+                ));
+            }
+            expected_rev_id.clone()
+        } else {
+            next_policy_review_id()
+        };
+
+        diff.review_id = Some(review_id.clone());
+        diff.content_digest = Some(content_digest.clone());
+        diff.local_preview_revision = Some(snap_model.local_preview_revision.clone());
 
         let diff_json =
             serde_json::to_value(&diff).map_err(|e| MonarrError::Internal(e.to_string()))?;
 
-        if !effective_dry_run {
-            for cf_row in &canonical_cf_rows {
-                upsert_canonical_custom_format(&self.db, cf_row).await?;
+        let pinned_snap = PinnedBundleSnapshot {
+            upstream_payload: pinned_payload.clone(),
+            upstream_revision: spec.revision.clone(),
+            base_kind_rev: prior_kind_rev.clone(),
+            review_id: Some(review_id.clone()),
+        };
+        let mut pin_val = json!({
+            "scope_key": scope_key,
+            "source": spec.source,
+            "kind": spec.target_kind.as_str(),
+            "etag": diff.upstream_etag,
+            "upstream_revision": spec.revision,
+            "content_digest": content_digest,
+            "local_preview_revision": snap_model.local_preview_revision,
+            "snapshot_json": pinned_snap,
+            "pinned_at": now.to_rfc3339(),
+        });
+
+        if effective_dry_run {
+            let cur_kind_rev = kind_policy_revision_snapshot(&self.db, spec.target_kind).await?;
+            if cur_kind_rev != prior_kind_rev {
+                return Err(MonarrError::Policy("policy changed during sync".into()));
             }
-            upsert_canonical_quality_profile(
-                &self.db,
-                &CanonicalQualityProfileRow {
+            self.db.upsert_policy_sync_pin(&pin_val).await?;
+            self.db
+                .upsert_policy_sync_state(&PolicySyncStateRow {
+                    bundle_id: spec.id.clone(),
+                    etag: diff.upstream_etag.clone(),
+                    upstream_sha: upstream.as_ref().and_then(|u| u.sha.clone()),
+                    last_checked_at: now,
+                    last_applied_at: prev_sync_state.and_then(|s| s.last_applied_at),
+                    last_diff_json: diff_json,
+                })
+                .await?;
+        } else {
+            let _permit = self
+                .acquire_write("policy.sync_bundle", Some(spec.target_kind))
+                .await?;
+            if let Some(obj) = pin_val.as_object_mut() {
+                obj.insert("applied_revision".into(), json!(spec.revision));
+                obj.insert("applied_digest".into(), json!(content_digest));
+                obj.insert("applied_at".into(), json!(now.to_rfc3339()));
+            }
+            let expected_unapplied_pin = (!scheduled).then(|| {
+                (
+                    scope_key.clone(),
+                    review_id.clone(),
+                    content_digest.clone(),
+                    snap_model.local_preview_revision.clone(),
+                )
+            });
+            let batch = PolicySyncApplyBatch {
+                guard: None,
+                expected_kind_revision: Some((spec.target_kind, prior_kind_rev.clone())),
+                expected_unapplied_pin,
+                history_record: Some((
+                    scope_key,
+                    spec.target_kind,
+                    spec.source.clone(),
+                    prior_kind_rev,
+                    spec.revision.clone(),
+                )),
+                upsert_custom_formats: canonical_cf_rows,
+                prune_custom_format_ids: Vec::new(),
+                upsert_quality_profiles: vec![CanonicalQualityProfileRow {
                     id: qp_id,
                     name: spec.profile_name.clone(),
                     kind: spec.target_kind,
@@ -1472,37 +2242,36 @@ impl PolicySyncEngine {
                     score_set: None,
                     managed_by: "trash".to_string(),
                     updated_at: now,
-                },
-            )
-            .await?;
-            self.db
-                .upsert_policy_bundle(&spec, &canonical_qp_val)
-                .await?;
-            self.db
-                .set_kv(
-                    &format!("policy_profile:{}", spec.profile_name),
-                    &canonical_qp_val,
-                )
-                .await?;
-        }
-
-        self.db
-            .upsert_policy_sync_state(&PolicySyncStateRow {
+                }],
+                upsert_quality_definitions: Vec::new(),
+                upsert_naming_config: None,
+                upsert_delay_profiles: Vec::new(),
+                upsert_release_profiles: Vec::new(),
+                upsert_policy_bundle: Some((spec.clone(), canonical_qp_val.clone())),
+                upsert_kv_entries: vec![(
+                    format!("policy_profile:{}", spec.profile_name),
+                    canonical_qp_val,
+                )],
+                upsert_sync_state: Some(CanonicalPolicySyncStateRow {
+                    bundle_id: spec.id.clone(),
+                    etag: diff.upstream_etag.clone(),
+                    upstream_sha: upstream.as_ref().and_then(|u| u.sha.clone()),
+                    tree_sha: None,
+                    file_shas: BTreeMap::new(),
+                    last_checked_at: now,
+                    last_applied_at: Some(now),
+                    last_diff_json: diff_json,
+                }),
+                upsert_pin: Some(pin_val),
+            };
+            apply_policy_sync_tx(&self.db, &batch).await?;
+            self.events.publish(MonarrEvent::PolicyBundleSynced {
                 bundle_id: spec.id.clone(),
-                etag: diff.upstream_etag.clone(),
-                upstream_sha: upstream.as_ref().and_then(|u| u.sha.clone()),
-                last_checked_at: now,
-                last_applied_at: if effective_dry_run { None } else { Some(now) },
-                last_diff_json: diff_json,
-            })
-            .await?;
-
-        self.events.publish(MonarrEvent::PolicyBundleSynced {
-            bundle_id: spec.id.clone(),
-            dry_run: effective_dry_run,
-            changes: diff.added_custom_formats.len() + diff.updated_custom_formats.len(),
-            at: now,
-        });
+                dry_run: false,
+                changes: diff.added_custom_formats.len() + diff.updated_custom_formats.len(),
+                at: now,
+            });
+        }
 
         let drift_summary = match &previous_revision {
             Some(prev)
@@ -1537,8 +2306,26 @@ impl PolicySyncEngine {
             custom_format_count: spec.custom_format_count,
             applied: !effective_dry_run,
             drift_summary,
+            review_id: Some(review_id),
+            content_digest: Some(content_digest),
+            local_preview_revision: Some(snap_model.local_preview_revision),
             diff: Some(diff),
         })
+    }
+
+    async fn refetch_bundle_or_hold(
+        &self,
+        cfg: &PolicySyncModuleConfig,
+        spec: &PolicyBundleSpec,
+    ) -> Result<Option<UpstreamBundlePayload>> {
+        let refetched = self.fetch_upstream_bundle(cfg, spec, None, false).await?;
+        match refetched {
+            Some(p) if !p.not_modified => Ok(Some(p)),
+            _ => Err(MonarrError::Policy(format!(
+                "304 Not Modified without valid materialized pin for '{}' and unconditional refetch failed",
+                spec.id
+            ))),
+        }
     }
 
     async fn fetch_upstream_bundle(
@@ -1546,7 +2333,8 @@ impl PolicySyncEngine {
         cfg: &PolicySyncModuleConfig,
         spec: &PolicyBundleSpec,
         prev_etag: Option<&str>,
-    ) -> Option<UpstreamBundlePayload> {
+        allow_conditional: bool,
+    ) -> Result<Option<UpstreamBundlePayload>> {
         let url = if let Some(ref base) = self.upstream_base_url {
             format!("{}/{}.json", base.trim_end_matches('/'), spec.id)
         } else if cfg.source_repo.starts_with("http://") || cfg.source_repo.starts_with("https://")
@@ -1555,46 +2343,50 @@ impl PolicySyncEngine {
         } else if cfg.source_repo == "TRaSH-Guides" && spec.source == "TRaSH-Guides" {
             format!("{TRASH_RAW_BASE}/metadata.json")
         } else {
-            return None;
+            return Ok(None);
         };
 
         let mut req = self.http_client().get(&url);
-        if let Some(etag) = prev_etag.filter(|s| !s.is_empty()) {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-        }
-        let resp = match req.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                debug!(bundle = %spec.id, error = %e, "upstream policy fetch unavailable; falling back to preset");
-                return None;
+        if allow_conditional {
+            if let Some(etag) = prev_etag.filter(|s| !s.is_empty()) {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
             }
-        };
+        }
+        let resp = req.send().await.map_err(|e| {
+            MonarrError::Network(format!(
+                "upstream policy fetch failed for '{}': {}",
+                spec.id,
+                redact_error(&e.to_string())
+            ))
+        })?;
         let etag = resp
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
         if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-            return Some(UpstreamBundlePayload {
+            return Ok(Some(UpstreamBundlePayload {
                 etag: etag.or_else(|| prev_etag.map(ToOwned::to_owned)),
                 sha: None,
                 revision: None,
                 custom_formats: Vec::new(),
                 not_modified: true,
-            });
+            }));
         }
         if !resp.status().is_success() {
-            debug!(bundle = %spec.id, status = %resp.status(), "upstream policy returned non-2xx; using preset");
-            return None;
+            return Err(MonarrError::Policy(format!(
+                "upstream policy server returned HTTP {} for '{}'",
+                resp.status(),
+                spec.id
+            )));
         }
-        let val: Value = match resp.json().await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(bundle = %spec.id, error = %e, "failed parsing upstream policy JSON");
-                return None;
-            }
-        };
-        Some(parse_upstream_payload(&val, etag))
+        let val: Value = resp.json().await.map_err(|e| {
+            MonarrError::Parse(format!(
+                "failed parsing upstream policy JSON for '{}': {e}",
+                spec.id
+            ))
+        })?;
+        Ok(Some(parse_upstream_payload(&val, etag)))
     }
 }
 
@@ -1748,6 +2540,7 @@ fn find_profile_item_id(profile: &ArrQualityProfile, target: &str) -> Option<u32
     None
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ParsedUpstreamCf {
     name: String,
     pattern: String,
@@ -1756,12 +2549,221 @@ struct ParsedUpstreamCf {
     specs_json: Value,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct UpstreamBundlePayload {
     etag: Option<String>,
     sha: Option<String>,
     revision: Option<String>,
     custom_formats: Vec<ParsedUpstreamCf>,
     not_modified: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PinnedBundleSnapshot {
+    upstream_payload: UpstreamBundlePayload,
+    upstream_revision: String,
+    base_kind_rev: String,
+    #[serde(default)]
+    review_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PinnedConfigSnapshot {
+    #[serde(default)]
+    config_id: String,
+    #[serde(default)]
+    source_repo: String,
+    target_revision: String,
+    tree_sha: Option<String>,
+    base_kind_rev: String,
+    file_shas: BTreeMap<String, String>,
+    fetched_cfs: BTreeMap<String, Value>,
+    fetched_trash_profiles: BTreeMap<String, Value>,
+    fetched_qdefs: Option<Vec<QualityDefinition>>,
+    fetched_naming_val: Option<Value>,
+    #[serde(default)]
+    review_id: Option<String>,
+}
+
+fn sha256_json<T: Serialize>(value: &T) -> Result<String> {
+    let encoded = serde_json::to_vec(value).map_err(|e| MonarrError::Internal(e.to_string()))?;
+    Ok(format!("{:x}", Sha256::digest(&encoded)))
+}
+
+fn validate_review_expectation_format(expected: &PolicyReviewExpectation) -> Result<()> {
+    if expected.require_explicit_token
+        && expected.expected_review_id.is_none()
+        && expected.expected_preview_revision.is_none()
+    {
+        return Err(MonarrError::Policy(
+            "policy preview token required; re-preview required".into(),
+        ));
+    }
+    for (label, tok) in [
+        ("review_id", &expected.expected_review_id),
+        (
+            "local_preview_revision",
+            &expected.expected_preview_revision,
+        ),
+        ("content_digest", &expected.expected_content_digest),
+    ] {
+        if let Some(val) = tok {
+            if !is_hex64(val) {
+                return Err(MonarrError::Parse(format!(
+                    "invalid {label} token; re-preview required"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn match_existing_review_pin(
+    expected: &PolicyReviewExpectation,
+    pin: &Value,
+    pin_applied: bool,
+    base_kind_rev: &str,
+    prior_kind_rev: &str,
+) -> Result<String> {
+    if pin_applied {
+        return Err(MonarrError::Policy(
+            "policy preview already applied or stale; re-run preview before applying".into(),
+        ));
+    }
+    let stored_review_id = pin
+        .get("snapshot_json")
+        .and_then(|s| s.get("review_id"))
+        .and_then(Value::as_str)
+        .filter(|s| is_hex64(s))
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            MonarrError::Policy(
+                "policy preview missing review_id; re-run preview before applying".into(),
+            )
+        })?;
+    let stored_preview_rev = pin
+        .get("local_preview_revision")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let stored_content_digest = pin
+        .get("content_digest")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if expected
+        .expected_review_id
+        .as_deref()
+        .is_some_and(|exp| exp != stored_review_id)
+        || expected
+            .expected_preview_revision
+            .as_deref()
+            .is_some_and(|exp| exp != stored_preview_rev)
+        || expected
+            .expected_content_digest
+            .as_deref()
+            .is_some_and(|exp| exp != stored_content_digest)
+    {
+        return Err(MonarrError::Policy(
+            "policy preview was replaced or stale; re-run preview before applying".into(),
+        ));
+    }
+    if base_kind_rev != prior_kind_rev {
+        return Err(MonarrError::Policy(
+            "policy changed locally after preview; re-run preview before applying".into(),
+        ));
+    }
+    Ok(stored_review_id)
+}
+
+fn parse_valid_bundle_pin(
+    pin: Option<&Value>,
+    bundle_id: &str,
+    kind: MediaKind,
+    resp_etag: Option<&str>,
+) -> Option<(PinnedBundleSnapshot, bool)> {
+    let pin = pin?;
+    if let Some(etag) = resp_etag {
+        if pin.get("etag").and_then(Value::as_str) != Some(etag) {
+            return None;
+        }
+    }
+    let expected_digest = pin.get("content_digest").and_then(Value::as_str)?;
+    let snap_val = pin.get("snapshot_json")?;
+    let parsed: PinnedBundleSnapshot = serde_json::from_value(snap_val.clone()).ok()?;
+    let mut normalized_payload = parsed.upstream_payload.clone();
+    normalized_payload.not_modified = false;
+    let recomputed = sha256_json(&(
+        bundle_id,
+        kind,
+        &parsed.upstream_revision,
+        &normalized_payload,
+    ))
+    .ok()?;
+    if recomputed != expected_digest {
+        return None;
+    }
+    let applied = pin
+        .get("applied_revision")
+        .and_then(Value::as_str)
+        .is_some();
+    Some((parsed, applied))
+}
+
+fn parse_valid_config_pin(
+    pin: Option<&Value>,
+    config_id: &str,
+    resp_etag: Option<&str>,
+    expected_tree_sha: Option<&str>,
+) -> Option<(PinnedConfigSnapshot, bool)> {
+    let pin = pin?;
+    if let Some(etag) = resp_etag {
+        if pin.get("etag").and_then(Value::as_str) != Some(etag) {
+            return None;
+        }
+    }
+    if let Some(ts) = expected_tree_sha {
+        if pin.get("tree_sha").and_then(Value::as_str) != Some(ts) {
+            return None;
+        }
+    }
+    let expected_digest = pin.get("content_digest").and_then(Value::as_str)?;
+    let expected_preview = pin.get("local_preview_revision").and_then(Value::as_str)?;
+    let snap_val = pin.get("snapshot_json")?;
+    let parsed: PinnedConfigSnapshot = serde_json::from_value(snap_val.clone()).ok()?;
+    if parsed.config_id != config_id {
+        return None;
+    }
+    let recomputed = sha256_json(&(
+        &parsed.config_id,
+        &parsed.source_repo,
+        &parsed.target_revision,
+        &parsed.tree_sha,
+        &parsed.file_shas,
+        &parsed.fetched_cfs,
+        &parsed.fetched_trash_profiles,
+        &parsed.fetched_qdefs,
+        &parsed.fetched_naming_val,
+    ))
+    .ok()?;
+    if recomputed != expected_digest {
+        return None;
+    }
+    let config_scope_key = format!("config:{config_id}");
+    let recomputed_preview = sha256_json(&(
+        "config-preview-v1",
+        &config_scope_key,
+        &parsed.base_kind_rev,
+        expected_digest,
+        &parsed.target_revision,
+    ))
+    .ok()?;
+    if recomputed_preview != expected_preview {
+        return None;
+    }
+    let applied = pin
+        .get("applied_revision")
+        .and_then(Value::as_str)
+        .is_some();
+    Some((parsed, applied))
 }
 
 fn parse_upstream_payload(val: &Value, etag: Option<String>) -> UpstreamBundlePayload {
@@ -1901,12 +2903,25 @@ impl Module for PolicySyncEngine {
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
                     let cur = self.current_cfg();
-                    let dry = Some(!cur.auto_apply_drift || cur.dry_run);
-                    if let Err(e) = self.sync_all_enabled_configs(dry, false, None).await {
+                    let requested_dry = Self::resolve_effective_preview(
+                        Some(!cur.auto_apply_drift || cur.dry_run),
+                        cur.dry_run,
+                    );
+                    let dry = if !requested_dry {
+                        if let Err(e) = self.acquire_write("policy.scheduled_sync", None).await {
+                            warn!(error = %e, "scheduled policy live apply blocked by write gate; forcing preview only");
+                            Some(true)
+                        } else {
+                            Some(false)
+                        }
+                    } else {
+                        Some(true)
+                    };
+                    if let Err(e) = self.sync_all_enabled_configs_scheduled(dry, false, None).await {
                         debug!(error = %e, "periodic declarative policy config drift check error");
                     }
                     for (spec, _) in Self::builtin_bundles() {
-                        if let Err(e) = self.sync_bundle(&spec.id, dry).await {
+                        if let Err(e) = self.sync_bundle_scheduled(&spec.id, dry).await {
                             debug!(bundle = %spec.id, error = %e, "periodic policy drift check error");
                         }
                     }
@@ -1926,11 +2941,76 @@ mod tests {
         check_quality_profile_in_use, delete_custom_format_tx, delete_quality_profile_tx,
         evaluate_candidate_canonical, find_custom_format_by_trash_id,
         repair_canonical_scoring_rows, resolve_quality_profile_identifier,
+        upsert_canonical_custom_format, upsert_canonical_quality_profile,
     };
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use tempfile::tempdir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn recyclarr_import_is_atomic_idempotent_and_preserves_edits() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = PolicySyncEngine::new(
+            PolicySyncModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        );
+        let input = "radarr:\n  films:\n    api_key: secret-ignored\n    quality_profiles: [{name: HD}]\nsonarr:\n  shows:\n    quality_profiles: [{name: HD}]";
+        let broken = "radarr:\n  films:\n    include: [{template: unknown-fixture}]";
+        assert!(
+            !engine
+                .import_recyclarr_yaml(broken, true)
+                .await
+                .unwrap()
+                .preview_diff_ready
+        );
+        assert!(engine.import_recyclarr_yaml(broken, false).await.is_err());
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER interrupted_import BEFORE INSERT ON policy_sync_configs
+                WHEN NEW.name='shows' BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        assert!(engine.import_recyclarr_yaml(input, false).await.is_err());
+        assert!(list_policy_sync_configs(&db, None)
+            .await
+            .unwrap()
+            .is_empty());
+        db.with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER interrupted_import")
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        let result = engine.import_recyclarr_yaml(input, false).await.unwrap();
+        assert_eq!(result.changed_config_ids.len(), 2);
+        assert!(engine
+            .import_recyclarr_yaml(input, false)
+            .await
+            .unwrap()
+            .changed_config_ids
+            .is_empty());
+        let mut local = result.imported_configs[1].clone();
+        local.quality_profiles_json[0]["min_format_score"] = json!(1234);
+        engine.upsert_policy_config(&local).await.unwrap();
+        let changed = input.replace("HD", "UHD");
+        assert!(engine.import_recyclarr_yaml(&changed, false).await.is_err());
+        let rows = list_policy_sync_configs(&db, None).await.unwrap();
+        assert!(rows
+            .iter()
+            .all(|r| r.quality_profiles_json[0]["name"] == "HD" && r.raw_yaml.is_none()));
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.id == local.id)
+                .unwrap()
+                .quality_profiles_json[0]["min_format_score"],
+            1234
+        );
+    }
 
     #[tokio::test]
     async fn sqlite_0019_crud_repair_in_use_delete_and_canonical_eval_work() {
@@ -2117,6 +3197,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let blob_fetches = Arc::new(AtomicUsize::new(0));
         let blob_fetches_srv = Arc::clone(&blob_fetches);
+        // This server writes only after the client has started the tree request.
+        // No sleeps or timing assumptions are needed to reproduce the race.
+        let during_fetch = Arc::new(std::sync::Mutex::new(
+            None::<(Database, CanonicalQualityProfileRow)>,
+        ));
+        let pending = Arc::clone(&during_fetch);
 
         let srv = tokio::spawn(async move {
             loop {
@@ -2124,6 +3210,7 @@ mod tests {
                     break;
                 };
                 let fetches = Arc::clone(&blob_fetches_srv);
+                let pending = Arc::clone(&pending);
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -2135,6 +3222,10 @@ mod tests {
                         .contains("if-none-match: \"tree-etag-v1\"");
 
                     let (status, extra_hdr, body) = if path.starts_with("/git/trees/") {
+                        let edit = pending.lock().unwrap().take();
+                        if let Some((db, row)) = edit {
+                            upsert_canonical_quality_profile(&db, &row).await.unwrap();
+                        }
                         if has_etag {
                             (
                                 "304 Not Modified",
@@ -2380,6 +3471,689 @@ radarr:
             .unwrap();
         assert!(follow.diff.not_modified);
         assert_eq!(blob_fetches.load(AtomicOrdering::SeqCst), fetches_before);
+
+        // A force refresh cannot undo a local change to the live profile.
+        let mut edited = qp;
+        let key = "trash:movie:496f355514737f7d83bf7aa4d24f8169";
+        // A live 304, a forced preview and a forced apply must all reject
+        // an edit committed between the snapshot and the HTTP response.
+        for (preview, force, score) in [(false, false, 779), (true, true, 780), (false, true, 781)]
+        {
+            if !preview && force {
+                let _ = engine
+                    .sync_policy_config(&cfg_id, Some(true), false, None)
+                    .await
+                    .unwrap();
+            }
+            edited.profile.format_scores.insert(key.into(), score);
+            *during_fetch.lock().unwrap() = Some((db.clone(), edited.clone()));
+            let error = engine
+                .sync_policy_config(&cfg_id, Some(preview), force, None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("policy changed during sync"),
+                "{error}"
+            );
+            assert!(during_fetch.lock().unwrap().is_none());
+            let retained = resolve_quality_profile_identifier(&db, MediaKind::Movie, &edited.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retained.profile.format_scores.get(key), Some(&score));
+        }
+        let manual_local_err = engine
+            .sync_policy_config(&cfg_id, Some(false), true, None)
+            .await
+            .unwrap_err();
+        assert!(
+            manual_local_err.to_string().contains("changed locally"),
+            "{manual_local_err}"
+        );
+        let error = engine
+            .sync_policy_config_scheduled(&cfg_id, Some(false), true, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("local profile edits"), "{error}");
+        let kept = resolve_quality_profile_identifier(&db, MediaKind::Movie, &edited.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.profile.format_scores.get(key), Some(&781));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn unresolved_trash_reference_blocks_activation_and_scheduled_prune_stays_preview_only() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = PolicySyncEngine::new(
+            PolicySyncModuleConfig {
+                source_repo: "builtin".into(),
+                ..Default::default()
+            },
+            db.clone(),
+            EventBus::default(),
+        );
+
+        let obsolete_trash_cf = CanonicalCustomFormatRow {
+            id: "trash:movie:obsolete-builtin".into(),
+            name: "Obsolete Builtin CF".into(),
+            kind: MediaKind::Movie,
+            include_when_renaming: false,
+            specifications: CustomFormat::parse_specifications_canonical_or_arr(
+                &json!([{
+                    "name": "Rule",
+                    "implementation": "ReleaseTitleSpecification",
+                    "fields": { "value": "obsolete" }
+                }]),
+                MediaKind::Movie,
+            )
+            .unwrap(),
+            trash_id: Some("obsolete-builtin".into()),
+            default_score: Some(50),
+            managed_by: "trash".into(),
+            trash_scores: BTreeMap::new(),
+            updated_at: Utc::now(),
+        };
+        upsert_canonical_custom_format(&db, &obsolete_trash_cf)
+            .await
+            .unwrap();
+
+        // 1. Unresolved TRaSH custom format reference fails closed before writing any policy.
+        let unresolved_yaml = r#"
+radarr:
+  unresolved_films:
+    quality_profiles:
+      - name: Unresolved Profile
+    custom_formats:
+      - trash_ids:
+          - nonexistent-trash-id-9999
+        assign_scores_to:
+          - name: Unresolved Profile
+"#;
+        let unresolved_imp = engine
+            .import_recyclarr_yaml(unresolved_yaml, false)
+            .await
+            .unwrap();
+        let unresolved_id = unresolved_imp.imported_configs[0].id.clone();
+        let err_preview = engine
+            .sync_policy_config(&unresolved_id, Some(true), false, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_preview, MonarrError::Policy(_))
+                && err_preview
+                    .to_string()
+                    .contains("unresolved policy references"),
+            "unexpected error: {err_preview}"
+        );
+        let err_sched = engine
+            .sync_policy_config_scheduled(&unresolved_id, Some(false), false, None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_sched, MonarrError::Policy(_))
+                && err_sched
+                    .to_string()
+                    .contains("unresolved policy references"),
+            "unexpected error: {err_sched}"
+        );
+        assert!(list_canonical_quality_profiles(&db, Some(MediaKind::Movie))
+            .await
+            .unwrap()
+            .is_empty());
+        engine.delete_policy_config(&unresolved_id).await.unwrap();
+
+        // 2. Scheduled/batch sync with delete_old_custom_formats=true forces dry_run=true
+        //    even when dry_run=Some(false) is passed, never pruning without explicit confirmation.
+        let prune_yaml = r#"
+radarr:
+  builtin_films:
+    delete_old_custom_formats: true
+    quality_profiles:
+      - name: Builtin Films
+    custom_formats:
+      - trash_ids:
+          - 496f355514737f7d83bf7aa4d24f8169
+        assign_scores_to:
+          - name: Builtin Films
+"#;
+        engine
+            .import_recyclarr_yaml(prune_yaml, false)
+            .await
+            .unwrap();
+        let reports = engine
+            .sync_all_enabled_configs(Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].dry_run);
+        assert!(!reports[0].applied);
+        assert_eq!(reports[0].diff.pruned_custom_formats.len(), 1);
+        assert!(
+            find_custom_format_by_trash_id(&db, MediaKind::Movie, "obsolete-builtin")
+                .await
+                .unwrap()
+                .is_some(),
+            "scheduled batch sync must not prune TRaSH CFs without explicit single-config apply"
+        );
+        assert!(list_canonical_quality_profiles(&db, Some(MediaKind::Movie))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn w08_codex_sync_policy_config_rejects_changed_200_local_edits_and_displaced_previews() {
+        struct LocalDenyWriteGate;
+        impl ScheduledWriteGate for LocalDenyWriteGate {
+            fn check_write_authority<'a>(
+                &'a self,
+                action: &'a str,
+                _kind: Option<MediaKind>,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = monarr_core::Result<()>> + Send + 'a>,
+            > {
+                Box::pin(async move {
+                    Err(MonarrError::Policy(format!(
+                        "read-only mode active; '{action}' denied"
+                    )))
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+
+        // 1. Builtin sync_policy_config issues 64-hex pin tokens and enforces explicit review tokens.
+        let builtin_db = Database::open(&dir.path().join("builtin_cfg_codex.db")).unwrap();
+        let builtin_engine = PolicySyncEngine::new(
+            PolicySyncModuleConfig {
+                source_repo: "builtin".into(),
+                ..Default::default()
+            },
+            builtin_db.clone(),
+            EventBus::default(),
+        );
+        let builtin_yaml = r#"
+radarr:
+  builtin_reviewed:
+    quality_definition:
+      type: movie
+      preferred_ratio: 0.5
+    quality_profiles:
+      - name: Builtin Reviewed Movies
+    custom_formats:
+      - trash_ids:
+          - 496f355514737f7d83bf7aa4d24f8169
+        assign_scores_to:
+          - name: Builtin Reviewed Movies
+    media_naming:
+      folder: plex-tmdb
+      movie:
+        rename: true
+        standard: plex-tmdb
+"#;
+        let b_imp = builtin_engine
+            .import_recyclarr_yaml(builtin_yaml, false)
+            .await
+            .unwrap();
+        let bcfg_id = b_imp.imported_configs[0].id.clone();
+        let bp1 = builtin_engine
+            .sync_policy_config(&bcfg_id, Some(true), false, None)
+            .await
+            .unwrap();
+        assert!(monarr_scoring::is_hex64(bp1.review_id.as_deref().unwrap()));
+        assert!(monarr_scoring::is_hex64(
+            bp1.local_preview_revision.as_deref().unwrap()
+        ));
+        assert!(monarr_scoring::is_hex64(
+            bp1.content_digest.as_deref().unwrap()
+        ));
+        let b_pin = builtin_db
+            .get_policy_sync_pin(&format!("config:{bcfg_id}"))
+            .await
+            .unwrap()
+            .expect("builtin preview must write policy_sync_pin");
+        assert!(b_pin["applied_revision"].is_null());
+
+        let b_missing = builtin_engine
+            .sync_policy_config_reviewed(
+                &bcfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    require_explicit_token: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(b_missing.to_string().contains("re-preview"), "{b_missing}");
+
+        let b_applied = builtin_engine
+            .sync_policy_config_reviewed(
+                &bcfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    expected_review_id: bp1.review_id.clone(),
+                    expected_preview_revision: bp1.local_preview_revision.clone(),
+                    expected_content_digest: bp1.content_digest.clone(),
+                    require_explicit_token: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(b_applied.applied);
+
+        // 2. Remote HTTP TRaSH sync_policy_config: displaced T1 -> T2, changed 200 w/ identical ETag,
+        //    intervening kv_settings/QD local edits, post-apply manual 304 guard, scheduled gate & reopen.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let v2_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let v2_srv = Arc::clone(&v2_mode);
+        let force_200 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let force_200_srv = Arc::clone(&force_200);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let is_v2 = v2_srv.load(AtomicOrdering::SeqCst);
+                let send_200 = force_200_srv.load(AtomicOrdering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let has_etag = req
+                        .to_ascii_lowercase()
+                        .contains("if-none-match: \"tree-etag-v1\"");
+                    let (status, extra_hdr, body) = if path.starts_with("/git/trees/") {
+                        if has_etag && !send_200 {
+                            (
+                                "304 Not Modified",
+                                "ETag: \"tree-etag-v1\"\r\n",
+                                String::new(),
+                            )
+                        } else {
+                            let sha = if is_v2 {
+                                "deadbeef5678"
+                            } else {
+                                "deadbeef1234"
+                            };
+                            let cf_sha = if is_v2 { "sha-cf1-v2" } else { "sha-cf1-v1" };
+                            let tree = json!({
+                                "sha": sha,
+                                "tree": [
+                                    { "path": "metadata.json", "sha": "sha-meta", "type": "blob", "size": 256 },
+                                    { "path": "docs/json/radarr/cf/truehd-atmos.json", "sha": cf_sha, "type": "blob", "size": 512 },
+                                    { "path": "docs/json/radarr/quality-size/movie.json", "sha": "sha-qd", "type": "blob", "size": 256 },
+                                    { "path": "docs/json/radarr/naming/radarr-naming.json", "sha": "sha-nam", "type": "blob", "size": 256 }
+                                ]
+                            });
+                            // Keep ETag identical across v1 -> v2 to prove digest detects upstream 200 drift.
+                            ("200 OK", "ETag: \"tree-etag-v1\"\r\n", tree.to_string())
+                        }
+                    } else {
+                        let json_body = match path {
+                            "/metadata.json" => json!({
+                                "json_paths": {
+                                    "radarr": {
+                                        "custom_formats": ["docs/json/radarr/cf"],
+                                        "qualities": ["docs/json/radarr/quality-size"],
+                                        "naming": ["docs/json/radarr/naming"],
+                                        "cf_groups": [],
+                                        "quality_profiles": []
+                                    },
+                                    "sonarr": {}
+                                }
+                            })
+                            .to_string(),
+                            "/docs/json/radarr/cf/truehd-atmos.json" => json!({
+                                "trash_id": "496f355514737f7d83bf7aa4d24f8169",
+                                "name": "TrueHD ATMOS",
+                                "includeCustomFormatWhenRenaming": true,
+                                "trash_scores": { "default": if is_v2 { 750 } else { 500 } },
+                                "specifications": [{
+                                    "name": "TrueHD ATMOS",
+                                    "implementation": "ReleaseTitleSpecification",
+                                    "negate": false,
+                                    "required": true,
+                                    "fields": { "value": "\\bTrueHD\\b.*\\bAtmos\\b" }
+                                }]
+                            })
+                            .to_string(),
+                            "/docs/json/radarr/quality-size/movie.json" => json!({
+                                "qualities": [
+                                    { "quality": "Bluray-1080p", "min": 5.0, "max": 100.0, "preferred": 90.0 }
+                                ]
+                            })
+                            .to_string(),
+                            "/docs/json/radarr/naming/radarr-naming.json" => json!({
+                                "folder": { "plex-tmdb": "{Movie CleanTitle} ({Release Year}) {tmdb-{TmdbId}}" },
+                                "file": { "plex-tmdb": "{Movie CleanTitle} ({Release Year}) {tmdb-{TmdbId}} {[Custom Formats]}{[Quality Full]}{-Release Group}" }
+                            })
+                            .to_string(),
+                            _ => "{}".to_string(),
+                        };
+                        ("200 OK", "", json_body)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_hdr}Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let db_path = dir.path().join("recyclarr_cfg_codex.db");
+        let db = Database::open(&db_path).unwrap();
+        let no_proxy = reqwest::Client::builder().no_proxy().build().unwrap();
+        let engine = PolicySyncEngine::new(
+            PolicySyncModuleConfig::default(),
+            db.clone(),
+            EventBus::default(),
+        )
+        .with_upstream_base_url(format!("http://{addr}"))
+        .with_http_client(no_proxy.clone());
+        let yaml = r#"
+radarr:
+  codex_movies:
+    quality_definition:
+      type: movie
+      preferred_ratio: 0.5
+    quality_profiles:
+      - name: Codex 4K
+    custom_formats:
+      - trash_ids:
+          - 496f355514737f7d83bf7aa4d24f8169
+        assign_scores_to:
+          - name: Codex 4K
+    media_naming:
+      folder: plex-tmdb
+      movie:
+        rename: true
+        standard: plex-tmdb
+"#;
+        let imp = engine.import_recyclarr_yaml(yaml, false).await.unwrap();
+        let cfg_id = imp.imported_configs[0].id.clone();
+        let scope_key = format!("config:{cfg_id}");
+
+        let t1 = engine
+            .sync_policy_config(&cfg_id, Some(true), false, None)
+            .await
+            .unwrap();
+        let t2 = engine
+            .sync_policy_config(&cfg_id, Some(true), false, None)
+            .await
+            .unwrap();
+        assert_ne!(t1.review_id, t2.review_id);
+
+        let disp_err = engine
+            .sync_policy_config_reviewed(
+                &cfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    expected_review_id: t1.review_id.clone(),
+                    expected_preview_revision: t1.local_preview_revision.clone(),
+                    expected_content_digest: t1.content_digest.clone(),
+                    require_explicit_token: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            disp_err.to_string().contains("replaced or stale"),
+            "{disp_err}"
+        );
+        assert!(list_canonical_quality_profiles(&db, Some(MediaKind::Movie))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Upstream 200 drift (even with identical ETag) must fail for force=false and force=true
+        // without overwriting the pin or DB!
+        v2_mode.store(true, AtomicOrdering::SeqCst);
+        force_200.store(true, AtomicOrdering::SeqCst);
+        for force in [false, true] {
+            let drift_err = engine
+                .sync_policy_config_reviewed(
+                    &cfg_id,
+                    Some(false),
+                    force,
+                    None,
+                    PolicyReviewExpectation {
+                        expected_review_id: t2.review_id.clone(),
+                        expected_preview_revision: t2.local_preview_revision.clone(),
+                        expected_content_digest: t2.content_digest.clone(),
+                        require_explicit_token: true,
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                drift_err
+                    .to_string()
+                    .contains("upstream policy content changed"),
+                "force={force}: {drift_err}"
+            );
+            let pin = db
+                .get_policy_sync_pin(&scope_key)
+                .await
+                .unwrap()
+                .expect("pin preserved");
+            assert_eq!(pin["snapshot_json"]["review_id"], json!(t2.review_id));
+            assert!(pin["applied_revision"].is_null());
+            assert!(list_canonical_quality_profiles(&db, Some(MediaKind::Movie))
+                .await
+                .unwrap()
+                .is_empty());
+        }
+
+        // Re-preview v2, inject kv_settings policy_profile:* mutation -> reject as changed locally.
+        let t3 = engine
+            .sync_policy_config(&cfg_id, Some(true), true, None)
+            .await
+            .unwrap();
+        force_200.store(false, AtomicOrdering::SeqCst);
+        db.set_kv("policy_profile:movie:custom", &json!({ "override": 1 }))
+            .await
+            .unwrap();
+        let kv_err = engine
+            .sync_policy_config_reviewed(
+                &cfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    expected_review_id: t3.review_id.clone(),
+                    expected_preview_revision: t3.local_preview_revision.clone(),
+                    expected_content_digest: t3.content_digest.clone(),
+                    require_explicit_token: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(kv_err.to_string().contains("changed locally"), "{kv_err}");
+
+        // Re-preview t4 and apply cleanly.
+        let t4 = engine
+            .sync_policy_config(&cfg_id, Some(true), false, None)
+            .await
+            .unwrap();
+        let t4_app = engine
+            .sync_policy_config_reviewed(
+                &cfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    expected_review_id: t4.review_id.clone(),
+                    expected_preview_revision: t4.local_preview_revision.clone(),
+                    expected_content_digest: t4.content_digest.clone(),
+                    require_explicit_token: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(t4_app.applied);
+
+        // Post-apply manual apply (with no unapplied pin under 304) must reject!
+        let stale_304_err = engine
+            .sync_policy_config_reviewed(
+                &cfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    expected_review_id: t4.review_id.clone(),
+                    expected_preview_revision: t4.local_preview_revision.clone(),
+                    expected_content_digest: t4.content_digest.clone(),
+                    require_explicit_token: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            stale_304_err.to_string().contains("already applied")
+                || stale_304_err.to_string().contains("re-preview")
+                || stale_304_err.to_string().contains("replaced or stale"),
+            "{stale_304_err}"
+        );
+
+        // Intervening QualityDefinition edit must also invalidate a pending preview t5.
+        v2_mode.store(true, AtomicOrdering::SeqCst);
+        let t5 = engine
+            .sync_policy_config(&cfg_id, Some(true), false, None)
+            .await
+            .unwrap();
+        let mut qd_edit = db
+            .list_quality_definitions(MediaKind::Movie)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        qd_edit.preferred_size += 3.0;
+        db.upsert_quality_definition(&qd_edit).await.unwrap();
+        let qd_err = engine
+            .sync_policy_config_reviewed(
+                &cfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    expected_review_id: t5.review_id.clone(),
+                    expected_preview_revision: t5.local_preview_revision.clone(),
+                    expected_content_digest: t5.content_digest.clone(),
+                    require_explicit_token: true,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(qd_err.to_string().contains("changed locally"), "{qd_err}");
+
+        // Re-preview t6 and apply, then test scheduled batch allow + ScheduledWriteGate deny.
+        let t6 = engine
+            .sync_policy_config(&cfg_id, Some(true), false, None)
+            .await
+            .unwrap();
+        let t6_app = engine
+            .sync_policy_config_reviewed(
+                &cfg_id,
+                Some(false),
+                false,
+                None,
+                PolicyReviewExpectation {
+                    expected_review_id: t6.review_id.clone(),
+                    expected_preview_revision: t6.local_preview_revision.clone(),
+                    expected_content_digest: t6.content_digest.clone(),
+                    require_explicit_token: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(t6_app.applied);
+
+        let gated = engine.clone().with_write_gate(Arc::new(LocalDenyWriteGate));
+        let gated_err = gated
+            .sync_all_enabled_configs_scheduled(Some(false), false, None)
+            .await
+            .unwrap_err();
+        assert!(gated_err.to_string().contains("read-only"), "{gated_err}");
+        let sched_ok = engine
+            .sync_all_enabled_configs_scheduled(Some(false), false, None)
+            .await
+            .unwrap();
+        assert_eq!(sched_ok.len(), 1);
+
+        drop(engine);
+        drop(gated);
+        drop(db);
+
+        let reopened = Database::open(&db_path).unwrap();
+        let cfs = list_canonical_custom_formats(&reopened, Some(MediaKind::Movie))
+            .await
+            .unwrap();
+        assert!(cfs
+            .iter()
+            .any(|c| c.trash_id.as_deref() == Some("496f355514737f7d83bf7aa4d24f8169")));
+        let qp = resolve_quality_profile_identifier(&reopened, MediaKind::Movie, "Codex 4K")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            qp.profile
+                .format_scores
+                .get("trash:movie:496f355514737f7d83bf7aa4d24f8169"),
+            Some(&750)
+        );
+        assert!(!reopened
+            .list_quality_definitions(MediaKind::Movie)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(reopened
+            .get_naming_config(MediaKind::Movie)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            reopened
+                .get_kv("policy_profile:movie:custom")
+                .await
+                .unwrap(),
+            Some(json!({ "override": 1 }))
+        );
+        let pin_reopen = reopened
+            .get_policy_sync_pin(&scope_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pin_reopen["applied_revision"], json!("deadbeef5678"));
+        assert_eq!(
+            pin_reopen["local_preview_revision"],
+            json!(t6.local_preview_revision)
+        );
+        assert_eq!(pin_reopen["applied_digest"], json!(t6.content_digest));
+        assert_eq!(
+            pin_reopen["snapshot_json"]["review_id"],
+            json!(t6.review_id)
+        );
+        assert!(!reopened
+            .list_policy_revision_history(&scope_key, 10)
+            .await
+            .unwrap()
+            .is_empty());
 
         srv.abort();
     }

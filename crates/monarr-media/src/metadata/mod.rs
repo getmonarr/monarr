@@ -22,6 +22,13 @@ use std::sync::Arc;
 use std::time::Instant;
 use tmdb::{ArtworkCandidateInfo, MetadataLookupCandidate, TmdbClient};
 
+// Bind the signed preview to one file without putting private filesystem
+// paths into the image URL. The resolver only considers discovered sidecars.
+fn sidecar_selector(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("sidecar-{:x}", Sha256::digest(path.as_bytes()))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AddItemMetadataHints {
     #[serde(default)]
@@ -156,7 +163,7 @@ fn parse_inline_external_ids(
 }
 
 /// Resolve effective external IDs from `external_ids` rows with inline fallbacks.
-fn resolve_external_ids(
+pub(super) fn resolve_external_ids(
     item: &CatalogItem,
     ext_ids: &[ExternalIdRef],
 ) -> (Option<u64>, Option<u64>, Option<u64>, Option<String>) {
@@ -164,19 +171,19 @@ fn resolve_external_ids(
     let tmdb_id = ext_ids
         .iter()
         .find(|e| e.scheme == ExternalIdScheme::Tmdb)
-        .and_then(|e| e.value.parse::<u64>().ok())
+        .and_then(|e| e.value.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .or(inline_tmdb);
     let tvdb_id = ext_ids
         .iter()
         .find(|e| e.scheme == ExternalIdScheme::Tvdb)
-        .and_then(|e| e.value.parse::<u64>().ok())
+        .and_then(|e| e.value.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .or(inline_tvdb);
     let tvmaze_id = ext_ids
         .iter()
         .find(|e| e.scheme == ExternalIdScheme::TvMaze)
-        .and_then(|e| e.value.parse::<u64>().ok())
+        .and_then(|e| e.value.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .or(inline_tvmaze);
     let imdb_id = ext_ids
@@ -186,6 +193,88 @@ fn resolve_external_ids(
         .filter(|s| !s.is_empty())
         .or(inline_imdb);
     (tmdb_id, tvdb_id, tvmaze_id, imdb_id)
+}
+
+// Provider namespaces are independent. A TVDB number cannot identify a TMDB record.
+type LookupIds = Vec<(ExternalIdScheme, String)>;
+
+fn lookup_ids(
+    tmdb: Option<u64>,
+    tvdb: Option<u64>,
+    tvmaze: Option<u64>,
+    imdb: Option<&str>,
+) -> LookupIds {
+    let mut ids = Vec::with_capacity(4);
+    for (scheme, number) in [
+        (ExternalIdScheme::Tmdb, tmdb),
+        (ExternalIdScheme::Tvdb, tvdb),
+        (ExternalIdScheme::TvMaze, tvmaze),
+    ] {
+        if let Some(id) = number.filter(|id| *id > 0) {
+            ids.push((scheme, id.to_string()));
+        }
+    }
+    if let Some(id) = imdb.map(str::trim).filter(|id| !id.is_empty()) {
+        ids.push((ExternalIdScheme::Imdb, id.to_ascii_lowercase()));
+    }
+    ids
+}
+
+struct LookupEntry {
+    id: String,
+    title: String,
+    year: Option<u16>,
+    ids: LookupIds,
+}
+
+fn lookup_target<'a>(
+    entries: &'a [LookupEntry],
+    title: &str,
+    year: Option<u16>,
+    ids: &[(ExternalIdScheme, String)],
+) -> Result<Option<&'a str>> {
+    let normalized = crate::canonical_title_key(title);
+    let year = year.or_else(|| crate::parse_title_and_year(title).1);
+    let mut best = None;
+    let mut best_score = 0;
+    let mut ambiguous = false;
+    for item in entries {
+        let mut exact = false;
+        let mut conflict = false;
+        for (scheme, value) in ids {
+            if let Some((_, existing)) = item.ids.iter().find(|(provider, _)| provider == scheme) {
+                exact |= existing == value;
+                conflict |= existing != value;
+            }
+        }
+        if conflict {
+            continue;
+        }
+        let score = if exact {
+            3
+        } else if normalized.is_empty() || item.title != normalized {
+            continue;
+        } else {
+            match (item.year, year) {
+                (Some(a), Some(b)) if a != b => continue,
+                (Some(_), Some(_)) => 2,
+                _ => 1,
+            }
+        };
+        if score > best_score {
+            best = Some(item.id.as_str());
+            best_score = score;
+            ambiguous = false;
+        } else if score == best_score {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        return Err(MonarrError::Policy(format!(
+            "ambiguous catalog match for '{title}'"
+        )));
+    }
+    Ok(best)
 }
 
 /// Build a canonical fingerprint of an item's known external IDs for terminal-miss invalidation.
@@ -386,6 +475,44 @@ async fn lookup_tmdb_by_external_id(
         }
         Err(_) => None,
     }
+}
+
+/// Select a unique TMDB ID from search hits using canonical title and year matching.
+///
+/// Rejects contradictory years, yearless hits for explicitly dated items, and ambiguous
+/// multi-identity results, while treating duplicate hits with the same valid `tmdb_id` as a
+/// single identity.
+fn select_unique_tmdb_match(item: &CatalogItem, hits: &[MetadataLookupCandidate]) -> Option<u64> {
+    let normalized = crate::canonical_title_key(&item.title);
+    if normalized.is_empty() {
+        return None;
+    }
+    let item_year = item
+        .year
+        .or_else(|| crate::parse_title_and_year(&item.title).1);
+
+    let mut best: Option<u64> = None;
+    for hit in hits {
+        let Some(tid) = hit.tmdb_id.filter(|id| *id > 0) else {
+            continue;
+        };
+        if crate::canonical_title_key(&hit.title) != normalized {
+            continue;
+        }
+        let hit_year = hit
+            .year
+            .or_else(|| crate::parse_title_and_year(&hit.title).1);
+        if item_year.is_some() && hit_year != item_year {
+            continue;
+        }
+        match best {
+            None => best = Some(tid),
+            Some(prev) if prev == tid => {}
+            Some(_) => return None,
+        }
+    }
+
+    best
 }
 
 fn merge_str_if_empty(
@@ -595,161 +722,230 @@ impl MediaManager {
         }))
     }
 
+    async fn lookup_entries(&self, kind: MediaKind) -> Result<Vec<LookupEntry>> {
+        let items = self.db.list_catalog_items(Some(kind)).await?;
+        Ok(Self::lookup_entries_for(
+            items,
+            self.db.list_all_external_ids().await?,
+        ))
+    }
+
+    fn lookup_entries_for(items: Vec<CatalogItem>, refs: Vec<ExternalIdRef>) -> Vec<LookupEntry> {
+        let mut external = HashMap::<String, Vec<ExternalIdRef>>::new();
+        for row in refs {
+            external
+                .entry(row.catalog_item_id.clone())
+                .or_default()
+                .push(row);
+        }
+        items
+            .into_iter()
+            .map(|item| {
+                let refs = external
+                    .get(&item.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let (tmdb, tvdb, tvmaze, imdb) = resolve_external_ids(&item, refs);
+                let mut ids = lookup_ids(tmdb, tvdb, tvmaze, imdb.as_deref());
+                // Older unified search clients stored an unqualified numeric primary ID.
+                if ids.is_empty() {
+                    if let Some(id) = item
+                        .external_id
+                        .as_deref()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .filter(|n| *n > 0)
+                    {
+                        let scheme = match item.kind {
+                            MediaKind::Movie => Some(ExternalIdScheme::Tmdb),
+                            MediaKind::Tv => Some(ExternalIdScheme::Tvdb),
+                            _ => None,
+                        };
+                        if let Some(scheme) = scheme {
+                            ids.push((scheme, id.to_string()));
+                        }
+                    }
+                }
+                LookupEntry {
+                    id: item.id,
+                    title: crate::canonical_title_key(&item.title),
+                    year: item
+                        .year
+                        .or_else(|| crate::parse_title_and_year(&item.title).1),
+                    ids,
+                }
+            })
+            .collect()
+    }
+
+    /// Repeat the lookup at add time so stale search results cannot create duplicates.
+    pub async fn lookup_catalog_target(
+        &self,
+        kind: MediaKind,
+        title: &str,
+        year: Option<u16>,
+        hints: &AddItemMetadataHints,
+    ) -> Result<Option<String>> {
+        kind.ensure_public_catalog()?;
+        let ids = lookup_ids(
+            hints.tmdb_id,
+            hints.tvdb_id,
+            hints.tvmaze_id,
+            hints.imdb_id.as_deref(),
+        );
+        let entries = self.lookup_entries(kind).await?;
+        Ok(lookup_target(&entries, title, year, &ids)?.map(ToOwned::to_owned))
+    }
+
     pub async fn metadata_lookup(
         &self,
         kind: MediaKind,
         query: &str,
         year: Option<i32>,
     ) -> Result<Value> {
+        kind.ensure_public_catalog()?;
         let q = query.trim();
         if q.is_empty() {
             return Err(MonarrError::Parse("lookup query cannot be empty".into()));
         }
-        let existing_items = self.db.list_catalog_items(Some(kind)).await?;
-        let mut by_tmdb: HashMap<u64, String> = HashMap::new();
-        let mut by_tvmaze: HashMap<u64, String> = HashMap::new();
-        let mut by_tvdb: HashMap<u64, String> = HashMap::new();
-        let mut by_title: HashMap<String, String> = HashMap::new();
-        for it in &existing_items {
-            by_title.insert(it.title.to_ascii_lowercase(), it.id.clone());
-            if let Some(tid) = it.metadata_json.get("tmdb_id").and_then(Value::as_u64) {
-                by_tmdb.insert(tid, it.id.clone());
-            }
-            if let Some(mid) = it.metadata_json.get("tvmaze_id").and_then(Value::as_u64) {
-                by_tvmaze.insert(mid, it.id.clone());
-            }
-            if let Some(tvd) = it.metadata_json.get("tvdb_id").and_then(Value::as_u64) {
-                by_tvdb.insert(tvd, it.id.clone());
-            }
-        }
-
         let mut candidates: Vec<MetadataLookupCandidate> = Vec::new();
         let mut note: Option<String> = None;
 
-        if kind == MediaKind::Movie {
-            if let Some(tmdb) = self.tmdb_client() {
-                candidates = tmdb.search_movie(q, year).await?;
-            } else {
-                note = Some(
-                    "Configure `media.tmdb_api_key` in Settings -> Vault to enable live TMDB movie search and artwork."
-                        .to_string(),
-                );
+        match kind {
+            MediaKind::Movie => {
+                if let Some(tmdb) = self.tmdb_client() {
+                    candidates = tmdb.search_movie(q, year).await?;
+                } else {
+                    note = Some(
+                        "Configure `media.tmdb_api_key` in Settings -> Vault to enable live TMDB movie search and artwork."
+                            .to_string(),
+                    );
+                }
             }
-        } else {
-            // TV: combine TMDB (when key configured) and TVMaze (always available, zero key).
-            let mut tmdb_hits = if let Some(tmdb) = self.tmdb_client() {
-                tmdb.search_tv(q, year).await.unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            MediaKind::Tv => {
+                // TV: combine TMDB (when key configured) and TVMaze (always available, zero key).
+                let mut tmdb_hits = if let Some(tmdb) = self.tmdb_client() {
+                    tmdb.search_tv(q, year).await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
 
-            self.tvmaze_limiter.acquire().await;
-            let tvmaze_hits = match self.lookup_tvmaze(q).await {
-                Ok(Value::Array(arr)) => arr
-                    .into_iter()
-                    .filter_map(|row| {
-                        let show = row.get("show")?;
-                        let mid = show.get("id").and_then(Value::as_u64)?;
-                        let title = show.get("name").and_then(Value::as_str)?.trim().to_string();
-                        if title.is_empty() {
-                            return None;
-                        }
-                        let yr = show
-                            .get("premiered")
-                            .and_then(Value::as_str)
-                            .and_then(|s| s.get(..4))
-                            .and_then(|s| s.parse::<u16>().ok());
-                        if let Some(target_yr) = year {
-                            if yr.map(i32::from) != Some(target_yr) {
+                self.tvmaze_limiter.acquire().await;
+                let tvmaze_hits = match self.lookup_tvmaze(q).await {
+                    Ok(Value::Array(arr)) => arr
+                        .into_iter()
+                        .filter_map(|row| {
+                            let show = row.get("show")?;
+                            let mid = show.get("id").and_then(Value::as_u64)?;
+                            let title =
+                                show.get("name").and_then(Value::as_str)?.trim().to_string();
+                            if title.is_empty() {
                                 return None;
                             }
-                        }
-                        let tvdb_id = show.pointer("/externals/thetvdb").and_then(Value::as_u64);
-                        let imdb_id = show
-                            .pointer("/externals/imdb")
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned);
-                        let poster_url = show
-                            .pointer("/image/original")
-                            .or_else(|| show.pointer("/image/medium"))
-                            .and_then(Value::as_str)
-                            .map(|s| s.replace("http://", "https://"));
-                        let network = show
-                            .pointer("/network/name")
-                            .or_else(|| show.pointer("/webChannel/name"))
-                            .and_then(Value::as_str)
-                            .map(ToOwned::to_owned);
-                        let overview = show
-                            .get("summary")
-                            .and_then(Value::as_str)
-                            .map(strip_html_tags)
-                            .filter(|s| !s.is_empty());
-                        Some(MetadataLookupCandidate {
-                            kind: "tv".to_string(),
-                            title,
-                            year: yr,
-                            overview,
-                            network_or_studio: network,
-                            poster_url,
-                            fanart_url: None,
-                            provider: "tvmaze".to_string(),
-                            tmdb_id: None,
-                            tvdb_id,
-                            tvmaze_id: Some(mid),
-                            imdb_id,
-                            in_library: false,
-                            catalog_item_id: None,
+                            let yr = show
+                                .get("premiered")
+                                .and_then(Value::as_str)
+                                .and_then(|s| s.get(..4))
+                                .and_then(|s| s.parse::<u16>().ok());
+                            if let Some(target_yr) = year {
+                                if yr.map(i32::from) != Some(target_yr) {
+                                    return None;
+                                }
+                            }
+                            let tvdb_id =
+                                show.pointer("/externals/thetvdb").and_then(Value::as_u64);
+                            let imdb_id = show
+                                .pointer("/externals/imdb")
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let poster_url = show
+                                .pointer("/image/original")
+                                .or_else(|| show.pointer("/image/medium"))
+                                .and_then(Value::as_str)
+                                .map(|s| s.replace("http://", "https://"));
+                            let network = show
+                                .pointer("/network/name")
+                                .or_else(|| show.pointer("/webChannel/name"))
+                                .and_then(Value::as_str)
+                                .map(ToOwned::to_owned);
+                            let overview = show
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(strip_html_tags)
+                                .filter(|s| !s.is_empty());
+                            Some(MetadataLookupCandidate {
+                                kind: "tv".to_string(),
+                                title,
+                                year: yr,
+                                overview,
+                                network_or_studio: network,
+                                poster_url,
+                                fanart_url: None,
+                                provider: "tvmaze".to_string(),
+                                tmdb_id: None,
+                                tvdb_id,
+                                tvmaze_id: Some(mid),
+                                imdb_id,
+                                in_library: false,
+                                catalog_item_id: None,
+                            })
                         })
-                    })
-                    .take(10)
-                    .collect(),
-                _ => Vec::new(),
-            };
+                        .take(10)
+                        .collect(),
+                    _ => Vec::new(),
+                };
 
-            if tmdb_hits.is_empty() {
-                candidates = tvmaze_hits;
-            } else {
-                // Enrich TMDB hits with matching TVMaze IDs/networks and append unmatched TVMaze hits.
-                for t in &mut tmdb_hits {
-                    if let Some(m) = tvmaze_hits.iter().find(|mv| {
-                        mv.title.eq_ignore_ascii_case(&t.title)
-                            && (mv.year.is_none() || t.year.is_none() || mv.year == t.year)
-                    }) {
-                        t.tvmaze_id = m.tvmaze_id;
-                        t.tvdb_id = t.tvdb_id.or(m.tvdb_id);
-                        t.imdb_id = t.imdb_id.clone().or_else(|| m.imdb_id.clone());
-                        t.network_or_studio = t
-                            .network_or_studio
-                            .clone()
-                            .or_else(|| m.network_or_studio.clone());
-                        if t.poster_url.is_none() {
-                            t.poster_url = m.poster_url.clone();
+                if tmdb_hits.is_empty() {
+                    candidates = tvmaze_hits;
+                } else {
+                    // Enrich TMDB hits with matching TVMaze IDs/networks and append unmatched TVMaze hits.
+                    for t in &mut tmdb_hits {
+                        if let Some(m) = tvmaze_hits.iter().find(|mv| {
+                            mv.title.eq_ignore_ascii_case(&t.title)
+                                && (mv.year.is_none() || t.year.is_none() || mv.year == t.year)
+                        }) {
+                            t.tvmaze_id = m.tvmaze_id;
+                            t.tvdb_id = t.tvdb_id.or(m.tvdb_id);
+                            t.imdb_id = t.imdb_id.clone().or_else(|| m.imdb_id.clone());
+                            t.network_or_studio = t
+                                .network_or_studio
+                                .clone()
+                                .or_else(|| m.network_or_studio.clone());
+                            if t.poster_url.is_none() {
+                                t.poster_url = m.poster_url.clone();
+                            }
+                        }
+                    }
+                    candidates = tmdb_hits;
+                    for m in tvmaze_hits {
+                        let already = candidates.iter().any(|c| {
+                            c.title.eq_ignore_ascii_case(&m.title)
+                                && (c.year.is_none() || m.year.is_none() || c.year == m.year)
+                        });
+                        if !already {
+                            candidates.push(m);
                         }
                     }
                 }
-                candidates = tmdb_hits;
-                for m in tvmaze_hits {
-                    let already = candidates.iter().any(|c| {
-                        c.title.eq_ignore_ascii_case(&m.title)
-                            && (c.year.is_none() || m.year.is_none() || c.year == m.year)
-                    });
-                    if !already {
-                        candidates.push(m);
-                    }
-                }
+            }
+            _ => {
+                note = Some(format!(
+                    "Live metadata provider lookup is not supported for '{}' catalogs.",
+                    kind.as_str()
+                ));
             }
         }
 
-        for c in &mut candidates {
-            let matched = c
-                .tmdb_id
-                .and_then(|id| by_tmdb.get(&id))
-                .or_else(|| c.tvmaze_id.and_then(|id| by_tvmaze.get(&id)))
-                .or_else(|| c.tvdb_id.and_then(|id| by_tvdb.get(&id)))
-                .or_else(|| by_title.get(&c.title.to_ascii_lowercase()));
-            if let Some(cid) = matched {
-                c.in_library = true;
-                c.catalog_item_id = Some(cid.clone());
+        if !candidates.is_empty() {
+            let entries = self.lookup_entries(kind).await?;
+            for c in &mut candidates {
+                let ids = lookup_ids(c.tmdb_id, c.tvdb_id, c.tvmaze_id, c.imdb_id.as_deref());
+                // An ambiguous hit has no safe detail-page target. Add checks again
+                // and returns the policy error instead of silently picking one row.
+                c.catalog_item_id = lookup_target(&entries, &c.title, c.year, &ids)
+                    .ok()
+                    .flatten()
+                    .map(ToOwned::to_owned);
+                c.in_library = c.catalog_item_id.is_some();
             }
         }
 
@@ -763,10 +959,75 @@ impl MediaManager {
         }))
     }
 
+    /// A search add targets an existing provider identity when possible.
+    /// Keep network hydration outside the transaction and never replay it
+    /// against a different user's existing catalog record.
+    pub async fn add_search_item(
+        &self,
+        req: crate::AddCatalogRequest,
+        hints: AddItemMetadataHints,
+        bucket: Option<String>,
+        expected: Option<String>,
+    ) -> Result<(String, Option<String>, bool)> {
+        let item = self.prepare_item_with_hints(req, &hints)?;
+        let ids = lookup_ids(
+            hints.tmdb_id,
+            hints.tvdb_id,
+            hints.tvmaze_id,
+            hints.imdb_id.as_deref(),
+        );
+        let title = item.title.clone();
+        let year = item.year;
+        let existing = self
+            .db
+            .insert_search_item(&item, ids.clone(), bucket.clone(), move |items, refs| {
+                let entries = Self::lookup_entries_for(items, refs);
+                let matched = lookup_target(&entries, &title, year, &ids)?;
+                if expected.as_deref().is_some_and(|id| matched != Some(id)) {
+                    return Err(MonarrError::Policy(
+                        "search result no longer matches the selected catalog item".into(),
+                    ));
+                }
+                Ok(matched.map(ToOwned::to_owned))
+            })
+            .await?;
+        if let Some((id, original_bucket)) = existing {
+            return Ok((id, original_bucket, true));
+        }
+        let created = self.hydrate_new_item(item, hints).await?;
+        Ok((created.id, bucket, false))
+    }
+
     pub async fn add_item_with_hints(
         &self,
-        mut req: crate::AddCatalogRequest,
+        req: crate::AddCatalogRequest,
         hints: AddItemMetadataHints,
+    ) -> Result<CatalogItem> {
+        let item = self.prepare_item_with_hints(req, &hints)?;
+        self.db.upsert_catalog_item(&item).await?;
+        let ids = lookup_ids(
+            hints.tmdb_id,
+            hints.tvdb_id,
+            hints.tvmaze_id,
+            hints.imdb_id.as_deref(),
+        );
+        for (scheme, value) in ids {
+            let _ = self
+                .db
+                .upsert_external_id(&ExternalIdRef {
+                    catalog_item_id: item.id.clone(),
+                    scheme,
+                    value,
+                })
+                .await;
+        }
+        self.hydrate_new_item(item, hints).await
+    }
+
+    fn prepare_item_with_hints(
+        &self,
+        mut req: crate::AddCatalogRequest,
+        hints: &AddItemMetadataHints,
     ) -> Result<CatalogItem> {
         if req.external_id.is_none() {
             req.external_id = hints
@@ -777,21 +1038,20 @@ impl MediaManager {
                 .or_else(|| hints.imdb_id.as_ref().map(|id| format!("imdb:{id}")));
         }
 
-        let mut item = self.add_item(req).await?;
-        let mut changed = false;
+        let mut item = self.prepare_item(req)?;
         let is_movie = item.kind == MediaKind::Movie;
         let is_feed = item.kind == MediaKind::ChannelFeed;
         if let Some(obj) = item.metadata_json.as_object_mut() {
-            changed |= merge_u64_if_missing(obj, "tmdb_id", hints.tmdb_id);
-            changed |= merge_u64_if_missing(obj, "tvdb_id", hints.tvdb_id);
-            changed |= merge_u64_if_missing(obj, "tvmaze_id", hints.tvmaze_id);
-            changed |= merge_str_if_empty(obj, "imdb_id", hints.imdb_id.as_deref());
-            changed |= merge_str_if_empty(obj, "poster_url", hints.poster_url.as_deref());
-            changed |= merge_str_if_empty(obj, "fanart_url", hints.fanart_url.as_deref());
-            changed |= merge_str_if_empty(obj, "overview", hints.overview.as_deref());
+            merge_u64_if_missing(obj, "tmdb_id", hints.tmdb_id);
+            merge_u64_if_missing(obj, "tvdb_id", hints.tvdb_id);
+            merge_u64_if_missing(obj, "tvmaze_id", hints.tvmaze_id);
+            merge_str_if_empty(obj, "imdb_id", hints.imdb_id.as_deref());
+            merge_str_if_empty(obj, "poster_url", hints.poster_url.as_deref());
+            merge_str_if_empty(obj, "fanart_url", hints.fanart_url.as_deref());
+            merge_str_if_empty(obj, "overview", hints.overview.as_deref());
             let net_key = if is_movie { "studio" } else { "network" };
-            changed |= merge_str_if_empty(obj, net_key, hints.network_or_studio.as_deref());
-            changed |= merge_str_if_empty(obj, "feed_type", hints.feed_type.as_deref());
+            merge_str_if_empty(obj, net_key, hints.network_or_studio.as_deref());
+            merge_str_if_empty(obj, "feed_type", hints.feed_type.as_deref());
             let feed_is_yt = is_feed
                 && obj
                     .get("feed_type")
@@ -805,55 +1065,17 @@ impl MediaManager {
                 && obj.get("is_youtube").and_then(Value::as_bool) != Some(true)
             {
                 obj.insert("is_youtube".to_string(), json!(true));
-                changed = true;
             }
         }
-        if changed {
-            item.updated_at = Utc::now();
-            self.db.upsert_catalog_item(&item).await?;
-        }
+        Ok(item)
+    }
 
+    async fn hydrate_new_item(
+        &self,
+        item: CatalogItem,
+        hints: AddItemMetadataHints,
+    ) -> Result<CatalogItem> {
         let now = Utc::now();
-        if let Some(tid) = hints.tmdb_id {
-            let _ = self
-                .db
-                .upsert_external_id(&ExternalIdRef {
-                    catalog_item_id: item.id.clone(),
-                    scheme: ExternalIdScheme::Tmdb,
-                    value: tid.to_string(),
-                })
-                .await;
-        }
-        if let Some(tvdb) = hints.tvdb_id {
-            let _ = self
-                .db
-                .upsert_external_id(&ExternalIdRef {
-                    catalog_item_id: item.id.clone(),
-                    scheme: ExternalIdScheme::Tvdb,
-                    value: tvdb.to_string(),
-                })
-                .await;
-        }
-        if let Some(maze) = hints.tvmaze_id {
-            let _ = self
-                .db
-                .upsert_external_id(&ExternalIdRef {
-                    catalog_item_id: item.id.clone(),
-                    scheme: ExternalIdScheme::TvMaze,
-                    value: maze.to_string(),
-                })
-                .await;
-        }
-        if let Some(ref iid) = hints.imdb_id {
-            let _ = self
-                .db
-                .upsert_external_id(&ExternalIdRef {
-                    catalog_item_id: item.id.clone(),
-                    scheme: ExternalIdScheme::Imdb,
-                    value: iid.clone(),
-                })
-                .await;
-        }
         if let Some(ref p) = hints.poster_url {
             let src = if hints.tmdb_id.is_some() {
                 "tmdb"
@@ -954,6 +1176,8 @@ impl MediaManager {
         let mut terminal_miss = false;
 
         let (mut tmdb_id, tvdb_id, tvmaze_id, imdb_id) = resolve_external_ids(&item, &ext_ids);
+        #[cfg(not(feature = "tv"))]
+        let _ = tvmaze_id;
         let had_explicit_tmdb_id = tmdb_id.is_some();
 
         match item.kind {
@@ -977,7 +1201,7 @@ impl MediaManager {
                             .await
                         {
                             Ok(hits) => {
-                                tmdb_id = hits.first().and_then(|h| h.tmdb_id);
+                                tmdb_id = select_unique_tmdb_match(&item, &hits);
                             }
                             Err(err) => {
                                 transient_error = Some(err.to_string());
@@ -1014,39 +1238,41 @@ impl MediaManager {
                 }
             }
             MediaKind::Tv => {
-                let mut skip_tvmaze_for_unconfigured_fanart = false;
-                if !force && !has_tmdb && tvmaze_id.is_some() {
-                    let existing_art = self
-                        .db
-                        .list_catalog_artwork_for_item(&item.id)
-                        .await
-                        .unwrap_or_default();
-                    let has_poster_row = existing_art
-                        .iter()
-                        .any(|a| a.kind == "poster" && a.season_number == -1);
-                    let has_fanart_row = existing_art
-                        .iter()
-                        .any(|a| a.kind == "fanart" && a.season_number == -1);
-                    let (has_poster, _has_fanart, has_overview) =
-                        item_artwork_flags(&item, has_poster_row, has_fanart_row);
-                    // TVMaze never provides backdrop/fanart; avoid redundant polls when only TMDB fanart is missing.
-                    skip_tvmaze_for_unconfigured_fanart = has_poster && has_overview;
-                }
-
                 #[cfg(feature = "tv")]
-                if !skip_tvmaze_for_unconfigured_fanart {
-                    self.tvmaze_limiter.acquire().await;
-                    match self.refresh_single_tv_show_tvmaze(&item).await {
-                        Ok(ep_cnt) => {
-                            provider_used = Some("tvmaze".to_string());
-                            updated |= ep_cnt > 0;
-                            if let Ok(Some(fresh)) = self.db.get_catalog_item(&item.id).await {
-                                item = fresh;
+                {
+                    let mut skip_tvmaze_for_unconfigured_fanart = false;
+                    if !force && !has_tmdb && tvmaze_id.is_some() {
+                        let existing_art = self
+                            .db
+                            .list_catalog_artwork_for_item(&item.id)
+                            .await
+                            .unwrap_or_default();
+                        let has_poster_row = existing_art
+                            .iter()
+                            .any(|a| a.kind == "poster" && a.season_number == -1);
+                        let has_fanart_row = existing_art
+                            .iter()
+                            .any(|a| a.kind == "fanart" && a.season_number == -1);
+                        let (has_poster, _has_fanart, has_overview) =
+                            item_artwork_flags(&item, has_poster_row, has_fanart_row);
+                        // TVMaze never provides backdrop/fanart; avoid redundant polls when only TMDB fanart is missing.
+                        skip_tvmaze_for_unconfigured_fanart = has_poster && has_overview;
+                    }
+
+                    if !skip_tvmaze_for_unconfigured_fanart {
+                        self.tvmaze_limiter.acquire().await;
+                        match self.refresh_single_tv_show_tvmaze(&item).await {
+                            Ok(ep_cnt) => {
+                                provider_used = Some("tvmaze".to_string());
+                                updated |= ep_cnt > 0;
+                                if let Ok(Some(fresh)) = self.db.get_catalog_item(&item.id).await {
+                                    item = fresh;
+                                }
                             }
-                        }
-                        Err(MonarrError::NotFound(_)) => {}
-                        Err(err) => {
-                            transient_error = Some(err.to_string());
+                            Err(MonarrError::NotFound(_)) => {}
+                            Err(err) => {
+                                transient_error = Some(err.to_string());
+                            }
                         }
                     }
                 }
@@ -1079,7 +1305,7 @@ impl MediaManager {
                     if tmdb_id.is_none() && transient_error.is_none() {
                         match tmdb.search_tv(&item.title, item.year.map(i32::from)).await {
                             Ok(hits) => {
-                                tmdb_id = hits.first().and_then(|h| h.tmdb_id);
+                                tmdb_id = select_unique_tmdb_match(&item, &hits);
                             }
                             Err(err) => {
                                 if transient_error.is_none() {
@@ -1275,7 +1501,10 @@ impl MediaManager {
                 error: err,
                 min_backoff_secs: Some(EXPLICIT_NOT_FOUND_MIN_BACKOFF_SECS),
             }
-        } else if !has_tmdb && still_missing {
+        } else if matches!(item.kind, MediaKind::Movie | MediaKind::Tv)
+            && !has_tmdb
+            && still_missing
+        {
             MetadataSyncOutcome::DeferredTmdbUnconfigured
         } else if terminal_miss {
             let ext_after = self
@@ -1814,11 +2043,7 @@ impl MediaManager {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
             })?;
         let store = self.artwork_store()?;
-        let stored_rows = self
-            .db
-            .list_catalog_artwork_for_item(item_id)
-            .await
-            .unwrap_or_default();
+        let stored_rows = self.db.list_catalog_artwork_for_item(item_id).await?;
         let current_row = stored_rows
             .iter()
             .find(|r| r.kind == kind.as_str() && r.season_number == -1)
@@ -1828,7 +2053,9 @@ impl MediaManager {
         let mut seen_refs: HashSet<(String, String)> = HashSet::new();
 
         if let Some(ref cur) = current_row {
-            let preview = if matches!(cur.source.as_str(), "plex" | "sidecar") {
+            let preview = if cur.source == "sidecar" {
+                store.sign_url_full(item_id, kind.as_str(), -1, Some(&sidecar_selector(&cur.source_ref)))
+            } else if cur.source == "plex" {
                 store.sign_url_full(item_id, kind.as_str(), -1, Some(&cur.source))
             } else {
                 cur.source_ref.clone()
@@ -1860,12 +2087,12 @@ impl MediaManager {
                         out.push(ArtworkCandidateInfo {
                             source: "sidecar".to_string(),
                             kind: kind.as_str().to_string(),
-                            source_ref: sref,
+                        source_ref: sref.clone(),
                             preview_url: store.sign_url_full(
                                 item_id,
                                 kind.as_str(),
                                 -1,
-                                Some("sidecar"),
+                            Some(&sidecar_selector(&sref)),
                             ),
                             width: None,
                             height: None,
@@ -1930,24 +2157,31 @@ impl MediaManager {
             }
         }
 
-        // Live TMDB image list if key + tmdb_id present
-        let ext_ids = self.db.list_external_ids(item_id).await.unwrap_or_default();
-        let tmdb_id = ext_ids
-            .iter()
-            .find(|e| e.scheme == ExternalIdScheme::Tmdb)
-            .and_then(|e| e.value.parse::<u64>().ok())
-            .or_else(|| item.metadata_json.get("tmdb_id").and_then(Value::as_u64));
-        if let (Some(tmdb), Some(tid)) = (self.tmdb_client(), tmdb_id) {
-            if let Ok((posters, fanarts)) = tmdb.images(item.kind == MediaKind::Movie, tid).await {
-                let list = if kind == ArtworkKind::Fanart {
-                    fanarts
-                } else {
-                    posters
-                };
-                for cand in list {
-                    if seen_refs.insert(("tmdb".to_string(), cand.source_ref.clone())) {
-                        out.push(cand);
+        let mut provider_error = false;
+        // Live TMDB image list if key + tmdb_id present (movies and TV only).
+        if matches!(item.kind, MediaKind::Movie | MediaKind::Tv) {
+            let ext_ids = self.db.list_external_ids(item_id).await.unwrap_or_default();
+            let tmdb_id = ext_ids
+                .iter()
+                .find(|e| e.scheme == ExternalIdScheme::Tmdb)
+                .and_then(|e| e.value.parse::<u64>().ok())
+                .or_else(|| item.metadata_json.get("tmdb_id").and_then(Value::as_u64));
+            if let (Some(tmdb), Some(tid)) = (self.tmdb_client(), tmdb_id) {
+                if let Ok((posters, fanarts)) =
+                    tmdb.images(item.kind == MediaKind::Movie, tid).await
+                {
+                    let list = if kind == ArtworkKind::Fanart {
+                        fanarts
+                    } else {
+                        posters
+                    };
+                    for cand in list {
+                        if seen_refs.insert(("tmdb".to_string(), cand.source_ref.clone())) {
+                            out.push(cand);
+                        }
                     }
+                } else {
+                    provider_error = true;
                 }
             }
         }
@@ -1956,6 +2190,7 @@ impl MediaManager {
             "item_id": item_id,
             "title": item.title,
             "kind": kind.as_str(),
+            "provider_error": provider_error,
             "pinned": current_row.as_ref().is_some_and(|r| r.pinned),
             "candidates": out,
         }))
@@ -2003,6 +2238,9 @@ impl MediaManager {
             }
             "sidecar" => {
                 let cfg = self.media_cfg();
+                if !cfg.artwork_sidecar_read {
+                    return Err(MonarrError::Policy("local sidecar artwork reading is disabled".into()));
+                }
                 let files = self
                     .db
                     .list_media_files(Some(item.id.clone()))
@@ -2012,8 +2250,19 @@ impl MediaManager {
                 roots.push(cfg.tv_root);
                 roots.push(cfg.movie_root);
                 validate_path_within_roots(Path::new(sref), &roots)?;
+                read_sidecar_bytes(Path::new(sref))?;
             }
-            "plex" => {}
+            "plex" => {
+                let current = self.db.get_plex_item_for_catalog(item_id).await?;
+                let path = current.as_ref().and_then(|px| if kind == ArtworkKind::Fanart {
+                    px.art_path.as_deref()
+                } else {
+                    px.thumb_path.as_deref()
+                });
+                if path != Some(sref) {
+                    return Err(MonarrError::Policy("Plex artwork changed. Reload the choices.".into()));
+                }
+            }
             other => {
                 return Err(MonarrError::Parse(format!(
                     "unsupported artwork source '{other}'"
@@ -2095,16 +2344,15 @@ impl MediaManager {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        if src_ov.as_deref() == Some("plex") {
-            return plex_fetcher().await;
-        }
-
         let item =
             self.db.get_catalog_item(item_id).await?.ok_or_else(|| {
                 MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
             })?;
+        if src_ov.as_deref() == Some("plex") {
+            return plex_fetcher().await;
+        }
 
-        if src_ov.as_deref() == Some("sidecar") {
+        if let Some(selector) = src_ov.as_deref().filter(|src| *src == "sidecar" || src.starts_with("sidecar-")) {
             if !self.media_cfg().artwork_sidecar_read {
                 return Err(MonarrError::Policy(
                     "local sidecar artwork reading is disabled".into(),
@@ -2117,6 +2365,10 @@ impl MediaManager {
                 .unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
+                    if selector != "sidecar" && selector != sidecar_selector(&sc.to_string_lossy()) {
+                        continue;
+                    }
+                    validate_path_within_roots(&sc, &[dir])?;
                     return read_sidecar_bytes(&sc);
                 }
             }
@@ -2500,6 +2752,586 @@ mod tests {
         format!("http://{addr}/3")
     }
 
+    #[test]
+    fn lookup_target_prefers_provider_identity_and_distinguishes_remakes() {
+        let entries = vec![
+            LookupEntry {
+                id: "old".into(),
+                title: "shared title".into(),
+                year: Some(1990),
+                ids: lookup_ids(Some(1), None, None, None),
+            },
+            LookupEntry {
+                id: "new".into(),
+                title: "shared title".into(),
+                year: Some(2024),
+                ids: lookup_ids(Some(2), Some(3), None, Some("tt123")),
+            },
+        ];
+        let find = |title, year, ids: LookupIds| lookup_target(&entries, title, year, &ids);
+        assert_eq!(
+            find(
+                "Shared Title",
+                Some(1990),
+                lookup_ids(None, Some(3), None, None)
+            )
+            .unwrap(),
+            Some("new")
+        );
+        assert_eq!(
+            find(
+                "Alternate",
+                None,
+                lookup_ids(None, None, None, Some("TT123"))
+            )
+            .unwrap(),
+            Some("new")
+        );
+        assert_eq!(
+            find("Alternate", None, lookup_ids(None, Some(1), None, None)).unwrap(),
+            None
+        );
+        assert_eq!(
+            find("Shared Title (1990)", None, vec![]).unwrap(),
+            Some("old")
+        );
+        assert_eq!(find("Shared Title", Some(2010), vec![]).unwrap(), None);
+        assert_eq!(
+            find(
+                "Shared Title",
+                Some(2024),
+                lookup_ids(Some(9), None, None, None)
+            )
+            .unwrap(),
+            None
+        );
+        assert!(find("Shared Title", None, vec![]).is_err());
+    }
+
+    #[tokio::test]
+    async fn remakes_with_same_title_and_different_years_do_not_cross_wire_under_partial_refresh_or_lookup(
+    ) {
+        let app = Router::new()
+            .route(
+                "/3/search/movie",
+                get(|Query(q): Query<HashMap<String, String>>| async move {
+                    let yr = q.get("year").map(String::as_str);
+                    let mut results = Vec::new();
+                    if yr.is_none() || yr == Some("2021") {
+                        results.push(
+                            json!({"id": 438631, "title": "Dune", "release_date": "2021-09-15"}),
+                        );
+                    }
+                    if yr.is_none() || yr == Some("1984") {
+                        results.push(
+                            json!({"id": 841, "title": "Dune", "release_date": "1984-12-14"}),
+                        );
+                    }
+                    Json(json!({ "results": results }))
+                }),
+            )
+            .route(
+                "/3/movie/{id}",
+                get(|AxumPath(id): AxumPath<u64>| async move {
+                    let (date, imdb) = match id {
+                        841 => ("1984-12-14", "tt0087182"),
+                        438631 => ("2021-09-15", "tt1160419"),
+                        _ => return (StatusCode::NOT_FOUND, Json(json!({}))).into_response(),
+                    };
+                    Json(json!({
+                        "id": id,
+                        "title": "Dune",
+                        "release_date": date,
+                        "status": "Released",
+                        "external_ids": { "imdb_id": imdb }
+                    }))
+                    .into_response()
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let (db, _events, mgr) = make_test_manager(dir.path(), format!("http://{addr}/3"));
+        mgr.set_tmdb_api_key(Some(SecretString::new("tmdb-v3-test-key")));
+
+        let add_dune = |year| AddCatalogRequest {
+            kind: MediaKind::Movie,
+            title: "Dune".to_string(),
+            year: Some(year),
+            external_id: None,
+            quality_profile: None,
+            monitored: true,
+            root_path: None,
+        };
+        let dune_1984 = mgr.add_item(add_dune(1984)).await.unwrap();
+        let dune_2021 = mgr.add_item(add_dune(2021)).await.unwrap();
+
+        // Refreshing only the first film must leave the second without external IDs.
+        mgr.refresh_item_metadata(&dune_1984.id, true)
+            .await
+            .unwrap();
+        let got_1984 = db.get_catalog_item(&dune_1984.id).await.unwrap().unwrap();
+        let got_2021 = db.get_catalog_item(&dune_2021.id).await.unwrap().unwrap();
+        assert_eq!(got_1984.external_id.as_deref(), Some("tmdb:841"));
+        assert_eq!(got_2021.external_id, None);
+
+        // Yearless lookup should map each candidate to its own catalog item.
+        let lookup = mgr
+            .metadata_lookup(MediaKind::Movie, "Dune", None)
+            .await
+            .unwrap();
+        let cands = lookup["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 2);
+        let c_2021 = cands.iter().find(|c| c["tmdb_id"] == 438631).unwrap();
+        let c_1984 = cands.iter().find(|c| c["tmdb_id"] == 841).unwrap();
+        assert_eq!(c_2021["catalog_item_id"], dune_2021.id);
+        assert_eq!(c_1984["catalog_item_id"], dune_1984.id);
+
+        // An IMDb ID resolves the earlier film. The title alone remains ambiguous.
+        let imdb_hints = AddItemMetadataHints {
+            imdb_id: Some("tt0087182".to_string()),
+            ..Default::default()
+        };
+        let by_imdb = mgr
+            .lookup_catalog_target(MediaKind::Movie, "Dune", None, &imdb_hints)
+            .await
+            .unwrap();
+        assert_eq!(by_imdb.as_deref(), Some(dune_1984.id.as_str()));
+        let ambig = mgr
+            .lookup_catalog_target(
+                MediaKind::Movie,
+                "Dune",
+                None,
+                &AddItemMetadataHints::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(ambig, MonarrError::Policy(_)));
+    }
+
+    #[tokio::test]
+    async fn metadata_refresh_never_guesses_an_ambiguous_remake() {
+        let requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs_search = Arc::clone(&requests);
+        let reqs_detail = Arc::clone(&requests);
+
+        let app = Router::new()
+            .route(
+                "/3/search/movie",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let reqs = Arc::clone(&reqs_search);
+                    async move {
+                        let yr = q.get("year").map(String::as_str).unwrap_or("");
+                        reqs.lock()
+                            .unwrap()
+                            .push(format!("/3/search/movie?year={yr}"));
+                        // Return a newer remake first so naive first-hit selection would misbind 1984.
+                        Json(json!({
+                            "results": [
+                                {
+                                    "id": 438631,
+                                    "title": "Dune",
+                                    "release_date": "2021-09-15",
+                                    "overview": "Paul Atreides 2021.",
+                                    "poster_path": "/dune-2021.jpg"
+                                },
+                                {
+                                    "id": 841,
+                                    "title": "Dune",
+                                    "release_date": "1984-12-14",
+                                    "overview": "Paul Atreides 1984.",
+                                    "poster_path": "/dune-1984.jpg"
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/3/movie/{id}",
+                get(move |AxumPath(id): AxumPath<u64>| {
+                    let reqs = Arc::clone(&reqs_detail);
+                    async move {
+                        reqs.lock().unwrap().push(format!("/3/movie/{id}"));
+                        let (date, imdb) = match id {
+                            841 => ("1984-12-14", "tt0087182"),
+                            438631 => ("2021-09-15", "tt1160419"),
+                            _ => return (StatusCode::NOT_FOUND, Json(json!({}))).into_response(),
+                        };
+                        Json(json!({
+                            "id": id,
+                            "title": "Dune",
+                            "release_date": date,
+                            "status": "Released",
+                            "overview": format!("Detail {id}"),
+                            "external_ids": { "imdb_id": imdb }
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let (db, _events, mgr) = make_test_manager(dir.path(), format!("http://{addr}/3"));
+        mgr.set_tmdb_api_key(Some(SecretString::new("tmdb-v3-test-key")));
+
+        // 1. Unbound movie with year must prefer exact title + year over a wrong earlier hit.
+        let dune_1984 = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Dune".to_string(),
+                year: Some(1984),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        mgr.refresh_item_metadata(&dune_1984.id, true)
+            .await
+            .unwrap();
+        let got_1984 = db.get_catalog_item(&dune_1984.id).await.unwrap().unwrap();
+        assert_eq!(got_1984.external_id.as_deref(), Some("tmdb:841"));
+        assert_eq!(
+            got_1984
+                .metadata_json
+                .get("tmdb_id")
+                .and_then(Value::as_u64),
+            Some(841)
+        );
+        {
+            let recorded = requests.lock().unwrap();
+            assert!(recorded.contains(&"/3/search/movie?year=1984".to_string()));
+            assert!(recorded.contains(&"/3/movie/841".to_string()));
+            assert!(!recorded.contains(&"/3/movie/438631".to_string()));
+        }
+
+        // 2. Yearless same-title pair must not pick first, fetch detail, or write identity metadata.
+        requests.lock().unwrap().clear();
+        let mut ambiguous = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Dune".to_string(),
+                year: None,
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        ambiguous.metadata_json = json!({
+            "overview": "Operator curated summary",
+            "operator_note": "keep",
+            "excluded": true
+        });
+        db.upsert_catalog_item(&ambiguous).await.unwrap();
+        mgr.artwork_pin(
+            &ambiguous.id,
+            "poster",
+            "tmdb",
+            "https://image.tmdb.org/t/p/w342/operator-pinned.jpg",
+            -1,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let report = mgr
+            .refresh_item_metadata(&ambiguous.id, true)
+            .await
+            .unwrap();
+        assert!(!report.updated);
+        assert_eq!(report.provider_used, None);
+
+        let recorded_ambig = requests.lock().unwrap().clone();
+        assert_eq!(recorded_ambig, vec!["/3/search/movie?year=".to_string()]);
+
+        let got_ambig = db.get_catalog_item(&ambiguous.id).await.unwrap().unwrap();
+        assert_eq!(got_ambig.external_id, None);
+        assert_eq!(got_ambig.year, None);
+        assert!(got_ambig.metadata_json.get("tmdb_id").is_none());
+        assert!(got_ambig.metadata_json.get("imdb_id").is_none());
+        assert!(db
+            .list_external_ids(&ambiguous.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(got_ambig.title, "Dune");
+        assert_eq!(
+            got_ambig.metadata_json["overview"],
+            "Operator curated summary"
+        );
+        assert_eq!(got_ambig.metadata_json["operator_note"], "keep");
+        assert_eq!(got_ambig.metadata_json["excluded"], true);
+
+        let pinned_art = db
+            .get_catalog_artwork(&ambiguous.id, "poster", -1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pinned_art.pinned);
+        assert_eq!(
+            pinned_art.source_ref,
+            "https://image.tmdb.org/t/p/w342/operator-pinned.jpg"
+        );
+    }
+
+    #[test]
+    fn select_unique_tmdb_match_dedups_same_id_and_ignores_invalid_ids() {
+        let now = Utc::now();
+        let make_item = |kind, title: &str, year| CatalogItem {
+            id: "item-1".to_string(),
+            kind,
+            title: title.to_string(),
+            year,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".to_string(),
+            root_path: PathBuf::from("/media/item"),
+            status: "wanted".to_string(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let tmdb_hit = |kind: &str, title: &str, year, tmdb_id| MetadataLookupCandidate {
+            kind: kind.to_string(),
+            title: title.to_string(),
+            year,
+            overview: None,
+            network_or_studio: None,
+            poster_url: None,
+            fanart_url: None,
+            provider: "tmdb".to_string(),
+            tmdb_id,
+            tvdb_id: None,
+            tvmaze_id: None,
+            imdb_id: None,
+            in_library: false,
+            catalog_item_id: None,
+        };
+
+        let yearless_tv = make_item(MediaKind::Tv, "The Office", None);
+        // Duplicate results carrying the same valid TMDB ID represent one identity.
+        assert_eq!(
+            select_unique_tmdb_match(
+                &yearless_tv,
+                &[
+                    tmdb_hit("tv", "The Office", Some(2005), Some(2316)),
+                    tmdb_hit("tv", "The Office", Some(2005), Some(2316)),
+                ],
+            ),
+            Some(2316)
+        );
+        // Invalid IDs (None / 0) are ignored and cannot steal or poison a valid unique match.
+        assert_eq!(
+            select_unique_tmdb_match(
+                &yearless_tv,
+                &[
+                    tmdb_hit("tv", "The Office", Some(2001), None),
+                    tmdb_hit("tv", "The Office", Some(2001), Some(0)),
+                    tmdb_hit("tv", "The Office", Some(2005), Some(2316)),
+                ],
+            ),
+            Some(2316)
+        );
+        // Two distinct IDs with the same title and year remain ambiguous.
+        let dated_movie = make_item(MediaKind::Movie, "Dune", Some(1984));
+        assert_eq!(
+            select_unique_tmdb_match(
+                &dated_movie,
+                &[
+                    tmdb_hit("movie", "Dune", Some(1984), Some(841)),
+                    tmdb_hit("movie", "Dune", Some(1984), Some(842)),
+                ],
+            ),
+            None
+        );
+        // Contradictory remake year never cross-binds.
+        assert_eq!(
+            select_unique_tmdb_match(
+                &dated_movie,
+                &[tmdb_hit("movie", "Dune", Some(2021), Some(438631))],
+            ),
+            None
+        );
+        // Explicitly dated item never binds to a yearless search hit, even if it is the sole hit.
+        assert_eq!(
+            select_unique_tmdb_match(&dated_movie, &[tmdb_hit("movie", "Dune", None, Some(841))],),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn tv_metadata_refresh_disambiguates_remakes_and_skips_ambiguous_hits() {
+        let requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs_search = Arc::clone(&requests);
+        let reqs_detail = Arc::clone(&requests);
+
+        let app = Router::new()
+            .route(
+                "/3/search/tv",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let reqs = Arc::clone(&reqs_search);
+                    async move {
+                        let yr = q
+                            .get("first_air_date_year")
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        reqs.lock().unwrap().push(format!("/3/search/tv?year={yr}"));
+                        Json(json!({
+                            "results": [
+                                {
+                                    "id": 2996,
+                                    "name": "The Office",
+                                    "first_air_date": "2001-07-09",
+                                    "overview": "UK series."
+                                },
+                                {
+                                    "id": 2316,
+                                    "name": "The Office",
+                                    "first_air_date": "2005-03-24",
+                                    "overview": "US series."
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/3/tv/{id}",
+                get(move |AxumPath(id): AxumPath<u64>| {
+                    let reqs = Arc::clone(&reqs_detail);
+                    async move {
+                        reqs.lock().unwrap().push(format!("/3/tv/{id}"));
+                        let (date, tvdb, imdb) = match id {
+                            2996 => ("2001-07-09", 78107, "tt0290978"),
+                            2316 => ("2005-03-24", 73244, "tt0386676"),
+                            _ => return (StatusCode::NOT_FOUND, Json(json!({}))).into_response(),
+                        };
+                        Json(json!({
+                            "id": id,
+                            "name": "The Office",
+                            "first_air_date": date,
+                            "status": "Ended",
+                            "overview": format!("Detail {id}"),
+                            "external_ids": { "tvdb_id": tvdb, "imdb_id": imdb },
+                            "seasons": []
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route("/search/shows", get(|| async { Json(json!([])) }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let (db, _events, mgr) = make_test_manager(dir.path(), format!("http://{addr}/3"));
+        mgr.set_tmdb_api_key(Some(SecretString::new("tmdb-v3-test-key")));
+
+        let office_us = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "The Office".to_string(),
+                year: Some(2005),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        mgr.refresh_item_metadata(&office_us.id, true)
+            .await
+            .unwrap();
+        let got_us = db.get_catalog_item(&office_us.id).await.unwrap().unwrap();
+        assert_eq!(got_us.external_id, None);
+        assert_eq!(
+            got_us.metadata_json.get("tmdb_id").and_then(Value::as_u64),
+            Some(2316)
+        );
+        assert_eq!(
+            got_us.metadata_json.get("tvdb_id").and_then(Value::as_u64),
+            Some(73244)
+        );
+        assert_eq!(
+            got_us.metadata_json.get("imdb_id").and_then(Value::as_str),
+            Some("tt0386676")
+        );
+        let us_ext_ids = db.list_external_ids(&office_us.id).await.unwrap();
+        assert_eq!(us_ext_ids.len(), 3);
+        assert!(us_ext_ids
+            .iter()
+            .any(|e| e.scheme == ExternalIdScheme::Tmdb && e.value == "2316"));
+        assert!(us_ext_ids
+            .iter()
+            .any(|e| e.scheme == ExternalIdScheme::Tvdb && e.value == "73244"));
+        assert!(us_ext_ids
+            .iter()
+            .any(|e| e.scheme == ExternalIdScheme::Imdb && e.value == "tt0386676"));
+        {
+            let recorded = requests.lock().unwrap();
+            assert!(recorded.contains(&"/3/search/tv?year=2005".to_string()));
+            assert!(recorded.contains(&"/3/tv/2316".to_string()));
+            assert!(!recorded.contains(&"/3/tv/2996".to_string()));
+        }
+
+        requests.lock().unwrap().clear();
+        let office_ambig = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "The Office".to_string(),
+                year: None,
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        let report = mgr
+            .refresh_item_metadata(&office_ambig.id, true)
+            .await
+            .unwrap();
+        assert!(!report.updated);
+        assert_eq!(report.provider_used, None);
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec!["/3/search/tv?year=".to_string()]
+        );
+        let got_ambig = db
+            .get_catalog_item(&office_ambig.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_ambig.external_id, None);
+        assert_eq!(got_ambig.year, None);
+        assert!(got_ambig.metadata_json.get("tmdb_id").is_none());
+        assert!(got_ambig.metadata_json.get("tvdb_id").is_none());
+        assert!(got_ambig.metadata_json.get("imdb_id").is_none());
+        assert!(db
+            .list_external_ids(&office_ambig.id)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     #[tokio::test]
     async fn native_tmdb_movie_lookup_add_pin_sidecar_and_backoff_work() {
         let tmdb_url = mock_tmdb_server().await;
@@ -2650,6 +3482,24 @@ mod tests {
             .unwrap();
         assert_eq!(ct, "image/jpeg");
         assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        // A signed preview must resolve exactly its own sidecar, even when another
+        // file with the same name is already pinned on the item.
+        let selector = sidecar_selector(sidecar_path.to_str().unwrap());
+        let (preview, _) = mgr
+            .fetch_unified_artwork_bytes(&item.id, "fanart", -1, Some(&selector), false, || async {
+                Err(MonarrError::NotFound("no plex".into()))
+            })
+            .await
+            .unwrap();
+        assert_eq!(preview, bytes);
+        let other = sidecar_selector("/another/movie/fanart.jpg");
+        assert!(mgr
+            .fetch_unified_artwork_bytes(&item.id, "fanart", -1, Some(&other), false, || async {
+                Err(MonarrError::NotFound("no plex".into()))
+            })
+            .await
+            .is_err());
 
         // 6. Failure exponential backoff in metadata_sync_state
         let bad = mgr
@@ -2861,6 +3711,11 @@ mod tests {
         let events = EventBus::default();
         let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
         let transfers = TransferRouter::new(Default::default());
+        let tvmaze_base = tmdb_url
+            .trim_end_matches('/')
+            .strip_suffix("/3")
+            .unwrap_or_else(|| tmdb_url.trim_end_matches('/'))
+            .to_string();
         let cfg = MediaConfig {
             tv_root: dir.join("tv"),
             movie_root: dir.join("movies"),
@@ -2868,7 +3723,7 @@ mod tests {
             artwork_sidecar_read: false,
             ..Default::default()
         };
-        let mgr = MediaManager::new(
+        let mut mgr = MediaManager::new(
             cfg,
             ImportMode::Hardlink,
             db.clone(),
@@ -2877,6 +3732,7 @@ mod tests {
             transfers,
             events.clone(),
         );
+        mgr.tvmaze_test_base = Some(tvmaze_base);
         (db, events, mgr)
     }
 
@@ -3339,5 +4195,183 @@ mod tests {
             .unwrap();
         assert_eq!(ct, "image/png");
         assert!(bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]));
+    }
+
+    #[tokio::test]
+    async fn unsupported_catalog_metadata_lookup_never_queries_tv_providers() {
+        let requests: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let reqs_tv_search = Arc::clone(&requests);
+        let reqs_tvmaze = Arc::clone(&requests);
+        let reqs_fallback = Arc::clone(&requests);
+
+        let app = Router::new()
+            .route(
+                "/3/search/tv",
+                get(move || {
+                    let reqs = Arc::clone(&reqs_tv_search);
+                    async move {
+                        reqs.lock().unwrap().push("/3/search/tv".to_string());
+                        Json(json!({
+                            "results": [{
+                                "id": 95396,
+                                "name": "Severance",
+                                "first_air_date": "2022-02-18"
+                            }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/search/shows",
+                get(move || {
+                    let reqs = Arc::clone(&reqs_tvmaze);
+                    async move {
+                        reqs.lock().unwrap().push("/search/shows".to_string());
+                        Json(json!([{
+                            "show": {
+                                "id": 44933,
+                                "name": "Severance",
+                                "premiered": "2022-02-18"
+                            }
+                        }]))
+                    }
+                }),
+            )
+            .fallback(move |uri: axum::http::Uri| {
+                let reqs = Arc::clone(&reqs_fallback);
+                async move {
+                    reqs.lock().unwrap().push(uri.path().to_string());
+                    Json(json!({}))
+                }
+            });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let (db, _events, mgr) = make_test_manager(dir.path(), format!("http://{addr}/3"));
+        mgr.set_tmdb_api_key(Some(SecretString::new("tmdb-v3-test-key")));
+
+        for kind in [
+            MediaKind::Music,
+            MediaKind::Book,
+            MediaKind::Audiobook,
+            MediaKind::Comic,
+            MediaKind::Manga,
+            MediaKind::ChannelFeed,
+        ] {
+            let res = mgr
+                .metadata_lookup(kind, "Dune", None)
+                .await
+                .expect("unsupported kind lookup should return empty local response");
+            assert_eq!(res["kind"], kind.as_str());
+            assert!(
+                res["candidates"].as_array().unwrap().is_empty(),
+                "expected no TV/movie provider candidates for {:?}",
+                kind
+            );
+            assert!(
+                res["note"].as_str().is_some_and(|s| !s.is_empty()),
+                "expected explanatory note for {:?}",
+                kind
+            );
+        }
+
+        // Local catalog lookup and artwork_candidates for non-video items must not touch TV providers.
+        let mut book = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Book,
+                title: "Dune".to_string(),
+                year: Some(1965),
+                external_id: Some("12345".to_string()),
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        book.metadata_json = json!({ "tmdb_id": 95396 });
+        db.upsert_catalog_item(&book).await.unwrap();
+
+        let local_match = mgr
+            .lookup_catalog_target(
+                MediaKind::Book,
+                "Dune",
+                Some(1965),
+                &AddItemMetadataHints::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_match.as_deref(), Some(book.id.as_str()));
+
+        let art = mgr.artwork_candidates(&book.id, "poster").await.unwrap();
+        assert!(art["candidates"].as_array().unwrap().is_empty());
+
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "expected zero provider HTTP requests for unsupported catalogs, got: {:?}",
+            *requests.lock().unwrap()
+        );
+
+        // Existing TV behavior remains intact.
+        let tv_res = mgr
+            .metadata_lookup(MediaKind::Tv, "Severance", Some(2022))
+            .await
+            .unwrap();
+        assert!(!tv_res["candidates"].as_array().unwrap().is_empty());
+        let tv_reqs = requests.lock().unwrap().clone();
+        assert!(tv_reqs.contains(&"/3/search/tv".to_string()));
+        assert!(tv_reqs.contains(&"/search/shows".to_string()));
+    }
+
+    #[tokio::test]
+    async fn lookup_tvmaze_honors_loopback_test_base_and_rejects_non_loopback() {
+        let queries: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&queries);
+
+        let app = Router::new().route(
+            "/search/shows",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock()
+                        .unwrap()
+                        .push(q.get("q").cloned().unwrap_or_default());
+                    Json(json!([{
+                        "show": {
+                            "id": 44933,
+                            "name": "Severance",
+                            "premiered": "2022-02-18"
+                        }
+                    }]))
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let (_db, _events, mut mgr) = make_test_manager(dir.path(), format!("http://{addr}/3"));
+        mgr.tvmaze_test_base = Some(format!("http://{addr}/"));
+
+        let res = mgr.lookup_tvmaze("Severance").await.unwrap();
+        assert_eq!(res[0]["show"]["id"], 44933);
+        assert_eq!(queries.lock().unwrap().as_slice(), ["Severance"]);
+
+        mgr.tvmaze_test_base = Some("https://api.tvmaze.com".to_string());
+        let err = mgr.lookup_tvmaze("Severance").await.unwrap_err();
+        assert!(
+            matches!(err, MonarrError::Policy(_)),
+            "non-loopback tvmaze_test_base must be rejected, got {err}"
+        );
     }
 }

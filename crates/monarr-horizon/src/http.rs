@@ -174,6 +174,11 @@ impl PoliteHttpClient {
                 }
             };
 
+            // A 304 completes a conditional fetch. It has no redirect target.
+            if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                breaker.record_success();
+                return Ok(FetchOutcome::NotModified);
+            }
             if resp.status().is_redirection() {
                 if hop >= MAX_HORIZON_REDIRECT_HOPS {
                     let msg = format!(
@@ -214,10 +219,6 @@ impl PoliteHttpClient {
         })?;
 
         let status = resp.status();
-        if status == reqwest::StatusCode::NOT_MODIFIED {
-            breaker.record_success();
-            return Ok(FetchOutcome::NotModified);
-        }
         if !status.is_success() {
             let msg = format!(
                 "{source} HTTP {status} for {}",
@@ -384,7 +385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn polite_http_client_streams_body_cap_and_blocks_metadata_redirect() {
+    async fn polite_http_client_handles_unchanged_feeds_body_cap_and_unsafe_redirect() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         // Raw chunked HTTP/1.1 server (no Content-Length) that streams 256 KiB in 8 KiB chunks.
@@ -412,6 +413,19 @@ mod tests {
         });
 
         let app = Router::new()
+            .route(
+                "/unchanged",
+                get(|headers: axum::http::HeaderMap| async move {
+                    let etag = headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok());
+                    if etag == Some("\"weekly\"") {
+                        StatusCode::NOT_MODIFIED
+                    } else {
+                        StatusCode::OK
+                    }
+                }),
+            )
             .route(
                 "/redir-meta",
                 get(|| async {
@@ -468,6 +482,32 @@ mod tests {
             matches!(err_redir, MonarrError::Policy(_)),
             "expected Policy error on metadata redirect, got {err_redir:?}"
         );
+
+        // Repeated unchanged responses must never trip the source circuit breaker.
+        let db = Database::open_in_memory().unwrap();
+        client
+            .record_source_result(
+                &db,
+                "tvmaze",
+                Some("\"weekly\"".into()),
+                None,
+                Some(7),
+                None,
+            )
+            .await;
+        for _ in 0..4 {
+            let response = client
+                .get_text_with_policy(
+                    "tvmaze",
+                    &format!("http://{addr}/unchanged"),
+                    Some(&db),
+                    true,
+                    IpScopePolicy::AllowPrivateButBlockMetadata,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(response, FetchOutcome::NotModified));
+        }
 
         // Normal body succeeds and OnceLock entity/tag stripping works.
         let ok = client

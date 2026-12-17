@@ -205,6 +205,8 @@ async function launchChromeCdp(chromeBin) {
       "--disable-background-networking",
       "--disable-default-apps",
       "--no-first-run",
+      "--use-mock-keychain",
+      "--password-store=basic",
       "--remote-debugging-port=0",
       `--user-data-dir=${userDataDir}`,
       "about:blank",

@@ -11,7 +11,7 @@ use monarr_core::secret::SecretString;
 use monarr_core::{mask_secret_hint, SecretVault};
 use monarr_db::Database;
 use reqwest::Url;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -22,6 +22,8 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
+
+mod route;
 
 pub const EMAIL_KV_KEY: &str = "email_config";
 pub const EMAIL_PASSWORD_VAULT_KEY: &str = "email.password";
@@ -190,12 +192,44 @@ pub async fn load_email_config_from_db_with_vault(
     Ok(Some(cfg))
 }
 
-pub async fn save_email_config_to_db(db: &Database, cfg: &EmailConfig) -> Result<()> {
-    // Never write plaintext secrets into kv_settings.
-    let stored = StoredEmailConfig::from_config_redacted(cfg);
-    let val = serde_json::to_value(stored)
-        .map_err(|e| MonarrError::Parse(format!("failed to serialize email_config: {e}")))?;
-    db.set_kv(EMAIL_KV_KEY, &val).await
+// A failed settings write must not attach a newly sealed password to the
+// previous endpoint on restart. Seal before taking the database connection.
+async fn save_mail_account(
+    db: &Database,
+    vault: &SecretVault,
+    account_key: &'static str,
+    redacted: impl Serialize,
+    secrets: &[(&'static str, &'static str, Option<&SecretString>)],
+) -> Result<()> {
+    let payload = serde_json::to_string(&redacted)
+        .map_err(|e| MonarrError::Parse(format!("failed to serialize {account_key}: {e}")))?;
+    let mut slots = Vec::new();
+    for &(key, label, value) in secrets {
+        let sealed = if let Some(secret) = value.filter(|s| !s.is_empty()) {
+            let secret = secret.expose_secret();
+            Some((vault.seal(key, secret)?, mask_secret_hint(secret)))
+        } else {
+            None
+        };
+        slots.push((key, label, sealed));
+    }
+    db.with_conn(move |conn| {
+        let error = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+        let tx = conn.transaction().map_err(error)?;
+        for (key, label, sealed) in slots {
+            if let Some(((data, nonce), hint)) = sealed {
+                Database::upsert_vault_secret_on_conn(&tx, key, &data, &nonce, label, &hint)?;
+            } else {
+                tx.execute("DELETE FROM secrets_vault WHERE key=?1", [key]).map_err(error)?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO kv_settings(key,value_json,updated_at) VALUES(?1,?2,?3)
+             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+            monarr_db::rusqlite::params![account_key, payload, Utc::now().to_rfc3339()],
+        ).map_err(error)?;
+        tx.commit().map_err(error)
+    }).await
 }
 
 pub async fn save_email_config_to_db_with_vault(
@@ -203,53 +237,25 @@ pub async fn save_email_config_to_db_with_vault(
     vault: &SecretVault,
     cfg: &EmailConfig,
 ) -> Result<()> {
-    match cfg
-        .password
-        .as_ref()
-        .map(|s| s.expose_secret())
-        .filter(|s| !s.is_empty())
-    {
-        Some(pw) => {
-            let (ciphertext, nonce) = vault.seal(EMAIL_PASSWORD_VAULT_KEY, pw)?;
-            db.upsert_vault_secret(
+    save_mail_account(
+        db,
+        vault,
+        EMAIL_KV_KEY,
+        StoredEmailConfig::from_config_redacted(cfg),
+        &[
+            (
                 EMAIL_PASSWORD_VAULT_KEY,
-                &ciphertext,
-                &nonce,
                 "Email Account Password",
-                &mask_secret_hint(pw),
-            )
-            .await?;
-        }
-        None => {
-            let _ = db.delete_vault_secret(EMAIL_PASSWORD_VAULT_KEY).await?;
-        }
-    }
-
-    match cfg
-        .muddlemail_provision_token
-        .as_ref()
-        .map(|s| s.expose_secret())
-        .filter(|s| !s.is_empty())
-    {
-        Some(tok) => {
-            let (ciphertext, nonce) = vault.seal(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY, tok)?;
-            db.upsert_vault_secret(
+                cfg.password.as_ref(),
+            ),
+            (
                 EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY,
-                &ciphertext,
-                &nonce,
                 "MuddleMail Provision Token",
-                &mask_secret_hint(tok),
-            )
-            .await?;
-        }
-        None => {
-            let _ = db
-                .delete_vault_secret(EMAIL_MUDDLEMAIL_TOKEN_VAULT_KEY)
-                .await?;
-        }
-    }
-
-    save_email_config_to_db(db, cfg).await
+                cfg.muddlemail_provision_token.as_ref(),
+            ),
+        ],
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,44 +384,86 @@ pub async fn load_irc_bridge_config_from_db_with_vault(
     Ok(Some(cfg))
 }
 
-pub async fn save_irc_bridge_config_to_db(db: &Database, cfg: &IrcEmailBridgeConfig) -> Result<()> {
-    // Never write plaintext bridge password into kv_settings.
-    let stored = StoredIrcBridgeConfig::from_config_redacted(cfg);
-    let val = serde_json::to_value(stored)
-        .map_err(|e| MonarrError::Parse(format!("failed to serialize irc_email_bridge: {e}")))?;
-    db.set_kv(IRC_BRIDGE_KV_KEY, &val).await
-}
-
 pub async fn save_irc_bridge_config_to_db_with_vault(
     db: &Database,
     vault: &SecretVault,
     cfg: &IrcEmailBridgeConfig,
 ) -> Result<()> {
-    match cfg
-        .password
-        .as_ref()
-        .map(|s| s.expose_secret())
-        .filter(|s| !s.is_empty())
-    {
-        Some(pw) => {
-            let (ciphertext, nonce) = vault.seal(IRC_BRIDGE_PASSWORD_VAULT_KEY, pw)?;
-            db.upsert_vault_secret(
-                IRC_BRIDGE_PASSWORD_VAULT_KEY,
-                &ciphertext,
-                &nonce,
-                "IRC Email Bridge Password",
-                &mask_secret_hint(pw),
-            )
-            .await?;
-        }
-        None => {
-            let _ = db
-                .delete_vault_secret(IRC_BRIDGE_PASSWORD_VAULT_KEY)
-                .await?;
-        }
-    }
+    save_mail_account(
+        db,
+        vault,
+        IRC_BRIDGE_KV_KEY,
+        StoredIrcBridgeConfig::from_config_redacted(cfg),
+        &[(
+            IRC_BRIDGE_PASSWORD_VAULT_KEY,
+            "IRC Email Bridge Password",
+            cfg.password.as_ref(),
+        )],
+    )
+    .await
+}
 
-    save_irc_bridge_config_to_db(db, cfg).await
+fn retained(old: &Option<SecretString>, new: &Option<SecretString>) -> bool {
+    old.as_ref().is_some_and(|s| !s.is_empty()) && old == new
+}
+
+fn bridge_target_changed(old: &IrcEmailBridgeConfig, new: &IrcEmailBridgeConfig) -> bool {
+    old.bridge_address != new.bridge_address
+        || old.username.as_ref().or(old.bridge_address.as_ref())
+            != new.username.as_ref().or(new.bridge_address.as_ref())
+        || old.imap_host != new.imap_host
+        || old.imap_port != new.imap_port
+        || old.imap_tls != new.imap_tls
+        || old.smtp_host != new.smtp_host
+        || old.smtp_port != new.smtp_port
+        || old.smtp_tls != new.smtp_tls
+}
+
+fn email_target_changed(old: &EmailConfig, new: &EmailConfig) -> bool {
+    old.address != new.address
+        || old.username.as_ref().or(old.address.as_ref())
+            != new.username.as_ref().or(new.address.as_ref())
+        || old.incoming_protocol != new.incoming_protocol
+        || old.imap_host != new.imap_host
+        || old.imap_port != new.imap_port
+        || old.imap_tls != new.imap_tls
+        || old.pop3_host != new.pop3_host
+        || old.pop3_port != new.pop3_port
+        || old.pop3_tls != new.pop3_tls
+        || old.smtp_host != new.smtp_host
+        || old.smtp_port != new.smtp_port
+        || old.smtp_tls != new.smtp_tls
+}
+
+// Generic overlays strip secrets and can be replayed over a different base
+// after restart. Only the dedicated account controls persist a mailbox and
+// its credentials together.
+pub(crate) fn validate_mail_overlay(
+    current: &monarr_core::MonarrConfig,
+    candidate: &monarr_core::MonarrConfig,
+) -> Result<()> {
+    let (old, new) = (&current.email, &candidate.email);
+    let (bridge, next) = (&current.racer.irc_bridge, &candidate.racer.irc_bridge);
+    if email_target_changed(old, new)
+        || old.password != new.password
+        || old.muddlemail_url != new.muddlemail_url
+        || old.muddlemail_mcp_url != new.muddlemail_mcp_url
+        || old.muddlemail_provision_token != new.muddlemail_provision_token
+        || old.notify_to != new.notify_to
+        || bridge_target_changed(bridge, next)
+        || bridge.password != next.password
+        || bridge.notify_to != next.notify_to
+        || bridge.allowed_reply_senders != next.allowed_reply_senders
+        || bridge.trusted_authserv_id != next.trusted_authserv_id
+        || bridge.blocked_outbound_channels != next.blocked_outbound_channels
+        || (bridge.require_dkim_or_spf_pass && !next.require_dkim_or_spf_pass)
+    {
+        return Err(MonarrError::Policy(
+            "use the dedicated email or IRC bridge controls for mailbox and sender policy changes"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 pub fn merge_irc_bridge_config(
@@ -499,6 +547,19 @@ pub fn merge_irc_bridge_config(
     secret_update(&mut next.password, obj.get("password"));
     if next.username.is_none() && next.bridge_address.is_some() {
         next.username = next.bridge_address.clone();
+    }
+    if prev.require_dkim_or_spf_pass && !next.require_dkim_or_spf_pass
+        || prev.trusted_authserv_id.is_some()
+            && prev.trusted_authserv_id != next.trusted_authserv_id
+    {
+        return Err(MonarrError::Policy(
+            "cannot relax IRC sender authentication at runtime".into(),
+        ));
+    }
+    if retained(&prev.password, &next.password) && bridge_target_changed(prev, &next) {
+        return Err(MonarrError::Policy(
+            "changing the IRC bridge mailbox requires a new or cleared password".into(),
+        ));
     }
     Ok(next)
 }
@@ -608,7 +669,65 @@ fn opt_str_update(field: &mut Option<String>, val: Option<&Value>) {
     }
 }
 
+fn mail_port(value: &Value, key: &str) -> Result<u16> {
+    value
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0)
+        .ok_or_else(|| MonarrError::Parse(format!("{key} must be an integer from 1 to 65535")))
+}
+
 pub fn merge_email_config(prev: &EmailConfig, patch: &Value) -> Result<EmailConfig> {
+    let next = apply_email_fields(prev, patch)?;
+    validate_email_binding(prev, &next)?;
+    Ok(next)
+}
+
+fn validate_email_binding(prev: &EmailConfig, next: &EmailConfig) -> Result<()> {
+    if retained(&prev.password, &next.password) && email_target_changed(prev, next) {
+        return Err(MonarrError::Policy(
+            "changing the mailbox requires a new or cleared password".into(),
+        ));
+    }
+    if retained(
+        &prev.muddlemail_provision_token,
+        &next.muddlemail_provision_token,
+    ) {
+        validate_provision_target(
+            prev,
+            next.muddlemail_url.as_deref(),
+            next.muddlemail_mcp_url.as_deref(),
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_provision_target(
+    prev: &EmailConfig,
+    base: Option<&str>,
+    endpoint: Option<&str>,
+) -> Result<()> {
+    let previous_base = prev.muddlemail_url.as_deref();
+    let previous_endpoint = prev.muddlemail_mcp_url.as_deref();
+    if previous_base != base
+        || (previous_endpoint != endpoint
+            && previous_endpoint
+                .or(previous_base)
+                .map(resolve_muddlemail_mcp_url)
+                .transpose()?
+                != endpoint
+                    .or(base)
+                    .map(resolve_muddlemail_mcp_url)
+                    .transpose()?)
+    {
+        return Err(MonarrError::Policy(
+            "changing the MuddleMail service requires a new or cleared provisioning token".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_email_fields(prev: &EmailConfig, patch: &Value) -> Result<EmailConfig> {
     let Some(obj) = patch.as_object() else {
         return Err(MonarrError::Parse(
             "email config payload must be a JSON object".into(),
@@ -658,25 +777,22 @@ pub fn merge_email_config(prev: &EmailConfig, patch: &Value) -> Result<EmailConf
         next.incoming_protocol = p;
     }
     opt_str_update(&mut next.imap_host, obj.get("imap_host"));
-    if let Some(v) = obj.get("imap_port").and_then(Value::as_u64) {
-        next.imap_port =
-            u16::try_from(v).map_err(|_| MonarrError::Parse("imap_port out of range".into()))?;
+    if let Some(v) = obj.get("imap_port") {
+        next.imap_port = mail_port(v, "imap_port")?;
     }
     if let Some(v) = obj.get("imap_tls").and_then(Value::as_bool) {
         next.imap_tls = v;
     }
     opt_str_update(&mut next.pop3_host, obj.get("pop3_host"));
-    if let Some(v) = obj.get("pop3_port").and_then(Value::as_u64) {
-        next.pop3_port =
-            u16::try_from(v).map_err(|_| MonarrError::Parse("pop3_port out of range".into()))?;
+    if let Some(v) = obj.get("pop3_port") {
+        next.pop3_port = mail_port(v, "pop3_port")?;
     }
     if let Some(v) = obj.get("pop3_tls").and_then(Value::as_bool) {
         next.pop3_tls = v;
     }
     opt_str_update(&mut next.smtp_host, obj.get("smtp_host"));
-    if let Some(v) = obj.get("smtp_port").and_then(Value::as_u64) {
-        next.smtp_port =
-            u16::try_from(v).map_err(|_| MonarrError::Parse("smtp_port out of range".into()))?;
+    if let Some(v) = obj.get("smtp_port") {
+        next.smtp_port = mail_port(v, "smtp_port")?;
     }
     if let Some(v) = obj.get("smtp_tls").and_then(Value::as_bool) {
         next.smtp_tls = v;
@@ -789,12 +905,21 @@ async fn resolve_safe_mail_addrs(
     Ok(resolved)
 }
 
-async fn connect_mail_tcp(proto: &str, host: &str, port: u16) -> Result<TcpStream> {
-    let addrs = resolve_safe_mail_addrs(proto, host, port).await?;
-    timeout(IO_TIMEOUT, TcpStream::connect(addrs.as_slice()))
+async fn connect_mail_tcp(
+    proto: &str,
+    host: &str,
+    port: u16,
+    tls: bool,
+) -> Result<(TcpStream, Option<CertificateDer<'static>>)> {
+    let route = route::configured(proto, host, port, tls).await?;
+    let destination = route.as_ref().map(|r| r.address.to_string());
+    let addrs =
+        resolve_safe_mail_addrs(proto, destination.as_deref().unwrap_or(host), port).await?;
+    let tcp = timeout(IO_TIMEOUT, TcpStream::connect(addrs.as_slice()))
         .await
         .map_err(|_| MonarrError::Network(format!("{proto} connect timed out for {host}:{port}")))?
-        .map_err(|e| MonarrError::Network(format!("{proto} connect failed: {e}")))
+        .map_err(|e| MonarrError::Network(format!("{proto} connect failed: {e}")))?;
+    Ok((tcp, route.map(|r| r.leaf)))
 }
 
 pub fn parse_mcp_tool_response(raw: &str) -> Result<Value> {
@@ -994,6 +1119,11 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         })
         .ok_or_else(|| MonarrError::Parse("missing MuddleMail 'provision_token'".into()))?;
 
+    // Validate before sending the first authenticated request, including when
+    // the caller supplies a redacted placeholder or repeats the stored token.
+    if prev.muddlemail_provision_token.as_ref() == Some(&SecretString::new(&token)) {
+        validate_provision_target(prev, Some(&muddlemail_url), Some(&mcp_url))?;
+    }
     let http = monarr_kernel::HttpClientPool::try_shared()?.no_redirect_lan_safe();
 
     // 1. Check domain & create if not hosted yet.
@@ -1124,7 +1254,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
         }
     }
 
-    let mut next = merge_email_config(
+    let mut next = apply_email_fields(
         prev,
         &json!({
             "enabled": true,
@@ -1164,6 +1294,7 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
     if let Some(pw) = final_password.filter(|s| !s.is_empty()) {
         next.password = Some(SecretString::new(pw));
     }
+    validate_email_binding(prev, &next)?;
 
     let details = json!({
         "email": redacted_email_status(&next),
@@ -1178,8 +1309,18 @@ pub async fn provision_with_muddlemail(prev: &EmailConfig, req: &Value) -> Resul
     })
 }
 
-fn tls_connector() -> Result<TlsConnector> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+fn tls_connector(pin: Option<&CertificateDer<'static>>) -> Result<TlsConnector> {
+    let roots = if let Some(leaf) = pin {
+        // Normal rustls signature, time, usage and hostname checks still apply.
+        // The private endpoint trusts only the independently provisioned leaf.
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(leaf.clone())
+            .map_err(|_| MonarrError::Policy("invalid private mail TLS certificate".into()))?;
+        roots
+    } else {
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+    };
     let tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -1193,13 +1334,30 @@ fn tls_connector() -> Result<TlsConnector> {
 async fn connect_tls(
     host: &str,
     tcp: TcpStream,
+    pin: Option<CertificateDer<'static>>,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let server_name = ServerName::try_from(host.to_string())
+    let server_name = ServerName::try_from(host.trim().trim_end_matches('.').to_string())
         .map_err(|e| MonarrError::Parse(format!("invalid TLS hostname '{host}': {e}")))?;
-    timeout(IO_TIMEOUT, tls_connector()?.connect(server_name, tcp))
-        .await
-        .map_err(|_| MonarrError::Network(format!("TLS handshake timed out for {host}")))?
-        .map_err(|e| MonarrError::Network(format!("TLS handshake failed for {host}: {e}")))
+    let stream = timeout(
+        IO_TIMEOUT,
+        tls_connector(pin.as_ref())?.connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| MonarrError::Network(format!("TLS handshake timed out for {host}")))?
+    .map_err(|e| MonarrError::Network(format!("TLS handshake failed for {host}: {e}")))?;
+    if let Some(expected) = pin {
+        let leaf = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first());
+        if leaf != Some(&expected) {
+            return Err(MonarrError::Policy(
+                "private mail TLS certificate changed".into(),
+            ));
+        }
+    }
+    Ok(stream)
 }
 
 async fn read_line_timeout<R: AsyncRead + Unpin>(reader: &mut BufReader<R>) -> Result<String> {
@@ -1405,9 +1563,9 @@ pub async fn test_incoming_connection(cfg: &EmailConfig) -> Result<Value> {
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("pop3_host not configured".into()))?;
-        let tcp = connect_mail_tcp("POP3", host, cfg.pop3_port).await?;
+        let (tcp, pin) = connect_mail_tcp("POP3", host, cfg.pop3_port, cfg.pop3_tls).await?;
         if cfg.pop3_tls {
-            let tls_stream = connect_tls(host, tcp).await?;
+            let tls_stream = connect_tls(host, tcp, pin).await?;
             test_pop3_stream(tls_stream, host, cfg.pop3_port, true, username, password).await
         } else {
             test_pop3_stream(tcp, host, cfg.pop3_port, false, username, password).await
@@ -1418,9 +1576,9 @@ pub async fn test_incoming_connection(cfg: &EmailConfig) -> Result<Value> {
             .as_deref()
             .filter(|s| !s.is_empty())
             .ok_or_else(|| MonarrError::Parse("imap_host not configured".into()))?;
-        let tcp = connect_mail_tcp("IMAP", host, cfg.imap_port).await?;
+        let (tcp, pin) = connect_mail_tcp("IMAP", host, cfg.imap_port, cfg.imap_tls).await?;
         if cfg.imap_tls {
-            let tls_stream = connect_tls(host, tcp).await?;
+            let tls_stream = connect_tls(host, tcp, pin).await?;
             test_imap_stream(tls_stream, host, cfg.imap_port, true, username, password).await
         } else {
             test_imap_stream(tcp, host, cfg.imap_port, false, username, password).await
@@ -1667,10 +1825,10 @@ async fn connect_smtp_stream(
     ehlo_domain: &str,
 ) -> Result<(SmtpStream, bool)> {
     reject_crlf("SMTP EHLO domain", ehlo_domain)?;
-    let tcp = connect_mail_tcp("SMTP", smtp_host, smtp_port).await?;
+    let (tcp, pin) = connect_mail_tcp("SMTP", smtp_host, smtp_port, smtp_tls).await?;
 
     if smtp_tls && smtp_port == 465 {
-        let tls_stream = connect_tls(smtp_host, tcp).await?;
+        let tls_stream = connect_tls(smtp_host, tcp, pin).await?;
         Ok((SmtpStream::Tls(Box::new(tls_stream)), false))
     } else if smtp_tls {
         let (rd, mut wr) = tokio::io::split(tcp);
@@ -1681,7 +1839,7 @@ async fn connect_smtp_stream(
         write_all_timeout(&mut wr, b"STARTTLS\r\n").await?;
         smtp_expect(&mut reader, 220).await?;
         let tcp_reunited = reader.into_inner().unsplit(wr);
-        let tls_stream = connect_tls(smtp_host, tcp_reunited).await?;
+        let tls_stream = connect_tls(smtp_host, tcp_reunited, pin).await?;
         Ok((SmtpStream::Tls(Box::new(tls_stream)), true))
     } else {
         Ok((SmtpStream::Plain(tcp), false))
@@ -2325,10 +2483,10 @@ pub async fn fetch_unseen_imap_messages(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| MonarrError::Parse("irc_bridge password not configured".into()))?;
 
-    let tcp = connect_mail_tcp("IMAP", host, cfg.imap_port).await?;
+    let (tcp, pin) = connect_mail_tcp("IMAP", host, cfg.imap_port, cfg.imap_tls).await?;
 
     if cfg.imap_tls {
-        let tls_stream = connect_tls(host, tcp).await?;
+        let tls_stream = connect_tls(host, tcp, pin).await?;
         fetch_unseen_imap_stream(tls_stream, username, password).await
     } else {
         fetch_unseen_imap_stream(tcp, username, password).await
@@ -3183,10 +3341,33 @@ mod tests {
     }
 
     #[test]
+    fn merge_email_config_rejects_invalid_ports_instead_of_preserving_defaults() {
+        let base = EmailConfig::default();
+        for field in ["smtp_port", "imap_port", "pop3_port"] {
+            for bad in [
+                json!(0),
+                json!(-1),
+                json!(65536),
+                json!(2.5),
+                json!(""),
+                Value::Null,
+            ] {
+                assert!(merge_email_config(&base, &json!({ (field): bad })).is_err());
+            }
+            for good in [1, 65535] {
+                assert!(merge_email_config(&base, &json!({ (field): good })).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn merge_email_config_preserves_secrets_on_redacted_placeholder() {
         let base = EmailConfig {
             address: Some("monarr@getmonarr.com".into()),
             password: Some(SecretString::new("keep-me")),
+            incoming_protocol: "pop3".into(),
+            pop3_host: Some("pop.example.com".into()),
+            smtp_host: Some("smtp.example.com".into()),
             ..Default::default()
         };
         let patched = merge_email_config(
@@ -3205,6 +3386,95 @@ mod tests {
         assert_eq!(patched.incoming_protocol, "pop3");
         assert_eq!(patched.pop3_host.as_deref(), Some("pop.example.com"));
         assert_eq!(patched.password.unwrap().expose_secret(), "keep-me");
+    }
+
+    #[tokio::test]
+    async fn mail_binding_guard_rejects_redirects_before_network_io() {
+        let mut cfg = monarr_core::MonarrConfig::default();
+        cfg.email.password = Some(SecretString::new("saved"));
+        cfg.email.muddlemail_url = Some("https://mail.example".into());
+        cfg.email.muddlemail_provision_token = Some(SecretString::new("saved-token"));
+        cfg.racer.irc_bridge.password = Some(SecretString::new("saved-irc"));
+        cfg.racer.irc_bridge.trusted_authserv_id = Some("trusted.example".into());
+        for patch in [
+            json!({"imap_host":"changed.example","password":"[REDACTED]"}),
+            json!({"smtp_tls":false}),
+            json!({"pop3_port":1000}),
+            json!({"username":"other"}),
+            json!({"address":"other@example.com"}),
+            json!({"incoming_protocol":"pop3"}),
+            json!({"muddlemail_url":"https://other.example"}),
+            json!({"muddlemail_mcp_url":"https://other.example/mcp"}),
+        ] {
+            assert!(matches!(
+                merge_email_config(&cfg.email, &patch),
+                Err(MonarrError::Policy(_))
+            ));
+        }
+        let body = json!({"address":"a@example.com","muddlemail_mcp_url":"https://other.example/mcp",
+            "provision_token":"[REDACTED]"});
+        assert!(matches!(
+            provision_with_muddlemail(&cfg.email, &body).await,
+            Err(MonarrError::Policy(_))
+        ));
+        for patch in [
+            json!({"smtp_host":"changed.example"}),
+            json!({"imap_tls":false}),
+            json!({"bridge_address":"other@example.com"}),
+            json!({"trusted_authserv_id":null}),
+            json!({"require_dkim_or_spf_pass":false}),
+        ] {
+            assert!(matches!(
+                merge_irc_bridge_config(&cfg.racer.irc_bridge, &patch),
+                Err(MonarrError::Policy(_))
+            ));
+        }
+        let replacement = merge_email_config(
+            &cfg.email,
+            &json!({"imap_host":"changed.example","password":"replacement"}),
+        )
+        .unwrap();
+        assert_eq!(replacement.imap_host.as_deref(), Some("changed.example"));
+        let cleared = merge_irc_bridge_config(
+            &cfg.racer.irc_bridge,
+            &json!({"imap_host":"changed.example","password":null}),
+        )
+        .unwrap();
+        assert!(cleared.password.is_none());
+    }
+
+    #[tokio::test]
+    async fn mail_binding_guard_rolls_back_vault_on_failed_account_write() {
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+        let mut cfg = EmailConfig {
+            imap_host: Some("previous.example".into()),
+            password: Some(SecretString::new("first")),
+            ..Default::default()
+        };
+        save_email_config_to_db_with_vault(&db, &vault, &cfg)
+            .await
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_mail_write BEFORE UPDATE ON kv_settings
+                WHEN NEW.key='email_config' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+        .unwrap();
+        cfg.imap_host = Some("next.example".into());
+        cfg.password = Some(SecretString::new("next"));
+        assert!(save_email_config_to_db_with_vault(&db, &vault, &cfg)
+            .await
+            .is_err());
+        let original = load_email_config_from_db_with_vault(&db, &vault)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.imap_host.as_deref(), Some("previous.example"));
+        assert_eq!(original.password, Some(SecretString::new("first")));
     }
 
     #[test]

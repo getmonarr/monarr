@@ -4,7 +4,7 @@ use monarr_core::config::PostProcessWorkerConfig;
 use monarr_core::{
     EventBus, ModuleId, ModuleState, MonarrError, MonarrEvent, PostProcessJobKind, Result,
 };
-use monarr_db::rusqlite::{params, OptionalExtension, Row};
+use monarr_db::rusqlite::{params, OptionalExtension, Row, TransactionBehavior};
 use monarr_db::Database;
 use monarr_kernel::{
     AdmissionKind, AdmissionPermit, ContainerMemoryBudget, MemoryPressureLevel,
@@ -13,7 +13,7 @@ use monarr_kernel::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -21,11 +21,27 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+mod recipe;
+use recipe::PreflightOutcome;
+pub use recipe::{OutputManifest, OutputManifestEntry, PostProcessStage, StageProvenance};
+
 const MAX_BACKOFF_SECS: u64 = 6 * 3600;
 const BASE_BACKOFF_SECS: u64 = 30;
 const PROGRESS_THROTTLE_MS: u64 = 2_000;
 const REAPER_INTERVAL_SECS: u64 = 60;
 const SHUTDOWN_DRAIN_SECS: u64 = 10;
+/// Separator between the boot ID and the per-claim sequence stored in `lease_owner`.
+const CLAIM_OWNER_SEP: &str = "#claim-";
+static CLAIM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Unique lease owner for one claim (`<boot_id>#claim-<seq>`).
+///
+/// A boot ID alone cannot fence a same-boot claimant whose job was manually retried or
+/// reclaimed and then claimed again, because `attempts` resets and repeats.
+fn next_claim_owner(boot_id: &str) -> String {
+    let seq = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    format!("{boot_id}{CLAIM_OWNER_SEP}{seq}")
+}
 
 /// Canonical status values enforced by migration `0021` on `postprocess_jobs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,17 +71,33 @@ impl PostProcessJobStatus {
         }
     }
 
-    pub fn parse(raw: &str) -> Self {
+    /// Parses strictly canonical `postprocess_jobs` status names (`dry_run` maps to `Planned`).
+    pub fn parse_strict(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "planned" => Self::Planned,
-            "queued" => Self::Queued,
-            "running" => Self::Running,
-            "retry_wait" => Self::RetryWait,
-            "succeeded" | "done" | "completed" => Self::Succeeded,
-            "dead_letter" | "failed" | "error" => Self::DeadLetter,
-            "cancelled" | "canceled" => Self::Cancelled,
-            "blocked" => Self::Blocked,
-            _ => Self::Queued,
+            "planned" | "dry_run" => Some(Self::Planned),
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "retry_wait" => Some(Self::RetryWait),
+            "succeeded" => Some(Self::Succeeded),
+            "dead_letter" => Some(Self::DeadLetter),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            "blocked" => Some(Self::Blocked),
+            _ => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if let Some(canonical) = Self::parse_strict(raw) {
+            return canonical;
+        }
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "done" | "completed" | "completed_copy_on_write" | "completed_in_place" => {
+                Self::Succeeded
+            }
+            "failed" | "error" => Self::DeadLetter,
+            s if s.starts_with("planned") || s.starts_with("dry_run") => Self::Planned,
+            // Unknown or legacy mixed-mode strings (e.g. `queued_in_place`) never silently queue.
+            _ => Self::Blocked,
         }
     }
 
@@ -114,6 +146,12 @@ pub struct PostProcessJobRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+fn parse_claim_revision(lease_owner: Option<&str>) -> Option<u64> {
+    let raw = lease_owner?;
+    let (_, seq_str) = raw.rsplit_once(CLAIM_OWNER_SEP)?;
+    seq_str.parse::<u64>().ok()
+}
+
 impl PostProcessJobRecord {
     pub fn parsed_kind(&self) -> PostProcessJobKind {
         parse_job_kind(&self.job_kind)
@@ -129,6 +167,31 @@ impl PostProcessJobRecord {
                     .and_then(Value::as_bool)
             })
             .unwrap_or(false)
+    }
+
+    pub fn stage_provenance(&self) -> Result<Option<StageProvenance>> {
+        recipe::parse_provenance(&self.detail_json)
+    }
+
+    pub fn output_manifest(&self) -> Option<OutputManifest> {
+        if let Some(val) = self.result_json.get(recipe::RESULT_OUTPUT_MANIFEST_KEY) {
+            if let Ok(manifest) = recipe::validate_output_manifest_value(val) {
+                return Some(manifest);
+            }
+        }
+        self.stage_provenance()
+            .ok()
+            .flatten()
+            .and_then(|p| p.output_manifest)
+    }
+
+    pub fn claim_revision(&self) -> Option<u64> {
+        parse_claim_revision(self.lease_owner.as_deref()).or_else(|| {
+            self.stage_provenance()
+                .ok()
+                .flatten()
+                .and_then(|p| p.lease_revision)
+        })
     }
 }
 
@@ -150,6 +213,30 @@ pub struct EnqueuePostprocessJob {
 }
 
 impl EnqueuePostprocessJob {
+    /// Binds canonical deduplication identity `(source_revision, operation, policy_or_recipe_revision)`
+    /// into `detail_json` alongside a deterministic `dedup_key`.
+    pub fn with_dedup_identity(
+        mut self,
+        source_revision: impl Into<String>,
+        operation: impl Into<String>,
+        policy_or_recipe_revision: impl Into<String>,
+    ) -> Self {
+        let src = source_revision.into();
+        let op = operation.into();
+        let pol = policy_or_recipe_revision.into();
+        let key = Database::postprocess_dedup_key(&src, &op, &pol);
+        if self.detail_json.is_null() {
+            self.detail_json = json!({});
+        }
+        if let Some(obj) = self.detail_json.as_object_mut() {
+            obj.insert("source_revision".into(), Value::String(src));
+            obj.insert("operation".into(), Value::String(op));
+            obj.insert("policy_or_recipe_revision".into(), Value::String(pol));
+            obj.insert("dedup_key".into(), Value::String(key));
+        }
+        self
+    }
+
     pub fn new(
         id: impl Into<String>,
         module_id: impl Into<String>,
@@ -170,6 +257,32 @@ impl EnqueuePostprocessJob {
             force_requeue: false,
             next_run_at: None,
         }
+    }
+
+    pub fn set_stage_provenance(&mut self, provenance: &StageProvenance) -> Result<()> {
+        provenance.validate()?;
+        let val = serde_json::to_value(provenance).map_err(|e| {
+            MonarrError::Internal(format!("serialize stage provenance failed: {e}"))
+        })?;
+        if self.detail_json.is_null() {
+            self.detail_json = json!({});
+        }
+        let Some(obj) = self.detail_json.as_object_mut() else {
+            return Err(MonarrError::Policy(
+                "detail_json must be a JSON object to attach stage provenance".into(),
+            ));
+        };
+        obj.insert(recipe::PROVENANCE_KEY.to_string(), val);
+        Ok(())
+    }
+
+    pub fn with_stage_provenance(mut self, provenance: &StageProvenance) -> Result<Self> {
+        self.set_stage_provenance(provenance)?;
+        Ok(self)
+    }
+
+    pub fn stage_provenance(&self) -> Result<Option<StageProvenance>> {
+        recipe::parse_provenance(&self.detail_json)
     }
 }
 
@@ -224,15 +337,69 @@ pub enum JobOutcome {
 pub struct JobContext {
     pub db: Database,
     pub boot_id: String,
+    /// Per-claim lease owner fencing progress writes and completion for this execution.
+    pub lease_owner: String,
     pub job_id: String,
     pub cancel: CancellationToken,
     pub admission: SharedAdmissionController,
     pub budget: ContainerMemoryBudget,
+    module_id: String,
+    registry: Option<ModuleRegistry>,
     heavy_subprocess_sem: Arc<Semaphore>,
     last_progress_ms: Arc<AtomicU64>,
+    publish_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    media_file_id: Option<String>,
+    expected_input_digest: Option<String>,
+    expected_provenance: Option<Value>,
+    installed_in_claim: Arc<AtomicBool>,
+}
+
+fn is_module_enabled_in_registry(registry: Option<&ModuleRegistry>, module_id: &str) -> bool {
+    if let Some(reg) = registry {
+        if let Some(id) = ModuleId::parse(module_id) {
+            return reg.is_enabled_sync(id);
+        }
+    }
+    true
 }
 
 impl JobContext {
+    /// Return the monotonic claim sequence parsed from `lease_owner` (`<boot_id>#claim-<seq>`).
+    pub fn lease_revision(&self) -> Option<u64> {
+        parse_claim_revision(Some(&self.lease_owner))
+    }
+
+    /// Validate and attach an [`OutputManifest`] onto `result_json["output_manifest"]`.
+    pub fn attach_output_manifest(
+        mut result_json: Value,
+        manifest: &OutputManifest,
+    ) -> Result<Value> {
+        manifest.validate()?;
+        let manifest_val = serde_json::to_value(manifest)
+            .map_err(|e| MonarrError::Internal(format!("serialize output_manifest failed: {e}")))?;
+        if result_json.is_null() {
+            result_json = json!({});
+        }
+        let Some(obj) = result_json.as_object_mut() else {
+            return Err(MonarrError::Policy(
+                "result_json must be a JSON object to attach output_manifest".into(),
+            ));
+        };
+        obj.insert(recipe::RESULT_OUTPUT_MANIFEST_KEY.to_string(), manifest_val);
+        Ok(result_json)
+    }
+
+    /// Parse and validate `result_json["output_manifest"]` if present.
+    pub fn extract_output_manifest(result_json: &Value) -> Result<Option<OutputManifest>> {
+        let Some(val) = result_json.get(recipe::RESULT_OUTPUT_MANIFEST_KEY) else {
+            return Ok(None);
+        };
+        if val.is_null() {
+            return Ok(None);
+        }
+        recipe::validate_output_manifest_value(val).map(Some)
+    }
+
     /// Acquire the process-wide heavy subprocess permit (`alass`, `ffsubsync`, `ffmpeg`, `yt-dlp`).
     pub async fn acquire_heavy_subprocess_permit(&self) -> Result<OwnedSemaphorePermit> {
         Arc::clone(&self.heavy_subprocess_sem)
@@ -260,7 +427,223 @@ impl JobContext {
         {
             return Ok(());
         }
-        update_postprocess_progress(&self.db, &self.job_id, &self.boot_id, &progress).await
+        update_postprocess_progress(&self.db, &self.job_id, &self.lease_owner, &progress).await
+    }
+
+    fn is_module_enabled(&self) -> bool {
+        is_module_enabled_in_registry(self.registry.as_ref(), &self.module_id)
+    }
+
+    fn is_publish_allowed(&self) -> bool {
+        self.publish_check.as_ref().is_none_or(|check| check())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_publish_check(&self, check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        let mut next = self.clone();
+        next.publish_check = Some(match &self.publish_check {
+            Some(prev) => {
+                let prev = Arc::clone(prev);
+                Arc::new(move || prev() && check())
+            }
+            None => check,
+        });
+        next
+    }
+
+    /// Keep manual retry and lease reassignment out of the final install while
+    /// allowing the caller to persist DB state inside the guarded immediate transaction.
+    /// Stage, flush and verify content before entering the database actor.
+    pub async fn install_in_claim(
+        &self,
+        install: impl FnOnce(&monarr_db::rusqlite::Transaction<'_>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        if self.cancel.is_cancelled() || !self.is_module_enabled() || !self.is_publish_allowed() {
+            return Err(MonarrError::Policy("postprocess job lost its claim".into()));
+        }
+
+        let live_digest_guard = if let (Some(mf_id), Some(expected_raw)) = (
+            self.media_file_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            self.expected_input_digest.as_deref(),
+        ) {
+            let Some(expected_hex) = recipe::normalize_sha256_digest(expected_raw) else {
+                return Err(MonarrError::Policy(
+                    "invalid input_manifest_digest before install".into(),
+                ));
+            };
+            let Some((verified_file, revision)) =
+                self.db.verified_media_file_revision(mf_id).await?
+            else {
+                return Err(MonarrError::Policy(
+                    "media file revision unavailable before install".into(),
+                ));
+            };
+            if revision.sha256() != expected_hex {
+                return Err(MonarrError::Policy(
+                    "input_manifest_digest / source_sha256 mismatch before install".into(),
+                ));
+            }
+            Some((verified_file, revision, expected_hex))
+        } else {
+            None
+        };
+
+        let id = self.job_id.clone();
+        let owner = self.lease_owner.clone();
+        let cancel = self.cancel.clone();
+        let registry = self.registry.clone();
+        let module_id = self.module_id.clone();
+        let publish_check = self.publish_check.clone();
+        let expected_provenance = self.expected_provenance.clone();
+        let expected_input_digest = self.expected_input_digest.clone();
+        let installed_in_claim = Arc::clone(&self.installed_in_claim);
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let row: Option<(String, Option<String>, String)> = tx
+                    .query_row(
+                        "SELECT module_id, media_file_id, detail_json FROM postprocess_jobs
+                 WHERE id=?1 AND status='running' AND lease_owner=?2 AND dry_run=0
+                   AND julianday(lease_expires_at) > julianday('now')",
+                        params![id, owner],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let Some((row_module_id, row_media_file_id, row_detail_s)) = row else {
+                    return Err(MonarrError::Policy(
+                        "postprocess job lost its claim".into(),
+                    ));
+                };
+                if cancel.is_cancelled()
+                    || !is_module_enabled_in_registry(registry.as_ref(), &module_id)
+                    || !is_module_enabled_in_registry(registry.as_ref(), &row_module_id)
+                    || publish_check.as_ref().is_some_and(|check| !check())
+                {
+                    return Err(MonarrError::Policy(
+                        "postprocess job lost its claim".into(),
+                    ));
+                }
+
+                let row_detail: Value = serde_json::from_str(&row_detail_s).map_err(|e| {
+                    MonarrError::Policy(format!("invalid persisted detail_json: {e}"))
+                })?;
+                if let Some(ref exp_prov) = expected_provenance {
+                    if row_detail.get(recipe::PROVENANCE_KEY) != Some(exp_prov) {
+                        return Err(MonarrError::Policy(
+                            "postprocess stage provenance mutated before install".into(),
+                        ));
+                    }
+                }
+
+                let db_digest_guard = match live_digest_guard {
+                    Some((file, revision, exp_hex)) => {
+                        revision.check_current(&file)?;
+                        Some((file.id, exp_hex))
+                    },
+                    None => {
+                        let raw_digest = expected_input_digest
+                            .clone()
+                            .or_else(|| recipe::extract_expected_input_digest(&row_detail));
+                        match (
+                            row_media_file_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty()),
+                            raw_digest,
+                        ) {
+                            (Some(mf_id), Some(raw)) => {
+                                let Some(exp_hex) = recipe::normalize_sha256_digest(&raw) else {
+                                    return Err(MonarrError::Policy(
+                                        "invalid input_manifest_digest before install".into(),
+                                    ));
+                                };
+                                Some((mf_id.to_string(), exp_hex))
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+
+                if let Some((mf_id, exp_hex)) = db_digest_guard {
+                    if row_media_file_id.as_deref() != Some(mf_id.as_str()) {
+                        return Err(MonarrError::Policy(
+                            "postprocess media_file_id mutated before install".into(),
+                        ));
+                    }
+                    let current_sha: Option<String> = tx
+                        .query_row(
+                            "SELECT lower(hex(r.sha256))
+                             FROM media_files f
+                             JOIN catalog_items c ON c.id = f.catalog_item_id
+                             JOIN media_file_revisions r ON r.media_file_id = f.id
+                             WHERE f.id = ?1 AND f.superseded = 0 AND NOT monarr_restricted_kind(c.kind)",
+                            params![mf_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if current_sha.as_deref() != Some(exp_hex.as_str()) {
+                        return Err(MonarrError::Policy(
+                            "input_manifest_digest / source_sha256 changed before install".into(),
+                        ));
+                    }
+                }
+
+                install(&tx)?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                installed_in_claim.store(true, Ordering::Release);
+                Ok(())
+            })
+            .await
+    }
+
+    /// Keep manual retry and lease reassignment out of the final install.
+    /// Stage, flush and verify content before entering the database actor.
+    pub async fn install_if_claimed(
+        &self,
+        install: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        self.install_in_claim(move |_tx| install()).await
+    }
+
+    /// Return `true` only while cancellation has not fired, the assigned module remains enabled,
+    /// any claim-specific publish predicate holds, and this claim still owns an unexpired `running` row.
+    pub async fn is_claim_active(&self) -> bool {
+        if self.cancel.is_cancelled() || !self.is_module_enabled() || !self.is_publish_allowed() {
+            return false;
+        }
+        let id = self.job_id.clone();
+        let owner = self.lease_owner.clone();
+        let cancel = self.cancel.clone();
+        let registry = self.registry.clone();
+        let module_id = self.module_id.clone();
+        let publish_check = self.publish_check.clone();
+        self.db
+            .with_conn(move |conn| {
+                let active: Option<i64> = conn
+                    .query_row(
+                        "SELECT 1 FROM postprocess_jobs
+                         WHERE id = ?1 AND status = 'running' AND lease_owner = ?2
+                           AND julianday(lease_expires_at) > julianday('now')",
+                        params![id, owner],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(active.is_some()
+                    && !cancel.is_cancelled()
+                    && is_module_enabled_in_registry(registry.as_ref(), &module_id)
+                    && publish_check.as_ref().is_none_or(|check| check()))
+            })
+            .await
+            .unwrap_or(false)
     }
 }
 
@@ -269,6 +652,12 @@ impl JobContext {
 pub trait PostProcessJobHandler: Send + Sync {
     fn module_id(&self) -> &'static str;
     fn job_kinds(&self) -> &'static [&'static str];
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
+    fn is_enabled(&self) -> bool {
+        true
+    }
     fn max_concurrency(&self) -> usize {
         1
     }
@@ -283,6 +672,14 @@ pub trait PostProcessJobHandler: Send + Sync {
     }
     fn defer_during_plex_streams(&self) -> bool {
         false
+    }
+    /// A known external cooldown can only postpone work. It cannot grant
+    /// access, publish anything or mark a job successful.
+    async fn cooldown_before_verification(
+        &self,
+        _job: &PostProcessJobRecord,
+    ) -> Option<(Duration, &'static str)> {
+        None
     }
     async fn execute(&self, ctx: &JobContext, job: &PostProcessJobRecord) -> JobOutcome;
 }
@@ -336,6 +733,18 @@ const SELECT_JOB_COLUMNS: &str = "id, module_id, catalog_item_id, media_file_id,
     lease_owner, lease_expires_at, last_error, inode_lock_checked, dry_run,
     detail_json, result_json, created_at, updated_at";
 
+const VISIBLE_POSTPROCESS_JOB: &str = "NOT EXISTS (
+         SELECT 1 FROM catalog_items c
+         WHERE c.id = p.catalog_item_id
+           AND monarr_restricted_kind(c.kind)
+     )
+     AND NOT EXISTS (
+         SELECT 1 FROM media_files f
+         JOIN catalog_items c ON c.id = f.catalog_item_id
+         WHERE f.id = p.media_file_id
+           AND monarr_restricted_kind(c.kind)
+     )";
+
 fn map_postprocess_job_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<PostProcessJobRecord> {
     let status_s: String = row.get(5)?;
     let next_run_s: String = row.get(9)?;
@@ -372,6 +781,33 @@ fn map_postprocess_job_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<PostPro
     })
 }
 
+fn has_recipe_payload(detail_json: &Value) -> bool {
+    detail_json.get("recipe").is_some_and(|v| !v.is_null())
+        || detail_json
+            .get("_recipe_state")
+            .is_some_and(|v| !v.is_null())
+}
+
+fn detail_without_recipe_state(detail_json: &Value) -> Value {
+    match detail_json {
+        Value::Object(map) => {
+            let mut filtered = map.clone();
+            filtered.remove("_recipe_state");
+            Value::Object(filtered)
+        }
+        other => other.clone(),
+    }
+}
+
+fn same_recipe_payload(cur: &PostProcessJobRecord, spec: &EnqueuePostprocessJob) -> bool {
+    cur.module_id == spec.module_id
+        && cur.catalog_item_id == spec.catalog_item_id
+        && cur.media_file_id == spec.media_file_id
+        && cur.job_kind == spec.job_kind.as_str()
+        && detail_without_recipe_state(&cur.detail_json)
+            == detail_without_recipe_state(&spec.detail_json)
+}
+
 /// Idempotently enqueue or requeue a job in `postprocess_jobs`.
 ///
 /// - If an existing row is already `queued` or `running`, leaves it untouched (coalescing).
@@ -382,8 +818,27 @@ pub async fn enqueue_or_requeue_postprocess_job(
     db: &Database,
     spec: &EnqueuePostprocessJob,
 ) -> Result<PostProcessJobRecord> {
-    let s = spec.clone();
+    enqueue_guarded(db, spec, |_| Ok(())).await
+}
+
+/// Recovery callers must recheck their expected non-active job and source
+/// inside the same immediate transaction that changes the queue.
+pub(crate) async fn enqueue_guarded(
+    db: &Database,
+    spec: &EnqueuePostprocessJob,
+    guard: impl FnOnce(&monarr_db::rusqlite::Connection) -> Result<()> + Send + 'static,
+) -> Result<PostProcessJobRecord> {
+    recipe::validate_enqueue(spec)?;
+    let mut s = spec.clone();
     db.with_conn(move |conn| {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        guard(&tx)?;
+        recipe::validate_enqueue_dependencies(&tx, &s)?;
+        let (dedup_key_opt, normalized_detail) =
+            Database::normalize_postprocess_dedup_detail(s.job_kind.as_str(), &s.detail_json)?;
+        s.detail_json = normalized_detail;
         let now = Utc::now();
         let now_s = fmt_utc(now);
         let next_s = fmt_utc(s.next_run_at.unwrap_or(now));
@@ -395,23 +850,118 @@ pub async fn enqueue_or_requeue_postprocess_job(
         let detail_s = serde_json::to_string(&s.detail_json)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-        let existing: Option<PostProcessJobRecord> = conn
+        if let Some(ref dkey) = dedup_key_opt {
+            if !s.force_requeue {
+                let dedup_existing: Option<PostProcessJobRecord> = tx
+                    .query_row(
+                        &format!(
+                            "SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs
+                             WHERE json_extract(detail_json, '$.dedup_key') = ?1
+                               AND dry_run = ?2
+                               AND status IN ('queued','retry_wait','running','succeeded')
+                             LIMIT 1"
+                        ),
+                        params![dkey, i64::from(s.dry_run)],
+                        map_postprocess_job_row,
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                if let Some(found) = dedup_existing {
+                    tx.commit().map_err(|e| MonarrError::Database(e.to_string()))?;
+                    return Ok(found);
+                }
+            }
+        }
+
+        let existing: Option<(PostProcessJobRecord, String)> = tx
             .query_row(
-                &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
+                &format!("SELECT {SELECT_JOB_COLUMNS}, status FROM postprocess_jobs WHERE id = ?1"),
                 params![s.id],
-                map_postprocess_job_row,
+                |row| Ok((map_postprocess_job_row(row)?, row.get::<_, String>(21)?)),
             )
             .optional()
             .map_err(|e| MonarrError::Database(e.to_string()))?;
 
-        if let Some(cur) = existing {
-            if cur.status.is_active() {
+        if let Some((cur, raw_status)) = existing {
+            let either_recipe =
+                has_recipe_payload(&cur.detail_json) || has_recipe_payload(&s.detail_json);
+            if either_recipe {
+                if s.force_requeue {
+                    return Err(MonarrError::Policy(
+                        "force_requeue is not permitted for recipe postprocess jobs".into(),
+                    ));
+                }
+                if !same_recipe_payload(&cur, &s) {
+                    return Err(MonarrError::Policy(
+                        "cannot reuse or replace postprocess job id across different recipe payloads"
+                            .into(),
+                    ));
+                }
+                if cur.dry_run == s.dry_run {
+                    tx.commit().map_err(|e| MonarrError::Database(e.to_string()))?;
+                    return Ok(cur);
+                }
+                if cur.status == PostProcessJobStatus::Planned
+                    && raw_status == "planned"
+                    && cur.dry_run
+                    && !s.dry_run
+                    && cur.attempts == 0
+                    && cur.started_at.is_none()
+                    && cur.finished_at.is_none()
+                    && cur.detail_json.get("_recipe_state").is_none()
+                {
+                    let updated = tx
+                        .execute(
+                            "UPDATE postprocess_jobs
+                             SET status = 'queued',
+                                 dry_run = 0,
+                                 priority = ?2,
+                                 next_run_at = ?3,
+                                 detail_json = ?4,
+                                 updated_at = ?5
+                             WHERE id = ?1
+                               AND status = 'planned'
+                               AND dry_run = 1
+                               AND attempts = 0
+                               AND started_at IS NULL
+                               AND finished_at IS NULL",
+                            params![s.id, s.priority, next_s, detail_s, now_s],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if updated == 0 {
+                        return Err(MonarrError::Policy(
+                            "recipe postprocess job changed concurrently during planned-to-live upgrade"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    return Err(MonarrError::Policy(
+                        "cannot upgrade or alter existing recipe postprocess job".into(),
+                    ));
+                }
+            } else if cur.status.is_active() || (cur.status == PostProcessJobStatus::Succeeded && !s.force_requeue) {
+                let cur_dkey = cur.detail_json.get("dedup_key").and_then(Value::as_str);
+                if dedup_key_opt.as_deref() != cur_dkey && dedup_key_opt.is_some() && !s.force_requeue {
+                    return Err(MonarrError::Policy(
+                        "cannot reuse postprocess job id across different source/operation/policy revision"
+                            .into(),
+                    ));
+                }
+                tx.commit().map_err(|e| MonarrError::Database(e.to_string()))?;
                 return Ok(cur);
-            }
-            if !s.force_requeue {
-                // Allow upgrading a planned dry-run job into a queued live job when dry_run flips false.
-                if cur.status == PostProcessJobStatus::Planned && !s.dry_run {
-                    conn.execute(
+            } else if !s.force_requeue {
+                let cur_dkey = cur.detail_json.get("dedup_key").and_then(Value::as_str);
+                let matching_planned = raw_status == "planned"
+                    && cur.status == PostProcessJobStatus::Planned
+                    && cur.dry_run
+                    && !s.dry_run
+                    && cur.module_id == s.module_id
+                    && cur.catalog_item_id == s.catalog_item_id
+                    && cur.media_file_id == s.media_file_id
+                    && cur.job_kind == s.job_kind.as_str()
+                    && (dedup_key_opt.is_none() || cur_dkey.is_none() || dedup_key_opt.as_deref() == cur_dkey);
+                if matching_planned {
+                    tx.execute(
                         "UPDATE postprocess_jobs
                          SET status = 'queued',
                              dry_run = 0,
@@ -419,15 +969,21 @@ pub async fn enqueue_or_requeue_postprocess_job(
                              next_run_at = ?3,
                              detail_json = ?4,
                              updated_at = ?5
-                         WHERE id = ?1",
+                         WHERE id = ?1 AND status = 'planned' AND dry_run = 1",
                         params![s.id, s.priority, next_s, detail_s, now_s],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
+                } else if raw_status.starts_with("planned") && !s.dry_run {
+                    return Err(MonarrError::Policy(
+                        "refusing implicit activation of legacy or mismatched planned postprocess job"
+                            .into(),
+                    ));
                 } else {
+                    tx.commit().map_err(|e| MonarrError::Database(e.to_string()))?;
                     return Ok(cur);
                 }
             } else {
-                conn.execute(
+                tx.execute(
                     "UPDATE postprocess_jobs
                      SET module_id = ?2,
                          catalog_item_id = ?3,
@@ -468,7 +1024,22 @@ pub async fn enqueue_or_requeue_postprocess_job(
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             }
         } else {
-            conn.execute(
+            #[cfg(feature = "subtitles")]
+            if !s.dry_run && s.module_id == "subtitles"
+                && crate::postprocess::captions::is_caption_job(&s.detail_json)
+            {
+                if let (Some(item), Some(file), Some(lang)) = (
+                    s.catalog_item_id.as_deref(), s.media_file_id.as_ref(),
+                    s.detail_json["language"].as_str(),
+                ) {
+                    if crate::postprocess::captions::pending(&tx, item, lang)?.contains(file) {
+                        return Err(MonarrError::Policy(
+                            "Subtitles for this video and language are already queued.".into(),
+                        ));
+                    }
+                }
+            }
+            tx.execute(
                 "INSERT INTO postprocess_jobs (
                     id, module_id, catalog_item_id, media_file_id, job_kind, status,
                     priority, attempts, max_attempts, next_run_at,
@@ -493,12 +1064,15 @@ pub async fn enqueue_or_requeue_postprocess_job(
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         }
 
-        conn.query_row(
-            &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
-            params![s.id],
-            map_postprocess_job_row,
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))
+        let out = tx
+            .query_row(
+                &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
+                params![s.id],
+                map_postprocess_job_row,
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        tx.commit().map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(out)
     })
     .await
 }
@@ -510,7 +1084,11 @@ pub async fn get_postprocess_job(
     let id = job_id.to_string();
     db.with_conn(move |conn| {
         conn.query_row(
-            &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
+            &format!(
+                "SELECT {SELECT_JOB_COLUMNS}
+                 FROM postprocess_jobs p
+                 WHERE p.id = ?1 AND {VISIBLE_POSTPROCESS_JOB}"
+            ),
             params![id],
             map_postprocess_job_row,
         )
@@ -535,25 +1113,21 @@ pub async fn list_postprocess_jobs_filtered(
     let off = i64::try_from(offset).unwrap_or(0);
 
     db.with_conn(move |conn| {
-        let mut clauses = Vec::new();
+        let mut clauses = vec![VISIBLE_POSTPROCESS_JOB.to_string()];
         let mut bind: Vec<monarr_db::rusqlite::types::Value> = Vec::new();
         if let Some(m) = mod_f {
-            clauses.push(format!("module_id = ?{}", bind.len() + 1));
+            clauses.push(format!("p.module_id = ?{}", bind.len() + 1));
             bind.push(m.into());
         }
         if let Some(s) = st_f {
-            clauses.push(format!("status = ?{}", bind.len() + 1));
+            clauses.push(format!("p.status = ?{}", bind.len() + 1));
             bind.push(s.into());
         }
         if let Some(i) = item_f {
-            clauses.push(format!("catalog_item_id = ?{}", bind.len() + 1));
+            clauses.push(format!("p.catalog_item_id = ?{}", bind.len() + 1));
             bind.push(i.into());
         }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
         let lim_idx = bind.len() + 1;
         let off_idx = bind.len() + 2;
         bind.push(lim.into());
@@ -561,9 +1135,9 @@ pub async fn list_postprocess_jobs_filtered(
 
         let sql = format!(
             "SELECT {SELECT_JOB_COLUMNS}
-             FROM postprocess_jobs
+             FROM postprocess_jobs p
              {where_sql}
-             ORDER BY priority DESC, updated_at DESC, created_at ASC
+             ORDER BY p.priority DESC, p.updated_at DESC, p.created_at ASC
              LIMIT ?{lim_idx} OFFSET ?{off_idx}"
         );
         let mut stmt = conn
@@ -585,6 +1159,8 @@ pub async fn list_postprocess_jobs_filtered(
 }
 
 /// Reclaim stale `running` leases whose `lease_expires_at < now` (or optionally owned by a dead `boot_id`).
+///
+/// Per-claim owners of `current_boot_id` (`<boot_id>#claim-<seq>`) count as live, not foreign.
 pub async fn recover_stale_postprocess_leases(
     db: &Database,
     current_boot_id: &str,
@@ -592,6 +1168,7 @@ pub async fn recover_stale_postprocess_leases(
     include_foreign_owners: bool,
 ) -> Result<usize> {
     let boot = current_boot_id.to_string();
+    let boot_claim_prefix = format!("{current_boot_id}{CLAIM_OWNER_SEP}");
     let now_s = fmt_utc(now);
 
     db.with_conn(move |conn| {
@@ -603,7 +1180,8 @@ pub async fn recover_stale_postprocess_leases(
                 "SELECT id, attempts, max_attempts
                  FROM postprocess_jobs
                  WHERE status = 'running'
-                   AND (lease_expires_at IS NULL OR lease_expires_at < ?1 OR lease_owner IS NULL OR lease_owner != ?2)"
+                   AND (lease_expires_at IS NULL OR lease_expires_at < ?1 OR lease_owner IS NULL
+                        OR (lease_owner != ?2 AND substr(lease_owner, 1, length(?3)) != ?3))"
             } else {
                 "SELECT id, attempts, max_attempts
                  FROM postprocess_jobs
@@ -617,7 +1195,7 @@ pub async fn recover_stale_postprocess_leases(
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             };
             let rows = if include_foreign_owners {
-                stmt.query_map(params![now_s, boot], map_stale)
+                stmt.query_map(params![now_s, boot, boot_claim_prefix], map_stale)
             } else {
                 stmt.query_map(params![now_s], map_stale)
             }
@@ -647,8 +1225,9 @@ pub async fn recover_stale_postprocess_leases(
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             } else {
                 let backoff = compute_retry_backoff(eff_attempts, &job_id);
-                let next_run =
-                    now + ChronoDuration::from_std(backoff).unwrap_or_else(|_| ChronoDuration::seconds(30));
+                let next_run = now
+                    + ChronoDuration::from_std(backoff)
+                        .unwrap_or_else(|_| ChronoDuration::seconds(30));
                 tx.execute(
                     "UPDATE postprocess_jobs
                      SET status = 'retry_wait',
@@ -672,6 +1251,9 @@ pub async fn recover_stale_postprocess_leases(
 }
 
 /// Atomically claim the highest-priority due job for one of `eligible_modules`.
+///
+/// The returned record carries a unique per-claim `lease_owner`. Renewal, progress and
+/// completion must use that owner so a superseded claim of the same boot is fenced out.
 pub async fn claim_next_postprocess_job(
     db: &Database,
     eligible_modules: &[&str],
@@ -683,7 +1265,7 @@ pub async fn claim_next_postprocess_job(
         return Ok(None);
     }
     let mods: Vec<String> = eligible_modules.iter().map(|s| (*s).to_string()).collect();
-    let boot = boot_id.to_string();
+    let claim_owner = next_claim_owner(boot_id);
     let now_s = fmt_utc(now);
     let expires_s = fmt_utc(now + ChronoDuration::seconds(lease_ttl_secs.max(10)));
 
@@ -691,13 +1273,17 @@ pub async fn claim_next_postprocess_job(
         let mut placeholders = Vec::with_capacity(mods.len());
         let mut bind: Vec<monarr_db::rusqlite::types::Value> = Vec::with_capacity(mods.len() + 3);
         bind.push(now_s.into());
-        bind.push(boot.into());
+        bind.push(claim_owner.into());
         bind.push(expires_s.into());
         for m in mods {
             placeholders.push(format!("?{}", bind.len() + 1));
             bind.push(m.into());
         }
         let in_list = placeholders.join(", ");
+        // A busy or disabled module can own the entire backlog. Probe by
+        // module and due time first, then lazily walk the priority/age index
+        // only when an eligible module has work. Keep the dependency check
+        // and the claim in the same atomic statement.
         let sql = format!(
             "UPDATE postprocess_jobs
              SET status = 'running',
@@ -706,20 +1292,34 @@ pub async fn claim_next_postprocess_job(
                  lease_owner = ?2,
                  lease_expires_at = ?3,
                  updated_at = ?1
-             WHERE id = (
-                 SELECT id FROM postprocess_jobs
-                 WHERE status IN ('queued', 'retry_wait')
-                   AND dry_run = 0
-                   AND next_run_at <= ?1
-                   AND module_id IN ({in_list})
-                 ORDER BY priority DESC, created_at ASC
+             WHERE id = CASE WHEN EXISTS (
+                 SELECT 1 FROM postprocess_jobs INDEXED BY idx_postprocess_jobs_ready_module
+                 WHERE module_id IN ({in_list}) AND status IN ('queued', 'retry_wait')
+                   AND dry_run = 0 AND next_run_at <= ?1
+             ) THEN (
+                 SELECT cand.id FROM postprocess_jobs cand INDEXED BY idx_postprocess_jobs_claim_due_v2
+                 WHERE cand.status IN ('queued', 'retry_wait')
+                   AND cand.dry_run = 0
+                   AND cand.next_run_at <= ?1
+                   AND cand.module_id IN ({in_list})
+                   AND NOT (
+                       json_valid(cand.detail_json)
+                       AND json_type(cand.detail_json, '$._p09_provenance.depends_on_job_ids') = 'array'
+                       AND EXISTS (
+                           SELECT 1
+                           FROM json_each(cand.detail_json, '$._p09_provenance.depends_on_job_ids') dep
+                           JOIN postprocess_jobs pj ON pj.id = dep.value
+                           WHERE pj.status IN ('planned', 'queued', 'running', 'retry_wait')
+                       )
+                   )
+                 ORDER BY cand.priority DESC, cand.created_at ASC
                  LIMIT 1
-             )
+             ) END
              RETURNING {SELECT_JOB_COLUMNS}"
         );
 
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare_cached(&sql)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         stmt.query_row(
             monarr_db::rusqlite::params_from_iter(bind),
@@ -731,14 +1331,15 @@ pub async fn claim_next_postprocess_job(
     .await
 }
 
+/// Extend the lease only while `lease_owner` still holds the running claim.
 pub async fn renew_postprocess_lease(
     db: &Database,
     job_id: &str,
-    boot_id: &str,
+    lease_owner: &str,
     new_expires_at: DateTime<Utc>,
 ) -> Result<bool> {
     let id = job_id.to_string();
-    let boot = boot_id.to_string();
+    let boot = lease_owner.to_string();
     let exp_s = fmt_utc(new_expires_at);
     let now_s = fmt_utc(Utc::now());
 
@@ -748,7 +1349,12 @@ pub async fn renew_postprocess_lease(
                 "UPDATE postprocess_jobs
                  SET lease_expires_at = ?3,
                      updated_at = ?4
-                 WHERE id = ?1 AND status = 'running' AND lease_owner = ?2",
+                 WHERE id = ?1
+                   AND status = 'running'
+                   AND lease_owner = ?2
+                   AND dry_run = 0
+                   AND lease_expires_at IS NOT NULL
+                   AND julianday(lease_expires_at) > julianday(?4)",
                 params![id, boot, exp_s, now_s],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -760,11 +1366,11 @@ pub async fn renew_postprocess_lease(
 pub async fn update_postprocess_progress(
     db: &Database,
     job_id: &str,
-    boot_id: &str,
+    lease_owner: &str,
     result_json: &Value,
 ) -> Result<()> {
     let id = job_id.to_string();
-    let boot = boot_id.to_string();
+    let boot = lease_owner.to_string();
     let res_s =
         serde_json::to_string(result_json).map_err(|e| MonarrError::Database(e.to_string()))?;
     let now_s = fmt_utc(Utc::now());
@@ -774,7 +1380,12 @@ pub async fn update_postprocess_progress(
             "UPDATE postprocess_jobs
              SET result_json = ?3,
                  updated_at = ?4
-             WHERE id = ?1 AND status = 'running' AND lease_owner = ?2",
+             WHERE id = ?1
+               AND status = 'running'
+               AND lease_owner = ?2
+               AND dry_run = 0
+               AND lease_expires_at IS NOT NULL
+               AND julianday(lease_expires_at) > julianday(?4)",
             params![id, boot, res_s, now_s],
         )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -783,19 +1394,21 @@ pub async fn update_postprocess_progress(
     .await
 }
 
+/// Persist a completion. With `Some(lease_owner)` only that unexpired running claim
+/// can transition the row. Duplicate completion and expired leases return `Ok(false)`.
 pub async fn complete_postprocess_job(
     db: &Database,
     job_id: &str,
-    boot_id: Option<&str>,
+    lease_owner: Option<&str>,
     completion: PostprocessCompletion,
 ) -> Result<bool> {
     let id = job_id.to_string();
-    let boot = boot_id.map(str::to_string);
+    let boot = lease_owner.map(str::to_string);
     let now_s = fmt_utc(Utc::now());
 
     db.with_conn(move |conn| {
         let owner_clause = if boot.is_some() {
-            " AND lease_owner = ?4"
+            " AND status = 'running' AND lease_owner = ?4 AND dry_run = 0 AND lease_expires_at IS NOT NULL AND julianday(lease_expires_at) > julianday(?2)"
         } else {
             ""
         };
@@ -813,7 +1426,7 @@ pub async fn complete_postprocess_job(
                          last_error = NULL,
                          result_json = ?3,
                          updated_at = ?2
-                     WHERE id = ?1{owner_clause}"
+                     WHERE id = ?1 AND status NOT IN ('blocked', 'succeeded'){owner_clause}"
                 );
                 if let Some(ref b) = boot {
                     conn.execute(&sql, params![id, now_s, res_s, b])
@@ -839,7 +1452,7 @@ pub async fn complete_postprocess_job(
                              lease_expires_at = NULL,
                              last_error = ?5,
                              updated_at = ?2
-                         WHERE id = ?1 AND lease_owner = ?4"
+                         WHERE id = ?1 AND status = 'running' AND lease_owner = ?4 AND dry_run = 0 AND lease_expires_at IS NOT NULL AND julianday(lease_expires_at) > julianday(?2)"
                     );
                     conn.execute(&sql, params![id, now_s, next_s, b, error])
                 } else {
@@ -905,11 +1518,13 @@ pub async fn retry_postprocess_job_manual(
     let id = job_id.to_string();
     let now_s = fmt_utc(Utc::now());
     db.with_conn(move |conn| {
-        let updated = conn
+        let tx = conn
+            .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let updated = tx
             .execute(
                 "UPDATE postprocess_jobs
                  SET status = 'queued',
-                     dry_run = 0,
                      attempts = 0,
                      next_run_at = ?2,
                      started_at = NULL,
@@ -918,21 +1533,57 @@ pub async fn retry_postprocess_job_manual(
                      lease_expires_at = NULL,
                      last_error = NULL,
                      updated_at = ?2
-                 WHERE id = ?1",
+                 WHERE id = ?1
+                   AND status != 'planned'
+                   AND dry_run = 0
+                   AND NOT (
+                       json_valid(detail_json)
+                       AND (
+                           json_extract(detail_json, '$._recipe_state') IS NOT NULL
+                           OR json_extract(detail_json, '$.recipe') IS NOT NULL
+                       )
+                   )",
                 params![id, now_s],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         if updated == 0 {
-            return Err(MonarrError::NotFound(format!(
-                "postprocess job '{id}' not found"
-            )));
+            let existing: Option<(String, i64, String)> = tx
+                .query_row(
+                    "SELECT status, dry_run, detail_json FROM postprocess_jobs WHERE id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            return match existing {
+                None => Err(MonarrError::NotFound(format!(
+                    "postprocess job '{id}' not found"
+                ))),
+                Some((_, _, detail_s))
+                    if serde_json::from_str::<Value>(&detail_s)
+                        .ok()
+                        .as_ref()
+                        .is_some_and(has_recipe_payload) =>
+                {
+                    Err(MonarrError::Policy(format!(
+                        "cannot manually retry recipe postprocess job '{id}'"
+                    )))
+                }
+                Some(_) => Err(MonarrError::Policy(format!(
+                    "cannot manually retry planned/dry-run postprocess job '{id}'; submit an explicit live job instead"
+                ))),
+            };
         }
-        conn.query_row(
-            &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
-            params![id],
-            map_postprocess_job_row,
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))
+        let row = tx
+            .query_row(
+                &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
+                params![id],
+                map_postprocess_job_row,
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(row)
     })
     .await
 }
@@ -984,24 +1635,37 @@ pub async fn prune_old_postprocess_jobs(
     let keep = i64::try_from(max_rows.max(50)).unwrap_or(10_000);
 
     db.with_conn(move |conn| {
+        let preserve_recipe = "NOT (
+            json_valid(detail_json)
+            AND (
+                json_extract(detail_json, '$._recipe_state') IS NOT NULL
+                OR json_extract(detail_json, '$.recipe') IS NOT NULL
+            )
+        )";
         let mut deleted = conn
             .execute(
-                "DELETE FROM postprocess_jobs
-                 WHERE status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
-                   AND updated_at < ?1",
+                &format!(
+                    "DELETE FROM postprocess_jobs
+                     WHERE status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
+                       AND updated_at < ?1
+                       AND {preserve_recipe}"
+                ),
                 params![cutoff_s],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
 
         deleted += conn
             .execute(
-                "DELETE FROM postprocess_jobs
-                 WHERE id IN (
-                     SELECT id FROM postprocess_jobs
-                     WHERE status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
-                     ORDER BY updated_at DESC
-                     LIMIT -1 OFFSET ?1
-                 )",
+                &format!(
+                    "DELETE FROM postprocess_jobs
+                     WHERE id IN (
+                         SELECT id FROM postprocess_jobs
+                         WHERE status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
+                           AND {preserve_recipe}
+                         ORDER BY updated_at DESC
+                         LIMIT -1 OFFSET ?1
+                     )"
+                ),
                 params![keep],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -1028,6 +1692,13 @@ pub struct PostProcessWorker {
     events: Option<EventBus>,
     registry: Option<ModuleRegistry>,
     test_rss_override_bytes: Arc<AtomicI64>,
+}
+
+#[derive(Clone, Copy)]
+enum BusEventAction {
+    Continue,
+    Wake,
+    Closed,
 }
 
 impl PostProcessWorker {
@@ -1154,12 +1825,7 @@ impl PostProcessWorker {
     }
 
     fn is_module_enabled(&self, mod_id: &str) -> bool {
-        if let Some(ref reg) = self.registry {
-            if let Some(id) = ModuleId::parse(mod_id) {
-                return reg.is_enabled_sync(id);
-            }
-        }
-        true
+        is_module_enabled_in_registry(self.registry.as_ref(), mod_id)
     }
 
     fn has_any_enabled_handlers(&self) -> bool {
@@ -1168,8 +1834,8 @@ impl PostProcessWorker {
             Err(e) => e.into_inner(),
         };
         handlers_guard
-            .keys()
-            .any(|mod_id| self.is_module_enabled(mod_id))
+            .iter()
+            .any(|(mod_id, handler)| self.is_module_enabled(mod_id) && handler.is_enabled())
     }
 
     fn token_for_module(&self, root_cancel: &CancellationToken, mod_id: &str) -> CancellationToken {
@@ -1187,32 +1853,73 @@ impl PostProcessWorker {
         entry.child_token()
     }
 
+    fn reconcile_module_cancels_from_registry(&self) {
+        if self.registry.is_none() {
+            return;
+        }
+        let handlers_guard = match self.handlers.read() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let mut cancel_guard = self
+            .module_cancels
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        for mod_id in handlers_guard.keys() {
+            if self.is_module_enabled(mod_id) {
+                if let Some(id) = ModuleId::parse(mod_id) {
+                    cancel_guard.remove(&id);
+                }
+            }
+        }
+    }
+
     fn handle_bus_event(
         &self,
         ev: std::result::Result<MonarrEvent, tokio::sync::broadcast::error::RecvError>,
-    ) {
-        if let Ok(MonarrEvent::ModuleStateChanged { module, state, .. }) = ev {
-            match state {
-                ModuleState::Disabled | ModuleState::Stopping => {
-                    let mut guard = self
-                        .module_cancels
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if let Some(tok) = guard.remove(&module) {
-                        tok.cancel();
+    ) -> BusEventAction {
+        match ev {
+            Ok(MonarrEvent::ModuleStateChanged { module, state, .. }) => {
+                match state {
+                    ModuleState::Disabled | ModuleState::Stopping => {
+                        let mut guard = self
+                            .module_cancels
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(tok) = guard.remove(&module) {
+                            tok.cancel();
+                        }
                     }
+                    ModuleState::Running => {
+                        let mut guard = self
+                            .module_cancels
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&module);
+                        drop(guard);
+                        self.notify.notify_one();
+                        return BusEventAction::Wake;
+                    }
+                    _ => {}
                 }
-                ModuleState::Running => {
-                    let mut guard = self
-                        .module_cancels
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner());
-                    guard.remove(&module);
-                    drop(guard);
-                    self.notify.notify_one();
-                }
-                _ => {}
+                BusEventAction::Continue
             }
+            Ok(MonarrEvent::FileImported { .. }) => {
+                self.notify.notify_one();
+                BusEventAction::Wake
+            }
+            Ok(_) => BusEventAction::Continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                debug!(
+                    skipped,
+                    boot_id = %self.boot_id,
+                    "event bus lagged; resyncing module state and DB queue"
+                );
+                self.reconcile_module_cancels_from_registry();
+                self.notify.notify_one();
+                BusEventAction::Wake
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => BusEventAction::Closed,
         }
     }
 
@@ -1228,7 +1935,7 @@ impl PostProcessWorker {
         let plex_busy = self.is_plex_deferred();
         let mut eligible = Vec::new();
         for (mod_id, handler) in handlers_guard.iter() {
-            if !self.is_module_enabled(mod_id) {
+            if !self.is_module_enabled(mod_id) || !handler.is_enabled() {
                 continue;
             }
             let has_permits = sems_guard
@@ -1315,12 +2022,18 @@ impl PostProcessWorker {
         else {
             return Ok(None);
         };
+        let Some(owner) = job.lease_owner.clone() else {
+            return Err(MonarrError::Internal(format!(
+                "claimed postprocess job '{}' has no lease owner",
+                job.id
+            )));
+        };
 
         let Some(handler) = self.handler_for(&job.module_id) else {
             let _ = complete_postprocess_job(
                 &self.db,
                 &job.id,
-                Some(&self.boot_id),
+                Some(&owner),
                 PostprocessCompletion::DeadLetter {
                     error: format!("no handler registered for module '{}'", job.module_id),
                 },
@@ -1337,7 +2050,7 @@ impl PostProcessWorker {
             let _ = complete_postprocess_job(
                 &self.db,
                 &job.id,
-                Some(&self.boot_id),
+                Some(&owner),
                 PostprocessCompletion::RetryWait {
                     error: "module semaphore contended during claim".to_string(),
                     next_run_at: Utc::now(),
@@ -1357,7 +2070,7 @@ impl PostProcessWorker {
             let _ = complete_postprocess_job(
                 &self.db,
                 &job.id,
-                Some(&self.boot_id),
+                Some(&owner),
                 PostprocessCompletion::DeadLetter {
                     error: format!(
                         "module '{}' handler does not support job_kind '{}'",
@@ -1375,7 +2088,7 @@ impl PostProcessWorker {
             let _ = renew_postprocess_lease(
                 &self.db,
                 &job.id,
-                &self.boot_id,
+                &owner,
                 Utc::now() + ChronoDuration::seconds(exact_ttl),
             )
             .await;
@@ -1388,7 +2101,7 @@ impl PostProcessWorker {
                 let _ = complete_postprocess_job(
                     &self.db,
                     &job.id,
-                    Some(&self.boot_id),
+                    Some(&owner),
                     PostprocessCompletion::RetryWait {
                         error: "global semaphore contended".to_string(),
                         next_run_at: Utc::now(),
@@ -1402,9 +2115,9 @@ impl PostProcessWorker {
         Ok(Some((job, handler, global_permit, mod_permit)))
     }
 
-    async fn requeue_without_burning_attempt(&self, job_id: &str) {
+    async fn requeue_without_burning_attempt(&self, job_id: &str, lease_owner: &str) {
         let id = job_id.to_string();
-        let boot = self.boot_id.clone();
+        let boot = lease_owner.to_string();
         let now_s = fmt_utc(Utc::now());
         if let Err(e) = self
             .db
@@ -1429,29 +2142,65 @@ impl PostProcessWorker {
         }
     }
 
+    async fn media_revision_available(&self, job: &PostProcessJobRecord) -> bool {
+        let Some(id) = job.media_file_id.as_deref() else {
+            return true;
+        };
+        let Ok(Some(file)) = self.db.verified_media_file(id).await else {
+            return false;
+        };
+        job.catalog_item_id
+            .as_ref()
+            .is_none_or(|owner| owner == &file.catalog_item_id)
+    }
+
+    async fn verify_expected_input_digest_still_matches(
+        &self,
+        media_file_id: &str,
+        expected_raw: &str,
+    ) -> bool {
+        let Some(expected_hex) = recipe::normalize_sha256_digest(expected_raw) else {
+            return false;
+        };
+        matches!(self.db.verified_media_file_revision(media_file_id).await,
+            Ok(Some((_, revision))) if revision.sha256() == expected_hex)
+    }
+
     async fn execute_claimed_job(
         &self,
         job: PostProcessJobRecord,
         handler: Arc<dyn PostProcessJobHandler>,
         root_cancel: CancellationToken,
     ) {
+        let Some(owner) = job.lease_owner.clone() else {
+            warn!(job_id = %job.id, "refusing to execute postprocess job without a claim owner");
+            return;
+        };
         let job_cancel = self.token_for_module(&root_cancel, &job.module_id);
-        let ctx = JobContext {
+        let mut ctx = JobContext {
             db: self.db.clone(),
             boot_id: self.boot_id.clone(),
+            lease_owner: owner.clone(),
             job_id: job.id.clone(),
             cancel: job_cancel.clone(),
             admission: self.admission.clone(),
             budget: self.memory_monitor.budget().clone(),
+            module_id: job.module_id.clone(),
+            registry: self.registry.clone(),
             heavy_subprocess_sem: Arc::clone(&self.heavy_subprocess_sem),
             last_progress_ms: Arc::new(AtomicU64::new(0)),
+            publish_check: None,
+            media_file_id: job.media_file_id.clone(),
+            expected_input_digest: recipe::extract_expected_input_digest(&job.detail_json),
+            expected_provenance: job.detail_json.get(recipe::PROVENANCE_KEY).cloned(),
+            installed_in_claim: Arc::new(AtomicBool::new(false)),
         };
 
         let lease_ttl = handler.lease_ttl();
         let hb_interval = (lease_ttl / 3).max(Duration::from_secs(1));
         let hb_db = self.db.clone();
         let hb_job_id = job.id.clone();
-        let hb_boot_id = self.boot_id.clone();
+        let hb_owner = owner.clone();
         let hb_cancel = job_cancel.clone();
         let hb_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(hb_interval);
@@ -1461,7 +2210,9 @@ impl PostProcessWorker {
                     _ = hb_cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let exp = Utc::now() + ChronoDuration::from_std(lease_ttl).unwrap_or_else(|_| ChronoDuration::seconds(90));
-                        if let Ok(false) = renew_postprocess_lease(&hb_db, &hb_job_id, &hb_boot_id, exp).await {
+                        if let Ok(false) = renew_postprocess_lease(&hb_db, &hb_job_id, &hb_owner, exp).await {
+                            // The claim was revoked or superseded. Signal the handler to stop.
+                            hb_cancel.cancel();
                             break;
                         }
                     }
@@ -1469,42 +2220,230 @@ impl PostProcessWorker {
             }
         });
 
+        if let Some((retry_after, reason)) = handler.cooldown_before_verification(&job).await {
+            if !job_cancel.is_cancelled()
+                && self.is_module_enabled(&job.module_id)
+                && handler.is_enabled()
+                && ctx.is_claim_active().await
+            {
+                job_cancel.cancel();
+                let _ = hb_handle.await;
+                self.finalize_job_outcome(
+                    job,
+                    JobOutcome::Defer {
+                        reason: reason.into(),
+                        retry_after,
+                    },
+                )
+                .await;
+                return;
+            }
+        }
+
+        if !self.media_revision_available(&job).await {
+            job_cancel.cancel();
+            let _ = hb_handle.await;
+            self.finalize_job_outcome(
+                job,
+                JobOutcome::Blocked {
+                    reason: "media file revision unavailable before processing".into(),
+                },
+            )
+            .await;
+            return;
+        }
+        let capability_mismatch = match (job.stage_provenance(), handler.capabilities()) {
+            (Ok(Some(prov)), caps) if !caps.is_empty() => prov
+                .worker_capability
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .filter(|req| !caps.iter().any(|cap| cap.eq_ignore_ascii_case(req)))
+                .map(|req| format!("missing required worker capability '{req}'")),
+            (Err(e), _) => Some(e.to_string()),
+            _ => None,
+        };
+        if let Some(reason) = capability_mismatch {
+            job_cancel.cancel();
+            let _ = hb_handle.await;
+            self.finalize_job_outcome(job, JobOutcome::Blocked { reason })
+                .await;
+            return;
+        }
         let timeout_dur = handler.timeout_for(&job);
-        let aborted_by_disable = if !self.is_module_enabled(&job.module_id) {
+        let aborted_by_disable = if !self.is_module_enabled(&job.module_id) || !handler.is_enabled()
+        {
             true
+        } else if !ctx.is_claim_active().await {
+            job_cancel.cancel();
+            let _ = hb_handle.await;
+            self.finalize_job_outcome(
+                job,
+                JobOutcome::Retry {
+                    reason: "postprocess claim no longer active before handler execution".into(),
+                    retry_after: Some(Duration::from_secs(5)),
+                },
+            )
+            .await;
+            return;
         } else {
-            let exec_res = tokio::select! {
-                biased;
-                _ = job_cancel.cancelled(), if !root_cancel.is_cancelled() && !self.is_module_enabled(&job.module_id) => None,
-                res = tokio::time::timeout(timeout_dur, handler.execute(&ctx, &job)) => Some(res),
-            };
-            match exec_res {
-                None => true,
-                Some(Ok(_))
-                    if job_cancel.is_cancelled()
-                        && !root_cancel.is_cancelled()
-                        && !self.is_module_enabled(&job.module_id) =>
-                {
-                    true
-                }
-                Some(Ok(outcome)) => {
-                    job_cancel.cancel();
-                    let _ = hb_handle.await;
-                    self.finalize_job_outcome(job, outcome).await;
-                    return;
-                }
-                Some(Err(_)) => {
-                    job_cancel.cancel();
-                    let _ = hb_handle.await;
-                    self.finalize_job_outcome(
-                        job,
-                        JobOutcome::Retry {
-                            reason: format!("job timed out after {}s", timeout_dur.as_secs()),
-                            retry_after: None,
-                        },
-                    )
-                    .await;
-                    return;
+            let preflight_res = recipe::preflight(&ctx, &job).await;
+            if !root_cancel.is_cancelled()
+                && (!self.is_module_enabled(&job.module_id) || !handler.is_enabled())
+            {
+                true
+            } else {
+                match preflight_res {
+                    Ok(PreflightOutcome::Proceed {
+                        verified_source_sha256,
+                    }) => {
+                        ctx.installed_in_claim.store(false, Ordering::Release);
+                        if let Some(sha) = verified_source_sha256 {
+                            ctx.expected_input_digest = Some(sha);
+                        }
+                        if !ctx.is_claim_active().await {
+                            job_cancel.cancel();
+                            let _ = hb_handle.await;
+                            self.finalize_job_outcome(
+                                    job,
+                                    JobOutcome::Retry {
+                                        reason:
+                                            "postprocess claim no longer active before handler execution"
+                                                .into(),
+                                        retry_after: Some(Duration::from_secs(5)),
+                                    },
+                                )
+                                .await;
+                            return;
+                        }
+                        let exec_res = tokio::select! {
+                            biased;
+                            _ = job_cancel.cancelled(), if !root_cancel.is_cancelled() && (!self.is_module_enabled(&job.module_id) || !handler.is_enabled()) => None,
+                            res = tokio::time::timeout(timeout_dur, handler.execute(&ctx, &job)) => Some(res),
+                        };
+                        match exec_res {
+                            None => true,
+                            Some(Ok(_))
+                                if !root_cancel.is_cancelled()
+                                    && (!self.is_module_enabled(&job.module_id)
+                                        || !handler.is_enabled()) =>
+                            {
+                                true
+                            }
+                            Some(Ok(mut outcome)) => {
+                                if let JobOutcome::Succeeded { ref result_json } = outcome {
+                                    if let Some(manifest_val) =
+                                        result_json.get(recipe::RESULT_OUTPUT_MANIFEST_KEY)
+                                    {
+                                        if let Err(e) =
+                                            recipe::validate_output_manifest_value(manifest_val)
+                                        {
+                                            outcome = JobOutcome::Blocked {
+                                                reason: e.to_string(),
+                                            };
+                                        }
+                                    }
+                                }
+                                let outcome = if !self.media_revision_available(&job).await {
+                                    JobOutcome::Blocked {
+                                        reason: "media file revision changed during processing"
+                                            .into(),
+                                    }
+                                } else if matches!(outcome, JobOutcome::Succeeded { .. })
+                                    && !ctx.installed_in_claim.load(Ordering::Acquire)
+                                {
+                                    if let (Some(mf_id), Some(exp_raw)) = (
+                                        job.media_file_id
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty()),
+                                        ctx.expected_input_digest.as_deref(),
+                                    ) {
+                                        if self
+                                            .verify_expected_input_digest_still_matches(
+                                                mf_id, exp_raw,
+                                            )
+                                            .await
+                                        {
+                                            outcome
+                                        } else {
+                                            JobOutcome::Blocked {
+                                                    reason: "input_manifest_digest / source_sha256 changed during processing"
+                                                        .into(),
+                                                }
+                                        }
+                                    } else {
+                                        outcome
+                                    }
+                                } else {
+                                    outcome
+                                };
+                                if !root_cancel.is_cancelled()
+                                    && (!self.is_module_enabled(&job.module_id)
+                                        || !handler.is_enabled())
+                                {
+                                    true
+                                } else {
+                                    job_cancel.cancel();
+                                    let _ = hb_handle.await;
+                                    self.finalize_job_outcome(job, outcome).await;
+                                    return;
+                                }
+                            }
+                            Some(Err(_)) => {
+                                job_cancel.cancel();
+                                let _ = hb_handle.await;
+                                self.finalize_job_outcome(
+                                    job,
+                                    JobOutcome::Retry {
+                                        reason: format!(
+                                            "job timed out after {}s",
+                                            timeout_dur.as_secs()
+                                        ),
+                                        retry_after: None,
+                                    },
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(PreflightOutcome::Defer {
+                        reason,
+                        retry_after,
+                    }) => {
+                        job_cancel.cancel();
+                        let _ = hb_handle.await;
+                        self.finalize_job_outcome(
+                            job,
+                            JobOutcome::Defer {
+                                reason,
+                                retry_after,
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    Ok(PreflightOutcome::Block { reason }) => {
+                        job_cancel.cancel();
+                        let _ = hb_handle.await;
+                        self.finalize_job_outcome(job, JobOutcome::Blocked { reason })
+                            .await;
+                        return;
+                    }
+                    Err(_) => {
+                        warn!(job_id = %job.id, "recipe preflight failed");
+                        job_cancel.cancel();
+                        let _ = hb_handle.await;
+                        self.finalize_job_outcome(
+                            job,
+                            JobOutcome::Blocked {
+                                reason: "recipe preflight failed".into(),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
                 }
             }
         };
@@ -1517,7 +2456,7 @@ impl PostProcessWorker {
                 module_id = %job.module_id,
                 "module disabled while postprocess job was running; returning job to queued without burning attempts"
             );
-            self.requeue_without_burning_attempt(&job.id).await;
+            self.requeue_without_burning_attempt(&job.id, &owner).await;
         }
     }
 
@@ -1587,13 +2526,23 @@ impl PostProcessWorker {
                 | PostprocessCompletion::DeadLetter { .. }
                 | PostprocessCompletion::Blocked { .. }
         );
-        if let Err(e) =
-            complete_postprocess_job(&self.db, &job.id, Some(&self.boot_id), completion).await
-        {
-            warn!(job_id = %job.id, error = %e, "failed to persist postprocess job completion");
+        let Some(owner) = job.lease_owner.as_deref() else {
+            warn!(job_id = %job.id, "refusing unfenced postprocess completion without a claim owner");
+            return;
+        };
+        match complete_postprocess_job(&self.db, &job.id, Some(owner), completion).await {
+            Ok(true) => {}
+            // Discovery can revoke a running job while its handler is active, and a manual
+            // retry or reclaim can hand it to a newer claim of the same boot.
+            // A stale completion must not publish a success event.
+            Ok(false) => return,
+            Err(e) => {
+                warn!(job_id = %job.id, error = %e, "failed to persist postprocess job completion");
+                return;
+            }
         }
 
-        if is_terminal {
+        if is_terminal && !job.dry_run {
             if let Some(ref bus) = self.events {
                 let mod_enum = ModuleId::parse(&job.module_id).unwrap_or(ModuleId::MediaSubtitles);
                 bus.publish(MonarrEvent::PostProcessCompleted {
@@ -1644,7 +2593,9 @@ impl PostProcessWorker {
                             None => std::future::pending().await,
                         }
                     } => {
-                        self.handle_bus_event(ev);
+                        if matches!(self.handle_bus_event(ev), BusEventAction::Closed) {
+                            ev_rx = None;
+                        }
                     }
                 }
                 continue;
@@ -1679,7 +2630,10 @@ impl PostProcessWorker {
                         None => std::future::pending().await,
                     }
                 } => {
-                    self.handle_bus_event(ev);
+                    match self.handle_bus_event(ev) {
+                        BusEventAction::Closed => ev_rx = None,
+                        BusEventAction::Wake | BusEventAction::Continue => {}
+                    }
                 }
                 _ = poll_tick.tick() => {},
                 _ = reaper_tick.tick() => {
@@ -1807,6 +2761,18 @@ mod tests {
         let coalesced = worker.enqueue(&high_dup).await.unwrap();
         assert_eq!(coalesced.priority, 90);
 
+        // The whole backlog belongs to a module with no eligible slot.
+        assert!(claim_next_postprocess_job(
+            &db,
+            &["integrity", "archive"],
+            "other",
+            30,
+            Utc::now()
+        )
+        .await
+        .unwrap()
+        .is_none());
+
         let cancel = CancellationToken::new();
         assert!(worker.process_once(&cancel).await.unwrap());
         let j_high = get_postprocess_job(&db, "job-high").await.unwrap().unwrap();
@@ -1822,6 +2788,258 @@ mod tests {
         let j_dry = get_postprocess_job(&db, "job-dry").await.unwrap().unwrap();
         assert_eq!(j_dry.status, PostProcessJobStatus::Planned);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_revision_changed_during_handler_and_revokes_lease() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open_in_memory()?;
+        let path = dir.path().join("movie.mkv");
+        std::fs::write(&path, b"original")?;
+        let now = Utc::now();
+        let item = monarr_core::CatalogItem {
+            id: "movie".into(),
+            kind: monarr_core::MediaKind::Movie,
+            title: "Movie".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_owned(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let file = monarr_db::MediaFileEntry::discovered(
+            "movie",
+            path.clone(),
+            &std::fs::metadata(&path)?,
+        );
+        db.register_discovered_media(&[item], vec![file.clone()])
+            .await?;
+        let events = EventBus::default();
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        )
+        .with_events(events.clone());
+        struct Rewrite(std::path::PathBuf);
+        #[async_trait]
+        impl PostProcessJobHandler for Rewrite {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, _: &JobContext, _: &PostProcessJobRecord) -> JobOutcome {
+                let modified = std::fs::metadata(&self.0).unwrap().modified().unwrap();
+                std::fs::write(&self.0, b"replaced").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&self.0)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                JobOutcome::Succeeded {
+                    result_json: json!({"bad":true}),
+                }
+            }
+        }
+        worker.register_handler(Arc::new(Rewrite(path.clone())));
+        let mut spec = EnqueuePostprocessJob::new(
+            "revision",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        spec.catalog_item_id = Some("movie".into());
+        spec.media_file_id = Some(file.id);
+        worker.enqueue(&spec).await?;
+        assert!(worker.process_once(&CancellationToken::new()).await?);
+        let job = get_postprocess_job(&db, "revision").await?.unwrap();
+        assert_eq!(job.status, PostProcessJobStatus::Blocked);
+        assert!(job.lease_owner.is_none());
+        assert!(db.catalog_item_has_identity_hold("movie").await?);
+        assert!(
+            !complete_postprocess_job(
+                &db,
+                "revision",
+                Some(worker.boot_id()),
+                PostprocessCompletion::Succeeded {
+                    result_json: json!({})
+                }
+            )
+            .await?
+        );
+        assert!(!events
+            .recent(10)
+            .iter()
+            .any(|event| matches!(event, MonarrEvent::PostProcessCompleted { .. })));
+        assert_eq!(std::fs::read(&path)?, b"replaced");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_same_boot_claim_is_fenced_after_manual_retry() -> Result<()> {
+        struct GatedHandler {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait]
+        impl PostProcessJobHandler for GatedHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, _: &JobContext, _: &PostProcessJobRecord) -> JobOutcome {
+                self.started.notify_one();
+                self.release.notified().await;
+                JobOutcome::Succeeded {
+                    result_json: json!({ "claim": "stale" }),
+                }
+            }
+        }
+
+        let db = Database::open_in_memory()?;
+        let events = EventBus::default();
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        )
+        .with_boot_id("boot-fence")
+        .with_events(events.clone());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        worker.register_handler(Arc::new(GatedHandler {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        }));
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-fence",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ))
+            .await?;
+
+        // Claim A parks inside its handler.
+        let stale_run = {
+            let w = worker.clone();
+            tokio::spawn(async move { w.process_once(&CancellationToken::new()).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("stale claim should start its handler");
+        let stale = get_postprocess_job(&db, "job-fence").await?.unwrap();
+        let stale_owner = stale
+            .lease_owner
+            .clone()
+            .expect("running claim has an owner");
+
+        // Same-boot manual retry, then competing claim B.
+        retry_postprocess_job_manual(&db, "job-fence").await?;
+        let current =
+            claim_next_postprocess_job(&db, &["subtitles"], worker.boot_id(), 30, Utc::now())
+                .await?
+                .expect("retried job is claimable");
+        let current_owner = current
+            .lease_owner
+            .clone()
+            .expect("current claim has an owner");
+        assert_ne!(stale_owner, current_owner);
+        assert_eq!(
+            stale.attempts, current.attempts,
+            "attempts repeat after retry"
+        );
+
+        // Renewal, progress and failure from claim A are rejected.
+        let lease = Utc::now() + ChronoDuration::seconds(60);
+        assert!(!renew_postprocess_lease(&db, "job-fence", &stale_owner, lease).await?);
+        assert!(renew_postprocess_lease(&db, "job-fence", &current_owner, lease).await?);
+        update_postprocess_progress(&db, "job-fence", &stale_owner, &json!({ "claim": "stale" }))
+            .await?;
+        for failure in [
+            PostprocessCompletion::RetryWait {
+                error: "stale".into(),
+                next_run_at: Utc::now(),
+            },
+            PostprocessCompletion::DeadLetter {
+                error: "stale".into(),
+            },
+            PostprocessCompletion::Blocked {
+                reason: "stale".into(),
+            },
+        ] {
+            assert!(
+                !complete_postprocess_job(&db, "job-fence", Some(&stale_owner), failure).await?
+            );
+        }
+
+        // Startup orphan recovery keeps the live claim of the current boot.
+        assert_eq!(
+            recover_stale_postprocess_leases(&db, worker.boot_id(), Utc::now(), true).await?,
+            0
+        );
+
+        // Releasing claim A installs nothing and emits no completion event.
+        release.notify_one();
+        assert!(stale_run.await.expect("stale run joins")?);
+        let row = get_postprocess_job(&db, "job-fence").await?.unwrap();
+        assert_eq!(row.status, PostProcessJobStatus::Running);
+        assert_eq!(row.lease_owner.as_deref(), Some(current_owner.as_str()));
+        assert_eq!(row.result_json, json!({}));
+        assert!(!events
+            .recent(10)
+            .iter()
+            .any(|event| matches!(event, MonarrEvent::PostProcessCompleted { .. })));
+
+        // Claim B still completes.
+        assert!(
+            complete_postprocess_job(
+                &db,
+                "job-fence",
+                Some(&current_owner),
+                PostprocessCompletion::Succeeded {
+                    result_json: json!({ "claim": "current" }),
+                },
+            )
+            .await?
+        );
+        let done = get_postprocess_job(&db, "job-fence").await?.unwrap();
+        assert_eq!(done.status, PostProcessJobStatus::Succeeded);
+        assert_eq!(done.result_json, json!({ "claim": "current" }));
+
+        // A later boot treats the leftover owner of this boot as foreign.
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-orphan",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ))
+            .await?;
+        let orphan =
+            claim_next_postprocess_job(&db, &["subtitles"], worker.boot_id(), 30, Utc::now())
+                .await?
+                .expect("orphan job is claimable");
+        assert_eq!(orphan.id, "job-orphan");
+        assert_eq!(
+            recover_stale_postprocess_leases(&db, "boot-fence-next", Utc::now(), true).await?,
+            1
+        );
+        let recovered = get_postprocess_job(&db, "job-orphan").await?.unwrap();
+        assert_eq!(recovered.status, PostProcessJobStatus::RetryWait);
+        assert!(recovered.lease_owner.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -2186,4 +3404,1558 @@ mod tests {
             "Defer must not emit PostProcessCompleted events"
         );
     }
+
+    #[tokio::test]
+    async fn job_context_claim_checks_enforce_expiry_reassignment_cancellation_and_dry_run(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("claim_checks.db"))?;
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+
+        let make_ctx = |job_id: &str, lease_owner: &str, cancel: CancellationToken| JobContext {
+            db: db.clone(),
+            boot_id: "boot-claim-test".into(),
+            lease_owner: lease_owner.into(),
+            job_id: job_id.into(),
+            cancel,
+            admission: admission.clone(),
+            budget: budget.clone(),
+            module_id: "integrity".into(),
+            registry: None,
+            heavy_subprocess_sem: Arc::new(Semaphore::new(1)),
+            last_progress_ms: Arc::new(AtomicU64::new(0)),
+            publish_check: None,
+            media_file_id: None,
+            expected_input_digest: None,
+            expected_provenance: None,
+            installed_in_claim: Arc::new(AtomicBool::new(false)),
+        };
+
+        enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-claim-check",
+                "integrity",
+                PostProcessJobKind::IntegrityCheck,
+                false,
+            ),
+        )
+        .await?;
+
+        let claim_a =
+            claim_next_postprocess_job(&db, &["integrity"], "boot-claim-test", 60, Utc::now())
+                .await?
+                .expect("live job is claimable");
+        let owner_a = claim_a.lease_owner.expect("claim A has owner");
+        let ctx_a = make_ctx("job-claim-check", &owner_a, CancellationToken::new());
+
+        // 1. Active unexpired live claim succeeds and runs the filesystem closure.
+        assert!(ctx_a.is_claim_active().await);
+        let ok_path = dir.path().join("installed.txt");
+        let ok_path_w = ok_path.clone();
+        ctx_a
+            .install_if_claimed(move || {
+                std::fs::write(&ok_path_w, b"installed")?;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(std::fs::read(&ok_path)?, b"installed");
+
+        // 2. Expired lease fails both is_claim_active and install_if_claimed without running closure.
+        let past_exp = fmt_utc(Utc::now() - ChronoDuration::minutes(5));
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE postprocess_jobs SET lease_expires_at = ?1 WHERE id = 'job-claim-check'",
+                params![past_exp],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        assert!(!ctx_a.is_claim_active().await);
+        let expired_path = dir.path().join("expired.txt");
+        let expired_path_w = expired_path.clone();
+        let err = ctx_a
+            .install_if_claimed(move || {
+                std::fs::write(&expired_path_w, b"expired")?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "{err}");
+        assert!(err.to_string().contains("lost its claim"), "{err}");
+        assert!(!expired_path.exists());
+
+        // 3. Reassigned claim fences old owner while allowing new owner.
+        retry_postprocess_job_manual(&db, "job-claim-check").await?;
+        let claim_b =
+            claim_next_postprocess_job(&db, &["integrity"], "boot-claim-test", 60, Utc::now())
+                .await?
+                .expect("retried job is claimable");
+        let owner_b = claim_b.lease_owner.expect("claim B has owner");
+        assert_ne!(owner_a, owner_b);
+
+        assert!(!ctx_a.is_claim_active().await);
+        let stale_path = dir.path().join("stale.txt");
+        let stale_path_w = stale_path.clone();
+        let stale_err = ctx_a
+            .install_if_claimed(move || {
+                std::fs::write(&stale_path_w, b"stale")?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(stale_err, MonarrError::Policy(_)), "{stale_err}");
+        assert!(!stale_path.exists());
+
+        let cancel_b = CancellationToken::new();
+        let ctx_b = make_ctx("job-claim-check", &owner_b, cancel_b.clone());
+        assert!(ctx_b.is_claim_active().await);
+        let current_path = dir.path().join("current.txt");
+        let current_path_w = current_path.clone();
+        ctx_b
+            .install_if_claimed(move || {
+                std::fs::write(&current_path_w, b"current")?;
+                Ok(())
+            })
+            .await?;
+        assert_eq!(std::fs::read(&current_path)?, b"current");
+
+        // 4. Cancellation fences both is_claim_active and install_if_claimed.
+        cancel_b.cancel();
+        assert!(!ctx_b.is_claim_active().await);
+        let cancelled_path = dir.path().join("cancelled.txt");
+        let cancelled_path_w = cancelled_path.clone();
+        let cancel_err = ctx_b
+            .install_if_claimed(move || {
+                std::fs::write(&cancelled_path_w, b"cancelled")?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(cancel_err, MonarrError::Policy(_)), "{cancel_err}");
+        assert!(!cancelled_path.exists());
+
+        // 5. Dry-run running claim: is_claim_active retains dry-run check, install_if_claimed forbids it.
+        let future_exp = fmt_utc(Utc::now() + ChronoDuration::minutes(5));
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE postprocess_jobs
+                 SET dry_run = 1, lease_expires_at = ?1
+                 WHERE id = 'job-claim-check'",
+                params![future_exp],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        let ctx_dry = make_ctx("job-claim-check", &owner_b, CancellationToken::new());
+        assert!(ctx_dry.is_claim_active().await);
+        let dry_path = dir.path().join("dry.txt");
+        let dry_path_w = dry_path.clone();
+        let dry_err = ctx_dry
+            .install_if_claimed(move || {
+                std::fs::write(&dry_path_w, b"dry")?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(dry_err, MonarrError::Policy(_)), "{dry_err}");
+        assert!(!dry_path.exists());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn job_context_install_in_claim_commits_tx_and_enforces_claim_guards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("install_in_claim.db"))?;
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+
+        enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-in-claim",
+                "integrity",
+                PostProcessJobKind::IntegrityCheck,
+                false,
+            ),
+        )
+        .await?;
+
+        let claim =
+            claim_next_postprocess_job(&db, &["integrity"], "boot-in-claim", 60, Utc::now())
+                .await?
+                .expect("live job is claimable");
+        let owner = claim.lease_owner.expect("claim has owner");
+        let cancel = CancellationToken::new();
+        let ctx = JobContext {
+            db: db.clone(),
+            boot_id: "boot-in-claim".into(),
+            lease_owner: owner,
+            job_id: "job-in-claim".into(),
+            cancel: cancel.clone(),
+            admission,
+            budget,
+            module_id: "integrity".into(),
+            registry: None,
+            heavy_subprocess_sem: Arc::new(Semaphore::new(1)),
+            last_progress_ms: Arc::new(AtomicU64::new(0)),
+            publish_check: None,
+            media_file_id: None,
+            expected_input_digest: None,
+            expected_provenance: None,
+            installed_in_claim: Arc::new(AtomicBool::new(false)),
+        };
+
+        ctx.install_in_claim(|tx| {
+            tx.execute(
+                "UPDATE postprocess_jobs SET result_json = '{\"via_tx\":true}' WHERE id = 'job-in-claim'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+
+        let updated = get_postprocess_job(&db, "job-in-claim").await?.unwrap();
+        assert_eq!(updated.result_json, json!({ "via_tx": true }));
+
+        cancel.cancel();
+        let err = ctx
+            .install_in_claim(|tx| {
+                tx.execute(
+                    "UPDATE postprocess_jobs SET result_json = '{\"via_tx\":false}' WHERE id = 'job-in-claim'",
+                    [],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "{err}");
+        let unchanged = get_postprocess_job(&db, "job-in-claim").await?.unwrap();
+        assert_eq!(unchanged.result_json, json!({ "via_tx": true }));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn process_once_requeues_without_burning_attempt_when_registry_disabled_mid_handler_without_bus_cancel(
+    ) -> Result<()> {
+        struct NoopSubtitlesModule;
+        #[async_trait]
+        impl monarr_core::Module for NoopSubtitlesModule {
+            fn id(&self) -> ModuleId {
+                ModuleId::MediaSubtitles
+            }
+            fn display_name(&self) -> &'static str {
+                "Subtitles"
+            }
+            fn description(&self) -> &'static str {
+                "test stub"
+            }
+            async fn run(&self, cancel: CancellationToken) -> Result<()> {
+                cancel.cancelled().await;
+                Ok(())
+            }
+        }
+
+        struct GatedSuccessHandler {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait]
+        impl PostProcessJobHandler for GatedSuccessHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, _ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                self.started.notify_one();
+                self.release.notified().await;
+                JobOutcome::Succeeded {
+                    result_json: json!({ "ok": true }),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("disable_race.db"))?;
+        let events = EventBus::default();
+        let root_cancel = CancellationToken::new();
+        let registry = ModuleRegistry::new(events.clone(), root_cancel.clone());
+        registry.register(Arc::new(NoopSubtitlesModule), true).await;
+
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        )
+        .with_events(events.clone())
+        .with_registry(registry.clone());
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        worker.register_handler(Arc::new(GatedSuccessHandler {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        }));
+
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-disable-race",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ))
+            .await?;
+
+        let run_handle = {
+            let w = worker.clone();
+            let c = root_cancel.clone();
+            tokio::spawn(async move { w.process_once(&c).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("handler should start");
+
+        // Disable in registry without a run() bus listener cancelling job_cancel.
+        registry
+            .set_enabled(ModuleId::MediaSubtitles, false)
+            .await?;
+        release.notify_one();
+
+        assert!(run_handle.await.expect("process_once joins")?);
+
+        let row = get_postprocess_job(&db, "job-disable-race")
+            .await?
+            .expect("job row exists");
+        assert_eq!(row.status, PostProcessJobStatus::Queued);
+        assert_eq!(row.attempts, 0);
+        assert!(row.lease_owner.is_none());
+        assert!(!events
+            .recent(10)
+            .iter()
+            .any(|event| matches!(event, MonarrEvent::PostProcessCompleted { .. })));
+
+        registry.shutdown_all(Duration::from_secs(2)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_in_claim_fences_disabled_module_without_bus_listener_and_allows_active_and_custom(
+    ) -> Result<()> {
+        struct NoopSubtitlesModule;
+        #[async_trait]
+        impl monarr_core::Module for NoopSubtitlesModule {
+            fn id(&self) -> ModuleId {
+                ModuleId::MediaSubtitles
+            }
+            fn display_name(&self) -> &'static str {
+                "Subtitles"
+            }
+            fn description(&self) -> &'static str {
+                "test stub"
+            }
+            async fn run(&self, cancel: CancellationToken) -> Result<()> {
+                cancel.cancelled().await;
+                Ok(())
+            }
+        }
+
+        type PublishGateMap = Arc<std::sync::Mutex<HashMap<String, (Arc<Notify>, Arc<Notify>)>>>;
+
+        struct StagedPublishHandler {
+            module_id: &'static str,
+            gates: PublishGateMap,
+            entered_jobs: Arc<std::sync::Mutex<Vec<String>>>,
+            stage_dir: std::path::PathBuf,
+            callback_invocations: Arc<AtomicUsize>,
+            install_results: Arc<std::sync::Mutex<Vec<std::result::Result<(), String>>>>,
+        }
+
+        #[async_trait]
+        impl PostProcessJobHandler for StagedPublishHandler {
+            fn module_id(&self) -> &'static str {
+                self.module_id
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, ctx: &JobContext, job: &PostProcessJobRecord) -> JobOutcome {
+                self.entered_jobs.lock().unwrap().push(job.id.clone());
+                let gate = self.gates.lock().unwrap().get(&job.id).cloned();
+                if let Some((started, release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                let out_path = self.stage_dir.join(format!("{}.txt", job.id));
+                let calls = Arc::clone(&self.callback_invocations);
+                let job_id = job.id.clone();
+                let res = ctx
+                    .install_in_claim(move |tx| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        tx.execute(
+                            "UPDATE postprocess_jobs SET result_json = '{\"published\":true}' WHERE id = ?1",
+                            params![job_id],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        std::fs::write(&out_path, b"published")?;
+                        Ok(())
+                    })
+                    .await;
+                let outcome = match &res {
+                    Ok(()) => JobOutcome::Succeeded {
+                        result_json: json!({ "published": true }),
+                    },
+                    Err(e) => JobOutcome::Retry {
+                        reason: e.to_string(),
+                        retry_after: Some(Duration::from_secs(5)),
+                    },
+                };
+                self.install_results
+                    .lock()
+                    .unwrap()
+                    .push(res.map_err(|e| e.to_string()));
+                outcome
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("pub_fence.db"))?;
+        let events = EventBus::default();
+        let root_cancel = CancellationToken::new();
+        let registry = ModuleRegistry::new(events.clone(), root_cancel.clone());
+        registry.register(Arc::new(NoopSubtitlesModule), true).await;
+
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        )
+        .with_events(events.clone())
+        .with_registry(registry.clone());
+
+        let gates = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let entered_jobs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_invocations = Arc::new(AtomicUsize::new(0));
+        let install_results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.register_handler(Arc::new(StagedPublishHandler {
+            module_id: "subtitles",
+            gates: Arc::clone(&gates),
+            entered_jobs: Arc::clone(&entered_jobs),
+            stage_dir: dir.path().to_path_buf(),
+            callback_invocations: Arc::clone(&callback_invocations),
+            install_results: Arc::clone(&install_results),
+        }));
+
+        // 1. Active module callback succeeds and persists both DB and filesystem side effects.
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-active",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ))
+            .await?;
+        assert!(worker.process_once(&root_cancel).await?);
+        assert_eq!(
+            entered_jobs.lock().unwrap().as_slice(),
+            &["job-active".to_string()]
+        );
+        let active_row = get_postprocess_job(&db, "job-active")
+            .await?
+            .expect("active job exists");
+        assert_eq!(active_row.status, PostProcessJobStatus::Succeeded);
+        assert_eq!(callback_invocations.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("job-active.txt"))?,
+            b"published"
+        );
+        assert!(install_results.lock().unwrap().pop().unwrap().is_ok());
+
+        // 2. Disable module in registry with NO bus listener between handler start and final publish.
+        let started_disabled = Arc::new(Notify::new());
+        let release_disabled = Arc::new(Notify::new());
+        gates.lock().unwrap().insert(
+            "job-disabled-fence".to_string(),
+            (Arc::clone(&started_disabled), Arc::clone(&release_disabled)),
+        );
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-disabled-fence",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ))
+            .await?;
+        let run_handle = {
+            let w = worker.clone();
+            let c = root_cancel.clone();
+            tokio::spawn(async move { w.process_once(&c).await })
+        };
+        tokio::time::timeout(Duration::from_secs(2), started_disabled.notified())
+            .await
+            .expect("handler should start");
+        assert_eq!(
+            entered_jobs.lock().unwrap().last().map(String::as_str),
+            Some("job-disabled-fence")
+        );
+
+        registry
+            .set_enabled(ModuleId::MediaSubtitles, false)
+            .await?;
+        release_disabled.notify_one();
+        assert!(run_handle.await.expect("process_once joins")?);
+
+        assert_eq!(
+            callback_invocations.load(Ordering::SeqCst),
+            1,
+            "disabled module must not invoke staged install callback"
+        );
+        assert!(
+            !dir.path().join("job-disabled-fence.txt").exists(),
+            "disabled module must not produce filesystem side effects"
+        );
+        let fence_err = install_results.lock().unwrap().pop().unwrap().unwrap_err();
+        assert!(fence_err.contains("lost its claim"), "{fence_err}");
+
+        let fenced_row = get_postprocess_job(&db, "job-disabled-fence")
+            .await?
+            .expect("fenced job exists");
+        assert_eq!(fenced_row.status, PostProcessJobStatus::Queued);
+        assert_eq!(fenced_row.attempts, 0);
+        assert_eq!(fenced_row.result_json, json!({}));
+        assert!(fenced_row.lease_owner.is_none());
+
+        // 3. Custom handler (where no ModuleId registry entry applies) still succeeds.
+        let custom_calls = Arc::new(AtomicUsize::new(0));
+        let custom_results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let custom_entered = Arc::new(std::sync::Mutex::new(Vec::new()));
+        worker.register_handler(Arc::new(StagedPublishHandler {
+            module_id: "custom_plugin",
+            gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            entered_jobs: Arc::clone(&custom_entered),
+            stage_dir: dir.path().to_path_buf(),
+            callback_invocations: Arc::clone(&custom_calls),
+            install_results: Arc::clone(&custom_results),
+        }));
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-custom",
+                "custom_plugin",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ))
+            .await?;
+        assert!(worker.process_once(&root_cancel).await?);
+        let custom_row = get_postprocess_job(&db, "job-custom")
+            .await?
+            .expect("custom job exists");
+        assert_eq!(custom_row.status, PostProcessJobStatus::Succeeded);
+        assert_eq!(custom_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("job-custom.txt"))?,
+            b"published"
+        );
+
+        // 4. Planned (dry_run) job cannot execute install_in_claim / install_if_claimed.
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-planned",
+                "custom_plugin",
+                PostProcessJobKind::SubtitleFetch,
+                true,
+            ))
+            .await?;
+        let planned_ctx = JobContext {
+            db: db.clone(),
+            boot_id: worker.boot_id().to_string(),
+            lease_owner: "planned-owner".into(),
+            job_id: "job-planned".into(),
+            cancel: CancellationToken::new(),
+            admission: worker.admission().clone(),
+            budget: worker.memory_budget().clone(),
+            module_id: "custom_plugin".into(),
+            registry: Some(registry.clone()),
+            heavy_subprocess_sem: worker.heavy_subprocess_semaphore(),
+            last_progress_ms: Arc::new(AtomicU64::new(0)),
+            publish_check: None,
+            media_file_id: None,
+            expected_input_digest: None,
+            expected_provenance: None,
+            installed_in_claim: Arc::new(AtomicBool::new(false)),
+        };
+        let planned_path = dir.path().join("planned.txt");
+        let planned_path_w = planned_path.clone();
+        let planned_err = planned_ctx
+            .install_if_claimed(move || {
+                std::fs::write(&planned_path_w, b"planned")?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(planned_err, MonarrError::Policy(_)),
+            "{planned_err}"
+        );
+        assert!(!planned_path.exists());
+
+        registry.shutdown_all(Duration::from_secs(2)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn job_context_disabled_module_fences_is_claim_active_and_install_if_claimed(
+    ) -> Result<()> {
+        struct NoopSubtitlesModule;
+        #[async_trait]
+        impl monarr_core::Module for NoopSubtitlesModule {
+            fn id(&self) -> ModuleId {
+                ModuleId::MediaSubtitles
+            }
+            fn display_name(&self) -> &'static str {
+                "Subtitles"
+            }
+            fn description(&self) -> &'static str {
+                "test stub"
+            }
+            async fn run(&self, cancel: CancellationToken) -> Result<()> {
+                cancel.cancelled().await;
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("mod_fence.db"))?;
+        let events = EventBus::default();
+        let root_cancel = CancellationToken::new();
+        let registry = ModuleRegistry::new(events, root_cancel);
+        registry.register(Arc::new(NoopSubtitlesModule), true).await;
+
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+        enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-mod-fence",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ),
+        )
+        .await?;
+        let claim =
+            claim_next_postprocess_job(&db, &["subtitles"], "boot-mod-fence", 60, Utc::now())
+                .await?
+                .expect("live job is claimable");
+        let owner = claim.lease_owner.expect("claim has owner");
+        let ctx = JobContext {
+            db: db.clone(),
+            boot_id: "boot-mod-fence".into(),
+            lease_owner: owner,
+            job_id: "job-mod-fence".into(),
+            cancel: CancellationToken::new(),
+            admission,
+            budget,
+            module_id: "subtitles".into(),
+            registry: Some(registry.clone()),
+            heavy_subprocess_sem: Arc::new(Semaphore::new(1)),
+            last_progress_ms: Arc::new(AtomicU64::new(0)),
+            publish_check: None,
+            media_file_id: None,
+            expected_input_digest: None,
+            expected_provenance: None,
+            installed_in_claim: Arc::new(AtomicBool::new(false)),
+        };
+
+        assert!(ctx.is_claim_active().await);
+
+        registry
+            .set_enabled(ModuleId::MediaSubtitles, false)
+            .await?;
+
+        assert!(!ctx.is_claim_active().await);
+        let blocked_path = dir.path().join("blocked.txt");
+        let blocked_path_w = blocked_path.clone();
+        let err = ctx
+            .install_if_claimed(move || {
+                std::fs::write(&blocked_path_w, b"blocked")?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "{err}");
+        assert!(err.to_string().contains("lost its claim"), "{err}");
+        assert!(!blocked_path.exists());
+
+        registry.shutdown_all(Duration::from_secs(2)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn manual_retry_refuses_planned_and_dry_run_jobs_while_allowing_live_reenqueue(
+    ) -> Result<()> {
+        let db = Database::open_in_memory()?;
+
+        // 1. Real planned dry-run job must be refused atomically and remain untouched.
+        let planned_before = enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-planned-manual",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                true,
+            ),
+        )
+        .await?;
+        assert_eq!(planned_before.status, PostProcessJobStatus::Planned);
+        assert!(planned_before.dry_run);
+
+        let err = retry_postprocess_job_manual(&db, "job-planned-manual")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "{err}");
+        assert!(
+            err.to_string().contains("submit an explicit live job"),
+            "{err}"
+        );
+
+        let planned_after = get_postprocess_job(&db, "job-planned-manual")
+            .await?
+            .expect("planned job still exists");
+        assert_eq!(planned_after.status, PostProcessJobStatus::Planned);
+        assert!(planned_after.dry_run);
+        assert_eq!(planned_after.attempts, planned_before.attempts);
+        assert_eq!(planned_after.updated_at, planned_before.updated_at);
+        assert_eq!(planned_after.started_at, planned_before.started_at);
+        assert_eq!(planned_after.finished_at, planned_before.finished_at);
+        assert_eq!(planned_after.lease_owner, planned_before.lease_owner);
+
+        // 2. Non-planned dry_run=1 row must also be refused without side effects.
+        let ts = fmt_utc(Utc::now() - ChronoDuration::minutes(5));
+        db.with_conn({
+            let ts = ts.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO postprocess_jobs (
+                        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at, finished_at,
+                        last_error, inode_lock_checked, dry_run, detail_json, result_json,
+                        created_at, updated_at
+                     ) VALUES
+                     ('job-dry-dead', 'subtitles', NULL, NULL, 'subtitle_fetch', 'dead_letter', 50, 2, 3, ?1, ?1, 'dry failure', 1, 1, '{}', '{}', ?1, ?1),
+                     ('job-live-dead', 'subtitles', NULL, NULL, 'subtitle_fetch', 'dead_letter', 50, 3, 3, ?1, ?1, 'live failure', 1, 0, '{}', '{}', ?1, ?1)",
+                    params![ts],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await?;
+
+        let dry_err = retry_postprocess_job_manual(&db, "job-dry-dead")
+            .await
+            .unwrap_err();
+        assert!(matches!(dry_err, MonarrError::Policy(_)), "{dry_err}");
+        let dry_after = get_postprocess_job(&db, "job-dry-dead")
+            .await?
+            .expect("dry dead-letter job exists");
+        assert_eq!(dry_after.status, PostProcessJobStatus::DeadLetter);
+        assert!(dry_after.dry_run);
+        assert_eq!(dry_after.attempts, 2);
+        assert_eq!(dry_after.last_error.as_deref(), Some("dry failure"));
+
+        // 3. Missing job still returns NotFound.
+        let missing_err = retry_postprocess_job_manual(&db, "job-does-not-exist")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(missing_err, MonarrError::NotFound(_)),
+            "{missing_err}"
+        );
+
+        // 4. Explicit live re-enqueue via enqueue_or_requeue_postprocess_job (dry_run=false) is preserved.
+        let promoted = enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-planned-manual",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ),
+        )
+        .await?;
+        assert_eq!(promoted.status, PostProcessJobStatus::Queued);
+        assert!(!promoted.dry_run);
+
+        // 5. Manual retry of a live dead-letter job remains supported.
+        let retried_live = retry_postprocess_job_manual(&db, "job-live-dead").await?;
+        assert_eq!(retried_live.status, PostProcessJobStatus::Queued);
+        assert!(!retried_live.dry_run);
+        assert_eq!(retried_live.attempts, 0);
+        assert!(retried_live.last_error.is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn job_context_publish_check_fences_install_and_preserves_unguarded_context() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("publish_check.db"))?;
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+
+        enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-publish-check",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ),
+        )
+        .await?;
+
+        let claim =
+            claim_next_postprocess_job(&db, &["subtitles"], "boot-pub-check", 60, Utc::now())
+                .await?
+                .expect("live job is claimable");
+        let owner = claim.lease_owner.expect("claim has owner");
+
+        let base_ctx = JobContext {
+            db: db.clone(),
+            boot_id: "boot-pub-check".into(),
+            lease_owner: owner,
+            job_id: "job-publish-check".into(),
+            cancel: CancellationToken::new(),
+            admission,
+            budget,
+            module_id: "subtitles".into(),
+            registry: None,
+            heavy_subprocess_sem: Arc::new(Semaphore::new(1)),
+            last_progress_ms: Arc::new(AtomicU64::new(0)),
+            publish_check: None,
+            media_file_id: None,
+            expected_input_digest: None,
+            expected_provenance: None,
+            installed_in_claim: Arc::new(AtomicBool::new(false)),
+        };
+
+        let allow_a = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let allow_b = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+        let guarded_a = base_ctx.with_publish_check({
+            let allow_a = Arc::clone(&allow_a);
+            Arc::new(move || allow_a.load(Ordering::SeqCst))
+        });
+        let guarded_ab = guarded_a.with_publish_check({
+            let allow_b = Arc::clone(&allow_b);
+            Arc::new(move || allow_b.load(Ordering::SeqCst))
+        });
+
+        // 1. Initial true predicates allow is_claim_active and install_in_claim.
+        assert!(base_ctx.is_claim_active().await);
+        assert!(guarded_a.is_claim_active().await);
+        assert!(guarded_ab.is_claim_active().await);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ok_path = dir.path().join("ok.txt");
+        guarded_ab
+            .install_in_claim({
+                let calls = Arc::clone(&calls);
+                let ok_path = ok_path.clone();
+                move |tx| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tx.execute(
+                        "UPDATE postprocess_jobs SET result_json = '{\"step\":1}' WHERE id = 'job-publish-check'",
+                        [],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    std::fs::write(&ok_path, b"ok")?;
+                    Ok(())
+                }
+            })
+            .await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&ok_path)?, b"ok");
+
+        // 2. Disabling the second predicate fences guarded_ab without affecting guarded_a or base_ctx.
+        allow_b.store(false, Ordering::SeqCst);
+        assert!(!guarded_ab.is_claim_active().await);
+        assert!(guarded_a.is_claim_active().await);
+        assert!(base_ctx.is_claim_active().await);
+
+        let blocked_path = dir.path().join("blocked_b.txt");
+        let err = guarded_ab
+            .install_in_claim({
+                let calls = Arc::clone(&calls);
+                let blocked_path = blocked_path.clone();
+                move |tx| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    tx.execute(
+                        "UPDATE postprocess_jobs SET result_json = '{\"step\":2}' WHERE id = 'job-publish-check'",
+                        [],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    std::fs::write(&blocked_path, b"blocked")?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "{err}");
+        assert!(err.to_string().contains("lost its claim"), "{err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!blocked_path.exists());
+        let row = get_postprocess_job(&db, "job-publish-check")
+            .await?
+            .unwrap();
+        assert_eq!(row.result_json, json!({ "step": 1 }));
+
+        // 3. Re-enabling B and disabling A fences both guarded_a and composed guarded_ab,
+        //    while original unguarded base_ctx remains unaffected.
+        allow_b.store(true, Ordering::SeqCst);
+        allow_a.store(false, Ordering::SeqCst);
+        assert!(!guarded_a.is_claim_active().await);
+        assert!(!guarded_ab.is_claim_active().await);
+        assert!(base_ctx.is_claim_active().await);
+
+        let blocked_a_path = dir.path().join("blocked_a.txt");
+        let err_a = guarded_ab
+            .install_if_claimed({
+                let calls = Arc::clone(&calls);
+                let blocked_a_path = blocked_a_path.clone();
+                move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(&blocked_a_path, b"blocked_a")?;
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err_a, MonarrError::Policy(_)), "{err_a}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!blocked_a_path.exists());
+
+        let base_path = dir.path().join("base.txt");
+        base_ctx
+            .install_if_claimed({
+                let calls = Arc::clone(&calls);
+                let base_path = base_path.clone();
+                move || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(&base_path, b"base")?;
+                    Ok(())
+                }
+            })
+            .await?;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(&base_path)?, b"base");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_and_get_postprocess_jobs_filter_restricted_refs_before_pagination_and_preserve_worker_ops(
+    ) -> Result<()> {
+        let db = Database::open_in_memory()?;
+        let now_s = fmt_utc(Utc::now());
+
+        db.with_conn({
+            let now_s = now_s.clone();
+            move |conn| {
+                for (cid, kind) in [
+                    ("cat-movie", "movie"),
+                    ("cat-adult", "adult"),
+                    ("cat-xxx-ws", " XXX "),
+                    ("cat-flip", "movie"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, NULL, NULL, 1, 'default', '/tmp/media', 'available', '{}', ?4, ?4)",
+                        params![cid, kind, format!("Title {cid}"), now_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+                for (fid, cid) in [
+                    ("file-movie", "cat-movie"),
+                    ("file-adult", "cat-adult"),
+                    ("file-xxx-ws", "cat-xxx-ws"),
+                    ("file-flip", "cat-flip"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                         VALUES (?1, ?2, ?3, 1024, 1, 1, '1080p', 0, NULL, ?4, 0)",
+                        params![fid, cid, format!("/tmp/media/{fid}.mkv"), now_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+                type VisibilitySeedJob<'a> =
+                    (&'a str, Option<&'a str>, Option<&'a str>, i32, &'a str);
+                let jobs: &[VisibilitySeedJob<'_>] = &[
+                    ("job-restricted-direct", Some("cat-adult"), None, 100, "queued"),
+                    ("job-restricted-file", None, Some("file-xxx-ws"), 95, "queued"),
+                    ("job-overlap-pub-cat", Some("cat-movie"), Some("file-adult"), 90, "queued"),
+                    ("job-overlap-pub-file", Some("cat-xxx-ws"), Some("file-movie"), 85, "queued"),
+                    ("job-vis-1", Some("cat-movie"), Some("file-movie"), 60, "queued"),
+                    ("job-vis-2", Some("cat-flip"), Some("file-flip"), 50, "queued"),
+                    ("job-vis-null", None, None, 40, "queued"),
+                ];
+                for (jid, cid, fid, prio, status) in jobs {
+                    conn.execute(
+                        "INSERT INTO postprocess_jobs (
+                            id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                            priority, attempts, max_attempts, next_run_at,
+                            inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                         ) VALUES (?1, 'subtitles', ?2, ?3, 'subtitle_fetch', ?4, ?5, 0, 3, ?6, 1, 0, '{}', '{}', ?6, ?6)",
+                        params![jid, cid, fid, status, prio, now_s],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+                Ok(())
+            }
+        })
+        .await?;
+
+        // Restricted jobs have highest priority (100..85), so LIMIT/OFFSET must filter before paging.
+        let page1 = list_postprocess_jobs_filtered(&db, None, None, None, 2, 0).await?;
+        let page1_ids: Vec<&str> = page1.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(page1_ids, vec!["job-vis-1", "job-vis-2"]);
+
+        let page2 = list_postprocess_jobs_filtered(&db, None, None, None, 2, 2).await?;
+        let page2_ids: Vec<&str> = page2.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(page2_ids, vec!["job-vis-null"]);
+
+        assert!(
+            list_postprocess_jobs_filtered(&db, None, None, Some("cat-adult"), 50, 0)
+                .await?
+                .is_empty()
+        );
+        let movie_jobs =
+            list_postprocess_jobs_filtered(&db, None, None, Some("cat-movie"), 50, 0).await?;
+        let movie_ids: Vec<&str> = movie_jobs.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(movie_ids, vec!["job-vis-1"]);
+
+        // Single detail path hides restricted and overlapping-reference jobs.
+        for hidden_id in [
+            "job-restricted-direct",
+            "job-restricted-file",
+            "job-overlap-pub-cat",
+            "job-overlap-pub-file",
+        ] {
+            assert!(
+                get_postprocess_job(&db, hidden_id).await?.is_none(),
+                "{hidden_id} must be hidden"
+            );
+        }
+        assert!(get_postprocess_job(&db, "job-vis-1").await?.is_some());
+        assert!(get_postprocess_job(&db, "job-vis-2").await?.is_some());
+        assert!(get_postprocess_job(&db, "job-vis-null").await?.is_some());
+
+        // Visibility change: movie -> adult hides job-vis-2; adult -> tv restores it.
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE catalog_items SET kind = ' Adult ' WHERE id = 'cat-flip'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        assert!(get_postprocess_job(&db, "job-vis-2").await?.is_none());
+        let after_hide = list_postprocess_jobs_filtered(&db, None, None, None, 50, 0).await?;
+        let after_hide_ids: Vec<&str> = after_hide.iter().map(|j| j.id.as_str()).collect();
+        assert_eq!(after_hide_ids, vec!["job-vis-1", "job-vis-null"]);
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE catalog_items SET kind = 'tv' WHERE id = 'cat-flip'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        assert!(get_postprocess_job(&db, "job-vis-2").await?.is_some());
+
+        // Internal claim & lease recovery semantics remain intact.
+        let claimed = claim_next_postprocess_job(&db, &["subtitles"], "boot-vis", 30, Utc::now())
+            .await?
+            .expect("claimable job exists");
+        assert_eq!(claimed.id, "job-restricted-direct");
+        let recovered = recover_stale_postprocess_leases(
+            &db,
+            "boot-vis-other",
+            Utc::now() + ChronoDuration::minutes(5),
+            true,
+        )
+        .await?;
+        assert_eq!(recovered, 1);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recipe_parent_is_protected_against_force_requeue_cross_payload_and_prune() -> Result<()>
+    {
+        let db = Database::open_in_memory()?;
+        let now_s = fmt_utc(Utc::now());
+        db.with_conn({
+            let now_s = now_s.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                     VALUES ('cat-1', 'movie', 'Title cat-1', NULL, NULL, 1, 'default', '/tmp/media', 'available', '{}', ?1, ?1)",
+                    params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, dev, ino, quality_label, score, source_info_hash, imported_at, superseded)
+                     VALUES ('file-1', 'cat-1', '/tmp/media/file-1.mkv', 1024, 1, 1, '1080p', 0, NULL, ?1, 0)",
+                    params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await?;
+        let recipe_detail = json!({
+            "recipe": {
+                "version": 1,
+                "steps": [
+                    { "id": "min", "op": "min_bytes", "bytes": 10, "after": [] },
+                    { "id": "run", "op": "dispatch", "after": ["min"] }
+                ]
+            }
+        });
+
+        let mut planned = EnqueuePostprocessJob::new(
+            "job-recipe-prot",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            true,
+        );
+        planned.catalog_item_id = Some("cat-1".into());
+        planned.media_file_id = Some("file-1".into());
+        planned.detail_json = recipe_detail.clone();
+        let inserted = enqueue_or_requeue_postprocess_job(&db, &planned).await?;
+        assert_eq!(inserted.status, PostProcessJobStatus::Planned);
+
+        // Exact idempotent coalesce on planned job succeeds.
+        let coalesced_planned = enqueue_or_requeue_postprocess_job(&db, &planned).await?;
+        assert_eq!(coalesced_planned.status, PostProcessJobStatus::Planned);
+
+        // Planned-to-identical-live upgrade succeeds when no prior attempt exists.
+        let mut live = planned.clone();
+        live.dry_run = false;
+        let upgraded = enqueue_or_requeue_postprocess_job(&db, &live).await?;
+        assert_eq!(upgraded.status, PostProcessJobStatus::Queued);
+        assert!(!upgraded.dry_run);
+
+        // force_requeue is rejected on recipe jobs.
+        let mut forced = live.clone();
+        forced.force_requeue = true;
+        let force_err = enqueue_or_requeue_postprocess_job(&db, &forced)
+            .await
+            .unwrap_err();
+        assert!(matches!(force_err, MonarrError::Policy(_)), "{force_err}");
+
+        // Cross-payload / ID reuse is rejected.
+        let mut other_file = live.clone();
+        other_file.media_file_id = Some("file-2".into());
+        let cross_err = enqueue_or_requeue_postprocess_job(&db, &other_file)
+            .await
+            .unwrap_err();
+        assert!(matches!(cross_err, MonarrError::Policy(_)), "{cross_err}");
+
+        // Unchanged payload re-enqueue and manual retry both respect persisted _recipe_state.
+        let detail_with_state = json!({
+            "recipe": recipe_detail["recipe"].clone(),
+            "_recipe_state": {
+                "version": 1,
+                "source_sha256": "deadbeef",
+                "steps": [
+                    { "id": "min", "outcome": "passed" },
+                    { "id": "run", "outcome": "claimed" }
+                ]
+            }
+        });
+        let detail_with_state_s = serde_json::to_string(&detail_with_state)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        db.with_conn({
+            let detail_with_state_s = detail_with_state_s.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE postprocess_jobs
+                     SET status = 'dead_letter', detail_json = ?1
+                     WHERE id = 'job-recipe-prot'",
+                    params![detail_with_state_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await?;
+
+        let unchanged_live = enqueue_or_requeue_postprocess_job(&db, &live).await?;
+        assert_eq!(unchanged_live.status, PostProcessJobStatus::DeadLetter);
+        assert_eq!(
+            unchanged_live.detail_json["_recipe_state"],
+            detail_with_state["_recipe_state"]
+        );
+
+        let manual_err = retry_postprocess_job_manual(&db, "job-recipe-prot")
+            .await
+            .unwrap_err();
+        assert!(matches!(manual_err, MonarrError::Policy(_)), "{manual_err}");
+        let after_manual = get_postprocess_job(&db, "job-recipe-prot")
+            .await?
+            .expect("recipe job still exists");
+        assert_eq!(after_manual.status, PostProcessJobStatus::DeadLetter);
+        assert_eq!(
+            after_manual.detail_json["_recipe_state"],
+            detail_with_state["_recipe_state"]
+        );
+
+        // Mark recipe job as blocked in the past and verify prune_old_postprocess_jobs preserves it
+        // while pruning non-recipe terminal jobs.
+        let old_s = fmt_utc(Utc::now() - ChronoDuration::days(30));
+        db.with_conn({
+            let old_s = old_s.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE postprocess_jobs
+                     SET status = 'blocked', updated_at = ?1
+                     WHERE id = 'job-recipe-prot'",
+                    params![old_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                conn.execute(
+                    "INSERT INTO postprocess_jobs (
+                        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     ) VALUES ('job-non-recipe-old', 'subtitles', NULL, NULL, 'subtitle_fetch', 'blocked', 50, 1, 3, ?1, 1, 0, '{}', '{}', ?1, ?1)",
+                    params![old_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await?;
+
+        let pruned = prune_old_postprocess_jobs(&db, 7, 50).await?;
+        assert_eq!(pruned, 1);
+        assert!(get_postprocess_job(&db, "job-recipe-prot").await?.is_some());
+        assert!(get_postprocess_job(&db, "job-non-recipe-old")
+            .await?
+            .is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn w09_legacy_planned_statuses_never_queue_or_mass_activate_and_dedup_keys_apply(
+    ) -> Result<()> {
+        let db = Database::open_in_memory()?;
+
+        // Unknown / legacy status strings must never silently parse into `Queued`.
+        assert_eq!(
+            PostProcessJobStatus::parse("planned_copy_on_write"),
+            PostProcessJobStatus::Planned
+        );
+        assert_eq!(
+            PostProcessJobStatus::parse("dry_run_copy_on_write"),
+            PostProcessJobStatus::Planned
+        );
+        assert_eq!(
+            PostProcessJobStatus::parse("queued_in_place"),
+            PostProcessJobStatus::Blocked
+        );
+        assert_eq!(
+            PostProcessJobStatus::parse("totally_unknown_status"),
+            PostProcessJobStatus::Blocked
+        );
+        assert!(PostProcessJobStatus::parse_strict("planned_copy_on_write").is_none());
+
+        // Seed legacy `planned_copy_on_write` row.
+        let now_s = fmt_utc(Utc::now());
+        db.with_conn({
+            let now_s = now_s.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO postprocess_jobs (
+                        id, module_id, catalog_item_id, media_file_id, job_kind, status,
+                        priority, attempts, max_attempts, next_run_at,
+                        inode_lock_checked, dry_run, detail_json, result_json, created_at, updated_at
+                     ) VALUES ('legacy-tdarr-1', 'transcode', NULL, NULL, 'transcode', 'planned_copy_on_write', 50, 0, 5, ?1, 1, 1, '{}', '{}', ?1, ?1)",
+                    params![now_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await?;
+
+        // Claim must NEVER pick up legacy planned row; explicit live enqueue refuses legacy ID activation.
+        assert!(
+            claim_next_postprocess_job(&db, &["transcode"], "boot-test", 30, Utc::now())
+                .await?
+                .is_none()
+        );
+        let err = enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "legacy-tdarr-1",
+                "transcode",
+                PostProcessJobKind::Transcode,
+                false,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "{err}");
+
+        // Deduplication by (source_revision, operation, policy_or_recipe_revision):
+        let spec_a =
+            EnqueuePostprocessJob::new("pp-a", "transcode", PostProcessJobKind::Transcode, false)
+                .with_dedup_identity("sha-v1", "transcode:copy_on_write", "hevc-pol-v1");
+        let first = enqueue_or_requeue_postprocess_job(&db, &spec_a).await?;
+        let dup = enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "pp-a-dup",
+                "transcode",
+                PostProcessJobKind::Transcode,
+                false,
+            )
+            .with_dedup_identity("sha-v1", "transcode:copy_on_write", "hevc-pol-v1"),
+        )
+        .await?;
+        assert_eq!(dup.id, first.id);
+
+        // Changed policy revision or source revision creates a distinct job.
+        let diff_policy = enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new("pp-b", "transcode", PostProcessJobKind::Transcode, false)
+                .with_dedup_identity("sha-v1", "transcode:copy_on_write", "av1-pol-v2"),
+        )
+        .await?;
+        assert_ne!(diff_policy.id, first.id);
+
+        let diff_rev = enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new("pp-c", "transcode", PostProcessJobKind::Transcode, false)
+                .with_dedup_identity("sha-v2", "transcode:copy_on_write", "hevc-pol-v1"),
+        )
+        .await?;
+        assert_ne!(diff_rev.id, first.id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn w09_expired_lease_and_duplicate_completion_rejected_at_commit() -> Result<()> {
+        let db = Database::open_in_memory()?;
+        enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-exp-commit",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ),
+        )
+        .await?;
+        let claimed = claim_next_postprocess_job(&db, &["subtitles"], "boot-exp", 60, Utc::now())
+            .await?
+            .expect("claimed");
+        let owner = claimed.lease_owner.clone().unwrap();
+
+        // Force lease expiration in SQLite BEFORE reaper runs.
+        let past_s = fmt_utc(Utc::now() - ChronoDuration::seconds(10));
+        db.with_conn({
+            let past_s = past_s.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE postprocess_jobs SET lease_expires_at = ?1 WHERE id = 'job-exp-commit'",
+                    params![past_s],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await?;
+
+        // Renewal and completion MUST fail closed at commit once lease_expires_at <= now.
+        assert!(
+            !renew_postprocess_lease(
+                &db,
+                "job-exp-commit",
+                &owner,
+                Utc::now() + ChronoDuration::seconds(60)
+            )
+            .await?
+        );
+        assert!(
+            !complete_postprocess_job(
+                &db,
+                "job-exp-commit",
+                Some(&owner),
+                PostprocessCompletion::Succeeded {
+                    result_json: json!({ "stale": true })
+                },
+            )
+            .await?
+        );
+
+        // Fresh claim completes once, then duplicate completion fails closed.
+        assert_eq!(
+            recover_stale_postprocess_leases(&db, "boot-other", Utc::now(), true).await?,
+            1
+        );
+        let reclaimed = claim_next_postprocess_job(
+            &db,
+            &["subtitles"],
+            "boot-live",
+            60,
+            Utc::now() + ChronoDuration::seconds(120),
+        )
+        .await?
+        .expect("reclaimed");
+        let owner2 = reclaimed.lease_owner.clone().unwrap();
+        assert!(
+            complete_postprocess_job(
+                &db,
+                "job-exp-commit",
+                Some(&owner2),
+                PostprocessCompletion::Succeeded {
+                    result_json: json!({ "ok": true })
+                },
+            )
+            .await?
+        );
+        // Duplicate completion with or without owner must return false without changing result.
+        assert!(
+            !complete_postprocess_job(
+                &db,
+                "job-exp-commit",
+                Some(&owner2),
+                PostprocessCompletion::Succeeded {
+                    result_json: json!({ "ok": "dup" })
+                },
+            )
+            .await?
+        );
+        assert!(
+            !complete_postprocess_job(
+                &db,
+                "job-exp-commit",
+                None,
+                PostprocessCompletion::Succeeded {
+                    result_json: json!({ "ok": "dup2" })
+                },
+            )
+            .await?
+        );
+        let row = get_postprocess_job(&db, "job-exp-commit").await?.unwrap();
+        assert_eq!(row.result_json, json!({ "ok": true }));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn w09_accepted_work_stays_discoverable_past_broadcast_lag() -> Result<()> {
+        struct LagHandler;
+        #[async_trait]
+        impl PostProcessJobHandler for LagHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            async fn execute(&self, _ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                JobOutcome::Succeeded {
+                    result_json: json!({ "ok": true }),
+                }
+            }
+        }
+
+        let db = Database::open_in_memory()?;
+        let events = EventBus::default();
+        let worker = Arc::new(
+            PostProcessWorker::new(
+                db.clone(),
+                PostProcessWorkerConfig {
+                    poll_interval_secs: 60,
+                    ..Default::default()
+                },
+                SharedAdmissionController::detect(),
+                ContainerMemoryBudget::from_cgroup_limit(None),
+            )
+            .with_events(events.clone()),
+        );
+        worker.register_handler(Arc::new(LagHandler));
+
+        let cancel = CancellationToken::new();
+        let w_run = Arc::clone(&worker);
+        let c_run = cancel.clone();
+        let handle = tokio::spawn(async move { w_run.run(c_run).await });
+
+        // Let the worker consume initial poll_tick and park inside select! (`poll_interval = 60s`).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        enqueue_or_requeue_postprocess_job(
+            &db,
+            &EnqueuePostprocessJob::new(
+                "job-lag-discover",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ),
+        )
+        .await?;
+
+        // Overflow EventBus broadcast buffer without calling `notify_wakeup`: `RecvError::Lagged`
+        // must reconcile and wake the DB loop immediately (well under the 60s poll interval).
+        for i in 0..600 {
+            events.publish(MonarrEvent::NotificationDispatched {
+                channel: "flood".into(),
+                event_kind: format!("flood-{i}"),
+                dry_run: true,
+                at: Utc::now(),
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(row) = get_postprocess_job(&db, "job-lag-discover").await? {
+                if row.status == PostProcessJobStatus::Succeeded {
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for lag discovery"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cancel.cancel();
+        let _ = handle.await;
+        Ok(())
+    }
 }
+
+#[cfg(test)]
+mod recipe_tests;

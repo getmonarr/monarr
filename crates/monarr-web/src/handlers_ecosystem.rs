@@ -1123,6 +1123,28 @@ pub(crate) async fn api_youtube_channel_poll_one(
     }
 }
 
+pub(crate) async fn api_youtube_channel_grab_all(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = crate::parity_routes::require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    crate::parity_routes::control_result_sanitized(
+        st.control.youtube_channel_grab_all(&id, body).await,
+    )
+}
+
 pub(crate) async fn api_youtube_poll_all(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -1155,6 +1177,25 @@ pub(crate) async fn api_youtube_videos_list(
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
     }
+}
+
+pub(crate) async fn api_youtube_video_channel(
+    State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = crate::parity_routes::require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
+    }
+    crate::parity_routes::control_result_sanitized(st.control.youtube_video_channel(&id).await)
 }
 
 pub(crate) async fn api_youtube_grab(
@@ -1205,18 +1246,32 @@ pub(crate) async fn api_youtube_grab_wanted(
 
 pub(crate) async fn api_youtube_video_action(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
+    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) = crate::parity_routes::require_parity_admin(
+        &st,
+        eff_cfg_ext.as_ref(),
+        maybe_principal.as_ref(),
+        &headers,
+        None,
+    ) {
+        return resp;
     }
-    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
-    match st.control.youtube_video_action(&id, action).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
-    }
+    let id = match crate::parity_routes::validate_safe_id(&id, "video id") {
+        Ok(id) => id,
+        Err(resp) => return resp,
+    };
+    let action_payload = match crate::parity_routes::parse_feed_item_action_payload(&body) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    crate::parity_routes::control_result_sanitized(
+        st.control.youtube_video_action(&id, &action_payload).await,
+    )
 }
 
 pub(crate) async fn api_youtube_queue_run(
@@ -1235,5 +1290,284 @@ pub(crate) async fn api_youtube_queue_run(
     match st.control.youtube_process_queue(max_items).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::body::to_bytes;
+    use monarr_core::config::WebConfig;
+    use monarr_core::SecretString;
+    use monarr_kernel::ControlPlane;
+    use std::sync::Mutex;
+
+    struct FeedActionSpyControl {
+        calls: Mutex<Vec<(String, String, String)>>,
+    }
+
+    impl FeedActionSpyControl {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl ControlPlane for FeedActionSpyControl {
+        async fn status_json(&self) -> monarr_core::Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+
+        async fn toggle_module(
+            &self,
+            _id: monarr_core::ModuleId,
+            _enabled: bool,
+        ) -> monarr_core::Result<monarr_core::ModuleDescriptor> {
+            Err(monarr_core::MonarrError::Policy("not implemented".into()))
+        }
+
+        async fn get_redacted_config(&self) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn patch_config(&self, _patch: Value) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn youtube_video_action(
+            &self,
+            video_id: &str,
+            action: &str,
+        ) -> monarr_core::Result<Value> {
+            self.calls.lock().unwrap().push((
+                "youtube".into(),
+                video_id.to_string(),
+                action.to_string(),
+            ));
+            Ok(json!({
+                "ok": true,
+                "video_id": video_id,
+                "recycle_operation_id": "11111111-1111-1111-1111-111111111111",
+                "occurrence_id": "occ-yt-1",
+                "receipt_id": "publication.youtube.v1.abc:mf-1",
+                "catalog_item_id": "cat-yt-1",
+                "media_file_id": "mf-1",
+                "revision_id": "mf-1:0123456789abcdef",
+                "sha256_hex": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "stat_token": "1:2:3",
+                "api_key": "secret-should-redact",
+            }))
+        }
+
+        async fn rss_item_action(&self, id: &str, action: &str) -> monarr_core::Result<Value> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(("rss".into(), id.to_string(), action.to_string()));
+            Ok(json!({
+                "ok": true,
+                "item_id": id,
+                "recycle_operation_id": "22222222-2222-2222-2222-222222222222",
+                "occurrence_id": "feed-1:item-1",
+                "receipt_id": "publication.rss.v1.item-1:mf-2",
+                "catalog_item_id": "cat-rss-1",
+                "media_file_id": "mf-2",
+                "revision_id": "mf-2:fedcba9876543210",
+                "sha256_hex": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                "stat_token": "4:5:6",
+                "api_key": "secret-should-redact",
+            }))
+        }
+    }
+
+    fn make_state(ctrl: Arc<FeedActionSpyControl>) -> WebAppState {
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("feed-admin-tok".to_string())),
+            ..Default::default()
+        };
+        WebAppState {
+            cfg,
+            control: ctrl,
+            mcp: None,
+            events: monarr_core::EventBus::default(),
+        }
+    }
+
+    fn non_admin_principal() -> crate::auth::AuthPrincipal {
+        crate::auth::AuthPrincipal {
+            kind: "session".into(),
+            user_id: Some("u-nonadmin".into()),
+            username: "viewer".into(),
+            role: "requester".into(),
+            is_admin: false,
+            movie_quota_limit: None,
+            tv_quota_limit: None,
+            raw_user: None,
+        }
+    }
+
+    fn admin_headers() -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::AUTHORIZATION,
+            "Bearer feed-admin-tok".parse().unwrap(),
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn api_youtube_video_action_enforces_admin_parity_nostore_sanitization_and_bound_restore()
+    {
+        let ctrl = Arc::new(FeedActionSpyControl::new());
+        let st = make_state(Arc::clone(&ctrl));
+
+        // 1. Unauthenticated fails closed 401 with no-store.
+        let unauth = api_youtube_video_action(
+            State(st.clone()),
+            None,
+            None,
+            HeaderMap::new(),
+            AxumPath("vid-1".into()),
+            Json(json!({ "action": "provenance" })),
+        )
+        .await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        // 2. Non-admin session fails closed 403 with no-store and zero control invocation.
+        let forbidden = api_youtube_video_action(
+            State(st.clone()),
+            None,
+            Some(Extension(Some(non_admin_principal()))),
+            HeaderMap::new(),
+            AxumPath("vid-1".into()),
+            Json(json!({ "action": "restore" })),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            forbidden.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(ctrl.calls.lock().unwrap().is_empty());
+
+        // 3. Path traversal ID and unbound restore missing binding keys are rejected 400 with no-store.
+        let bad_id = api_youtube_video_action(
+            State(st.clone()),
+            None,
+            None,
+            admin_headers(),
+            AxumPath("../bad".into()),
+            Json(json!({ "action": "provenance" })),
+        )
+        .await;
+        assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_id.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        let unbound = api_youtube_video_action(
+            State(st.clone()),
+            None,
+            None,
+            admin_headers(),
+            AxumPath("vid-1".into()),
+            Json(
+                json!({ "action": "restore", "operation": "11111111-1111-1111-1111-111111111111" }),
+            ),
+        )
+        .await;
+        assert_eq!(unbound.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unbound.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+
+        // 4. Valid admin bound restore returns no-store + redacted secrets + preserved provenance fields.
+        let ok = api_youtube_video_action(
+            State(st),
+            None,
+            None,
+            admin_headers(),
+            AxumPath("vid-1".into()),
+            Json(json!({
+                "action": "restore",
+                "operation": "11111111-1111-1111-1111-111111111111",
+                "occurrence_id": "occ-yt-1",
+                "receipt_id": "publication.youtube.v1.abc:mf-1",
+            })),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let bytes = to_bytes(ok.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["api_key"], "[REDACTED]");
+        assert_eq!(
+            body["recycle_operation_id"],
+            "11111111-1111-1111-1111-111111111111"
+        );
+        assert_eq!(body["occurrence_id"], "occ-yt-1");
+        assert_eq!(body["receipt_id"], "publication.youtube.v1.abc:mf-1");
+        assert_eq!(ctrl.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_rss_item_action_enforces_admin_parity_nostore_sanitization_and_bound_restore() {
+        let ctrl = Arc::new(FeedActionSpyControl::new());
+        let st = make_state(Arc::clone(&ctrl));
+
+        let forbidden = crate::parity_routes::api_rss_item_action(
+            State(st.clone()),
+            None,
+            Some(Extension(Some(non_admin_principal()))),
+            HeaderMap::new(),
+            AxumPath("item-1".into()),
+            Json(json!({ "action": "restore_preview" })),
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            forbidden.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert!(ctrl.calls.lock().unwrap().is_empty());
+
+        let ok = crate::parity_routes::api_rss_item_action(
+            State(st),
+            None,
+            None,
+            admin_headers(),
+            AxumPath("item-1".into()),
+            Json(json!({
+                "action": "restore_preview",
+                "operation": "22222222-2222-2222-2222-222222222222",
+                "occurrence_id": "feed-1:item-1",
+                "receipt_id": "publication.rss.v1.item-1:mf-2",
+            })),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let bytes = to_bytes(ok.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["api_key"], "[REDACTED]");
+        assert_eq!(body["occurrence_id"], "feed-1:item-1");
+        let recorded = ctrl.calls.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let parsed: Value = serde_json::from_str(&recorded[0].2).unwrap();
+        assert_eq!(parsed["action"], "restore_preview");
+        assert_eq!(parsed["operation"], "22222222-2222-2222-2222-222222222222");
     }
 }

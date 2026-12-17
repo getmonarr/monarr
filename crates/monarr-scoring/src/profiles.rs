@@ -193,10 +193,32 @@ impl ArrQualityProfile {
     /// Resolve a single Custom Format's score using canonical lookup precedence:
     /// `cf.id` -> `cf.trash_id` (explicit or `trash:<kind>:<tid>` suffix) -> `cf.name` -> `cf.default_score` -> `0`.
     pub fn score_for_custom_format(&self, cf: &CustomFormat, trash_id: Option<&str>) -> i32 {
+        // Snapshot imports explicitly approve local IDs. A later format must
+        // not inherit a score by alias, name or provider default.
+        if self.id.starts_with("bundle:")
+            && matches!(
+                self.source_app.as_deref(),
+                Some("profilarr" | "configarr" | "dictionarry")
+            )
+        {
+            return self.format_scores.get(&cf.id).copied().unwrap_or(0);
+        }
         let inferred_tid = cf
             .id
             .strip_prefix("trash:movie:")
             .or_else(|| cf.id.strip_prefix("trash:tv:"))
+            .or_else(|| cf.id.strip_prefix("trash:music:"))
+            .or_else(|| cf.id.strip_prefix("trash:book:"))
+            .or_else(|| cf.id.strip_prefix("trash:audiobook:"))
+            .or_else(|| cf.id.strip_prefix("trash:comic:"))
+            .or_else(|| cf.id.strip_prefix("trash:manga:"))
+            .or_else(|| cf.id.strip_prefix("dictionarry:movie:"))
+            .or_else(|| cf.id.strip_prefix("dictionarry:tv:"))
+            .or_else(|| cf.id.strip_prefix("dictionarry:music:"))
+            .or_else(|| cf.id.strip_prefix("dictionarry:book:"))
+            .or_else(|| cf.id.strip_prefix("dictionarry:audiobook:"))
+            .or_else(|| cf.id.strip_prefix("dictionarry:comic:"))
+            .or_else(|| cf.id.strip_prefix("dictionarry:manga:"))
             .or(trash_id);
         self.format_scores
             .get(&cf.id)
@@ -1114,9 +1136,16 @@ impl DelayProfile {
 
     /// Mirrors `DelayProfileService.BestForTags`: tagged profile with lowest `order`, else untagged default.
     pub fn best_for_tags<'a>(profiles: &'a [Self], item_tags: &[String]) -> &'a Self {
+        let matches_tag = |tag: &str| {
+            let needle = tag.trim();
+            !needle.is_empty()
+                && item_tags
+                    .iter()
+                    .any(|it| it.trim().eq_ignore_ascii_case(needle))
+        };
         let mut tagged: Vec<&Self> = profiles
             .iter()
-            .filter(|p| !p.tags.is_empty() && p.tags.iter().any(|t| item_tags.contains(t)))
+            .filter(|p| !p.tags.is_empty() && p.tags.iter().any(|t| matches_tag(t)))
             .collect();
         tagged.sort_by_key(|p| p.order);
         if let Some(best) = tagged.first() {
@@ -1177,12 +1206,17 @@ impl ReleaseProfile {
         if !self.indexer_ids.is_empty() && !self.indexer_ids.iter().any(|i| i == indexer_id) {
             return false;
         }
-        if !self.excluded_tags.is_empty()
-            && self.excluded_tags.iter().any(|t| item_tags.contains(t))
-        {
+        let matches_tag = |tag: &str| {
+            let needle = tag.trim();
+            !needle.is_empty()
+                && item_tags
+                    .iter()
+                    .any(|it| it.trim().eq_ignore_ascii_case(needle))
+        };
+        if !self.excluded_tags.is_empty() && self.excluded_tags.iter().any(|t| matches_tag(t)) {
             return false;
         }
-        self.tags.is_empty() || self.tags.iter().any(|t| item_tags.contains(t))
+        self.tags.is_empty() || self.tags.iter().any(|t| matches_tag(t))
     }
 
     /// Mirrors `TermMatcherService`: supports `/regex/i` or case-insensitive substring match.

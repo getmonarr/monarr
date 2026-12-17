@@ -1,26 +1,9 @@
-use flate2::write::GzEncoder;
-use flate2::Compression;
-use sha2::{Digest, Sha256};
-use std::env;
-use std::fs;
-use std::io::Write;
-use std::path::Path;
-
-fn compress_gzip(raw: &[u8]) -> Vec<u8> {
-    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::best());
-    enc.write_all(raw).expect("gzip compress ui asset");
-    enc.finish().expect("finish gzip ui asset")
-}
-
-fn short_hash(raw: &[u8]) -> String {
-    let digest = Sha256::digest(raw);
-    let mut hex_out = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex_out, "{b:02x}");
-    }
-    hex_out
-}
+mod ui_bundle;
+use std::{env, fs, path::Path};
+use ui_bundle::{
+    compress_gzip, ensure_on_demand_modules_lazy, render_boot_with_all_modules, render_globe,
+    short_hash,
+};
 
 fn emit_asset(
     out_dir: &Path,
@@ -39,11 +22,14 @@ fn emit_asset(
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=ui_bundle.rs");
     let ui_dir = Path::new("src/ui");
     let dist_dir = ui_dir.join("dist");
 
     for file in [
         "dist/globe.min.js",
+        "dist/monarr_globe.js",
+        "dist/monarr_globe_bg.wasm",
         "world_land.bin",
         "world_borders.bin",
         "world_fiber.bin",
@@ -51,7 +37,12 @@ fn main() {
         "dist/monarr_ui.css",
         "dist/monarr_ui.js",
         "dist/monarr_ui_bg.wasm",
+        "dist/monarr_admin.wasm",
         "dist/monarr_boot.js",
+        "player.js",
+        "reader.js",
+        "backlog.js",
+        "workflows.js",
     ] {
         println!("cargo:rerun-if-changed=src/ui/{file}");
     }
@@ -60,13 +51,32 @@ fn main() {
     let out_path = Path::new(&out_dir);
     let mut meta = String::new();
 
-    let globe_js = fs::read(dist_dir.join("globe.min.js")).expect("read ui/dist/globe.min.js");
+    let geometry_js = emit_asset(
+        out_path,
+        &mut meta,
+        "GEOMETRY_JS_ETAG",
+        "monarr_globe.js.gz",
+        &fs::read(dist_dir.join("monarr_globe.js")).expect("read ui/dist/monarr_globe.js"),
+    );
+    let geometry_wasm = emit_asset(
+        out_path,
+        &mut meta,
+        "GEOMETRY_WASM_ETAG",
+        "monarr_globe_bg.wasm.gz",
+        &fs::read(dist_dir.join("monarr_globe_bg.wasm"))
+            .expect("read ui/dist/monarr_globe_bg.wasm"),
+    );
+    // Hash the importer after pinning the exact module pair. A change to
+    // either file invalidates globe.js and then its dashboard reference.
+    let globe_raw =
+        fs::read_to_string(dist_dir.join("globe.min.js")).expect("read ui/dist/globe.min.js");
+    let globe_js = render_globe(&globe_raw, &geometry_js, &geometry_wasm);
     let globe_v = emit_asset(
         out_path,
         &mut meta,
         "GLOBE_JS_ETAG",
         "globe.js.gz",
-        &globe_js,
+        globe_js.as_bytes(),
     );
 
     let world_land = fs::read(ui_dir.join("world_land.bin")).expect("read ui/world_land.bin");
@@ -125,11 +135,59 @@ fn main() {
         &ui_wasm,
     );
 
-    let boot_raw =
-        fs::read_to_string(dist_dir.join("monarr_boot.js")).expect("read ui/dist/monarr_boot.js");
-    let boot_js = boot_raw
-        .replace("__WASM_JS_V__", &wasm_js_v)
-        .replace("__WASM_V__", &wasm_v);
+    let admin = fs::read(dist_dir.join("monarr_admin.wasm")).expect("read ui/dist/monarr_admin.wasm");
+    let admin_v = emit_asset(
+        out_path,
+        &mut meta,
+        "MONARR_ADMIN_WASM_ETAG",
+        "monarr_admin.wasm.gz",
+        &admin,
+    );
+    let boot_raw = fs::read_to_string(dist_dir.join("monarr_boot.js")).expect("read boot script");
+    assert!(boot_raw.contains(&format!("/assets/monarr-admin.wasm?v={admin_v}")), "mismatched admin module");
+
+    let player = fs::read(ui_dir.join("player.js")).expect("read ui/player.js");
+    let player_v = emit_asset(
+        out_path,
+        &mut meta,
+        "PLAYER_JS_ETAG",
+        "player.js.gz",
+        &player,
+    );
+    let reader = fs::read(ui_dir.join("reader.js")).expect("read ui/reader.js");
+    let reader_v = emit_asset(
+        out_path,
+        &mut meta,
+        "READER_JS_ETAG",
+        "reader.js.gz",
+        &reader,
+    );
+    let backlog = fs::read(ui_dir.join("backlog.js")).expect("read ui/backlog.js");
+    let backlog_v = emit_asset(
+        out_path,
+        &mut meta,
+        "BACKLOG_JS_ETAG",
+        "backlog.js.gz",
+        &backlog,
+    );
+    let workflows = fs::read(ui_dir.join("workflows.js")).expect("read ui/workflows.js");
+    let workflows_v = emit_asset(
+        out_path,
+        &mut meta,
+        "WORKFLOWS_JS_ETAG",
+        "workflows.js.gz",
+        &workflows,
+    );
+    let boot_js = render_boot_with_all_modules(
+        &boot_raw,
+        &wasm_js_v,
+        &player_v,
+        &reader_v,
+        &backlog_v,
+        &workflows_v,
+        &wasm_v,
+    );
+    ensure_on_demand_modules_lazy(&boot_js).expect("ensure on-demand UI modules stay lazy");
     let boot_v = emit_asset(
         out_path,
         &mut meta,

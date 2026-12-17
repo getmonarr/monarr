@@ -1,0 +1,1157 @@
+//! Bound the number of observations per wake. A retry is always a read of
+//! current state, never another request to add the same download.
+use super::*;
+use monarr_db::{RecoveryOutcome, RecoveryWork};
+use std::future::{poll_fn, Future};
+use std::task::{Context, Poll};
+
+/// A successful final write removes its own claim. The actor can queue that
+/// reply while renewal is in flight. Give the observation one final poll
+/// before discarding unfinished work on a lost lease.
+pub(super) async fn observe_lease<T>(
+    db: &Database,
+    lease: &RecoveryWork,
+    observe: impl Future<Output = T>,
+    mut tick: impl FnMut(&mut Context<'_>) -> Poll<()>,
+) -> Result<Option<T>> {
+    tokio::pin!(observe);
+    let mut lost = false;
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut observe => return Ok(Some(done)),
+            _ = std::future::ready(()), if lost => return Ok(None),
+            _ = poll_fn(&mut tick) => lost = !db.renew_transfer_work(lease).await?,
+        }
+    }
+}
+
+impl MediaManager {
+    pub async fn reconcile_pending_imports(
+        &self,
+        allowed: Option<&HashSet<MediaKind>>,
+    ) -> Result<usize> {
+        self.recover_transfer_work(allowed, true).await
+    }
+
+    pub(super) async fn recover_transfer_work(
+        &self,
+        allowed: Option<&HashSet<MediaKind>>,
+        retry_now: bool,
+    ) -> Result<usize> {
+        if allowed.is_some_and(HashSet::is_empty) {
+            return Ok(0);
+        }
+        let work = self.db.transfer_work(retry_now).await?;
+        if work.is_empty() {
+            return Ok(0);
+        }
+        // Only uncertain submissions and legacy bindings need inventory.
+        // A disconnected peer cannot block import from a committed manifest.
+        let mut inventory = HashMap::<String, Vec<TransferInfo>>::new();
+        let mut unscoped = HashSet::new();
+        for target in &work {
+            if target.attempt_id.is_none()
+                && self
+                    .db
+                    .usenet_job_instance(&target.info_hash)
+                    .await?
+                    .is_none()
+            {
+                unscoped.insert(target.info_hash.clone());
+            }
+        }
+        let mut complete_inventory = true;
+        if !unscoped.is_empty() || work.iter().any(|w| w.receipt) {
+            match self.transfers.list_transfers_fresh(false).await {
+                Ok(rows) => {
+                    for row in rows {
+                        inventory
+                            .entry(row.info_hash.to_ascii_lowercase())
+                            .or_default()
+                            .push(row);
+                    }
+                }
+                Err(_) => {
+                    complete_inventory = false;
+                    warn!("transfer receipt recovery waiting for a complete client inventory");
+                }
+            }
+        }
+        let mut imported = 0;
+        for candidate in work {
+            // An ordinary completion holds this lock from its claim check
+            // through its final commit. Never issue a claim inside that span.
+            // Release before observation, renewal or retry bookkeeping.
+            let claimed = {
+                let _completion = self.completion_lock.lock().await;
+                self.db.claim_transfer_work(candidate).await?
+            };
+            let Some(mut lease) = claimed else {
+                continue;
+            };
+            let started = std::time::Instant::now();
+            let rows = inventory
+                .get(&lease.info_hash)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if !complete_inventory && (lease.receipt || unscoped.contains(&lease.info_hash)) {
+                self.db
+                    .defer_transfer_work(&lease, RecoveryOutcome::ClientUnavailable)
+                    .await?;
+                continue;
+            }
+            if lease.receipt {
+                let worker = self.recovery_worker(&lease);
+                match worker.recover_receipt(&lease, rows).await {
+                    Ok(true) => {
+                        let claimed = {
+                            let _completion = self.completion_lock.lock().await;
+                            self.db.claim_receipted_import(&lease).await?
+                        };
+                        let Some(import) = claimed else {
+                            continue;
+                        };
+                        lease = import;
+                    }
+                    result => {
+                        let outcome = if result.is_err() {
+                            RecoveryOutcome::Failed
+                        } else {
+                            RecoveryOutcome::Unconfirmed
+                        };
+                        self.db.defer_transfer_work(&lease, outcome).await?;
+                        tracing::debug!(job_id=%lease.id,?outcome,elapsed_ms=started.elapsed().as_millis(),"submission awaiting reconciliation");
+                        continue;
+                    }
+                }
+            }
+            let worker = self.recovery_worker(&lease);
+            // The catalog import future is large. Keep one copy outside the
+            // renewal loop's stack frame, including in debug builds.
+            let observe = Box::pin(worker.recover_target(&lease, rows, allowed));
+            let mut refresh = tokio::time::interval(Duration::from_secs(25));
+            refresh.tick().await;
+            let result = observe_lease(&self.db, &lease, observe, |cx| {
+                refresh.poll_tick(cx).map(|_| ())
+            })
+            .await?
+            .unwrap_or_else(|| Err(MonarrError::Policy("transfer lease ended".into())));
+            let outcome = match result {
+                Ok((count, mut status)) => {
+                    imported += count;
+                    // Run the read-only hold fallback on the unscoped `self.db`: a terminal
+                    // `Seeding`/`Imported` transition deletes its own `transfer_recovery` row,
+                    // consuming `worker.db`'s scoped claim before control returns here.
+                    if matches!(status, RecoveryOutcome::InProgress)
+                        && self.db.get_transfer_hold(&lease.id).await?.is_some()
+                    {
+                        status = RecoveryOutcome::Blocked;
+                    }
+                    status
+                }
+                Err(e) => {
+                    warn!(job_id=%lease.id,error=%e,"transfer recovery held");
+                    match e {
+                        MonarrError::Storage(_) | MonarrError::Io(_) => RecoveryOutcome::Blocked,
+                        MonarrError::Network(_) | MonarrError::NotFound(_) => {
+                            RecoveryOutcome::ClientUnavailable
+                        }
+                        _ => RecoveryOutcome::Failed,
+                    }
+                }
+            };
+            tracing::debug!(job_id=%lease.id,?outcome,elapsed_ms=started.elapsed().as_millis(),pending_since=%lease.created_at,"transfer observation");
+            self.db.defer_transfer_work(&lease, outcome).await?;
+        }
+        Ok(imported)
+    }
+
+    fn recovery_worker(&self, work: &RecoveryWork) -> Self {
+        Self {
+            db: self.db.for_recovery(work),
+            ..self.clone()
+        }
+    }
+
+    async fn recover_receipt(&self, work: &RecoveryWork, rows: &[TransferInfo]) -> Result<bool> {
+        let attempts = self.db.torrent_attempts_for_hash(&work.info_hash).await?;
+        let Some(owner) = attempts.iter().find(|a| a.job_id == work.id) else {
+            return Ok(false);
+        };
+        // Two copies of one marker are conflicting evidence. Deliberate
+        // independent owners each have their own marker.
+        let marker = owner.marker();
+        let mut matches = rows.iter().filter(|row| row.tags.contains(&marker));
+        let Some(info) = matches.next() else {
+            return Ok(false);
+        };
+        if matches.next().is_some()
+            || !owner.matches(info)
+            || (!owner.explicit_owner && rows.len() > 1 && attempts.len() == 1)
+        {
+            return Ok(false);
+        }
+        self.db.accept_torrent(&owner.job_id, info).await?;
+        Ok(true)
+    }
+
+    async fn recover_target(
+        &self,
+        work: &RecoveryWork,
+        rows: &[TransferInfo],
+        allowed: Option<&HashSet<MediaKind>>,
+    ) -> Result<(usize, RecoveryOutcome)> {
+        let hash = &work.info_hash;
+        let mut path = PathBuf::new();
+        let reference = if let Some(id) = &work.attempt_id {
+            let attempts = self.db.torrent_attempts_for_hash(hash).await?;
+            let Some(owner) = attempts.iter().find(|a| a.job_id == *id) else {
+                return Ok((0, RecoveryOutcome::Failed));
+            };
+            Some(owner.reference()?)
+        } else {
+            if self.db.usenet_job_instance(hash).await?.is_some() {
+                if rows.len() > 1 {
+                    return Ok((0, RecoveryOutcome::Failed));
+                }
+            } else {
+                let [info] = rows else {
+                    return Ok((0, RecoveryOutcome::ClientUnavailable));
+                };
+                if info.progress != 1.0
+                    || !matches!(
+                        info.state,
+                        TransferState::Seeding | TransferState::Completed | TransferState::Paused
+                    )
+                {
+                    return Ok((0, RecoveryOutcome::InProgress));
+                }
+                let Some(verified) = monarr_clients::completion_path_for_transfer(info) else {
+                    return Ok((0, RecoveryOutcome::Blocked));
+                };
+                path = verified;
+            }
+            None
+        };
+        let outcome = self
+            .process_target(hash, &path, allowed, reference.as_ref(), Some(&work.id))
+            .await?;
+        let recovery_outcome = if !outcome.imported.is_empty() || outcome.incomplete {
+            RecoveryOutcome::Blocked
+        } else {
+            if !work.receipt && work.attempt_id.is_none() {
+                let hash_owned = hash.clone();
+                let is_unsubmitted_native = self
+                    .db
+                    .with_conn(move |conn| {
+                        conn.query_row(
+                            "SELECT EXISTS(
+                                 SELECT 1 FROM usenet_jobs
+                                 WHERE info_hash = ?1
+                                   AND instance_id = 'usenet'
+                                   AND checkpoint IS NULL
+                                   AND manifest IS NULL
+                             )",
+                            [&hash_owned],
+                            |r| r.get::<_, bool>(0),
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))
+                    })
+                    .await?;
+                if is_unsubmitted_native {
+                    self.db.fail_unsubmitted_usenet_binding(&work.id).await?;
+                    return Ok((0, RecoveryOutcome::Failed));
+                }
+            }
+            RecoveryOutcome::InProgress
+        };
+        Ok((outcome.imported.len(), recovery_outcome))
+    }
+
+    /// Serialize an operator's removal with the final ownership check and
+    /// publication. Do not hold the SQLite actor during client I/O.
+    pub async fn lock_transfer_publication(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.completion_lock.clone().lock_owned().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_core::config::ExternalClientsConfig;
+    use monarr_core::{DeletePolicy, TransferAction, TransferBackendKind};
+    use monarr_db::rusqlite::OptionalExtension;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    struct RecoveryMockBackend {
+        instance: &'static str,
+        rows: Mutex<HashMap<String, TransferInfo>>,
+    }
+
+    impl RecoveryMockBackend {
+        fn new(instance: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                instance,
+                rows: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn set_transfer(&self, info: TransferInfo) {
+            self.rows
+                .lock()
+                .unwrap()
+                .insert(info.info_hash.to_ascii_lowercase(), info);
+        }
+    }
+
+    #[async_trait]
+    impl TransferBackend for RecoveryMockBackend {
+        fn kind(&self) -> TransferBackendKind {
+            TransferBackendKind::Qbittorrent
+        }
+        fn name(&self) -> &str {
+            self.instance
+        }
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            Ok(self.rows.lock().unwrap().values().cloned().collect())
+        }
+        async fn get_transfer(&self, info_hash: &str) -> Result<Option<TransferInfo>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&info_hash.to_ascii_lowercase())
+                .cloned())
+        }
+        async fn add_transfer(&self, _: AddTransferRequest) -> Result<TransferInfo> {
+            unreachable!("test accepts transfers via db")
+        }
+        async fn control_transfer(
+            &self,
+            _: &str,
+            _: TransferAction,
+            _: DeletePolicy,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn health_check(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn read_import_recovery_state(
+        db: &Database,
+        job_id: &str,
+    ) -> Result<Option<(Option<String>, i64, i64)>> {
+        let id = job_id.to_owned();
+        db.with_conn(move |conn| {
+            conn.query_row(
+                "SELECT last_outcome, failures, due_ms FROM transfer_recovery WHERE kind='import' AND id=?1",
+                [id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)),
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await
+    }
+
+    #[cfg(feature = "tv")]
+    #[tokio::test]
+    async fn residual_incomplete_transfer_preserves_backoff_across_repeated_missing_retries(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let backend = RecoveryMockBackend::new("mock-bt");
+        let db = Database::open(&dir.path().join("library.db"))?;
+        let events = EventBus::new(16);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: dir.path().join("tv"),
+                movie_root: dir.path().join("movies"),
+                auto_import_on_complete: true,
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            router,
+            events,
+        );
+        mgr.set_plex_handled_externally(true);
+
+        let item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Residual Show".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await?;
+
+        let now = Utc::now();
+        let mut ep_ids = Vec::new();
+        for ep in 1..=2 {
+            let node = CatalogNode {
+                id: format!("residual-ep-{ep}"),
+                catalog_item_id: item.id.clone(),
+                parent_node_id: None,
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(ep),
+                title: format!("Episode {ep}"),
+                monitored: true,
+                air_or_release_at: None,
+                status: NodeStatus::Downloading,
+                cutoff_met: false,
+                domain_meta: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            };
+            ep_ids.push(mgr.add_node(node).await?.id);
+        }
+
+        let download_root = dir.path().join("downloads");
+        let save_dir = download_root.join("Residual.Show.S01");
+        std::fs::create_dir_all(&save_dir)?;
+        let e01 = save_dir.join("Residual.Show.S01E01.1080p.WEB-DL.mkv");
+        let e02 = save_dir.join("Residual.Show.S01E02.1080p.WEB-DL.mkv");
+        let e01_bytes = b"ep1 payload";
+        let e02_bytes = b"ep2 payload";
+        std::fs::write(&e01, e01_bytes)?;
+
+        let hash = "aaaa1111bbbb2222cccc3333dddd4444eeee5555";
+        let binding = TransferBinding {
+            id: "residual-job-1".into(),
+            info_hash: hash.into(),
+            catalog_item_id: item.id.clone(),
+            node_ids: ep_ids,
+            indexer_id: Some("fixture".into()),
+            release_title: "Residual.Show.S01.1080p.WEB-DL".into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: serde_json::json!({}),
+            state: TransferBindingState::Snatched,
+            hnr_protected: true,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let attempt = db
+            .reserve_torrent_target(
+                TransferBackendKind::Qbittorrent,
+                "mock-bt",
+                Some("tv".into()),
+                &binding,
+                true,
+            )
+            .await?;
+
+        let make_info = |e02_priority: TransferFilePriority| TransferInfo {
+            id: hash.into(),
+            info_hash: hash.into(),
+            name: "Residual.Show.S01.1080p.WEB-DL".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "mock-bt".into(),
+            state: TransferState::Seeding,
+            is_private: true,
+            category: Some("tv".into()),
+            tags: vec![attempt.marker()],
+            save_path: download_root.clone(),
+            content_path: Some(save_dir.clone()),
+            total_bytes: (e01_bytes.len() + e02_bytes.len()) as u64,
+            downloaded_bytes: (e01_bytes.len() + e02_bytes.len()) as u64,
+            progress: 1.0,
+            files: vec![
+                TransferFile {
+                    index: 0,
+                    path: e01.clone(),
+                    size_bytes: e01_bytes.len() as u64,
+                    verified_bytes: e01_bytes.len() as u64,
+                    progress: 1.0,
+                    ..Default::default()
+                },
+                TransferFile {
+                    index: 1,
+                    path: e02.clone(),
+                    size_bytes: e02_bytes.len() as u64,
+                    verified_bytes: e02_bytes.len() as u64,
+                    progress: 1.0,
+                    priority: e02_priority,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Partial import: E01 imports, E02 is not yet downloaded/present.
+        let initial_info = make_info(TransferFilePriority::DoNotDownload);
+        backend.set_transfer(initial_info.clone());
+        db.accept_torrent(&attempt.job_id, &initial_info).await?;
+
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 1);
+        assert_eq!(db.list_media_files(Some(item.id.clone())).await?.len(), 1);
+        assert_eq!(
+            db.bindings_for_attempt(hash, Some(&attempt.job_id)).await?[0].state,
+            TransferBindingState::ReadyToImport
+        );
+        let (outcome1, failures1, due1) = read_import_recovery_state(&db, &attempt.job_id)
+            .await?
+            .expect("incomplete binding must remain queued");
+        assert_eq!(outcome1.as_deref(), Some("check_files"));
+        assert_eq!(failures1, 1);
+        assert!(db.transfer_work(false).await?.is_empty());
+
+        // Repeated retries while E02 is missing on disk return 0 imports,
+        // keep ReadyToImport, and advance backoff instead of resetting it.
+        backend.set_transfer(make_info(TransferFilePriority::Normal));
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        let (outcome2, failures2, due2) = read_import_recovery_state(&db, &attempt.job_id)
+            .await?
+            .expect("missing residual file must remain queued");
+        assert_eq!(outcome2.as_deref(), Some("check_files"));
+        assert_eq!(failures2, 2);
+        assert!(due2 > due1);
+        assert!(db.transfer_work(false).await?.is_empty());
+
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        let (outcome3, failures3, due3) = read_import_recovery_state(&db, &attempt.job_id)
+            .await?
+            .expect("missing residual file must remain queued");
+        assert_eq!(outcome3.as_deref(), Some("check_files"));
+        assert_eq!(failures3, 3);
+        assert!(due3 > due2);
+        assert!(db.transfer_work(false).await?.is_empty());
+        assert_eq!(db.list_media_files(Some(item.id.clone())).await?.len(), 1);
+
+        // Once E02 appears on disk, recovery imports only E02 and finalizes the row.
+        std::fs::write(&e02, e02_bytes)?;
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 1);
+        assert_eq!(db.list_media_files(Some(item.id.clone())).await?.len(), 2);
+        assert_eq!(
+            db.bindings_for_attempt(hash, Some(&attempt.job_id)).await?[0].state,
+            TransferBindingState::Seeding
+        );
+        assert!(read_import_recovery_state(&db, &attempt.job_id)
+            .await?
+            .is_none());
+
+        // Finalized Seeding row stays finalized and is not requeued.
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        assert!(read_import_recovery_state(&db, &attempt.job_id)
+            .await?
+            .is_none());
+        assert!(db.transfer_work(true).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn in_progress_transfer_preserves_waiting_outcome_without_backoff() -> Result<()> {
+        let dir = tempdir()?;
+        let backend = RecoveryMockBackend::new("mock-bt");
+        let db = Database::open(&dir.path().join("library.db"))?;
+        let events = EventBus::new(16);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                auto_import_on_complete: true,
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            router,
+            events,
+        );
+        mgr.set_plex_handled_externally(true);
+
+        let item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Downloading Movie".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await?;
+
+        let now = Utc::now();
+        let hash = "bbbb1111cccc2222dddd3333eeee4444ffff5555";
+        let binding = TransferBinding {
+            id: "downloading-job-1".into(),
+            info_hash: hash.into(),
+            catalog_item_id: item.id.clone(),
+            node_ids: vec![],
+            indexer_id: Some("fixture".into()),
+            release_title: "Downloading.Movie.2024.1080p".into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: serde_json::json!({}),
+            state: TransferBindingState::Snatched,
+            hnr_protected: true,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let attempt = db
+            .reserve_torrent_target(
+                TransferBackendKind::Qbittorrent,
+                "mock-bt",
+                Some("movies".into()),
+                &binding,
+                true,
+            )
+            .await?;
+
+        let save_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&save_dir)?;
+        let info = TransferInfo {
+            id: hash.into(),
+            info_hash: hash.into(),
+            name: "Downloading.Movie.2024.1080p".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "mock-bt".into(),
+            state: TransferState::Downloading,
+            is_private: true,
+            category: Some("movies".into()),
+            tags: vec![attempt.marker()],
+            save_path: save_dir,
+            total_bytes: 1000,
+            downloaded_bytes: 500,
+            progress: 0.5,
+            ..Default::default()
+        };
+        backend.set_transfer(info.clone());
+        db.accept_torrent(&attempt.job_id, &info).await?;
+
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        let (outcome1, failures1, _) = read_import_recovery_state(&db, &attempt.job_id)
+            .await?
+            .expect("downloading transfer must remain queued");
+        assert_eq!(outcome1.as_deref(), Some("waiting"));
+        assert_eq!(failures1, 0);
+
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        let (outcome2, failures2, _) = read_import_recovery_state(&db, &attempt.job_id)
+            .await?
+            .expect("downloading transfer must remain queued");
+        assert_eq!(outcome2.as_deref(), Some("waiting"));
+        assert_eq!(failures2, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsubmitted_native_usenet_crash_stub_is_failed_without_spinning() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open(&dir.path().join("library.db"))?;
+        let events = EventBus::new(16);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                auto_import_on_complete: true,
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            router,
+            events,
+        );
+        mgr.set_plex_handled_externally(true);
+
+        let item = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Unsubmitted Stub Movie".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await?;
+
+        let now = Utc::now();
+        let hash = "cc".repeat(20);
+        let binding = TransferBinding {
+            id: "nzb-stub-1".into(),
+            info_hash: hash.clone(),
+            catalog_item_id: item.id.clone(),
+            node_ids: vec![],
+            indexer_id: Some("nzb-idx".into()),
+            release_title: "Unsubmitted.Stub.Movie.2024.1080p".into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: serde_json::json!({}),
+            state: TransferBindingState::Snatched,
+            hnr_protected: false,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        // Crash between bind_usenet_intent and reserve_usenet_submission leaves
+        // usenet_jobs with checkpoint IS NULL, manifest IS NULL, and an 'import' recovery row.
+        db.bind_usenet_intent("usenet", &binding).await?;
+        assert!(read_import_recovery_state(&db, &binding.id)
+            .await?
+            .is_some());
+
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        assert!(read_import_recovery_state(&db, &binding.id)
+            .await?
+            .is_none());
+        let bindings = db.list_transfer_bindings_for_item(&item.id).await?;
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].state, TransferBindingState::Failed);
+        assert!(db.transfer_work(true).await?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(feature = "tv")]
+    #[tokio::test]
+    async fn hostile_torrent_archive_persists_blocked_hold_skips_reextract_and_clears_on_fingerprint_change(
+    ) -> Result<()> {
+        struct CountingHostileArchiveProcessor {
+            archive_root: PathBuf,
+            reject: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl TorrentArchiveProcessor for CountingHostileArchiveProcessor {
+            async fn extract(
+                &self,
+                binding_id: &str,
+                _attempt: &monarr_core::TransferAttemptRef,
+                _info: &TransferInfo,
+            ) -> Result<Vec<TransferFile>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.reject.load(Ordering::SeqCst) {
+                    return Err(MonarrError::Policy(
+                        "archive entry path traversal blocked: /tmp/secret/escape.mkv?passkey=leak123"
+                            .into(),
+                    ));
+                }
+                let out_dir = self.archive_root.join(binding_id);
+                std::fs::create_dir_all(&out_dir)?;
+                let mkv_path = out_dir.join("Hostile.Show.S01E01.1080p.WEB-DL-GRP.mkv");
+                let payload = b"clean-replacement-episode-payload";
+                std::fs::write(&mkv_path, payload)?;
+                Ok(vec![TransferFile {
+                    index: 0,
+                    path: mkv_path,
+                    size_bytes: payload.len() as u64,
+                    verified_bytes: payload.len() as u64,
+                    progress: 1.0,
+                    priority: TransferFilePriority::Normal,
+                }])
+            }
+        }
+
+        let dir = tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let db_path = base.join("hostile_archive.db");
+        let dl_root = base.join("downloads");
+        let save_dir = dl_root.join("hostile_torrent");
+        let archive_root = dl_root.join("archive_out");
+        let tv_root = base.join("tv");
+        std::fs::create_dir_all(&save_dir)?;
+        std::fs::create_dir_all(&archive_root)?;
+        std::fs::create_dir_all(&tv_root)?;
+
+        let zip_path = save_dir.join("Hostile.Show.S01E01.1080p.zip");
+        let seed_v1 = b"PK\x03\x04hostile-traversal-zip-bytes-v1";
+        std::fs::write(&zip_path, seed_v1)?;
+
+        let reject = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let processor = Arc::new(CountingHostileArchiveProcessor {
+            archive_root: archive_root.clone(),
+            reject: Arc::clone(&reject),
+            calls: Arc::clone(&calls),
+        });
+
+        let hash = "dd".repeat(20);
+        let backend = RecoveryMockBackend::new("mock-bt");
+        let build_mgr = |db: Database| -> Result<MediaManager> {
+            let events = EventBus::new(16);
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            let mgr = MediaManager::new(
+                MediaConfig {
+                    tv_root: tv_root.clone(),
+                    movie_root: dir.path().join("movies"),
+                    torrent_archive_root: Some(archive_root.clone()),
+                    auto_import_on_complete: true,
+                    ..Default::default()
+                },
+                ImportMode::Hardlink,
+                db.clone(),
+                StorageEngine::new(db.clone()),
+                IndexerHub::from_configs(&[], db, events.clone())?,
+                router,
+                events,
+            );
+            mgr.set_plex_handled_externally(true);
+            mgr.set_storage_download_roots(vec![dl_root.clone()]);
+            mgr.set_storage_media_roots(vec![tv_root.clone()]);
+            mgr.set_torrent_archive_processor(processor.clone());
+            Ok(mgr)
+        };
+
+        let db = Database::open(&db_path)?;
+        let mgr = build_mgr(db.clone())?;
+        mgr.transfers.register_backend(backend.clone()).await;
+
+        let show = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Tv,
+                title: "Hostile Show".into(),
+                year: Some(2025),
+                external_id: Some("tvdb:555111".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await?;
+        let now = Utc::now();
+        let ep1 = CatalogNode {
+            id: "hostile-show-s01e01".into(),
+            catalog_item_id: show.id.clone(),
+            parent_node_id: None,
+            node_kind: CatalogNodeKind::Episode,
+            index_number: Some(1),
+            secondary_index: Some(1),
+            title: "Episode 1".into(),
+            monitored: true,
+            air_or_release_at: None,
+            status: NodeStatus::Wanted,
+            cutoff_met: false,
+            domain_meta: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_nodes_batch(&[ep1.clone()]).await?;
+
+        let binding = TransferBinding {
+            id: "hostile-archive-job".into(),
+            info_hash: hash.clone(),
+            catalog_item_id: show.id.clone(),
+            node_ids: vec![ep1.id.clone()],
+            indexer_id: Some("mock-idx".into()),
+            release_title: "Hostile.Show.S01E01.1080p.WEB-DL-GRP".into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: serde_json::json!({}),
+            state: TransferBindingState::Snatched,
+            hnr_protected: false,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let attempt = db
+            .reserve_torrent_target(
+                TransferBackendKind::Qbittorrent,
+                "mock-bt",
+                None,
+                &binding,
+                true,
+            )
+            .await?;
+
+        let info = TransferInfo {
+            id: hash.clone(),
+            info_hash: hash.clone(),
+            name: "Hostile.Show.S01E01.1080p.WEB-DL-GRP".into(),
+            backend: TransferBackendKind::Qbittorrent,
+            instance_id: "mock-bt".into(),
+            state: TransferState::Seeding,
+            is_private: false,
+            category: Some("tv".into()),
+            tags: vec![attempt.marker()],
+            save_path: save_dir.clone(),
+            total_bytes: seed_v1.len() as u64,
+            downloaded_bytes: seed_v1.len() as u64,
+            progress: 1.0,
+            has_metadata: Some(true),
+            amount_left: Some(0),
+            files: vec![TransferFile {
+                index: 0,
+                path: zip_path.clone(),
+                size_bytes: seed_v1.len() as u64,
+                verified_bytes: seed_v1.len() as u64,
+                progress: 1.0,
+                priority: TransferFilePriority::Normal,
+            }],
+            ..Default::default()
+        };
+        backend.set_transfer(info.clone());
+        db.accept_torrent(&attempt.job_id, &info).await?;
+
+        // Pass 1: definitive rejection transitions to Blocked ("check_files", failures == 1),
+        // persists durable hold, leaves seed untouched, and creates zero library output.
+        assert_eq!(mgr.reconcile_pending_imports(None).await?, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (outcome1, failures1, due1) = read_import_recovery_state(&db, &binding.id)
+            .await?
+            .expect("hostile archive must remain tracked in transfer_recovery");
+        assert_eq!(outcome1.as_deref(), Some("check_files"));
+        assert_eq!(failures1, 1);
+        assert!(due1 > 0);
+
+        let hold1 = db
+            .get_transfer_hold(&binding.id)
+            .await?
+            .expect("durable hold must be persisted in kv_settings");
+        assert_eq!(hold1["code"], "archive_hostile_traversal");
+        let reason1 = hold1["reason"].as_str().unwrap().to_owned();
+        assert!(!reason1.is_empty());
+        assert!(!reason1.contains("/tmp/secret"));
+        assert!(!reason1.contains("passkey="));
+        assert!(!reason1.contains("leak123"));
+        assert_eq!(std::fs::read(&zip_path)?, seed_v1.as_slice());
+        assert!(db.list_media_files(Some(show.id.clone())).await?.is_empty());
+
+        // Sonarr compat queue and transfer provenance must surface the hold visibly.
+        let queue1 = mgr.sonarr_compat_queue().await?;
+        let qrec1 = queue1["records"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .expect("held archive must appear in sonarr compat queue");
+        assert_eq!(qrec1["trackedDownloadStatus"], "warning");
+        assert_eq!(qrec1["trackedDownloadState"], "importBlocked");
+        assert_eq!(qrec1["errorMessage"], reason1);
+        assert_eq!(
+            qrec1["statusMessages"][0]["title"],
+            "archive_hostile_traversal"
+        );
+        assert_eq!(qrec1["statusMessages"][0]["messages"][0], reason1);
+
+        let prov1 = mgr
+            .provenance_for_transfer(
+                &hash,
+                &TransferDetailView {
+                    info: info.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        assert_eq!(prov1["trackedDownloadStatus"], "warning");
+        assert_eq!(prov1["trackedDownloadState"], "importBlocked");
+        assert_eq!(prov1["errorMessage"], reason1);
+        assert_eq!(prov1["holds"][0]["code"], "archive_hostile_traversal");
+
+        // Simulate daemon restart by dropping manager + SQLite handle and reopening.
+        drop(mgr);
+        drop(db);
+
+        let db2 = Database::open(&db_path)?;
+        let mgr2 = build_mgr(db2.clone())?;
+        mgr2.transfers.register_backend(backend.clone()).await;
+
+        // Pass 2 after restart: identical source_fingerprint skips redundant processor.extract(),
+        // preserves durable hold, increments blocked failures, and NEVER reverts to "waiting".
+        assert_eq!(mgr2.reconcile_pending_imports(None).await?, 0);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "unchanged held source must skip redundant re-extraction across restart"
+        );
+        let (outcome2, failures2, _) = read_import_recovery_state(&db2, &binding.id)
+            .await?
+            .expect("hostile archive must stay blocked after restart");
+        assert_eq!(outcome2.as_deref(), Some("check_files"));
+        assert_eq!(failures2, 2);
+        let hold2 = db2
+            .get_transfer_hold(&binding.id)
+            .await?
+            .expect("durable hold must survive restart");
+        assert_eq!(hold2["code"], "archive_hostile_traversal");
+        assert_eq!(hold2["reason"], reason1);
+        let queue2 = mgr2.sonarr_compat_queue().await?;
+        assert_eq!(
+            queue2["records"][0]["trackedDownloadState"],
+            "importBlocked"
+        );
+        assert_eq!(queue2["records"][0]["errorMessage"], reason1);
+
+        // Pass 3: source archive changes on disk -> source_fingerprint changes -> hold clears
+        // automatically and fresh extraction + import succeeds.
+        let seed_v2 = b"PK\x03\x04clean-replacement-zip-bytes-v2-longer";
+        std::fs::write(&zip_path, seed_v2)?;
+        reject.store(false, Ordering::SeqCst);
+        let mut info_v2 = info.clone();
+        info_v2.total_bytes = seed_v2.len() as u64;
+        info_v2.downloaded_bytes = seed_v2.len() as u64;
+        info_v2.files[0].size_bytes = seed_v2.len() as u64;
+        info_v2.files[0].verified_bytes = seed_v2.len() as u64;
+        backend.set_transfer(info_v2);
+
+        assert_eq!(mgr2.reconcile_pending_imports(None).await?, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(db2.get_transfer_hold(&binding.id).await?.is_none());
+        assert_eq!(db2.list_media_files(Some(show.id.clone())).await?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "movies")]
+    #[tokio::test]
+    async fn radarr_compat_queue_surfaces_durable_hold_and_held_binding_state() -> Result<()> {
+        let dir = tempdir()?;
+        let backend = RecoveryMockBackend::new("mock-bt");
+        let db = Database::open(&dir.path().join("radarr_hold.db"))?;
+        let events = EventBus::new(16);
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: dir.path().join("movies"),
+                auto_import_on_complete: true,
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            IndexerHub::from_configs(&[], db.clone(), events.clone())?,
+            router,
+            events,
+        );
+        mgr.set_plex_handled_externally(true);
+
+        let movie1 = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Blocked Archive Movie".into(),
+                year: Some(2025),
+                external_id: Some("tmdb:70001".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await?;
+        let movie2 = mgr
+            .add_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Held Binding Movie".into(),
+                year: Some(2025),
+                external_id: Some("tmdb:70002".into()),
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await?;
+
+        let now = Utc::now();
+        let hash1 = "e1".repeat(20);
+        let hash2 = "e2".repeat(20);
+        let b1 = TransferBinding {
+            id: "radarr-durable-hold".into(),
+            info_hash: hash1.clone(),
+            catalog_item_id: movie1.id.clone(),
+            node_ids: vec![],
+            indexer_id: Some("idx".into()),
+            release_title: "Blocked.Archive.Movie.2025.1080p".into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: serde_json::json!({}),
+            state: TransferBindingState::ReadyToImport,
+            hnr_protected: false,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let b2 = TransferBinding {
+            id: "radarr-explicit-held".into(),
+            info_hash: hash2.clone(),
+            catalog_item_id: movie2.id.clone(),
+            node_ids: vec![],
+            indexer_id: Some("idx".into()),
+            release_title: "Held.Binding.Movie.2025.1080p".into(),
+            grab_score: Some(100),
+            grab_cf_score: 0,
+            grab_explanation: serde_json::json!({}),
+            state: TransferBindingState::Held,
+            hnr_protected: false,
+            blocklisted: false,
+            blocklist_reason: None,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_transfer_binding(&b1).await?;
+        db.upsert_transfer_binding(&b2).await?;
+        db.record_transfer_hold(
+            &b1.id,
+            "archive_nested_forbidden",
+            "Archive rejected: nested archive is not permitted.",
+            &"1".repeat(64),
+        )
+        .await?;
+
+        for (h, name) in [
+            (&hash1, "Blocked.Archive.Movie.2025.1080p"),
+            (&hash2, "Held.Binding.Movie.2025.1080p"),
+        ] {
+            backend.set_transfer(TransferInfo {
+                id: h.clone(),
+                info_hash: h.clone(),
+                name: name.into(),
+                backend: TransferBackendKind::Qbittorrent,
+                instance_id: "mock-bt".into(),
+                state: TransferState::Seeding,
+                category: Some("movies".into()),
+                total_bytes: 1024,
+                downloaded_bytes: 1024,
+                progress: 1.0,
+                ..Default::default()
+            });
+        }
+
+        let queue = mgr.radarr_compat_queue().await?;
+        let records = queue["records"].as_array().expect("radarr queue records");
+        assert_eq!(records.len(), 2);
+
+        let r1 = records
+            .iter()
+            .find(|r| r["downloadId"] == hash1.to_ascii_uppercase())
+            .expect("durable hold movie record");
+        assert_eq!(r1["trackedDownloadStatus"], "warning");
+        assert_eq!(r1["trackedDownloadState"], "importBlocked");
+        assert_eq!(
+            r1["errorMessage"],
+            "Archive rejected: nested archive is not permitted."
+        );
+        assert_eq!(r1["statusMessages"][0]["title"], "archive_nested_forbidden");
+
+        let r2 = records
+            .iter()
+            .find(|r| r["downloadId"] == hash2.to_ascii_uppercase())
+            .expect("explicit held movie record");
+        assert_eq!(r2["trackedDownloadStatus"], "warning");
+        assert_eq!(r2["trackedDownloadState"], "importBlocked");
+        assert_eq!(r2["errorMessage"], "Import held pending operator review.");
+        assert_eq!(r2["statusMessages"][0]["title"], "import_held");
+        Ok(())
+    }
+}

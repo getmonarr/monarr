@@ -38,6 +38,15 @@
 }
 
 @media (max-width: 900px) {
+  .rail-settings {
+    display: none;
+  }
+  .settings-switch {
+    display: flex;
+  }
+  .settings-switcher {
+    font-size: max(16px, var(--text-base));
+  }
   .app-shell,
   .app-shell.rail-collapsed {
     grid-template-columns: minmax(0, 1fr);
@@ -50,11 +59,13 @@
     bottom: 0;
     width: 260px;
     z-index: calc(var(--z-drawer) + 2);
+    visibility: hidden;
     transform: translateX(-100%);
-    transition: transform 0.2s ease;
+    transition: transform 0.2s ease, visibility 0.2s;
     box-shadow: var(--shadow-lg);
   }
   .app-rail.open {
+    visibility: visible;
     transform: translateX(0);
   }
   .rail-backdrop.open {
@@ -406,6 +417,8 @@
 @media (max-width: 900px), (pointer: coarse) {
   .brand-btn,
   .rail-item,
+  .rail-settings-link,
+  .rail-collapse-btn,
   .btn,
   .btn.sm,
   .btn.xs,
@@ -640,6 +653,9 @@
     grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
     gap: 10px;
   }
+}
+
+@media (max-width: 900px) {
   .portal-bottom-nav {
     position: fixed;
     left: 0;
@@ -773,4 +789,31 @@
   .epg-axis, .epg-row {
     grid-template-columns: 96px minmax(0, 1fr);
   }
+}
+
+/* Leave room for the entire access-token field and all four sign-in modes. */
+@media (max-width: 480px) {
+  .auth-gate { padding: 12px; }
+  .auth-card { padding: 18px; }
+  .auth-card .segmented, .auth-card .flex:has(> input.f-1) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .auth-card input.f-1 { grid-column: 1 / -1; }
+  .portal-main { padding: 0 0 calc(68px + env(safe-area-inset-bottom)); }
+  .portal-header { gap: 6px; padding-inline: 12px; }
+  .portal-header .field-hint { overflow-wrap: anywhere; }
+  .req-detail-modal .modal-foot { flex-wrap: wrap; }
+  .req-detail-modal .modal-foot .btn { white-space: normal; }
+}
+
+@media (max-height: 470px) {
+  .req-detail-modal .req-detail-hero {
+    min-height: 0;
+    padding: 8px 12px;
+    align-items: center;
+  }
+  .req-detail-modal .req-detail-poster { display: none; }
+  .req-detail-modal .req-detail-tagline { display: none; }
+  .req-detail-modal .modal-foot { padding-block: 8px; }
 }

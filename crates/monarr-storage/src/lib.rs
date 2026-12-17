@@ -1,6 +1,9 @@
 pub mod artwork;
+mod publication;
+mod superseded;
 
 pub use artwork::ArtworkStore;
+pub use publication::{PreparedFile, PublicationMode, PublicationReceipt, VerifiedPlacement};
 
 use chrono::{DateTime, Utc};
 use monarr_core::{
@@ -26,13 +29,19 @@ use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileIdentity {
     pub dev: u64,
     pub ino: u64,
     pub nlink: u64,
     pub size_bytes: u64,
     pub modified_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RecycleLocation {
+    Original,
+    Staged,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,22 +83,52 @@ pub struct ImportRootPolicy<'a> {
 
 struct TempFileGuard {
     path: Option<PathBuf>,
+    identity: Option<(u64, u64)>,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        let identity = fs::symlink_metadata(&path).ok().map(|m| {
+            let id = StorageEngine::identity_from_metadata(&m);
+            (id.dev, id.ino)
+        });
+        Self {
+            path: Some(path),
+            identity,
+        }
     }
 
     fn disarm(&mut self) {
         self.path = None;
     }
+
+    fn publish_replacing(mut self, dest: &Path) -> Result<()> {
+        let path = self.path.as_deref().expect("armed staging guard");
+        fs::rename(path, dest)?;
+        // Another import may have published the same inode. POSIX rename then
+        // succeeds without consuming the staging link. Check its identity before
+        // unlinking, and propagate cleanup errors before syncing or indexing.
+        #[cfg(unix)]
+        match fs::symlink_metadata(path) {
+            Ok(meta) if self.identity == Some((meta.dev(), meta.ino())) => fs::remove_file(path)?,
+            Ok(_) => return Err(MonarrError::Storage("staging file identity changed".into())),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.disarm();
+        Ok(())
+    }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_file(p);
+        if let (Some(p), Some(expected)) = (self.path.take(), self.identity) {
+            if fs::symlink_metadata(&p).is_ok_and(|m| {
+                let id = StorageEngine::identity_from_metadata(&m);
+                expected == (id.dev, id.ino)
+            }) {
+                let _ = fs::remove_file(p);
+            }
         }
     }
 }
@@ -109,6 +148,14 @@ struct ValidatedRootPath {
     rel_components: Vec<OsString>,
 }
 
+struct UsenetRecoveryJob {
+    instance_id: String,
+    generation: Option<String>,
+    removed: i64,
+    has_checkpoint: bool,
+    has_manifest: bool,
+}
+
 fn should_skip_entry(entry: &DirEntry) -> bool {
     if entry.depth() == 0 {
         return false;
@@ -116,6 +163,9 @@ fn should_skip_entry(entry: &DirEntry) -> bool {
     let Some(name) = entry.file_name().to_str() else {
         return false;
     };
+    if monarr_core::types::is_restricted_catalog_component(name) {
+        return true;
+    }
     matches!(
         name.to_ascii_lowercase().as_str(),
         ".recyclebin"
@@ -132,6 +182,296 @@ fn should_skip_entry(entry: &DirEntry) -> bool {
     )
 }
 
+fn restricted_scan_error() -> MonarrError {
+    MonarrError::Policy("restricted catalog path cannot be scanned".into())
+}
+
+fn restricted_path_error() -> MonarrError {
+    MonarrError::Policy("restricted catalog path cannot be accessed".into())
+}
+
+fn absolutize_for_lexical(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(restricted_scan_error());
+    }
+    if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .map_err(|_| restricted_scan_error())
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && out.as_os_str().is_empty() {
+                    return None;
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn canonicalize_existing_prefix(path: &Path) -> Result<(PathBuf, bool)> {
+    let mut best_canonical: Option<(PathBuf, PathBuf)> = None;
+    for anc in path.ancestors() {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::canonicalize(anc) {
+            Ok(canon) => {
+                best_canonical = Some((anc.to_path_buf(), canon));
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err(restricted_scan_error()),
+        }
+    }
+
+    let (anc, mut resolved) = best_canonical.ok_or_else(restricted_scan_error)?;
+    let tail = path
+        .strip_prefix(&anc)
+        .map_err(|_| restricted_scan_error())?;
+
+    let mut had_parent_dir = false;
+    for comp in tail.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                had_parent_dir = true;
+                resolved.pop();
+            }
+            Component::Normal(part) => resolved.push(part),
+            Component::RootDir | Component::Prefix(_) => return Err(restricted_scan_error()),
+        }
+    }
+
+    Ok((resolved, had_parent_dir))
+}
+
+fn resolve_path_for_restriction_check(path: &Path) -> Result<PathBuf> {
+    let abs = absolutize_for_lexical(path)?;
+    let (resolved, had_parent_dir) = canonicalize_existing_prefix(&abs)?;
+    if had_parent_dir {
+        let (re_resolved, _) = canonicalize_existing_prefix(&resolved)?;
+        Ok(re_resolved)
+    } else {
+        Ok(resolved)
+    }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+struct ResolvedRestrictedPath {
+    lexical: Option<PathBuf>,
+    resolved: PathBuf,
+    resolved_ancestors: Vec<PathBuf>,
+}
+
+struct RestrictedScanGates {
+    paths: Vec<ResolvedRestrictedPath>,
+    inodes: HashSet<(u64, u64)>,
+}
+
+fn record_restricted_inode(path: &Path, inodes: &mut HashSet<(u64, u64)>) {
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.is_file() {
+            let id = StorageEngine::identity_from_metadata(&meta);
+            if id.ino != 0 {
+                inodes.insert((id.dev, id.ino));
+            }
+        }
+    }
+}
+
+fn is_safe_dedup_descendant(
+    clean_path: &Path,
+    ancestor: &Path,
+    inodes: &mut HashSet<(u64, u64)>,
+) -> bool {
+    let Ok(tail) = clean_path.strip_prefix(ancestor) else {
+        return false;
+    };
+    if tail.as_os_str().is_empty() {
+        return true;
+    }
+    let mut cur = ancestor.to_path_buf();
+    let mut comps = tail.components().peekable();
+    while let Some(comp) = comps.next() {
+        let Component::Normal(part) = comp else {
+            return false;
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+                if comps.peek().is_none() && meta.is_file() {
+                    let id = StorageEngine::identity_from_metadata(&meta);
+                    if id.ino != 0 {
+                        inodes.insert((id.dev, id.ino));
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn collect_resolved_ancestors(abs_path: &Path, resolved_leaf: &Path) -> Result<Vec<PathBuf>> {
+    let mut ancestors = Vec::new();
+    for anc in abs_path.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved_anc = resolve_path_for_restriction_check(anc)?;
+        if !resolved_leaf.starts_with(&resolved_anc)
+            && !ancestors
+                .iter()
+                .any(|existing: &PathBuf| existing == &resolved_anc)
+        {
+            ancestors.push(resolved_anc);
+        }
+    }
+    Ok(ancestors)
+}
+
+fn build_restricted_scan_gates(restricted_paths: Vec<PathBuf>) -> Result<RestrictedScanGates> {
+    let mut seen_raw = HashSet::with_capacity(restricted_paths.len());
+    let mut candidates = Vec::with_capacity(restricted_paths.len());
+    for path in restricted_paths {
+        if !seen_raw.insert(path.clone()) {
+            continue;
+        }
+        let abs = absolutize_for_lexical(&path)?;
+        let has_parent_dir = abs.components().any(|c| matches!(c, Component::ParentDir));
+        let clean = if has_parent_dir {
+            None
+        } else {
+            normalize_lexical_path(&abs)
+        };
+        let comp_count = abs.components().count();
+        candidates.push((has_parent_dir, comp_count, path, abs, clean));
+    }
+    candidates.sort_by_key(|(has_parent_dir, comp_count, _, _, _)| (*has_parent_dir, *comp_count));
+
+    let mut kept_clean = HashSet::new();
+    let mut resolved_entries = Vec::with_capacity(candidates.len());
+    let mut inodes = HashSet::new();
+
+    for (has_parent_dir, _, path, abs, clean) in candidates {
+        if !has_parent_dir {
+            if let Some(ref clean_path) = clean {
+                let nearest_kept = clean_path
+                    .ancestors()
+                    .find(|anc| !anc.as_os_str().is_empty() && kept_clean.contains(*anc));
+                if let Some(ancestor) = nearest_kept {
+                    if is_safe_dedup_descendant(clean_path, ancestor, &mut inodes) {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let lexical = normalize_lexical_path(&abs);
+        let resolved = resolve_path_for_restriction_check(&path)?;
+        let resolved_ancestors = collect_resolved_ancestors(&abs, &resolved)?;
+        record_restricted_inode(&resolved, &mut inodes);
+
+        if !has_parent_dir {
+            if let Some(clean_path) = clean {
+                kept_clean.insert(clean_path);
+            }
+        }
+        resolved_entries.push(ResolvedRestrictedPath {
+            lexical,
+            resolved,
+            resolved_ancestors,
+        });
+    }
+
+    Ok(RestrictedScanGates {
+        paths: resolved_entries,
+        inodes,
+    })
+}
+
+fn validate_paths_against_restricted_gates(
+    paths: &[PathBuf],
+    restricted_paths: Vec<PathBuf>,
+) -> Result<RestrictedScanGates> {
+    let gates = build_restricted_scan_gates(restricted_paths)?;
+
+    for path in paths {
+        if monarr_core::types::is_restricted_catalog_path(path) {
+            return Err(restricted_scan_error());
+        }
+        let abs_path = absolutize_for_lexical(path)?;
+        let lexical_path = normalize_lexical_path(&abs_path);
+        let resolved_path = resolve_path_for_restriction_check(path)?;
+        if monarr_core::types::is_restricted_catalog_path(&resolved_path) {
+            return Err(restricted_scan_error());
+        }
+        if let Ok(meta) = fs::metadata(&resolved_path) {
+            if meta.is_file() {
+                let id = StorageEngine::identity_from_metadata(&meta);
+                if id.ino != 0 && gates.inodes.contains(&(id.dev, id.ino)) {
+                    return Err(restricted_scan_error());
+                }
+            }
+        }
+        for entry in &gates.paths {
+            if paths_overlap(&resolved_path, &entry.resolved)
+                || entry
+                    .resolved_ancestors
+                    .iter()
+                    .any(|anc| anc.starts_with(&resolved_path))
+                || lexical_path
+                    .as_ref()
+                    .zip(entry.lexical.as_ref())
+                    .is_some_and(|(lp, lres)| paths_overlap(lp, lres))
+            {
+                return Err(restricted_scan_error());
+            }
+        }
+    }
+
+    Ok(gates)
+}
+
+fn validate_and_filter_scan_roots(
+    roots: Vec<PathBuf>,
+    restricted_paths: Vec<PathBuf>,
+) -> Result<(Vec<PathBuf>, HashSet<(u64, u64)>)> {
+    let gates = validate_paths_against_restricted_gates(&roots, restricted_paths)?;
+
+    let mut seen = HashSet::new();
+    let existing_roots: Vec<PathBuf> = roots
+        .into_iter()
+        .filter(|r| r.exists() && seen.insert(r.clone()))
+        .collect();
+
+    Ok((existing_roots, gates.inodes))
+}
+
 #[derive(Clone)]
 pub struct StorageEngine {
     db: Database,
@@ -140,6 +480,32 @@ pub struct StorageEngine {
 impl StorageEngine {
     pub fn new(db: Database) -> Self {
         Self { db }
+    }
+
+    /// Fail closed if any actual path (including uncreated targets, translated
+    /// symlinks, symlinked ancestors, or hardlink aliases) overlaps a lexical
+    /// or database-restricted catalog path/inode.
+    pub async fn ensure_public_paths(&self, paths: &[&Path]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        for path in paths {
+            if monarr_core::types::is_restricted_catalog_path(path) {
+                return Err(restricted_path_error());
+            }
+        }
+        let restricted_paths = self.db.restricted_catalog_paths().await?;
+        let paths_owned: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+        tokio::task::spawn_blocking(move || {
+            validate_paths_against_restricted_gates(&paths_owned, restricted_paths)
+        })
+        .await
+        .map_err(|e| MonarrError::Storage(format!("public path preflight failed: {e}")))?
+        .map(|_| ())
+        .map_err(|e| match e {
+            MonarrError::Policy(_) => restricted_path_error(),
+            other => other,
+        })
     }
 
     fn identity_from_metadata(meta: &fs::Metadata) -> FileIdentity {
@@ -169,6 +535,229 @@ impl StorageEngine {
             MonarrError::Storage(format!("stat failed for '{}': {e}", path.display()))
         })?;
         Ok(Self::identity_from_metadata(&meta))
+    }
+
+    /// Check both names against the recorded identity. Only a persisted intent
+    /// may call this with `stage` set. A retry after rename also syncs both
+    /// directories before allowing the caller to commit its database changes.
+    pub fn recycle_file(
+        source: &Path,
+        destination: &Path,
+        expected: &FileIdentity,
+        stage: bool,
+    ) -> Result<RecycleLocation> {
+        Self::recycle_file_under_parent(source, destination, expected, None, stage)
+    }
+
+    /// Validate the original parent through the same descriptor used for
+    /// both the no-follow lookup and the exclusive move.
+    pub fn recycle_file_under_parent(
+        source: &Path,
+        destination: &Path,
+        expected: &FileIdentity,
+        parent: Option<(u64, u64)>,
+        stage: bool,
+    ) -> Result<RecycleLocation> {
+        Self::recycle_step(
+            source,
+            destination,
+            expected,
+            parent,
+            stage.then_some(RecycleLocation::Staged),
+        )
+    }
+
+    /// Reverse a recorded recycle operation without creating library parents.
+    /// The private directory check always applies to the recycle side.
+    pub fn restore_recycled_file(
+        original: &Path,
+        recycled: &Path,
+        expected: &FileIdentity,
+        parent: Option<(u64, u64)>,
+    ) -> Result<RecycleLocation> {
+        Self::recycle_step(
+            original,
+            recycled,
+            expected,
+            parent,
+            Some(RecycleLocation::Original),
+        )
+    }
+
+    /// Cooperating stagers and restorers lock the same first inode across
+    /// renames. Closing the descriptor on process exit releases the lock.
+    pub fn lock_recycle_pair(
+        original: &Path,
+        recycled: &Path,
+        expected: &FileIdentity,
+    ) -> Result<File> {
+        let path = match Self::recycle_file(original, recycled, expected, false)? {
+            RecycleLocation::Original => original,
+            RecycleLocation::Staged => recycled,
+        };
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+        let file = options.open(path)?;
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+            |_| MonarrError::Storage("recycle operation busy or locking unavailable".into()),
+        )?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || Self::identity_from_metadata(&meta) != *expected {
+            return Err(MonarrError::Storage(
+                "recycle identity changed before lock".into(),
+            ));
+        }
+        Ok(file)
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+    fn recycle_step(
+        source: &Path,
+        destination: &Path,
+        expected: &FileIdentity,
+        parent: Option<(u64, u64)>,
+        action: Option<RecycleLocation>,
+    ) -> Result<RecycleLocation> {
+        use rustix::fs::{
+            fstat, fsync, mkdirat, openat, renameat_with, statat, AtFlags, FileType, Mode, OFlags,
+            RawMode, RenameFlags, CWD,
+        };
+        use rustix::io::Errno;
+        let io = std::io::Error::from;
+        let hold = |reason: &str| MonarrError::Storage(format!("recycle hold: {reason}"));
+        if expected.nlink != 1 || expected.ino == 0 || source == destination {
+            return Err(hold("unsafe file identity or duplicate path"));
+        }
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let open_parent = |path: &Path, recycle: bool| -> Result<Option<OwnedFd>> {
+            let parent = path
+                .parent()
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| hold("an absolute path is required"))?;
+            let mut fd = openat(CWD, "/", flags, Mode::empty()).map_err(io)?;
+            for component in parent.components() {
+                let name = match component {
+                    Component::RootDir => continue,
+                    Component::Normal(name) => name,
+                    _ => return Err(hold("path traversal")),
+                };
+                fd = match openat(&fd, name, flags, Mode::empty()) {
+                    Ok(child) => child,
+                    Err(Errno::NOENT) if recycle => {
+                        if fstat(&fd).map_err(io)?.st_dev as u64 != expected.dev {
+                            return Err(hold("recycle directory is on a different device"));
+                        }
+                        if action != Some(RecycleLocation::Staged) {
+                            return Ok(None);
+                        }
+                        mkdirat(&fd, name, Mode::RWXU).map_err(io)?;
+                        fsync(&fd).map_err(io)?;
+                        openat(&fd, name, flags, Mode::empty()).map_err(io)?
+                    }
+                    Err(err) => return Err(io(err).into()),
+                };
+            }
+            if recycle {
+                let directory = fstat(&fd).map_err(io)?;
+                if directory.st_dev as u64 != expected.dev || directory.st_mode & 0o077 != 0 {
+                    return Err(hold(
+                        "operation directory must be private and on the same device",
+                    ));
+                }
+            }
+            Ok(Some(fd))
+        };
+        let present = |parent: &OwnedFd, leaf: &OsStr| -> Result<bool> {
+            let st = match statat(parent, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(Errno::NOENT) => return Ok(false),
+                Err(err) => return Err(io(err).into()),
+            };
+            #[allow(clippy::unnecessary_cast)]
+            if FileType::from_raw_mode(st.st_mode as RawMode) != FileType::RegularFile
+                || Self::identity_from_stat(&st) != *expected
+            {
+                return Err(hold("file type, identity or link count changed"));
+            }
+            Ok(true)
+        };
+        let src = source
+            .file_name()
+            .ok_or_else(|| hold("missing source name"))?;
+        let dst = destination
+            .file_name()
+            .ok_or_else(|| hold("missing destination name"))?;
+        let from = open_parent(source, false)?.ok_or_else(|| hold("source directory missing"))?;
+        let directory = fstat(&from).map_err(io)?;
+        #[allow(clippy::unnecessary_cast)]
+        let observed_parent = (directory.st_dev as u64, directory.st_ino as u64);
+        if observed_parent.0 != expected.dev || parent.is_some_and(|id| id != observed_parent) {
+            return Err(hold("original directory changed"));
+        }
+        let original = present(&from, src)?;
+        let Some(to) = open_parent(destination, true)? else {
+            return if original {
+                Ok(RecycleLocation::Original)
+            } else {
+                Err(hold("both names missing"))
+            };
+        };
+        let staged = present(&to, dst)?;
+        if original == staged {
+            return Err(hold("ambiguous source and recycle names"));
+        }
+        let Some(action) = action else {
+            return Ok(if original {
+                RecycleLocation::Original
+            } else {
+                RecycleLocation::Staged
+            });
+        };
+        if action == RecycleLocation::Original {
+            if staged {
+                if !present(&to, dst)? {
+                    return Err(hold("recycled file changed before restore"));
+                }
+                renameat_with(&to, dst, &from, src, RenameFlags::NOREPLACE).map_err(io)?;
+            }
+            fsync(&from).map_err(io)?;
+            fsync(&to).map_err(io)?;
+            if present(&to, dst)? || !present(&from, src)? {
+                return Err(hold("could not verify exclusive restoration"));
+            }
+            return Ok(RecycleLocation::Original);
+        }
+        if original {
+            if !present(&from, src)? {
+                return Err(hold("source changed before rename"));
+            }
+            // Never emulate NOREPLACE using unlink or a check-then-rename pair.
+            renameat_with(&from, src, &to, dst, RenameFlags::NOREPLACE).map_err(io)?;
+        }
+        fsync(&to).map_err(io)?;
+        fsync(&from).map_err(io)?;
+        if present(&from, src)? || !present(&to, dst)? {
+            return Err(hold("could not verify exclusive staging"));
+        }
+        Ok(RecycleLocation::Staged)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", target_os = "android")))]
+    fn recycle_step(
+        _source: &Path,
+        _destination: &Path,
+        _expected: &FileIdentity,
+        _parent: Option<(u64, u64)>,
+        _action: Option<RecycleLocation>,
+    ) -> Result<RecycleLocation> {
+        Err(MonarrError::Storage(
+            "exclusive recycle rename unsupported".into(),
+        ))
     }
 
     #[cfg(not(unix))]
@@ -317,8 +906,33 @@ impl StorageEngine {
         save_root: &Path,
         path: &Path,
     ) -> Result<Option<(OwnedFd, OsString, FileIdentity)>> {
+        Ok(
+            Self::open_parent_dirfd_under_root_inner(save_root, path, false)?
+                .map(|(fd, leaf, id, _)| (fd, leaf, id)),
+        )
+    }
+
+    #[cfg(unix)]
+    fn open_parent_dirfd_under_root_inner(
+        save_root: &Path,
+        path: &Path,
+        nofollow_root: bool,
+    ) -> Result<Option<(OwnedFd, OsString, FileIdentity, rustix::fs::FileType)>> {
         use rustix::fs::{openat, statat, AtFlags, FileType, Mode, OFlags, RawMode, CWD};
         use rustix::io::Errno;
+
+        if nofollow_root
+            && (save_root.as_os_str().is_empty()
+                || save_root.as_os_str().as_encoded_bytes().contains(&0)
+                || save_root
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)))
+        {
+            return Err(MonarrError::Storage(format!(
+                "symlink escape blocked during delete: unsafe root '{}'",
+                save_root.display()
+            )));
+        }
 
         let rel = path.strip_prefix(save_root).map_err(|_| {
             MonarrError::Storage(format!(
@@ -360,19 +974,29 @@ impl StorageEngine {
             )));
         }
 
-        let root_probe = if save_root.as_os_str().is_empty() {
+        let clean_root: PathBuf;
+        let root_probe = if nofollow_root {
+            clean_root = save_root.components().collect();
+            clean_root.as_path()
+        } else if save_root.as_os_str().is_empty() {
             Path::new(".")
         } else {
             save_root
         };
-        let mut cur_fd = match openat(
-            CWD,
-            root_probe,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
+        let root_flags = if nofollow_root {
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        } else {
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC
+        };
+        let mut cur_fd = match openat(CWD, root_probe, root_flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(e) if e == Errno::NOENT => return Ok(None),
+            Err(e) if nofollow_root && (e == Errno::LOOP || e == Errno::NOTDIR) => {
+                return Err(MonarrError::Storage(format!(
+                    "symlink escape blocked during delete: refusing symlink or non-directory root '{}'",
+                    save_root.display()
+                )));
+            }
             Err(e) => {
                 return Err(MonarrError::Storage(format!(
                     "open failed for save_root '{}': {e}",
@@ -419,14 +1043,55 @@ impl StorageEngine {
             }
         };
         #[allow(clippy::unnecessary_cast)]
-        if FileType::from_raw_mode(st.st_mode as RawMode) == FileType::Symlink {
+        let file_type = FileType::from_raw_mode(st.st_mode as RawMode);
+        if file_type == FileType::Symlink {
             return Err(MonarrError::Storage(format!(
                 "symlink escape blocked during delete: refusing symlink '{}'",
                 path.display()
             )));
         }
 
-        Ok(Some((cur_fd, leaf.clone(), Self::identity_from_stat(&st))))
+        Ok(Some((
+            cur_fd,
+            leaf.clone(),
+            Self::identity_from_stat(&st),
+            file_type,
+        )))
+    }
+
+    /// Remove a single strictly descendant empty directory under `root` without
+    /// following symlinks at `root` or any descendant component.
+    ///
+    /// Returns `Ok(false)` when the target is absent, non-empty, or when the
+    /// platform lacks a dirfd-based `unlinkat(..., REMOVEDIR)` primitive.
+    #[cfg(unix)]
+    pub fn remove_empty_directory_under_root(root: &Path, folder: &Path) -> Result<bool> {
+        use rustix::fs::{unlinkat, AtFlags, FileType};
+        use rustix::io::Errno;
+
+        let Some((parent_dirfd, leaf, _id, file_type)) =
+            Self::open_parent_dirfd_under_root_inner(root, folder, true)?
+        else {
+            return Ok(false);
+        };
+        if file_type != FileType::Directory {
+            return Err(MonarrError::Storage(format!(
+                "refusing to remove non-directory '{}'",
+                folder.display()
+            )));
+        }
+        match unlinkat(&parent_dirfd, &leaf, AtFlags::REMOVEDIR) {
+            Ok(()) => Ok(true),
+            Err(e) if e == Errno::NOENT || e == Errno::NOTEMPTY || e == Errno::EXIST => Ok(false),
+            Err(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error()).into()),
+        }
+    }
+
+    /// Remove a single strictly descendant empty directory under `root`.
+    /// Returns `Ok(false)` on platforms without a safe dirfd `REMOVEDIR` primitive.
+    #[cfg(not(unix))]
+    pub fn remove_empty_directory_under_root(_root: &Path, _folder: &Path) -> Result<bool> {
+        Ok(false)
     }
 
     #[cfg(unix)]
@@ -641,6 +1306,12 @@ impl StorageEngine {
                 continue;
             };
 
+            if !fs::metadata(&abs_root).is_ok_and(|m| m.is_dir()) {
+                return Err(MonarrError::Storage(format!(
+                    "configured {role} root '{}' is unavailable",
+                    root.display()
+                )));
+            }
             let mut cur = PathBuf::new();
             for comp in &path_comps[..=match_idx] {
                 cur.push(comp);
@@ -737,11 +1408,6 @@ impl StorageEngine {
         use rustix::fs::{mkdirat, openat, Mode, OFlags, CWD};
         use rustix::io::Errno;
 
-        if validated.rel_components.len() <= 1 {
-            fs::create_dir_all(&validated.matched_root)?;
-            return Ok(());
-        }
-        fs::create_dir_all(&validated.matched_root)?;
         let mut cur_fd = openat(
             CWD,
             &validated.matched_root,
@@ -980,19 +1646,118 @@ impl StorageEngine {
         Ok(())
     }
 
-    fn finalize_temp_rename(
-        mut guard: TempFileGuard,
-        tmp_dest: &Path,
-        dst: &Path,
-        parent: &Path,
-        sync_parent: bool,
-    ) -> Result<()> {
-        fs::rename(tmp_dest, dst)?;
-        guard.disarm();
-        if sync_parent {
-            Self::sync_parent_dir(parent)?;
+    /// An existence check followed by rename would let a concurrent writer lose
+    /// its file. Publish the staged sibling only if the destination is still free.
+    fn publish_exclusive(tmp: &Path, dest: &Path) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            use rustix::io::Errno;
+            match renameat_with(CWD, tmp, CWD, dest, RenameFlags::NOREPLACE) {
+                Ok(()) => return Ok(()),
+                // Some NAS filesystems implement rename but reject its flags.
+                Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {}
+                Err(err) => return Err(std::io::Error::from(err).into()),
+            }
         }
+        // The staged file is already in the destination directory. link(2)
+        // publishes this inode atomically and fails if the name exists.
+        fs::hard_link(tmp, dest)?;
+        fs::remove_file(tmp)?;
         Ok(())
+    }
+
+    /// Move a private staged output without replacing a competing writer.
+    /// If the mounts differ, create and sync a sibling before publishing it.
+    pub fn move_staged_exclusive(src: &Path, dest: &Path) -> Result<()> {
+        let source = fs::symlink_metadata(src)?;
+        if !source.is_file() {
+            return Err(MonarrError::Storage(
+                "expected a staged regular file".into(),
+            ));
+        }
+        match Self::publish_exclusive(src, dest) {
+            Err(MonarrError::Io(e)) if e.kind() == ErrorKind::CrossesDevices => {}
+            result => return result,
+        }
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        let temp = Self::make_unique_tmp_dest(parent, dest)?;
+        let mut guard = Self::copy_to_new_temp_and_sync(src, &temp, true)?;
+        let original = Self::identity_from_metadata(&source);
+        let unchanged = || -> Result<()> {
+            let live = fs::symlink_metadata(src)?;
+            if !live.is_file() || Self::identity_from_metadata(&live) != original {
+                return Err(MonarrError::Storage(
+                    "staged output changed during copy".into(),
+                ));
+            }
+            Ok(())
+        };
+        unchanged()?;
+        if fs::metadata(&temp)?.len() != original.size_bytes {
+            return Err(MonarrError::Storage("incomplete staged output".into()));
+        }
+        Self::publish_exclusive(&temp, dest)?;
+        guard.disarm();
+        Self::sync_parent_dir(parent)?;
+        unchanged()?;
+        fs::remove_file(src)?;
+        Ok(())
+    }
+
+    /// Recovery can find a completed publish without its media_files row. An
+    /// inode match proves a hardlink. For copies compare every byte, never a
+    /// partial fingerprint, file name or length alone.
+    fn recover_usenet_destination(src: &Path, dst: &Path, mode: ImportMode) -> Result<bool> {
+        let conflict = || {
+            MonarrError::Storage(format!(
+                "refusing to replace another file at '{}'",
+                dst.display()
+            ))
+        };
+        let source = fs::symlink_metadata(src)?;
+        let target = fs::symlink_metadata(dst)?;
+        if !source.is_file() || !target.is_file() || source.len() != target.len() {
+            return Err(conflict());
+        }
+        #[cfg(unix)]
+        if source.dev() == target.dev() && source.ino() == target.ino() {
+            return Ok(true);
+        }
+        if !matches!(
+            mode,
+            ImportMode::Copy | ImportMode::HardlinkOrCopy | ImportMode::Reflink
+        ) {
+            return Err(conflict());
+        }
+        let mut original = Self::open_source_for_read(src, true)?;
+        let mut existing = Self::open_source_for_read(dst, true)?;
+        let mut a = vec![0; 64 * 1024];
+        let mut b = vec![0; a.len()];
+        let mut remaining = source.len();
+        while remaining > 0 {
+            let chunk = remaining.min(a.len() as u64) as usize;
+            original.read_exact(&mut a[..chunk])?;
+            existing.read_exact(&mut b[..chunk])?;
+            if a[..chunk] != b[..chunk] {
+                return Err(conflict());
+            }
+            remaining -= chunk as u64;
+        }
+        for (path, before) in [(src, source), (dst, target)] {
+            let after = fs::symlink_metadata(path)?;
+            if !after.is_file()
+                || before.len() != after.len()
+                || before.modified()? != after.modified()?
+            {
+                return Err(conflict());
+            }
+            #[cfg(unix)]
+            if before.dev() != after.dev() || before.ino() != after.ino() {
+                return Err(conflict());
+            }
+        }
+        Ok(false)
     }
 
     fn make_unique_tmp_dest(parent: &Path, dst: &Path) -> Result<PathBuf> {
@@ -1032,7 +1797,7 @@ impl StorageEngine {
         mode: ImportMode,
         source_transfer_hash: Option<String>,
     ) -> Result<ImportOutcome> {
-        self.import_file_inner(source, dest, mode, source_transfer_hash, None)
+        self.import_file_inner(source, dest, mode, source_transfer_hash, None, false)
             .await
     }
 
@@ -1047,16 +1812,54 @@ impl StorageEngine {
         source_transfer_hash: Option<String>,
         policy: ImportRootPolicy<'_>,
     ) -> Result<ImportOutcome> {
-        let src_roots = policy.allowed_source_roots.to_vec();
-        let dst_roots = policy.allowed_dest_roots.to_vec();
         self.import_file_inner(
             source,
             dest,
             mode,
             source_transfer_hash,
-            Some((src_roots, dst_roots, policy.sync_parent_dir)),
+            Some(policy),
+            false,
         )
         .await
+    }
+
+    /// Catalog replacements need a distinct destination until the old
+    /// version's obligations have been checked and safely retired.
+    pub async fn import_catalog_file(
+        &self,
+        source: &Path,
+        dest: &Path,
+        mode: ImportMode,
+        source_transfer_hash: Option<String>,
+        policy: Option<ImportRootPolicy<'_>>,
+    ) -> Result<ImportOutcome> {
+        self.import_file_inner(source, dest, mode, source_transfer_hash, policy, true)
+            .await
+    }
+
+    async fn usenet_recovery_job(&self, hash: &str) -> Result<Option<UsenetRecoveryJob>> {
+        use monarr_db::rusqlite::OptionalExtension;
+        let hash = hash.to_ascii_lowercase();
+        self.db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT instance_id, generation, removed, checkpoint IS NOT NULL, manifest IS NOT NULL
+                     FROM usenet_jobs WHERE info_hash=?1",
+                    [hash],
+                    |row| {
+                        Ok(UsenetRecoveryJob {
+                            instance_id: row.get(0)?,
+                            generation: row.get(1)?,
+                            removed: row.get(2)?,
+                            has_checkpoint: row.get(3)?,
+                            has_manifest: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|err| MonarrError::Database(err.to_string()))
+            })
+            .await
     }
 
     async fn import_file_inner(
@@ -1065,11 +1868,94 @@ impl StorageEngine {
         dest: &Path,
         mode: ImportMode,
         source_transfer_hash: Option<String>,
-        root_policy: Option<(Vec<PathBuf>, Vec<PathBuf>, bool)>,
+        policy: Option<ImportRootPolicy<'_>>,
+        catalog: bool,
     ) -> Result<ImportOutcome> {
+        self.ensure_public_paths(&[source, dest]).await?;
+
+        let root_policy = policy.map(|p| {
+            (
+                p.allowed_source_roots.to_vec(),
+                p.allowed_dest_roots.to_vec(),
+                p.sync_parent_dir,
+            )
+        });
         let src_owned = source.to_path_buf();
         let dst_owned = dest.to_path_buf();
         let has_transfer_hash = source_transfer_hash.is_some();
+        let usenet_job = match source_transfer_hash.as_deref() {
+            Some(hash) => self.usenet_recovery_job(hash).await?,
+            None => None,
+        };
+        if let Some(ref job) = usenet_job {
+            if job.instance_id != "usenet" {
+                return Err(MonarrError::Policy(
+                    "unverified Usenet recovery source".into(),
+                ));
+            }
+        }
+        let usenet = usenet_job.is_some();
+        let recover = usenet && tokio::fs::try_exists(dest).await?;
+        if recover {
+            let hash = source_transfer_hash.as_deref().expect("Usenet transfer ID");
+            let job = usenet_job.as_ref().expect("native Usenet job");
+            let expected_added_at = job
+                .generation
+                .as_deref()
+                .filter(|g| !g.is_empty())
+                .and_then(|g| DateTime::parse_from_rfc3339(g).ok())
+                .map(|dt| dt.with_timezone(&Utc));
+            if job.removed != 0
+                || !job.has_checkpoint
+                || !job.has_manifest
+                || expected_added_at.is_none()
+            {
+                return Err(MonarrError::Policy(
+                    "unverified Usenet recovery source".into(),
+                ));
+            }
+            let expected_added_at = expected_added_at.expect("verified Usenet generation");
+            let manifest = self.db.usenet_import(hash).await?;
+            if !matches!(
+                manifest,
+                monarr_db::UsenetImport::Ready(info)
+                    if info.backend == monarr_core::TransferBackendKind::Usenet
+                        && info.instance_id == "usenet"
+                        && info.info_hash.eq_ignore_ascii_case(hash)
+                        && info.added_at == expected_added_at
+                        && info.files.iter().any(|file| file.path == source)
+            ) {
+                return Err(MonarrError::Policy(
+                    "unverified Usenet recovery source".into(),
+                ));
+            }
+            let hash = hash.to_owned();
+            let source = source.to_string_lossy().into_owned();
+            let dest = dest.to_string_lossy().into_owned();
+            let eligible: bool = self
+                .db
+                .with_conn(move |conn| {
+                    conn.query_row(
+                        "SELECT EXISTS (
+                       SELECT 1 FROM transfer_bindings b
+                       LEFT JOIN media_files f ON f.path=?2
+                       LEFT JOIN media_file_details d ON d.media_file_id=f.id
+                       WHERE b.info_hash=?1 AND b.state='ready_to_import' AND b.blocklisted=0
+                       AND (f.id IS NULL OR (f.catalog_item_id=b.catalog_item_id
+                            AND f.source_info_hash=b.info_hash AND f.superseded=0
+                            AND (d.original_file_path IS NULL OR d.original_file_path=?3))))",
+                        [hash, dest, source],
+                        |row| row.get(0),
+                    )
+                    .map_err(|err| MonarrError::Database(err.to_string()))
+                })
+                .await?;
+            if !eligible {
+                return Err(MonarrError::Policy(
+                    "conflicting Usenet destination provenance".into(),
+                ));
+            }
+        }
 
         let (hardlinked, copied, moved, identity, fp, src_identity_opt) =
             tokio::task::spawn_blocking(move || -> Result<_> {
@@ -1136,8 +2022,44 @@ impl StorageEngine {
                     mode
                 };
 
+                if recover {
+                    let hardlinked = Self::recover_usenet_destination(&src_owned, &dst_owned, effective_mode)?;
+                    let identity = Self::inspect_file(&dst_owned)?;
+                    let fp = Self::partial_fingerprint(&dst_owned).ok();
+                    return Ok((hardlinked, !hardlinked, false, identity, fp, Some(Self::inspect_file(&src_owned)?)));
+                }
+
+                let mut staged = None;
+                let mut publish = |mut guard: TempFileGuard| -> Result<()> {
+                    if catalog || usenet {
+                        // A racing path swap must never grant the new occupant
+                        // a catalog receipt or make it eligible for rollback.
+                        staged = Some(Self::inspect_file(&tmp_dest)?);
+                        Self::publish_exclusive(&tmp_dest, &dst_owned)?;
+                        guard.disarm();
+                    } else {
+                        guard.publish_replacing(&dst_owned)?;
+                    }
+                    if sync_parent {
+                        Self::sync_parent_dir(parent)?;
+                    }
+                    Ok(())
+                };
                 let (mut hardlinked, mut copied, mut moved) = (false, false, false);
                 match effective_mode {
+                    // A retry must not change a verified file's ctime by briefly
+                    // adding a third link. Exclusive publications still conflict.
+                    #[cfg(unix)]
+                    ImportMode::Hardlink | ImportMode::HardlinkOrCopy
+                        if !catalog && !usenet && fs::symlink_metadata(&dst_owned).is_ok_and(|dst| {
+                            dst.is_file() && fs::symlink_metadata(&src_owned).is_ok_and(|src| {
+                                src.is_file() && (src.dev(), src.ino()) == (dst.dev(), dst.ino())
+                            })
+                        }) =>
+                    {
+                        staged = Some(Self::inspect_file(&src_owned)?);
+                        hardlinked = true;
+                    }
                     ImportMode::Hardlink => {
                         fs::hard_link(&src_owned, &tmp_dest).map_err(|e| {
                             MonarrError::Storage(format!(
@@ -1147,25 +2069,13 @@ impl StorageEngine {
                             ))
                         })?;
                         let guard = TempFileGuard::new(tmp_dest.clone());
-                        Self::finalize_temp_rename(
-                            guard,
-                            &tmp_dest,
-                            &dst_owned,
-                            parent,
-                            sync_parent,
-                        )?;
+                        publish(guard)?;
                         hardlinked = true;
                     }
                     ImportMode::HardlinkOrCopy => match fs::hard_link(&src_owned, &tmp_dest) {
                         Ok(()) => {
                             let guard = TempFileGuard::new(tmp_dest.clone());
-                            Self::finalize_temp_rename(
-                                guard,
-                                &tmp_dest,
-                                &dst_owned,
-                                parent,
-                                sync_parent,
-                            )?;
+                            publish(guard)?;
                             hardlinked = true;
                         }
                         Err(_) => {
@@ -1174,27 +2084,22 @@ impl StorageEngine {
                                 &tmp_dest,
                                 strict_roots,
                             )?;
-                            Self::finalize_temp_rename(
-                                guard,
-                                &tmp_dest,
-                                &dst_owned,
-                                parent,
-                                sync_parent,
-                            )?;
+                            publish(guard)?;
                             copied = true;
                         }
                     },
                     ImportMode::Copy => {
                         let guard =
                             Self::copy_to_new_temp_and_sync(&src_owned, &tmp_dest, strict_roots)?;
-                        Self::finalize_temp_rename(
-                            guard,
-                            &tmp_dest,
-                            &dst_owned,
-                            parent,
-                            sync_parent,
-                        )?;
+                        publish(guard)?;
                         copied = true;
+                    }
+                    ImportMode::Move if catalog => {
+                        Self::move_staged_exclusive(&src_owned, &dst_owned)?;
+                        if sync_parent {
+                            Self::sync_parent_dir(parent)?;
+                        }
+                        moved = true;
                     }
                     ImportMode::Move => match fs::rename(&src_owned, &dst_owned) {
                         Ok(()) => {
@@ -1209,13 +2114,7 @@ impl StorageEngine {
                                 &tmp_dest,
                                 strict_roots,
                             )?;
-                            Self::finalize_temp_rename(
-                                guard,
-                                &tmp_dest,
-                                &dst_owned,
-                                parent,
-                                sync_parent,
-                            )?;
+                            publish(guard)?;
                             fs::remove_file(&src_owned)?;
                             moved = true;
                         }
@@ -1227,13 +2126,7 @@ impl StorageEngine {
                             &tmp_dest,
                             strict_roots,
                         )?;
-                        Self::finalize_temp_rename(
-                            guard,
-                            &tmp_dest,
-                            &dst_owned,
-                            parent,
-                            sync_parent,
-                        )?;
+                        publish(guard)?;
                         copied = true;
                     }
                     ImportMode::Symlink => {
@@ -1241,13 +2134,7 @@ impl StorageEngine {
                         {
                             std::os::unix::fs::symlink(&src_owned, &tmp_dest)?;
                             let guard = TempFileGuard::new(tmp_dest.clone());
-                            Self::finalize_temp_rename(
-                                guard,
-                                &tmp_dest,
-                                &dst_owned,
-                                parent,
-                                sync_parent,
-                            )?;
+                            publish(guard)?;
                             hardlinked = false;
                         }
                         #[cfg(not(unix))]
@@ -1260,6 +2147,14 @@ impl StorageEngine {
                 }
 
                 let identity = Self::inspect_file(&dst_owned)?;
+                if let Some(before) = staged {
+                    if (before.dev, before.ino, before.size_bytes, before.modified_at)
+                        != (identity.dev, identity.ino, identity.size_bytes, identity.modified_at)
+                        || (effective_mode != ImportMode::Symlink && dst_owned.is_symlink())
+                    {
+                        return Err(MonarrError::Storage("published file identity changed".into()));
+                    }
+                }
                 let fp = Self::partial_fingerprint(&dst_owned).ok();
                 let src_identity = if src_owned.exists() {
                     Self::inspect_file(&src_owned).ok()
@@ -1320,7 +2215,7 @@ impl StorageEngine {
         policy: DeletePolicy,
         dry_run: bool,
     ) -> Result<DeleteOutcome> {
-        self.delete_with_policy_inner(None, path, policy, dry_run)
+        self.delete_with_policy_inner(None, path, policy, dry_run, None)
             .await
     }
 
@@ -1335,8 +2230,27 @@ impl StorageEngine {
         policy: DeletePolicy,
         dry_run: bool,
     ) -> Result<DeleteOutcome> {
-        self.delete_with_policy_inner(Some(save_root), path, policy, dry_run)
+        self.delete_with_policy_inner(Some(save_root), path, policy, dry_run, None)
             .await
+    }
+
+    /// Bind a catalog owner's authorization to the file opened beneath the
+    /// configured root. A newer occupant of the same path must survive.
+    pub async fn delete_catalog_file_under_root(
+        &self,
+        save_root: &Path,
+        file: &monarr_db::MediaFileEntry,
+        policy: DeletePolicy,
+        dry_run: bool,
+    ) -> Result<DeleteOutcome> {
+        self.delete_with_policy_inner(
+            Some(save_root),
+            &file.path,
+            policy,
+            dry_run,
+            Some((file.dev, file.ino, file.size_bytes)),
+        )
+        .await
     }
 
     async fn unlink_verified(
@@ -1347,8 +2261,7 @@ impl StorageEngine {
         policy: DeletePolicy,
     ) -> Result<DeleteOutcome> {
         let path_owned = path.to_path_buf();
-        let expected_dev = expected.dev;
-        let expected_ino = expected.ino;
+        let expected_identity = (expected.dev, expected.ino, expected.size_bytes);
         enum Verdict {
             Deleted,
             AlreadyAbsent,
@@ -1382,7 +2295,7 @@ impl StorageEngine {
                     }
 
                     let live = Self::identity_from_stat(&st);
-                    if (live.dev, live.ino) != (expected_dev, expected_ino) {
+                    if (live.dev, live.ino, live.size_bytes) != expected_identity {
                         return Ok(Verdict::Aborted {
                             reason: "concurrent link/inode change detected".into(),
                             nlink_before: live.nlink,
@@ -1412,6 +2325,12 @@ impl StorageEngine {
                     let Some(live) = Self::inspect_file_nofollow(&path_owned)? else {
                         return Ok(Verdict::AlreadyAbsent);
                     };
+                    if (live.dev, live.ino, live.size_bytes) != expected_identity {
+                        return Ok(Verdict::Aborted {
+                            reason: "concurrent file change detected".into(),
+                            nlink_before: live.nlink,
+                        });
+                    }
                     if policy == DeletePolicy::SafeHardlink && live.nlink != 1 {
                         return Ok(Verdict::Aborted {
                             reason: format!(
@@ -1483,7 +2402,10 @@ impl StorageEngine {
         path: &Path,
         policy: DeletePolicy,
         dry_run: bool,
+        expected: Option<(u64, u64, u64)>,
     ) -> Result<DeleteOutcome> {
+        self.ensure_public_paths(&[path]).await?;
+
         let path_owned = path.to_path_buf();
         let save_root_owned = save_root.map(Path::to_path_buf);
         let opened =
@@ -1520,7 +2442,9 @@ impl StorageEngine {
             })??;
 
         let Some((target, id)) = opened else {
-            let _ = self.db.remove_inode(path).await;
+            if !dry_run {
+                let _ = self.db.remove_inode(path).await;
+            }
             return Ok(DeleteOutcome {
                 path: path.to_path_buf(),
                 deleted: false,
@@ -1529,6 +2453,14 @@ impl StorageEngine {
                 nlink_before: 0,
             });
         };
+
+        if expected
+            .is_some_and(|recorded| id.ino == 0 || recorded != (id.dev, id.ino, id.size_bytes))
+        {
+            return Err(MonarrError::Policy(
+                "catalog file identity changed or unavailable".into(),
+            ));
+        }
 
         match policy {
             DeletePolicy::TorrentOnly => Ok(DeleteOutcome {
@@ -1596,12 +2528,19 @@ impl StorageEngine {
         const BATCH_SIZE: usize = 1000;
         let started = Instant::now();
 
-        let mut seen = HashSet::new();
-        let existing_roots: Vec<PathBuf> = roots
-            .iter()
-            .filter(|r| r.exists() && seen.insert((*r).clone()))
-            .cloned()
-            .collect();
+        for root in roots {
+            if monarr_core::types::is_restricted_catalog_path(root) {
+                return Err(restricted_scan_error());
+            }
+        }
+
+        let restricted_paths = self.db.restricted_catalog_paths().await?;
+        let roots_owned = roots.to_vec();
+        let (existing_roots, restricted_inodes) = tokio::task::spawn_blocking(move || {
+            validate_and_filter_scan_roots(roots_owned, restricted_paths)
+        })
+        .await
+        .map_err(|e| MonarrError::Storage(format!("scan preflight failed: {e}")))??;
 
         if existing_roots.is_empty() {
             let stats = self.db.inode_stats().await.unwrap_or_default();
@@ -1623,13 +2562,19 @@ impl StorageEngine {
             let mut batch = Vec::with_capacity(BATCH_SIZE);
             'roots: for root in walk_roots {
                 for entry_res in WalkDir::new(&root)
+                    .follow_links(false)
                     .into_iter()
                     .filter_entry(|e| !should_skip_entry(e))
                 {
                     let entry = match entry_res {
                         Ok(e) => e,
-                        Err(_) => {
-                            skipped_clone.fetch_add(1, Ordering::Relaxed);
+                        Err(err) => {
+                            if !err
+                                .path()
+                                .is_some_and(monarr_core::types::is_restricted_catalog_path)
+                            {
+                                skipped_clone.fetch_add(1, Ordering::Relaxed);
+                            }
                             continue;
                         }
                     };
@@ -1644,6 +2589,9 @@ impl StorageEngine {
                             continue;
                         }
                     };
+                    if id.ino != 0 && restricted_inodes.contains(&(id.dev, id.ino)) {
+                        continue;
+                    }
                     let partial_hash = if compute_fingerprints {
                         Self::partial_fingerprint(p).ok()
                     } else {
@@ -1870,6 +2818,113 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(any(target_os = "linux", target_vendor = "apple", target_os = "android"))]
+    #[test]
+    fn recycle_file_checks_both_names_and_recovers_without_overwriting() -> Result<()> {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+        let dir = tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let source = root.join("movie");
+        let operation = root.join("operation");
+        let destination = operation.join("file-id");
+        fs::write(&source, b"video")?;
+        let identity = StorageEngine::inspect_file(&source)?;
+        let run = |stage| StorageEngine::recycle_file(&source, &destination, &identity, stage);
+        assert_eq!(run(false)?, RecycleLocation::Original);
+        assert!(!operation.exists());
+        symlink(&root, &operation)?;
+        assert!(run(true).is_err());
+        fs::remove_file(&operation)?;
+        fs::DirBuilder::new().mode(0o700).create(&operation)?;
+        fs::write(&destination, b"other")?;
+        assert!(run(true).is_err());
+        assert_eq!(fs::read(&destination)?, b"other");
+        assert_eq!(fs::read(&source)?, b"video");
+        fs::remove_file(&destination)?;
+        fs::hard_link(&source, &destination)?;
+        assert!(run(true).is_err());
+        fs::remove_file(&destination)?;
+        assert_eq!(run(true)?, RecycleLocation::Staged);
+        assert_eq!(run(true)?, RecycleLocation::Staged);
+        assert!(!source.exists());
+        assert_eq!(fs::read(&destination)?, b"video");
+        fs::remove_file(&destination)?;
+        assert!(run(true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_import_publication_never_replaces_a_racing_writer() -> Result<()> {
+        let dir = tempdir()?;
+        let tmp = dir.path().join("staged");
+        let dest = dir.path().join("episode.mkv");
+        fs::write(&tmp, b"new")?;
+        fs::write(&dest, b"old")?;
+        assert!(StorageEngine::publish_exclusive(&tmp, &dest).is_err());
+        assert_eq!(fs::read(&dest)?, b"old");
+        fs::remove_file(&dest)?;
+        StorageEngine::publish_exclusive(&tmp, &dest)?;
+        assert_eq!(fs::read(&dest)?, b"new");
+        assert!(!tmp.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn catalog_publication_preserves_both_sources_on_conflict() -> Result<()> {
+        let dir = tempdir()?;
+        let engine = StorageEngine::new(Database::open_in_memory()?);
+        let source = dir.path().join("download.mkv");
+        let dest = dir.path().join("library.mkv");
+        fs::write(&source, b"new")?;
+        fs::write(&dest, b"old")?;
+        let original = StorageEngine::inspect_file(&dest)?;
+        let staged = StorageEngine::inspect_file(&source)?;
+        for mode in [ImportMode::Hardlink, ImportMode::Copy, ImportMode::Move] {
+            let result = engine
+                .import_catalog_file(&source, &dest, mode, None, None)
+                .await;
+            assert!(
+                matches!(result, Err(MonarrError::Io(ref e)) if e.kind()==ErrorKind::AlreadyExists)
+            );
+            assert_eq!(StorageEngine::inspect_file(&dest)?, original);
+            assert_eq!(StorageEngine::inspect_file(&source)?, staged);
+            assert_eq!(fs::read(&dest)?, b"old");
+            assert_eq!(fs::read(&source)?, b"new");
+            assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        }
+        fs::remove_file(&dest)?;
+        let done = engine
+            .import_catalog_file(&source, &dest, ImportMode::Move, None, None)
+            .await?;
+        assert!(done.moved && !source.exists());
+        assert_eq!(fs::read(dest)?, b"new");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn absent_file_dry_run_preserves_inode_index_until_commit() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let file = dir.path().join("missing.mkv");
+        fs::write(&file, b"video").unwrap();
+        storage.scan_root(dir.path(), false).await.unwrap();
+        fs::remove_file(&file).unwrap();
+        for dry_run in [true, false] {
+            let outcome = storage
+                .delete_with_policy_under_root(
+                    dir.path(),
+                    &file,
+                    DeletePolicy::SafeHardlink,
+                    dry_run,
+                )
+                .await
+                .unwrap();
+            assert!(!outcome.deleted);
+            assert_eq!(db.count_inodes().await.unwrap(), u64::from(dry_run));
+        }
+    }
+
     #[tokio::test]
     async fn safe_hardlink_policy_protects_shared_inodes_while_force_delete_unlinks() {
         let dir = tempdir().unwrap();
@@ -1982,6 +3037,56 @@ mod tests {
         assert_eq!(report.stats.total_bytes, 4096 * 2 + 2048);
         assert_eq!(report.stats.unique_bytes, 4096 + 2048);
         assert_eq!(report.stats.saved_bytes, 4096);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn racing_hardlink_import_consumes_only_its_staging_name() -> Result<()> {
+        let dir = tempdir()?;
+        let src = dir.path().join("source");
+        let tmp = dir.path().join("staged");
+        let dest = dir.path().join("destination");
+        fs::write(&src, b"payload")?;
+        fs::hard_link(&src, &tmp)?;
+        let guard = TempFileGuard::new(tmp.clone());
+        fs::hard_link(&src, &dest)?;
+        guard.publish_replacing(&dest)?;
+        assert!(!tmp.exists());
+        assert_eq!(fs::metadata(&src)?.nlink(), 2);
+        assert_eq!(fs::metadata(&src)?.ino(), fs::metadata(&dest)?.ino());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repeated_hardlink_import_keeps_only_the_source_and_destination() {
+        let dir = tempdir().unwrap();
+        let storage = StorageEngine::new(Database::open_in_memory().unwrap());
+        let src = dir.path().join("seed.mkv");
+        let dest = dir.path().join("library/movie.mkv");
+        fs::write(&src, b"seeding-payload").unwrap();
+        let original = StorageEngine::inspect_file(&src).unwrap();
+
+        for mode in [
+            ImportMode::Hardlink,
+            ImportMode::Hardlink,
+            ImportMode::HardlinkOrCopy,
+            ImportMode::Move,
+        ] {
+            let outcome = storage
+                .import_file(&src, &dest, mode, Some("0123456789abcdef".into()))
+                .await
+                .unwrap();
+            assert!(outcome.hardlinked && !outcome.copied && !outcome.moved);
+            assert_eq!(outcome.identity.ino, original.ino);
+            assert_eq!(outcome.identity.nlink, 2);
+            assert_eq!(StorageEngine::inspect_file(&src).unwrap(), outcome.identity);
+            assert_eq!(
+                StorageEngine::inspect_file(&dest).unwrap(),
+                outcome.identity
+            );
+            assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 1);
+        }
     }
 
     #[tokio::test]
@@ -2407,6 +3512,20 @@ mod tests {
         // 1. Concurrent hardlink added after initial openat/statat must abort SafeHardlink unlink.
         let target = sub_dir.join("movie.mkv");
         fs::write(&target, b"original-payload").unwrap();
+        let entry = monarr_db::MediaFileEntry::discovered(
+            "recording",
+            target.clone(),
+            &fs::metadata(&target).unwrap(),
+        );
+        let old = sub_dir.join("old.mkv");
+        fs::rename(&target, &old).unwrap();
+        fs::write(&target, b"competing-writer").unwrap();
+        assert!(storage
+            .delete_catalog_file_under_root(&save_root, &entry, DeletePolicy::ForceDelete, false)
+            .await
+            .is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"competing-writer");
+        fs::rename(&old, &target).unwrap();
         let (parent_dirfd, leaf, id) =
             StorageEngine::open_parent_dirfd_under_root(&save_root, &target)
                 .unwrap()
@@ -2557,5 +3676,947 @@ mod tests {
             assert!(real_err.to_string().contains("insufficient disk space"));
             assert!(!target.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_empty_directory_under_root_enforces_confinement_and_emptiness() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("library");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Empty vs nonempty (including nested empty dir) and absent.
+        let parent = root.join("Show");
+        let empty_child = parent.join("Season 01");
+        fs::create_dir_all(&empty_child).unwrap();
+        assert!(!StorageEngine::remove_empty_directory_under_root(&root, &parent).unwrap());
+        assert!(parent.exists());
+
+        assert!(StorageEngine::remove_empty_directory_under_root(&root, &empty_child).unwrap());
+        assert!(!empty_child.exists());
+        assert!(parent.exists());
+
+        assert!(!StorageEngine::remove_empty_directory_under_root(&root, &empty_child).unwrap());
+
+        let nonempty_file_dir = root.join("Movie");
+        let keep_file = nonempty_file_dir.join("movie.mkv");
+        fs::create_dir_all(&nonempty_file_dir).unwrap();
+        fs::write(&keep_file, b"video").unwrap();
+        assert!(
+            !StorageEngine::remove_empty_directory_under_root(&root, &nonempty_file_dir).unwrap()
+        );
+        assert!(keep_file.exists());
+
+        // Never remove regular files.
+        assert!(StorageEngine::remove_empty_directory_under_root(&root, &keep_file).is_err());
+        assert!(keep_file.exists());
+
+        // 2. Outside symlink (nested and root).
+        let outside_empty = outside.join("empty_victim");
+        fs::create_dir_all(&outside_empty).unwrap();
+
+        let sym_nested_parent = root.join("sym_parent");
+        symlink(&outside, &sym_nested_parent).unwrap();
+        assert!(StorageEngine::remove_empty_directory_under_root(
+            &root,
+            &sym_nested_parent.join("empty_victim")
+        )
+        .is_err());
+        assert!(outside_empty.exists());
+
+        let sym_leaf = root.join("sym_leaf");
+        symlink(&outside_empty, &sym_leaf).unwrap();
+        assert!(StorageEngine::remove_empty_directory_under_root(&root, &sym_leaf).is_err());
+        assert!(sym_leaf.symlink_metadata().is_ok());
+        assert!(outside_empty.exists());
+
+        let sym_root = dir.path().join("sym_root");
+        symlink(&outside, &sym_root).unwrap();
+        assert!(StorageEngine::remove_empty_directory_under_root(
+            &sym_root,
+            &sym_root.join("empty_victim")
+        )
+        .is_err());
+        assert!(outside_empty.exists());
+
+        // 3. Traversal and same-root rejection.
+        assert!(StorageEngine::remove_empty_directory_under_root(
+            &root,
+            &root.join("missing/../../outside/empty_victim")
+        )
+        .is_err());
+        assert!(outside_empty.exists());
+
+        assert!(StorageEngine::remove_empty_directory_under_root(&root, &root).is_err());
+        assert!(root.exists());
+    }
+
+    #[tokio::test]
+    async fn scan_roots_rejects_restricted_parent_child_and_mixed_without_partial_scan() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+
+        let normal_root = dir.path().join("library");
+        let normal_file = normal_root.join("Movie (2024)/Movie (2024).mkv");
+        fs::create_dir_all(normal_file.parent().unwrap()).unwrap();
+        fs::write(&normal_file, b"normal-video").unwrap();
+
+        // Near-matching normal sibling of "adult" and of DB-restricted "secret".
+        let adult_sibling_root = dir.path().join("adult_safe");
+        let adult_sibling_file = adult_sibling_root.join("Safe.mkv");
+        fs::create_dir_all(&adult_sibling_root).unwrap();
+        fs::write(&adult_sibling_file, b"safe-video").unwrap();
+
+        let secret_root = dir.path().join("vault/secret");
+        let secret_child = secret_root.join("nested");
+        let secret_file = dir.path().join("other_parent/private_file.mkv");
+        fs::create_dir_all(&secret_child).unwrap();
+        fs::create_dir_all(secret_file.parent().unwrap()).unwrap();
+        fs::write(secret_child.join("hidden.mkv"), b"hidden").unwrap();
+        fs::write(&secret_file, b"hidden-file").unwrap();
+
+        let secret_sibling = dir.path().join("vault/secret_sibling");
+        fs::create_dir_all(&secret_sibling).unwrap();
+        fs::write(secret_sibling.join("ok.mkv"), b"sibling-ok").unwrap();
+
+        let secret_root_str = secret_root.to_string_lossy().into_owned();
+        let secret_file_str = secret_file.to_string_lossy().into_owned();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('restricted-1', 'adult', 'Hidden', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [secret_root_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, imported_at)
+                 VALUES ('restricted-file-1', 'restricted-1', ?1, 11, '2026-01-01T00:00:00Z')",
+                [secret_file_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 1. Lexical restricted paths (including nonexistent and mixed with normal_root) fail closed with no partial scan.
+        for bad_lexical in [
+            dir.path().join("Adult"),
+            dir.path().join("sub/XXX/missing"),
+            dir.path().join("Whisparr"),
+        ] {
+            let err = storage
+                .scan_roots(&[normal_root.clone(), bad_lexical], false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            let msg = err.to_string().to_ascii_lowercase();
+            assert!(!msg.contains("adult") && !msg.contains("xxx") && !msg.contains("whisparr"));
+            assert_eq!(db.count_inodes().await.unwrap(), 0);
+        }
+
+        // 2. DB-restricted equal, child (existing & missing ancestor), and containing parent roots fail closed.
+        for bad_db in [
+            secret_root.clone(),
+            secret_child.clone(),
+            secret_root.join("missing_descendant"),
+            dir.path().join("vault"),
+            secret_file.parent().unwrap().to_path_buf(),
+            secret_file.clone(),
+        ] {
+            let err = storage
+                .scan_roots(&[normal_root.clone(), bad_db], false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            assert_eq!(db.count_inodes().await.unwrap(), 0);
+        }
+
+        // 3. Near-matching normal siblings are allowed and scanned normally.
+        let report = storage
+            .scan_roots(&[adult_sibling_root, secret_sibling], false)
+            .await
+            .unwrap();
+        assert_eq!(report.files_indexed, 2);
+        assert_eq!(report.skipped_entries, 0);
+    }
+
+    #[tokio::test]
+    async fn scan_roots_skips_restricted_walk_components_without_counting_skipped() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db);
+
+        let lib = dir.path().join("library");
+        let ok_file = lib.join("Show (2024)/Season 01/Show.S01E01.mkv");
+        let ok_sibling = lib.join("adult_safe/Safe.mkv");
+        let hidden_dir_file = lib.join("Adult/secret.mkv");
+        let hidden_nested_file = lib.join("Movies/xxx/secret2.mkv");
+        let hidden_leaf_file = lib.join("Whisparr");
+        let nas_trash = lib.join(".RecycleBin/trashed.mkv");
+
+        for p in [
+            &ok_file,
+            &ok_sibling,
+            &hidden_dir_file,
+            &hidden_nested_file,
+            &hidden_leaf_file,
+            &nas_trash,
+        ] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"data").unwrap();
+        }
+
+        let report = storage.scan_roots(&[lib], false).await.unwrap();
+        assert_eq!(report.files_indexed, 2);
+        assert_eq!(report.skipped_entries, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_roots_blocks_symlink_aliases_and_does_not_follow_symlinks_during_walk() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+
+        let lexical_target = dir.path().join("storage/adult");
+        let db_target = dir.path().join("storage/private_vault");
+        let normal_root = dir.path().join("library");
+        fs::create_dir_all(&lexical_target).unwrap();
+        fs::create_dir_all(&db_target).unwrap();
+        fs::create_dir_all(&normal_root).unwrap();
+
+        fs::write(lexical_target.join("a.mkv"), b"hidden-a").unwrap();
+        fs::write(db_target.join("b.mkv"), b"hidden-b").unwrap();
+        fs::write(normal_root.join("normal.mkv"), b"visible").unwrap();
+
+        let db_target_str = db_target.to_string_lossy().into_owned();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('restricted-sym', 'adult', 'Vault', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [db_target_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let alias_to_lexical = dir.path().join("alias_lexical");
+        let alias_to_db = dir.path().join("alias_db");
+        symlink(&lexical_target, &alias_to_lexical).unwrap();
+        symlink(&db_target, &alias_to_db).unwrap();
+
+        for bad_alias in [
+            alias_to_lexical.clone(),
+            alias_to_db.clone(),
+            alias_to_db.join("missing_child"),
+        ] {
+            let err = storage
+                .scan_roots(&[normal_root.clone(), bad_alias], false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            assert_eq!(db.count_inodes().await.unwrap(), 0);
+        }
+
+        // Symlink inside normal_root pointing to restricted dir/file must not be followed during walk.
+        symlink(&db_target, normal_root.join("innocent_dir_link")).unwrap();
+        symlink(
+            lexical_target.join("a.mkv"),
+            normal_root.join("innocent_file_link.mkv"),
+        )
+        .unwrap();
+
+        let report = storage.scan_roots(&[normal_root], false).await.unwrap();
+        assert_eq!(report.files_indexed, 1);
+        assert_eq!(report.skipped_entries, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_roots_blocks_symlinked_ancestors_and_hardlinks_while_preserving_visible_siblings()
+    {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+
+        let real_vault = dir.path().join("real_vault");
+        let vault2 = dir.path().join("vault2");
+        let visible_sibling = real_vault.join("visible_sibling");
+        let outside = dir.path().join("outside");
+        let library = dir.path().join("library");
+        fs::create_dir_all(&visible_sibling).unwrap();
+        fs::create_dir_all(&vault2).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&library).unwrap();
+
+        let link_vault = dir.path().join("link_vault");
+        symlink(&real_vault, &link_vault).unwrap();
+
+        let sym_out = real_vault.join("sym_out");
+        symlink(&outside, &sym_out).unwrap();
+
+        let restricted_via_symlinked_ancestors = link_vault.join("sym_out/secret_dir");
+        let escaped_file = outside.join("secret_dir/escaped.mkv");
+        fs::create_dir_all(escaped_file.parent().unwrap()).unwrap();
+        fs::write(&escaped_file, b"hidden-escaped").unwrap();
+
+        let restricted_file = vault2.join("restricted_file.mkv");
+        fs::write(&restricted_file, b"hidden-hardlink").unwrap();
+        let visible_hardlink = library.join("hardlinked_secret.mkv");
+        fs::hard_link(&restricted_file, &visible_hardlink).unwrap();
+
+        let visible_normal = library.join("normal_movie.mkv");
+        fs::write(&visible_normal, b"visible-movie").unwrap();
+        let sibling_file = visible_sibling.join("sibling.mkv");
+        fs::write(&sibling_file, b"visible-sibling").unwrap();
+
+        let restricted_dir_str = restricted_via_symlinked_ancestors
+            .to_string_lossy()
+            .into_owned();
+        let restricted_file_str = restricted_file.to_string_lossy().into_owned();
+        let vault2_str = vault2.to_string_lossy().into_owned();
+        let nested_ok_str = vault2.join("nested_ok.mkv").to_string_lossy().into_owned();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('restricted-anc', 'adult', 'Vault', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [restricted_dir_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('restricted-parent', 'adult', 'Vault2', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [vault2_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, imported_at)
+                 VALUES ('restricted-f1', 'restricted-parent', ?1, 15, '2026-01-01T00:00:00Z')",
+                [restricted_file_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, imported_at)
+                 VALUES ('restricted-f2', 'restricted-parent', ?1, 10, '2026-01-01T00:00:00Z')",
+                [nested_ok_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 1. Parent via symlinked ancestor, symlinked ancestor itself, resolved target, and hardlink root all fail closed.
+        for bad_root in [
+            real_vault.clone(),
+            link_vault.clone(),
+            outside.clone(),
+            vault2.clone(),
+            visible_hardlink.clone(),
+        ] {
+            let err = storage
+                .scan_roots(&[library.clone(), bad_root], false)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            let msg = err.to_string().to_ascii_lowercase();
+            assert!(
+                !msg.contains("real_vault") && !msg.contains("outside") && !msg.contains("vault2")
+            );
+            assert_eq!(db.count_inodes().await.unwrap(), 0);
+        }
+
+        // 2. Visible library skips the hardlink to a restricted file without counting skipped_entries,
+        //    and visible sibling of sym_out remains scannable.
+        let report = storage
+            .scan_roots(&[library, visible_sibling], false)
+            .await
+            .unwrap();
+        assert_eq!(report.files_indexed, 2);
+        assert_eq!(report.skipped_entries, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restricted_path_mutations_block_translated_hardlink_and_symlink_ancestor_preserving_siblings(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+
+        let public_dl = dir.path().join("downloads/public");
+        let public_lib = dir.path().join("library/public");
+        let real_vault = dir.path().join("real_vault");
+        let visible_sibling = real_vault.join("visible_sibling");
+        let outside = dir.path().join("outside");
+        let vault2 = dir.path().join("vault2");
+        let translated_real = dir.path().join("translated_real");
+        let translated_secret = translated_real.join("secret_show");
+        fs::create_dir_all(&public_dl).unwrap();
+        fs::create_dir_all(&public_lib).unwrap();
+        fs::create_dir_all(&visible_sibling).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&vault2).unwrap();
+        fs::create_dir_all(&translated_secret).unwrap();
+
+        let link_vault = dir.path().join("link_vault");
+        symlink(&real_vault, &link_vault).unwrap();
+        let sym_out = real_vault.join("sym_out");
+        symlink(&outside, &sym_out).unwrap();
+        let translated_alias = dir.path().join("translated_alias");
+        symlink(&translated_real, &translated_alias).unwrap();
+
+        let outside_secret_dir = outside.join("secret_dir");
+        fs::create_dir_all(&outside_secret_dir).unwrap();
+        let outside_existing = outside_secret_dir.join("existing.mkv");
+        fs::write(&outside_existing, b"secret-existing").unwrap();
+
+        let restricted_file = vault2.join("restricted_file.mkv");
+        fs::write(&restricted_file, b"secret-hardlink").unwrap();
+        let hardlink_alias = public_dl.join("hardlinked_secret.mkv");
+        fs::hard_link(&restricted_file, &hardlink_alias).unwrap();
+
+        let translated_existing = translated_secret.join("ep.mkv");
+        fs::write(&translated_existing, b"secret-translated").unwrap();
+
+        let public_src = public_dl.join("public_movie.mkv");
+        fs::write(&public_src, b"public-payload").unwrap();
+        let sibling_src = visible_sibling.join("sib_src.mkv");
+        fs::write(&sibling_src, b"sibling-payload").unwrap();
+
+        let anc_str = link_vault
+            .join("sym_out/secret_dir")
+            .to_string_lossy()
+            .into_owned();
+        let vault2_str = vault2.to_string_lossy().into_owned();
+        let rf_str = restricted_file.to_string_lossy().into_owned();
+        let trans_alias_str = translated_alias
+            .join("secret_show")
+            .to_string_lossy()
+            .into_owned();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('restricted-anc', 'adult', 'Vault', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [anc_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('restricted-v2', 'adult', 'Vault2', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [vault2_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, imported_at)
+                 VALUES ('restricted-f1', 'restricted-v2', ?1, 15, '2026-01-01T00:00:00Z')",
+                [rf_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('restricted-trans', 'adult', 'Trans', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [trans_alias_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 1. Translated path blocked (canonical and alias, including uncreated destinations).
+        let uncreated_trans = translated_secret.join("new_dir/ep.mkv");
+        let uncreated_trans_alias = translated_alias.join("secret_show/new_alias_dir/ep.mkv");
+        for bad in [
+            translated_existing.as_path(),
+            uncreated_trans.as_path(),
+            uncreated_trans_alias.as_path(),
+        ] {
+            let err = storage.ensure_public_paths(&[bad]).await.unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            let msg = err.to_string().to_ascii_lowercase();
+            assert!(!msg.contains("translated") && !msg.contains("secret_show"));
+        }
+        assert!(matches!(
+            storage
+                .import_file(&public_src, &uncreated_trans, ImportMode::Copy, None)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!uncreated_trans.parent().unwrap().exists());
+        assert!(matches!(
+            storage
+                .import_catalog_file(
+                    &translated_existing,
+                    &public_lib.join("from_trans.mkv"),
+                    ImportMode::Copy,
+                    None,
+                    None,
+                )
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!public_lib.join("from_trans.mkv").exists());
+        assert!(matches!(
+            storage
+                .delete_with_policy(&translated_existing, DeletePolicy::ForceDelete, false)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(translated_existing.exists());
+
+        // 2. Hardlink alias blocked across import, catalog import, and delete.
+        assert!(matches!(
+            storage
+                .ensure_public_paths(&[hardlink_alias.as_path()])
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(matches!(
+            storage
+                .import_file(
+                    &hardlink_alias,
+                    &public_lib.join("from_hl.mkv"),
+                    ImportMode::Copy,
+                    None,
+                )
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!public_lib.join("from_hl.mkv").exists());
+        assert!(matches!(
+            storage
+                .import_catalog_file(
+                    &hardlink_alias,
+                    &public_lib.join("from_hl_cat.mkv"),
+                    ImportMode::Copy,
+                    None,
+                    None,
+                )
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!public_lib.join("from_hl_cat.mkv").exists());
+        assert!(matches!(
+            storage
+                .delete_with_policy(&hardlink_alias, DeletePolicy::ForceDelete, false)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(hardlink_alias.exists());
+
+        // 3. Symlink ancestor and resolved target blocked without creating uncreated dest dirs.
+        let uncreated_anc_dest = outside_secret_dir.join("new_sub/uncreated.mkv");
+        for bad in [
+            real_vault.as_path(),
+            link_vault.as_path(),
+            outside.as_path(),
+            uncreated_anc_dest.as_path(),
+            link_vault.join("sym_out/secret_dir/existing.mkv").as_path(),
+        ] {
+            let err = storage.ensure_public_paths(&[bad]).await.unwrap_err();
+            assert!(matches!(err, MonarrError::Policy(_)));
+            let msg = err.to_string().to_ascii_lowercase();
+            assert!(
+                !msg.contains("real_vault")
+                    && !msg.contains("outside")
+                    && !msg.contains("secret_dir")
+            );
+        }
+        assert!(matches!(
+            storage
+                .import_file(&public_src, &uncreated_anc_dest, ImportMode::Copy, None)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!uncreated_anc_dest.parent().unwrap().exists());
+        assert!(matches!(
+            storage
+                .delete_with_policy(&outside_existing, DeletePolicy::ForceDelete, false)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(outside_existing.exists());
+
+        // 4. Visible siblings remain untouched even under broad allowed roots / save_root.
+        let broad_roots = vec![dir.path().to_path_buf()];
+        let broad_policy = ImportRootPolicy {
+            allowed_source_roots: &broad_roots,
+            allowed_dest_roots: &broad_roots,
+            sync_parent_dir: false,
+        };
+        let sib_dst = visible_sibling.join("imported/sib_dst.mkv");
+        let sib_outcome = storage
+            .import_file_under_roots(&sibling_src, &sib_dst, ImportMode::Copy, None, broad_policy)
+            .await
+            .unwrap();
+        assert!(sib_outcome.copied);
+        assert!(sib_dst.exists());
+
+        let pub_cat_dst = public_lib.join("public_cat.mkv");
+        storage
+            .import_catalog_file(
+                &public_src,
+                &pub_cat_dst,
+                ImportMode::Copy,
+                None,
+                Some(broad_policy),
+            )
+            .await
+            .unwrap();
+        assert!(pub_cat_dst.exists());
+
+        let del_sib = storage
+            .delete_with_policy_under_root(dir.path(), &sib_dst, DeletePolicy::ForceDelete, false)
+            .await
+            .unwrap();
+        assert!(del_sib.deleted);
+        assert!(!sib_dst.exists());
+
+        let cat_entry = monarr_db::MediaFileEntry::discovered(
+            "public-item",
+            pub_cat_dst.clone(),
+            &fs::metadata(&pub_cat_dst).unwrap(),
+        );
+        let del_cat = storage
+            .delete_catalog_file_under_root(
+                dir.path(),
+                &cat_entry,
+                DeletePolicy::ForceDelete,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(del_cat.deleted);
+        assert!(!pub_cat_dst.exists());
+    }
+
+    #[tokio::test]
+    async fn restricted_path_mutations_handle_disabled_visible_and_access_revoked() {
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+
+        let src = dir.path().join("downloads/ep.mkv");
+        let vault = dir.path().join("vault_item");
+        let dst = vault.join("Season 01/ep.mkv");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::write(&src, b"episode-bytes").unwrap();
+
+        // 1. Disabled / non-restricted catalog item keeps paths visible and mutable.
+        let vault_str = vault.to_string_lossy().into_owned();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('item-1', 'movie', 'Visible', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [vault_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        storage
+            .ensure_public_paths(&[src.as_path(), dst.as_path()])
+            .await
+            .unwrap();
+        let imported = storage
+            .import_file(&src, &dst, ImportMode::Copy, None)
+            .await
+            .unwrap();
+        assert!(imported.copied);
+        assert!(dst.exists());
+
+        // 2. Access revoked (catalog item becomes restricted): all mutations fail closed before any effect.
+        let dst_str = dst.to_string_lossy().into_owned();
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE catalog_items SET kind = 'adult' WHERE id = 'item-1'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO media_files (id, catalog_item_id, path, size_bytes, imported_at)
+                 VALUES ('mf-1', 'item-1', ?1, 13, '2026-01-01T00:00:00Z')",
+                [dst_str],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            storage.ensure_public_paths(&[dst.as_path()]).await,
+            Err(MonarrError::Policy(_))
+        ));
+        let revoked_uncreated = vault.join("Season 02/new.mkv");
+        assert!(matches!(
+            storage
+                .import_file(&src, &revoked_uncreated, ImportMode::Copy, None)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!revoked_uncreated.parent().unwrap().exists());
+
+        let cat_out = dir.path().join("library/out.mkv");
+        assert!(matches!(
+            storage
+                .import_catalog_file(&dst, &cat_out, ImportMode::Copy, None, None)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!cat_out.exists());
+
+        assert!(matches!(
+            storage
+                .delete_with_policy(&dst, DeletePolicy::ForceDelete, false)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(dst.exists());
+
+        // Lexical restricted path is always rejected even for uncreated destinations.
+        let lexical_bad = dir.path().join("Adult/new.mkv");
+        assert!(matches!(
+            storage
+                .import_file(&src, &lexical_bad, ImportMode::Copy, None)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+        assert!(!lexical_bad.parent().unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn usenet_recovery_requires_native_owner_generation_and_verified_manifest() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+
+        let dl_dir = root.join("downloads/release");
+        let lib_dir = root.join("library/Movie (2026)");
+        fs::create_dir_all(&dl_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let src = dl_dir.join("movie.mkv");
+        let dest = lib_dir.join("Movie (2026).mkv");
+        let payload = b"usenet-recovery-payload";
+        fs::write(&src, payload).unwrap();
+        fs::write(&dest, payload).unwrap();
+
+        let meta = fs::symlink_metadata(&src).unwrap();
+        #[cfg(unix)]
+        let (device, inode) = (meta.dev(), meta.ino());
+        #[cfg(not(unix))]
+        let (device, inode) = (0u64, 0u64);
+        let modified_ns = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        let json_escape = |p: &Path| {
+            p.to_string_lossy()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        };
+        let make_manifest = |hash: &str,
+                             instance_id: &str,
+                             added_at: &str,
+                             save_path: &Path,
+                             file_path: &Path| {
+            format!(
+                r#"{{"info":{{"id":"{hash}","info_hash":"{hash}","name":"Movie","backend":"usenet","instance_id":"{instance_id}","state":"completed","is_private":false,"tracker_domain":null,"tracker_status":null,"category":null,"tags":[],"save_path":"{save}","total_bytes":{size},"downloaded_bytes":{size},"uploaded_bytes":0,"download_rate_bps":0,"upload_rate_bps":0,"progress":1.0,"ratio":0.0,"seed_time_secs":0,"added_at":"{added_at}","completed_at":null,"files":[{{"path":"{file}","size_bytes":{size},"progress":1.0}}]}},"stamps":[{{"device":{device},"inode":{inode},"modified_ns":{modified_ns}}}],"mount":null}}"#,
+                save = json_escape(save_path),
+                file = json_escape(file_path),
+                size = payload.len(),
+            )
+        };
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
+                 VALUES ('item-usenet', 'movie', 'Movie', '/library', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // 1. Non-native queue (retired external SABnzbd) fails closed before touching remote paths
+        //    and leaves the historical usenet_jobs row intact.
+        let nonnative_hash = "deadbeef00000001";
+        let unmounted_save = root.join("unmounted_remote/sab");
+        let unmounted_file = unmounted_save.join("missing.mkv");
+        let nonnative_manifest = make_manifest(
+            nonnative_hash,
+            "sabnzbd-1",
+            "2026-01-01T00:00:00Z",
+            &unmounted_save,
+            &unmounted_file,
+        );
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO transfer_bindings (id, catalog_item_id, node_ids_json, info_hash, release_title, state, blocklisted, created_at, updated_at)
+                 VALUES ('nzb-nonnative', 'item-usenet', '[\"n1\"]', ?1, 'Movie', 'ready_to_import', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [nonnative_hash],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO usenet_jobs (info_hash, instance_id, checkpoint, generation, manifest, removed, updated_at)
+                 VALUES (?1, 'sabnzbd-1', '{}', '2026-01-01T00:00:00Z', ?2, 0, '2026-01-01T00:00:00Z')",
+                monarr_db::rusqlite::params![nonnative_hash, nonnative_manifest],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let err = storage
+            .import_file(
+                &unmounted_file,
+                &dest,
+                ImportMode::HardlinkOrCopy,
+                Some(nonnative_hash.to_string()),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)));
+        assert_eq!(
+            db.usenet_job_instance(nonnative_hash)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sabnzbd-1")
+        );
+
+        // 2. Native job with stale generation, removed=1, or mismatched manifest hash fails closed.
+        let native_hash = "deadbeef00000002";
+        let gen_cur = "2026-01-02T00:00:00Z";
+        let gen_old = "2026-01-01T00:00:00Z";
+        let stale_manifest = make_manifest(native_hash, "usenet", gen_old, &dl_dir, &src);
+        let wrong_hash_manifest =
+            make_manifest("deadbeef00000099", "usenet", gen_cur, &dl_dir, &src);
+        let valid_manifest = make_manifest(native_hash, "usenet", gen_cur, &dl_dir, &src);
+
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO transfer_bindings (id, catalog_item_id, node_ids_json, info_hash, release_title, state, blocklisted, created_at, updated_at)
+                 VALUES ('nzb-native', 'item-usenet', '[\"n1\"]', ?1, 'Movie', 'ready_to_import', 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')",
+                [native_hash],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO usenet_jobs (info_hash, instance_id, checkpoint, generation, manifest, removed, updated_at)
+                 VALUES (?1, 'usenet', '{}', ?2, ?3, 0, '2026-01-02T00:00:00Z')",
+                monarr_db::rusqlite::params![native_hash, gen_cur, stale_manifest],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            storage
+                .import_file(
+                    &src,
+                    &dest,
+                    ImportMode::HardlinkOrCopy,
+                    Some(native_hash.to_string())
+                )
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE usenet_jobs SET manifest=?2 WHERE info_hash=?1",
+                monarr_db::rusqlite::params![native_hash, wrong_hash_manifest],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            storage
+                .import_file(
+                    &src,
+                    &dest,
+                    ImportMode::HardlinkOrCopy,
+                    Some(native_hash.to_string())
+                )
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE usenet_jobs SET manifest=?2, removed=1 WHERE info_hash=?1",
+                monarr_db::rusqlite::params![native_hash, valid_manifest],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            storage
+                .import_file(
+                    &src,
+                    &dest,
+                    ImportMode::HardlinkOrCopy,
+                    Some(native_hash.to_string())
+                )
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // 3. Active native job with matching owner, hash, generation, and manifest recovers cleanly.
+        db.with_conn(move |conn| {
+            conn.execute(
+                "UPDATE usenet_jobs SET removed=0 WHERE info_hash=?1",
+                [native_hash],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let outcome = storage
+            .import_file(
+                &src,
+                &dest,
+                ImportMode::HardlinkOrCopy,
+                Some(native_hash.to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(outcome.copied);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
     }
 }

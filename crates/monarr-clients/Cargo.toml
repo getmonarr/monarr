@@ -8,6 +8,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+protocol-fixture = ["dep:monarr-usenet"]
+
 [dependencies]
 async-trait.workspace = true
 base64.workspace = true
@@ -19,6 +22,8 @@ monarr-db.workspace = true
 monarr-kernel.workspace = true
 monarr-metainfo.workspace = true
 monarr-storage.workspace = true
+monarr-usenet = { workspace = true, optional = true }
+quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true

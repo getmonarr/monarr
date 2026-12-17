@@ -24,6 +24,7 @@ use axum::Json;
 use monarr_core::ModuleId;
 use monarr_core::TransferInfo;
 use monarr_core::TransferState;
+use monarr_kernel::control::JobMetrics;
 use monarr_kernel::validate_http_url_with_policy;
 use monarr_kernel::IpScopePolicy;
 use serde::Deserialize;
@@ -171,6 +172,16 @@ pub(crate) async fn asset_monarr_ui_wasm(headers: HeaderMap) -> Response {
     )
 }
 
+pub(crate) async fn asset_monarr_admin_wasm(headers: HeaderMap) -> Response {
+    assets::serve_precompressed_asset(
+        &headers,
+        assets::MONARR_ADMIN_WASM_GZ,
+        "application/wasm",
+        assets::MONARR_ADMIN_WASM_ETAG,
+        "public, max-age=31536000, immutable",
+    )
+}
+
 pub(crate) async fn asset_monarr_boot_js(headers: HeaderMap) -> Response {
     assets::serve_precompressed_asset(
         &headers,
@@ -208,6 +219,102 @@ pub(crate) async fn api_cutover_readiness(
     }
 }
 
+fn module_deps_fallback(id: ModuleId) -> &'static [&'static str] {
+    match id {
+        ModuleId::CrossSeed | ModuleId::Guardian => &["bt-external"],
+        _ => &[],
+    }
+}
+
+fn module_qual_fallback(id: ModuleId) -> (&'static str, bool) {
+    match id {
+        ModuleId::Usenet => ("experimental", false),
+        ModuleId::MediaMusic => ("shadow_preview", false),
+        ModuleId::MediaBooks | ModuleId::MediaIllustrated => ("preview_only", false),
+        ModuleId::Retention => ("guarded_preview", false),
+        ModuleId::MediaFeeds => ("preview_timers", false),
+        _ => ("qualified", true),
+    }
+}
+
+fn enrich_module_descriptors(
+    modules: &[monarr_core::ModuleDescriptor],
+    eco: Option<&Value>,
+) -> Vec<Value> {
+    let mut eco_by_id = std::collections::HashMap::<String, Value>::new();
+    if let Some(arches) = eco
+        .and_then(|v| v.get("archetypes"))
+        .and_then(Value::as_array)
+    {
+        for arch in arches {
+            if let Some(arr) = arch.get("modules").and_then(Value::as_array) {
+                for m in arr {
+                    if let Some(id) = m.get("id").and_then(Value::as_str) {
+                        eco_by_id.insert(id.to_string(), m.clone());
+                    }
+                }
+            }
+        }
+    }
+    let enabled_map: std::collections::HashMap<&str, bool> = modules
+        .iter()
+        .map(|m| (m.id.as_str(), m.compiled && m.enabled))
+        .collect();
+
+    modules
+        .iter()
+        .map(|desc| {
+            let mut val = serde_json::to_value(desc).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(eco_entry) = eco_by_id.get(desc.id.as_str()).and_then(Value::as_object)
+                {
+                    for (k, v) in eco_entry {
+                        obj.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                let healthy = desc.compiled
+                    && desc.enabled
+                    && desc.state == monarr_core::ModuleState::Running;
+                let (qual_status, op_qual) = module_qual_fallback(desc.id);
+                let deps = module_deps_fallback(desc.id);
+                let blocked_deps: Vec<&str> = deps
+                    .iter()
+                    .copied()
+                    .filter(|dep| enabled_map.get(dep) != Some(&true))
+                    .collect();
+                let dep_ok = blocked_deps.is_empty();
+                let restart_required = desc.id == ModuleId::Web && desc.compiled && !desc.enabled;
+
+                obj.entry("archetype".to_string())
+                    .or_insert_with(|| json!(desc.id.archetype().as_str()));
+                obj.entry("archetype_display_name".to_string())
+                    .or_insert_with(|| json!(desc.id.archetype().display_name()));
+                obj.entry("healthy".to_string())
+                    .or_insert_with(|| json!(healthy));
+                obj.entry("operationally_qualified".to_string())
+                    .or_insert_with(|| json!(op_qual));
+                obj.entry("qualification_status".to_string())
+                    .or_insert_with(|| json!(qual_status));
+                obj.entry("dependencies".to_string())
+                    .or_insert_with(|| json!(deps));
+                obj.entry("blocked_dependencies".to_string())
+                    .or_insert_with(|| json!(blocked_deps));
+                obj.entry("dependency_satisfied".to_string())
+                    .or_insert_with(|| json!(dep_ok));
+                obj.entry("restart_required".to_string())
+                    .or_insert_with(|| json!(restart_required));
+                obj.entry("runtime_toggleable".to_string())
+                    .or_insert_with(|| json!(desc.id != ModuleId::Web));
+                obj.entry("stop_requires_daemon_shutdown".to_string())
+                    .or_insert_with(|| json!(desc.id == ModuleId::Web));
+                obj.entry("available_actions".to_string())
+                    .or_insert_with(|| json!(desc.compiled && desc.enabled && dep_ok));
+            }
+            val
+        })
+        .collect()
+}
+
 pub(crate) async fn api_modules_list(
     State(st): State<WebAppState>,
     headers: HeaderMap,
@@ -215,8 +322,8 @@ pub(crate) async fn api_modules_list(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let list = st.control.list_modules().await;
-    Json(json!({ "modules": list })).into_response()
+    let (list, eco) = tokio::join!(st.control.list_modules(), st.control.ecosystem_overview());
+    Json(json!({ "modules": enrich_module_descriptors(&list, eco.ok().as_ref()) })).into_response()
 }
 
 pub(crate) async fn api_module_toggle(
@@ -238,7 +345,19 @@ pub(crate) async fn api_module_toggle(
     match st.control.toggle_module(id, body.enabled).await {
         Ok(desc) => {
             cache.invalidate_all().await;
-            Json(desc).into_response()
+            let (all_live, eco) =
+                tokio::join!(st.control.list_modules(), st.control.ecosystem_overview());
+            let eco_val = eco.ok();
+            let enriched = enrich_module_descriptors(&all_live, eco_val.as_ref())
+                .into_iter()
+                .find(|m| m.get("id").and_then(Value::as_str) == Some(desc.id.as_str()))
+                .unwrap_or_else(|| {
+                    enrich_module_descriptors(std::slice::from_ref(&desc), eco_val.as_ref())
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| json!(desc))
+                });
+            Json(enriched).into_response()
         }
         Err(e) => monarr_err_response(&e),
     }
@@ -318,25 +437,41 @@ pub(crate) async fn api_metrics(
     State(st): State<WebAppState>,
     Extension(read_cache): Extension<Arc<WebReadCache>>,
     Extension(web_tel): Extension<Arc<WebTelemetryState>>,
+    dashboard_read: Option<Extension<crate::dashboard::DashboardRead>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+    if dashboard_read.is_none() && !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    let transfers = read_cache.get_transfers(&st).await.ok();
-    let body = render_openmetrics(transfers.as_deref().map(|v| v.as_slice()), &web_tel);
+    let (transfers_res, jobs_res) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(2), read_cache.get_transfers(&st)),
+        tokio::time::timeout(Duration::from_secs(2), st.control.job_metrics()),
+    );
+    let transfers = transfers_res.ok().and_then(std::result::Result::ok);
+    let jobs = jobs_res.ok().and_then(std::result::Result::ok);
+    let body = render_openmetrics(transfers.as_deref().map(|v| v.as_slice()), jobs, &web_tel);
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+        ],
         body,
     )
         .into_response()
 }
 
-fn render_openmetrics(transfers: Option<&[TransferInfo]>, web_tel: &WebTelemetryState) -> String {
+fn render_openmetrics(
+    transfers: Option<&[TransferInfo]>,
+    jobs: Option<JobMetrics>,
+    web_tel: &WebTelemetryState,
+) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(4096);
@@ -391,10 +526,26 @@ fn render_openmetrics(transfers: Option<&[TransferInfo]>, web_tel: &WebTelemetry
         web_tel.status_5xx.load(Ordering::Relaxed)
     );
 
-    let mut state_counts = [0u64; 8];
-    let mut dl_rate_sum = 0u64;
-    let mut ul_rate_sum = 0u64;
+    let _ = writeln!(
+        out,
+        "# HELP monarr_metrics_source_known Whether a metrics source was successfully queried (1=known, 0=unknown)."
+    );
+    let _ = writeln!(out, "# TYPE monarr_metrics_source_known gauge");
+    let _ = writeln!(
+        out,
+        "monarr_metrics_source_known{{source=\"transfers\"}} {}",
+        u8::from(transfers.is_some())
+    );
+    let _ = writeln!(
+        out,
+        "monarr_metrics_source_known{{source=\"jobs\"}} {}",
+        u8::from(jobs.is_some())
+    );
+
     if let Some(list) = transfers {
+        let mut state_counts = [0u64; 8];
+        let mut dl_rate_sum = 0u64;
+        let mut ul_rate_sum = 0u64;
         for t in list {
             let idx = match t.state {
                 TransferState::Downloading => 0,
@@ -410,51 +561,69 @@ fn render_openmetrics(transfers: Option<&[TransferInfo]>, web_tel: &WebTelemetry
             dl_rate_sum = dl_rate_sum.saturating_add(t.download_rate_bps);
             ul_rate_sum = ul_rate_sum.saturating_add(t.upload_rate_bps);
         }
-    }
-    const STATE_LABELS: [&str; 8] = [
-        "downloading",
-        "seeding",
-        "completed",
-        "paused",
-        "queued",
-        "checking",
-        "fetching_metadata",
-        "error",
-    ];
-    let _ = writeln!(
-        out,
-        "# HELP monarr_transfers_count Unified transfers grouped by bounded state."
-    );
-    let _ = writeln!(out, "# TYPE monarr_transfers_count gauge");
-    for (label, count) in STATE_LABELS.iter().zip(state_counts.iter()) {
-        let _ = writeln!(out, "monarr_transfers_count{{state=\"{label}\"}} {count}");
+        const STATE_LABELS: [&str; 8] = [
+            "downloading",
+            "seeding",
+            "completed",
+            "paused",
+            "queued",
+            "checking",
+            "fetching_metadata",
+            "error",
+        ];
+        let _ = writeln!(
+            out,
+            "# HELP monarr_transfers_count Unified transfers grouped by bounded state."
+        );
+        let _ = writeln!(out, "# TYPE monarr_transfers_count gauge");
+        for (label, count) in STATE_LABELS.iter().zip(state_counts.iter()) {
+            let _ = writeln!(out, "monarr_transfers_count{{state=\"{label}\"}} {count}");
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP monarr_transfers_download_rate_bytes_per_sec Aggregate transfer download rate in bytes/sec."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE monarr_transfers_download_rate_bytes_per_sec gauge"
+        );
+        let _ = writeln!(
+            out,
+            "monarr_transfers_download_rate_bytes_per_sec {dl_rate_sum}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP monarr_transfers_upload_rate_bytes_per_sec Aggregate transfer upload rate in bytes/sec."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE monarr_transfers_upload_rate_bytes_per_sec gauge"
+        );
+        let _ = writeln!(
+            out,
+            "monarr_transfers_upload_rate_bytes_per_sec {ul_rate_sum}"
+        );
     }
 
-    let _ = writeln!(
-        out,
-        "# HELP monarr_transfers_download_rate_bytes_per_sec Aggregate transfer download rate in bytes/sec."
-    );
-    let _ = writeln!(
-        out,
-        "# TYPE monarr_transfers_download_rate_bytes_per_sec gauge"
-    );
-    let _ = writeln!(
-        out,
-        "monarr_transfers_download_rate_bytes_per_sec {dl_rate_sum}"
-    );
-
-    let _ = writeln!(
-        out,
-        "# HELP monarr_transfers_upload_rate_bytes_per_sec Aggregate transfer upload rate in bytes/sec."
-    );
-    let _ = writeln!(
-        out,
-        "# TYPE monarr_transfers_upload_rate_bytes_per_sec gauge"
-    );
-    let _ = writeln!(
-        out,
-        "monarr_transfers_upload_rate_bytes_per_sec {ul_rate_sum}"
-    );
+    if let Some(job_metrics) = jobs {
+        let _ = writeln!(
+            out,
+            "# HELP monarr_jobs_count Unified jobs grouped by bounded state."
+        );
+        let _ = writeln!(out, "# TYPE monarr_jobs_count gauge");
+        let _ = writeln!(
+            out,
+            "monarr_jobs_count{{state=\"active\"}} {}",
+            job_metrics.active
+        );
+        let _ = writeln!(
+            out,
+            "monarr_jobs_count{{state=\"held\"}} {}",
+            job_metrics.held
+        );
+    }
 
     let _ = writeln!(out, "# EOF");
     out
@@ -554,30 +723,51 @@ pub(crate) async fn api_mediaserver_status(
     }
 }
 
+fn authorize_telemetry_admin(
+    st: &WebAppState,
+    eff_cfg_ext: Option<&Extension<EffectiveWebConfig>>,
+    principal_ext: Option<&Extension<Option<auth::AuthPrincipal>>>,
+    headers: &HeaderMap,
+) -> std::result::Result<(), Response> {
+    let eff_cfg = eff_cfg_ext
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    let principal = principal_ext.and_then(|Extension(p)| p.as_ref());
+    crate::plex_history::authorize_admin_principal(eff_cfg, headers, principal).map(|_| ())
+}
+
 pub(crate) async fn api_telemetry_summary(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    principal_ext: Option<Extension<Option<auth::AuthPrincipal>>>,
     headers: HeaderMap,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) =
+        authorize_telemetry_admin(&st, eff_cfg_ext.as_ref(), principal_ext.as_ref(), &headers)
+    {
+        return resp;
     }
     match st.control.telemetry_summary().await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Ok(v) => crate::plex_history::with_no_store(Json(v).into_response()),
+        Err(e) => crate::plex_history::with_no_store(monarr_err_response(&e)),
     }
 }
 
 pub(crate) async fn api_telemetry_record(
     State(st): State<WebAppState>,
+    eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
+    principal_ext: Option<Extension<Option<auth::AuthPrincipal>>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
-        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    if let Err(resp) =
+        authorize_telemetry_admin(&st, eff_cfg_ext.as_ref(), principal_ext.as_ref(), &headers)
+    {
+        return resp;
     }
     match st.control.record_watch_event(body).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
-        Err(e) => monarr_err_response(&e),
+        Ok(v) => crate::plex_history::with_no_store((StatusCode::CREATED, Json(v)).into_response()),
+        Err(e) => crate::plex_history::with_no_store(monarr_err_response(&e)),
     }
 }
 
@@ -698,5 +888,234 @@ pub(crate) async fn api_storage_scan(
     match st.control.storage_scan(payload).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => monarr_err_response(&e),
+    }
+}
+
+#[cfg(test)]
+#[path = "telemetry_tests.rs"]
+mod telemetry_tests;
+
+#[cfg(test)]
+mod metrics_tests {
+    use crate::{build_router, WebAppState};
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use monarr_core::config::WebConfig;
+    use monarr_core::{
+        EventBus, ModuleDescriptor, ModuleId, MonarrError, Result, SecretString, TransferInfo,
+        TransferState,
+    };
+    use monarr_kernel::control::JobMetrics;
+    use monarr_kernel::ControlPlane;
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    struct MockMetricsControl {
+        transfers: Option<Vec<TransferInfo>>,
+        jobs: Option<JobMetrics>,
+    }
+
+    #[async_trait]
+    impl ControlPlane for MockMetricsControl {
+        async fn status_json(&self) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+
+        async fn list_modules(&self) -> Vec<ModuleDescriptor> {
+            Vec::new()
+        }
+
+        async fn toggle_module(&self, id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::ModuleNotCompiled(id))
+        }
+
+        async fn get_redacted_config(&self) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn patch_config(&self, _patch: Value) -> Result<Value> {
+            Ok(json!({}))
+        }
+
+        async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
+            self.transfers
+                .clone()
+                .ok_or(MonarrError::ModuleNotCompiled(ModuleId::BtExternal))
+        }
+
+        async fn job_metrics(&self) -> Result<JobMetrics> {
+            self.jobs
+                .ok_or_else(|| MonarrError::ModuleUnavailable("jobs".into()))
+        }
+    }
+
+    fn metrics_state(auth_token: Option<&str>, control: Arc<MockMetricsControl>) -> WebAppState {
+        let mut cfg = WebConfig::default();
+        cfg.auth_token = auth_token.map(|t| SecretString::new(t.to_string()));
+        cfg.auth_bypass_local_lan = false;
+        WebAppState {
+            cfg,
+            control,
+            mcp: None,
+            events: EventBus::new(16),
+        }
+    }
+
+    async fn fetch_metrics_text(
+        app: axum::Router,
+        auth_header: Option<&str>,
+    ) -> (StatusCode, Option<String>, Option<String>, String) {
+        let mut builder = Request::builder().uri("/api/v1/metrics");
+        if let Some(auth) = auth_header {
+            builder = builder.header(header::AUTHORIZATION, auth);
+        }
+        let resp = app
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let cache_control = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        (status, cache_control, content_type, body)
+    }
+
+    #[tokio::test]
+    async fn api_metrics_requires_auth_when_token_configured() {
+        let ctrl = Arc::new(MockMetricsControl {
+            transfers: Some(Vec::new()),
+            jobs: Some(JobMetrics::default()),
+        });
+        let app = build_router(metrics_state(Some("secret-token"), ctrl), None);
+        let (status, _, _, _) = fetch_metrics_text(app, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn api_metrics_unknown_sources_omit_counts_and_rates_with_private_no_store() {
+        let ctrl = Arc::new(MockMetricsControl {
+            transfers: None,
+            jobs: None,
+        });
+        let app = build_router(metrics_state(Some("secret-token"), ctrl), None);
+        let (status, cache_control, content_type, body) =
+            fetch_metrics_text(app, Some("Bearer secret-token")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_control.as_deref(), Some("private, no-store"));
+        assert_eq!(
+            content_type.as_deref(),
+            Some("text/plain; version=0.0.4; charset=utf-8")
+        );
+        assert!(body.contains("monarr_metrics_source_known{source=\"transfers\"} 0\n"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"jobs\"} 0\n"));
+        assert!(!body.contains("monarr_transfers_count"));
+        assert!(!body.contains("monarr_transfers_download_rate_bytes_per_sec"));
+        assert!(!body.contains("monarr_transfers_upload_rate_bytes_per_sec"));
+        assert!(!body.contains("monarr_jobs_count"));
+        assert!(body.ends_with("# EOF\n"));
+    }
+
+    #[tokio::test]
+    async fn api_metrics_independent_known_jobs_and_transfers() {
+        let jobs_only_ctrl = Arc::new(MockMetricsControl {
+            transfers: None,
+            jobs: Some(JobMetrics { active: 3, held: 2 }),
+        });
+        let jobs_only_app = build_router(metrics_state(None, jobs_only_ctrl), None);
+        let (status, cache_control, _, body) = fetch_metrics_text(jobs_only_app, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_control.as_deref(), Some("private, no-store"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"transfers\"} 0\n"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"jobs\"} 1\n"));
+        assert!(body.contains("monarr_jobs_count{state=\"active\"} 3\n"));
+        assert!(body.contains("monarr_jobs_count{state=\"held\"} 2\n"));
+        assert!(!body.contains("monarr_transfers_count"));
+        assert!(!body.contains("monarr_transfers_download_rate_bytes_per_sec"));
+        assert!(!body.contains("monarr_transfers_upload_rate_bytes_per_sec"));
+
+        let transfers_only_ctrl = Arc::new(MockMetricsControl {
+            transfers: Some(vec![TransferInfo {
+                state: TransferState::Downloading,
+                download_rate_bps: 1024,
+                upload_rate_bps: 256,
+                ..TransferInfo::default()
+            }]),
+            jobs: None,
+        });
+        let transfers_only_app = build_router(metrics_state(None, transfers_only_ctrl), None);
+        let (status, cache_control, _, body) = fetch_metrics_text(transfers_only_app, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_control.as_deref(), Some("private, no-store"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"transfers\"} 1\n"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"jobs\"} 0\n"));
+        assert!(body.contains("monarr_transfers_count{state=\"downloading\"} 1\n"));
+        assert!(body.contains("monarr_transfers_download_rate_bytes_per_sec 1024\n"));
+        assert!(body.contains("monarr_transfers_upload_rate_bytes_per_sec 256\n"));
+        assert!(!body.contains("monarr_jobs_count"));
+    }
+
+    #[tokio::test]
+    async fn api_metrics_known_empty_emits_zeros() {
+        let ctrl = Arc::new(MockMetricsControl {
+            transfers: Some(Vec::new()),
+            jobs: Some(JobMetrics::default()),
+        });
+        let app = build_router(metrics_state(None, ctrl), None);
+        let (status, cache_control, _, body) = fetch_metrics_text(app, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cache_control.as_deref(), Some("private, no-store"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"transfers\"} 1\n"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"jobs\"} 1\n"));
+        assert!(body.contains("monarr_transfers_count{state=\"downloading\"} 0\n"));
+        assert!(body.contains("monarr_transfers_count{state=\"error\"} 0\n"));
+        assert!(body.contains("monarr_transfers_download_rate_bytes_per_sec 0\n"));
+        assert!(body.contains("monarr_transfers_upload_rate_bytes_per_sec 0\n"));
+        assert!(body.contains("monarr_jobs_count{state=\"active\"} 0\n"));
+        assert!(body.contains("monarr_jobs_count{state=\"held\"} 0\n"));
+    }
+
+    #[tokio::test]
+    async fn api_metrics_known_populated_aggregates_transfers_and_jobs() {
+        let ctrl = Arc::new(MockMetricsControl {
+            transfers: Some(vec![
+                TransferInfo {
+                    state: TransferState::Downloading,
+                    download_rate_bps: 1000,
+                    upload_rate_bps: 100,
+                    ..TransferInfo::default()
+                },
+                TransferInfo {
+                    state: TransferState::Seeding,
+                    download_rate_bps: 0,
+                    upload_rate_bps: 500,
+                    ..TransferInfo::default()
+                },
+            ]),
+            jobs: Some(JobMetrics { active: 4, held: 1 }),
+        });
+        let app = build_router(metrics_state(None, ctrl), None);
+        let (status, _, _, body) = fetch_metrics_text(app, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("monarr_metrics_source_known{source=\"transfers\"} 1\n"));
+        assert!(body.contains("monarr_metrics_source_known{source=\"jobs\"} 1\n"));
+        assert!(body.contains("monarr_transfers_count{state=\"downloading\"} 1\n"));
+        assert!(body.contains("monarr_transfers_count{state=\"seeding\"} 1\n"));
+        assert!(body.contains("monarr_transfers_download_rate_bytes_per_sec 1000\n"));
+        assert!(body.contains("monarr_transfers_upload_rate_bytes_per_sec 600\n"));
+        assert!(body.contains("monarr_jobs_count{state=\"active\"} 4\n"));
+        assert!(body.contains("monarr_jobs_count{state=\"held\"} 1\n"));
     }
 }

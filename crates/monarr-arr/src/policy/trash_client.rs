@@ -1,5 +1,7 @@
 use monarr_core::{MonarrError, Result};
+use monarr_kernel::admission::{AdmissionKind, OperationLease, OperationResources};
 use monarr_kernel::http::{redact_error, validate_http_url, HttpClientPool};
+use monarr_kernel::SharedAdmissionController;
 use reqwest::header::{ACCEPT, AUTHORIZATION, ETAG, IF_NONE_MATCH, USER_AGENT};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -89,21 +91,58 @@ fn parse_domain_paths(val: Option<&Value>) -> TrashDomainPaths {
     }
 }
 
-/// Bounded TRaSH Guides HTTP client using the shared `HttpClientPool`.
+/// Bounded TRaSH Guides HTTP client using the shared `HttpClientPool`
+/// and `SharedAdmissionController` (`AdmissionKind::PolicySync`).
 #[derive(Clone)]
 pub struct TrashGuidesClient {
     http_pool: HttpClientPool,
     override_client: Option<Client>,
     upstream_base_url: Option<String>,
+    admission: SharedAdmissionController,
+    local_fetch_sem: Arc<Semaphore>,
+    local_concurrency: usize,
+}
+
+fn trash_local_concurrency(admission: &SharedAdmissionController) -> usize {
+    if admission.memory_budget().constrained_256m {
+        2
+    } else {
+        MAX_TRASH_FETCH_CONCURRENCY
+    }
 }
 
 impl TrashGuidesClient {
     pub fn new(http_pool: HttpClientPool) -> Self {
+        let admission = SharedAdmissionController::shared();
+        let local_concurrency = trash_local_concurrency(&admission);
         Self {
             http_pool,
             override_client: None,
             upstream_base_url: None,
+            admission,
+            local_fetch_sem: Arc::new(Semaphore::new(local_concurrency)),
+            local_concurrency,
         }
+    }
+
+    pub fn with_admission(mut self, admission: SharedAdmissionController) -> Self {
+        let local_concurrency = trash_local_concurrency(&admission);
+        self.admission = admission;
+        self.local_concurrency = local_concurrency;
+        self.local_fetch_sem = Arc::new(Semaphore::new(local_concurrency));
+        self
+    }
+
+    pub fn admission(&self) -> &SharedAdmissionController {
+        &self.admission
+    }
+
+    async fn acquire_policy_lease(&self, memory_bytes: u64) -> Result<OperationLease> {
+        self.admission
+            .acquire_operation(
+                OperationResources::new(AdmissionKind::PolicySync).with_memory_bytes(memory_bytes),
+            )
+            .await
     }
 
     pub fn with_http_client(mut self, client: Client) -> Self {
@@ -134,6 +173,9 @@ impl TrashGuidesClient {
         github_token: Option<&str>,
         force_refresh: bool,
     ) -> Result<TrashTreeResponse> {
+        let _lease = self
+            .acquire_policy_lease(MAX_TREE_BODY_BYTES as u64)
+            .await?;
         let clean_repo = repo.trim().trim_matches('/');
         let clean_branch = branch.trim();
         let url = if let Some(ref base) = self.upstream_base_url {
@@ -276,6 +318,26 @@ impl TrashGuidesClient {
         path: &str,
         github_token: Option<&str>,
     ) -> Result<Value> {
+        let _lease = self
+            .acquire_policy_lease(MAX_JSON_BODY_BYTES as u64)
+            .await?;
+        self.fetch_raw_json_admitted(repo, tree_sha_or_branch, path, github_token)
+            .await
+    }
+
+    async fn fetch_raw_json_admitted(
+        &self,
+        repo: &str,
+        tree_sha_or_branch: &str,
+        path: &str,
+        github_token: Option<&str>,
+    ) -> Result<Value> {
+        let _local_permit = self
+            .local_fetch_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| MonarrError::Internal("TRaSH fetch semaphore closed".into()))?;
         let clean_repo = repo.trim().trim_matches('/');
         let clean_ref = tree_sha_or_branch.trim();
         let clean_path = path.trim().trim_start_matches('/');
@@ -326,8 +388,11 @@ impl TrashGuidesClient {
         tree_sha_or_branch: &str,
         github_token: Option<&str>,
     ) -> Result<TrashMetadata> {
+        let _lease = self
+            .acquire_policy_lease(MAX_JSON_BODY_BYTES as u64)
+            .await?;
         let val = self
-            .fetch_raw_json(repo, tree_sha_or_branch, "metadata.json", github_token)
+            .fetch_raw_json_admitted(repo, tree_sha_or_branch, "metadata.json", github_token)
             .await?;
         TrashMetadata::from_json_value(&val)
     }
@@ -342,22 +407,18 @@ impl TrashGuidesClient {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let sem = Arc::new(Semaphore::new(MAX_TRASH_FETCH_CONCURRENCY));
+        let batch_mem = (self.local_concurrency as u64).saturating_mul(MAX_JSON_BODY_BYTES as u64);
+        let _lease = self.acquire_policy_lease(batch_mem).await?;
         let mut set = JoinSet::new();
         for path in paths {
-            let sem = Arc::clone(&sem);
             let client = self.clone();
             let repo = repo.to_string();
             let ref_s = tree_sha_or_branch.to_string();
             let path = path.clone();
             let token = github_token.map(ToOwned::to_owned);
             set.spawn(async move {
-                let _permit = sem
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| MonarrError::Internal("TRaSH fetch semaphore closed".into()))?;
                 let val = client
-                    .fetch_raw_json(&repo, &ref_s, &path, token.as_deref())
+                    .fetch_raw_json_admitted(&repo, &ref_s, &path, token.as_deref())
                     .await?;
                 Ok::<(String, Value), MonarrError>((path, val))
             });
@@ -366,7 +427,13 @@ impl TrashGuidesClient {
         while let Some(joined) = set.join_next().await {
             let res = joined
                 .map_err(|e| MonarrError::Internal(format!("TRaSH fetch task join failed: {e}")))?;
-            out.push(res?);
+            match res {
+                Ok(pair) => out.push(pair),
+                Err(err) => {
+                    set.shutdown().await;
+                    return Err(err);
+                }
+            }
         }
         Ok(out)
     }
@@ -398,4 +465,137 @@ async fn read_bounded_bytes(
         buf.extend_from_slice(&chunk);
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use monarr_kernel::{ContainerMemoryBudget, MIB};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_trash_server() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let active_c = Arc::clone(&active);
+        let peak_c = Arc::clone(&peak);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let active_c = Arc::clone(&active_c);
+                let peak_c = Arc::clone(&peak_c);
+                tokio::spawn(async move {
+                    let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak_c.fetch_max(cur, Ordering::SeqCst);
+
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    let body = if target.starts_with("/git/trees/") {
+                        r#"{"sha":"deadbeef","tree":[{"type":"blob","path":"metadata.json","sha":"m1","size":30},{"type":"blob","path":"docs/json/radarr/cf/a.json","sha":"a1","size":15},{"type":"blob","path":"docs/json/radarr/cf/b.json","sha":"b1","size":15},{"type":"blob","path":"docs/json/radarr/cf/c.json","sha":"c1","size":15},{"type":"blob","path":"docs/json/radarr/cf/d.json","sha":"d1","size":15}]}"#.to_string()
+                    } else if target == "/metadata.json" {
+                        r#"{"json_paths":{"radarr":{"custom_formats":["docs/json/radarr/cf"]},"sonarr":{}}}"#
+                            .to_string()
+                    } else {
+                        format!(r#"{{"path":"{target}"}}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                    active_c.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        (format!("http://{addr}"), peak, handle)
+    }
+
+    #[tokio::test]
+    async fn w05_trash_client_single_owner_admission_and_local_concurrency_on_both_profiles() {
+        for (limit, expected_local_cap) in [(256 * MIB, 2usize), (2048 * MIB, 4usize)] {
+            let (base_url, peak_in_flight, server) = spawn_mock_trash_server().await;
+            let budget = ContainerMemoryBudget::from_cgroup_limit(Some(limit));
+            let adm = SharedAdmissionController::new(&budget);
+            let pool = HttpClientPool::new().unwrap();
+            let client = TrashGuidesClient::new(pool)
+                .with_upstream_base_url(Some(base_url))
+                .with_admission(adm.clone());
+
+            // Verify fetch_tree, fetch_metadata, and fetch_json_batch never self-deadlock on 256m (medium=1).
+            let tree = client
+                .fetch_tree("TRaSH-Guides/Guides", "master", None, None, true)
+                .await
+                .unwrap();
+            assert_eq!(tree.tree_sha, "deadbeef");
+
+            let meta = client
+                .fetch_metadata("TRaSH-Guides/Guides", &tree.tree_sha, None)
+                .await
+                .unwrap();
+            assert_eq!(meta.radarr.custom_formats, vec!["docs/json/radarr/cf"]);
+
+            let paths = vec![
+                "docs/json/radarr/cf/a.json".to_string(),
+                "docs/json/radarr/cf/b.json".to_string(),
+                "docs/json/radarr/cf/c.json".to_string(),
+                "docs/json/radarr/cf/d.json".to_string(),
+            ];
+            let batch = client
+                .fetch_json_batch("TRaSH-Guides/Guides", &tree.tree_sha, &paths, None)
+                .await
+                .unwrap();
+            assert_eq!(batch.len(), 4);
+            let observed_peak = peak_in_flight.load(Ordering::SeqCst);
+            assert!(
+                observed_peak <= expected_local_cap,
+                "local HTTP fanout {observed_peak} exceeded {expected_local_cap} cap for budget {limit:?}"
+            );
+
+            // Cancel a queued batch fetch cleanly while Medium is occupied and verify release.
+            let mut held = Vec::with_capacity(budget.medium_slot_permits);
+            for _ in 0..budget.medium_slot_permits {
+                held.push(adm.acquire_medium().await.unwrap());
+            }
+            let c2 = client.clone();
+            let cancel_fut = tokio::spawn(async move {
+                c2.fetch_json_batch("TRaSH-Guides/Guides", "deadbeef", &paths, None)
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while adm.snapshot().medium_waiting == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel_fut.abort();
+            let _ = cancel_fut.await;
+            drop(held);
+
+            let snap = adm.snapshot();
+            assert_eq!(snap.policy_sync_available, 1);
+            assert_eq!(snap.medium_available, budget.medium_slot_permits);
+            assert_eq!(snap.medium_waiting, 0);
+            assert_eq!(snap.reserved_memory_bytes, 0);
+            assert!(snap.by_class["policy_sync"].granted >= 3);
+            assert!(snap.by_class["policy_sync"].cancellations >= 1);
+
+            server.abort();
+        }
+    }
 }

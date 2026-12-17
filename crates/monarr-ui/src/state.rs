@@ -48,14 +48,51 @@ impl ModuleStatus {
 
 pub fn canonical_mod_id(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("crossseed") || trimmed.eq_ignore_ascii_case("cross-seed") {
+    if trimmed.eq_ignore_ascii_case("crossseed")
+        || trimmed.eq_ignore_ascii_case("cross-seed")
+        || trimmed.eq_ignore_ascii_case("cross_seed")
+    {
         "cross-seed"
     } else if trimmed.eq_ignore_ascii_case("mediaserver")
         || trimmed.eq_ignore_ascii_case("media-server")
+        || trimmed.eq_ignore_ascii_case("media_server")
     {
         "media-server"
-    } else if trimmed.eq_ignore_ascii_case("live_tv") || trimmed.eq_ignore_ascii_case("livetv") {
+    } else if trimmed.eq_ignore_ascii_case("live_tv")
+        || trimmed.eq_ignore_ascii_case("livetv")
+        || trimmed.eq_ignore_ascii_case("live-tv")
+    {
         "live-tv"
+    } else if trimmed.eq_ignore_ascii_case("bt_external")
+        || trimmed.eq_ignore_ascii_case("bt-external")
+    {
+        "bt-external"
+    } else if trimmed.eq_ignore_ascii_case("media_tv") {
+        "media-tv"
+    } else if trimmed.eq_ignore_ascii_case("media_movies") {
+        "media-movies"
+    } else if trimmed.eq_ignore_ascii_case("media_subtitles") {
+        "media-subtitles"
+    } else if trimmed.eq_ignore_ascii_case("media_feeds") {
+        "media-feeds"
+    } else if trimmed.eq_ignore_ascii_case("policy_sync") {
+        "policy-sync"
+    } else if trimmed.eq_ignore_ascii_case("music_catalog")
+        || trimmed.eq_ignore_ascii_case("music-catalog")
+        || trimmed.eq_ignore_ascii_case("media_music")
+        || trimmed.eq_ignore_ascii_case("lidarr")
+    {
+        "media-music"
+    } else if trimmed.eq_ignore_ascii_case("book_catalog")
+        || trimmed.eq_ignore_ascii_case("book-catalog")
+        || trimmed.eq_ignore_ascii_case("media_books")
+    {
+        "media-books"
+    } else if trimmed.eq_ignore_ascii_case("illustrated_catalog")
+        || trimmed.eq_ignore_ascii_case("illustrated-catalog")
+        || trimmed.eq_ignore_ascii_case("media_illustrated")
+    {
+        "media-illustrated"
     } else {
         trimmed
     }
@@ -112,7 +149,6 @@ pub enum RequestsTab {
     Requests,
     Issues,
     Users,
-    Notifications,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +183,7 @@ pub enum SettingsTab {
     Profiles,
     Vault,
     Setup,
+    Notifications,
     Transition,
     System,
 }
@@ -169,7 +206,6 @@ impl Route {
                 RequestsTab::Requests => "/requests/list",
                 RequestsTab::Issues => "/requests/issues",
                 RequestsTab::Users => "/requests/users",
-                RequestsTab::Notifications => "/requests/notifications",
             }
             .to_string(),
             Route::Pipeline(t) => match t {
@@ -197,6 +233,7 @@ impl Route {
                 SettingsTab::Profiles => "/settings/profiles",
                 SettingsTab::Vault => "/settings/vault",
                 SettingsTab::Setup => "/settings/setup",
+                SettingsTab::Notifications => "/settings/notifications",
                 SettingsTab::Transition => "/settings/transition",
                 SettingsTab::System => "/settings/system",
             }
@@ -249,7 +286,7 @@ impl Route {
             Route::Library(LibraryTab::All)
         } else if p == "/library/collections" {
             Route::Library(LibraryTab::Collections)
-        } else if p == "/library/schedule" || p.starts_with("/schedule") {
+        } else if p == "/library/schedule" || p == "/calendar" || p.starts_with("/schedule") {
             Route::Library(LibraryTab::Schedule)
         } else if p == "/requests/list" {
             Route::Requests(RequestsTab::Requests)
@@ -257,8 +294,8 @@ impl Route {
             Route::Requests(RequestsTab::Issues)
         } else if p == "/requests/users" {
             Route::Requests(RequestsTab::Users)
-        } else if p == "/requests/notifications" {
-            Route::Requests(RequestsTab::Notifications)
+        } else if matches!(p, "/requests/notifications" | "/settings/notifications") {
+            Route::Settings(SettingsTab::Notifications)
         } else if p.starts_with("/requests") {
             Route::Requests(RequestsTab::Discover)
         } else if p == "/pipeline/wanted" {
@@ -314,7 +351,7 @@ impl Route {
             Route::Library(LibraryTab::Youtube) => "Library · YouTube & Feeds",
             Route::Library(LibraryTab::All) => "Library · All Media",
             Route::Library(LibraryTab::Collections) => "Library · Collections & Overlays",
-            Route::Library(LibraryTab::Schedule) => "Library · Release Schedule & Horizon",
+            Route::Library(LibraryTab::Schedule) => "Calendar",
             Route::Requests(_) => "Discover & Requests",
             Route::Pipeline(PipelineTab::Transfers) => "Pipeline · Transfers",
             Route::Pipeline(PipelineTab::Wanted) => "Pipeline · Wanted & Subtitles",
@@ -333,8 +370,9 @@ impl Route {
                 "Operations · Live TV Sources & Endpoints"
             }
             Route::Settings(SettingsTab::Indexers) => "Settings · Indexers & Scorer",
-            Route::Settings(SettingsTab::Profiles) => "Settings · Profiles & Naming",
+            Route::Settings(SettingsTab::Profiles) => "Settings · Media preferences",
             Route::Settings(SettingsTab::Vault) => "Settings · Secrets Vault",
+            Route::Settings(SettingsTab::Notifications) => "Settings · Notifications",
             Route::Settings(SettingsTab::Setup) => "Settings · Setup & Modules",
             Route::Settings(SettingsTab::Transition) => "Settings · Transition Studio",
             Route::Settings(SettingsTab::System) => "Settings · System & MCP",
@@ -351,6 +389,35 @@ pub struct AuthSession {
     pub role: String,
     pub username: String,
     pub portal_preview: bool,
+    pub session_user: bool,
+    pub suggestions_available: bool,
+    pub logout_pending: bool,
+}
+
+impl AuthSession {
+    pub fn verified(me: &Value) -> Self {
+        use crate::api::{b_field, s_field};
+        let required = me
+            .get("auth_required")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let session_user =
+            s_field(me, &["kind"]) == "session" && !s_field(me, &["user_id"]).is_empty();
+        Self {
+            checked: true,
+            unlocked: !required || b_field(me, &["authenticated"]),
+            auth_required: required,
+            is_admin: !required || b_field(me, &["is_admin"]),
+            role: s_field(me, &["role"]).into(),
+            username: s_field(me, &["username"]).into(),
+            session_user,
+            suggestions_available: session_user
+                && me
+                    .get("quota")
+                    .is_some_and(|q| b_field(q, &["suggestions_available"])),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for AuthSession {
@@ -363,6 +430,9 @@ impl Default for AuthSession {
             role: "admin".to_string(),
             username: "admin".to_string(),
             portal_preview: false,
+            session_user: false,
+            suggestions_available: false,
+            logout_pending: false,
         }
     }
 }
@@ -382,6 +452,8 @@ pub struct DetailTarget {
 
 #[derive(Clone, Debug)]
 pub struct ISearchTarget {
+    pub prefer_youtube: bool,
+    pub special_episode: bool,
     pub item_id: String,
     pub title: String,
     pub query: String,
@@ -529,9 +601,14 @@ pub struct AppState {
     pub ws_state: RwSignal<WsConnState>,
     pub status: RwSignal<Value>,
     pub modules: RwSignal<Vec<Value>>,
+    pub module_change: RwSignal<Option<String>>,
+    pub module_feedback: RwSignal<Option<(String, String)>>,
+    pub module_epoch: RwSignal<u64>,
     pub events: RwSignal<Vec<Value>>,
     pub tv_alerts: RwSignal<Vec<Value>>,
     pub toasts: RwSignal<Vec<ToastItem>>,
+    session_generation: RwSignal<u32>,
+    view_generation: u32,
     pub next_toast_id: RwSignal<u64>,
     pub cmd_open: RwSignal<bool>,
     pub shortcuts_open: RwSignal<bool>,
@@ -571,6 +648,7 @@ pub struct AppState {
     pub livetv_telemetry: RwSignal<Value>,
     pub livetv_event_tick: RwSignal<u64>,
     pub livetv_focus_channel: RwSignal<Option<String>>,
+    pub vault_search: RwSignal<String>,
     pub refresh_tick: RwSignal<u64>,
 }
 
@@ -612,9 +690,14 @@ impl AppState {
             ws_state: RwSignal::new(WsConnState::Stopped),
             status: RwSignal::new(Value::Null),
             modules: RwSignal::new(Vec::new()),
+            module_change: RwSignal::new(None),
+            module_feedback: RwSignal::new(None),
+            module_epoch: RwSignal::new(0),
             events: RwSignal::new(Vec::new()),
             tv_alerts: RwSignal::new(Vec::new()),
             toasts: RwSignal::new(Vec::new()),
+            session_generation: RwSignal::new(0),
+            view_generation: 0,
             next_toast_id: RwSignal::new(1),
             cmd_open: RwSignal::new(false),
             shortcuts_open: RwSignal::new(false),
@@ -654,6 +737,7 @@ impl AppState {
             livetv_telemetry: RwSignal::new(Value::Null),
             livetv_event_tick: RwSignal::new(0),
             livetv_focus_channel: RwSignal::new(None),
+            vault_search: RwSignal::new(String::new()),
             refresh_tick: RwSignal::new(0),
         }
     }
@@ -681,7 +765,26 @@ impl AppState {
         self.display_popover_open.set(false);
     }
 
+    pub fn for_session(mut self) -> Self {
+        self.view_generation = self.session_generation.get_untracked();
+        self
+    }
+
+    pub fn end_session_notifications(&self) {
+        self.session_generation.update(|n| *n = n.wrapping_add(1));
+        self.module_epoch.update(|n| *n += 1);
+        self.module_change.set(None);
+        self.module_feedback.set(None);
+        self.toasts.set(Vec::new());
+    }
+
     pub fn toast(&self, kind: &str, msg: impl Into<String>) {
+        // An old callback can complete after a different account has signed in.
+        if self.session_generation.try_get_untracked() != Some(self.view_generation)
+            || !self.auth.with_untracked(|auth| auth.unlocked)
+        {
+            return;
+        }
         let id = self.next_toast_id.get_untracked();
         self.next_toast_id.set(id + 1);
         let item = ToastItem {
@@ -690,6 +793,7 @@ impl AppState {
             message: msg.into(),
         };
         self.toasts.update(|list| {
+            list.retain(|old| old.kind != item.kind || old.message != item.message);
             list.push(item);
             if list.len() > 5 {
                 list.remove(0);
@@ -810,10 +914,20 @@ impl AppState {
     }
 
     pub fn module_active(&self, id: &str) -> bool {
-        matches!(
-            self.module_status(id),
-            ModuleStatus::Running | ModuleStatus::Degraded
-        )
+        let target = canonical_mod_id(id);
+        self.modules
+            .get()
+            .iter()
+            .find(|m| {
+                let mid = crate::api::s_field(m, &["id", "name"]);
+                canonical_mod_id(mid).eq_ignore_ascii_case(target)
+            })
+            .is_some_and(|m| {
+                matches!(
+                    parse_module_status(m),
+                    ModuleStatus::Running | ModuleStatus::Degraded
+                ) && m.get("dependency_satisfied").and_then(Value::as_bool) != Some(false)
+            })
     }
 
     pub fn is_module_compiled(&self, id: &str) -> bool {

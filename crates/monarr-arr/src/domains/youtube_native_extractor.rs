@@ -4,6 +4,7 @@
 //! and channel/playlist backfill client replacing external `yt-dlp` for YouTube sources.
 
 use crate::domains::feeds::YouTubeAtomEntry;
+use crate::domains::youtube::is_valid_channel_id;
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use monarr_core::{MonarrError, Result};
 use regex::Regex;
@@ -15,6 +16,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
+
+#[path = "youtube_selector.rs"]
+mod selector;
+pub(super) use selector::FormatSelector;
 
 const INNERTUBE_PLAYER_URL: &str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 const INNERTUBE_BROWSE_URL: &str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false";
@@ -47,6 +52,12 @@ pub struct NativeStreamFormat {
     pub fps: Option<u32>,
     pub bitrate: u64,
     pub content_length: Option<u64>,
+    #[serde(default)]
+    pub audio_channels: Option<u32>,
+    #[serde(default)]
+    pub average_bitrate: Option<u64>,
+    #[serde(default)]
+    pub quality_rank: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +72,10 @@ pub struct NativePlayerMetadata {
     pub is_live: bool,
     pub thumbnail_url: Option<String>,
     pub user_agent: String,
+    /// Ranking or trying another choice requires all competing formats.
+    /// Old serialized responses must defer those decisions.
+    #[serde(default)]
+    pub complete_for_selection: bool,
     pub progressive_formats: Vec<NativeStreamFormat>,
     pub adaptive_formats: Vec<NativeStreamFormat>,
 }
@@ -100,8 +115,7 @@ pub fn extract_video_id(url_or_id: &str) -> Option<String> {
                 }
             }
         }
-        if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com"
-        {
+        if is_player_host(&host) {
             for (k, v) in u.query_pairs() {
                 if k == "v" && is_valid_video_id(&v) {
                     return Some(v.into_owned());
@@ -120,15 +134,17 @@ pub fn extract_video_id(url_or_id: &str) -> Option<String> {
     None
 }
 
+fn is_player_host(host: &str) -> bool {
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || matches!(host, "youtube-nocookie.com" | "www.youtube-nocookie.com")
+}
+
 pub fn is_youtube_url(raw: &str) -> bool {
     if let Ok(u) = reqwest::Url::parse(raw.trim()) {
         if let Some(host) = u.host_str() {
             let h = host.to_ascii_lowercase();
-            return h == "youtube.com"
-                || h.ends_with(".youtube.com")
-                || h == "youtu.be"
-                || h == "www.youtu.be"
-                || h == "youtube-nocookie.com";
+            return is_player_host(&h) || h == "youtu.be" || h == "www.youtu.be";
         }
     }
     false
@@ -185,13 +201,57 @@ fn innertube_player_profiles() -> Vec<ClientProfile> {
 }
 
 fn parse_codecs(mime_type: &str) -> String {
-    if let Some(idx) = mime_type.find("codecs=\"") {
-        let rest = &mime_type[idx + 8..];
-        if let Some(end) = rest.find('"') {
-            return rest[..end].to_string();
-        }
-    }
-    String::new()
+    mime_type
+        .split(';')
+        .skip(1)
+        .find_map(|part| {
+            let (key, raw) = part.split_once('=')?;
+            let value = raw.trim();
+            key.trim().eq_ignore_ascii_case("codecs").then(|| {
+                value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .unwrap_or(value)
+                    .trim()
+                    .to_string()
+            })
+        })
+        .unwrap_or_default()
+}
+
+// YouTube's named quality tier precedes resolution in yt-dlp's sort.
+// Some audio-only entries carry a generic "tiny" video quality.
+fn selector_quality(v: &Value, itag: u32) -> Option<u8> {
+    let quality = v.get("quality").and_then(Value::as_str).unwrap_or("");
+    let tier = if itag == 17 {
+        "tiny"
+    } else if matches!(quality, "" | "tiny") {
+        v.get("audioQuality")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(quality)
+    } else {
+        quality
+    };
+    [
+        "tiny",
+        "audio_quality_ultralow",
+        "audio_quality_low",
+        "audio_quality_medium",
+        "audio_quality_high",
+        "small",
+        "medium",
+        "large",
+        "hd720",
+        "hd1080",
+        "hd1440",
+        "hd2160",
+        "hd2880",
+        "highres",
+    ]
+    .iter()
+    .position(|name| name.eq_ignore_ascii_case(tier))
+    .map(|i| i as u8)
 }
 
 fn parse_format(v: &Value, is_progressive: bool) -> Option<NativeStreamFormat> {
@@ -199,7 +259,9 @@ fn parse_format(v: &Value, is_progressive: bool) -> Option<NativeStreamFormat> {
     if url.is_empty() {
         return None;
     }
-    let itag = v.get("itag").and_then(Value::as_u64)? as u32;
+    let itag = u32::try_from(v.get("itag").and_then(Value::as_u64)?)
+        .ok()
+        .filter(|&id| id != 0)?;
     let mime_type = v
         .get("mimeType")
         .and_then(Value::as_str)
@@ -210,9 +272,16 @@ fn parse_format(v: &Value, is_progressive: bool) -> Option<NativeStreamFormat> {
     let is_video = lower_mime.starts_with("video/");
     let is_audio =
         lower_mime.starts_with("audio/") || (is_progressive && lower_mime.contains("mp4a"));
-    let width = v.get("width").and_then(Value::as_u64).map(|x| x as u32);
-    let height = v.get("height").and_then(Value::as_u64).map(|x| x as u32);
-    let fps = v.get("fps").and_then(Value::as_u64).map(|x| x as u32);
+    let dimension = |name: &str| match v.get(name) {
+        None => Some(None),
+        Some(value) => u32::try_from(value.as_u64()?)
+            .ok()
+            .filter(|&v| v != 0)
+            .map(Some),
+    };
+    let width = dimension("width")?;
+    let height = dimension("height")?;
+    let fps = dimension("fps")?;
     let bitrate = v.get("bitrate").and_then(Value::as_u64).unwrap_or(0);
     let content_length = v
         .get("contentLength")
@@ -233,6 +302,12 @@ fn parse_format(v: &Value, is_progressive: bool) -> Option<NativeStreamFormat> {
         fps,
         bitrate,
         content_length,
+        audio_channels: dimension("audioChannels")?,
+        average_bitrate: v
+            .get("averageBitrate")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0),
+        quality_rank: selector_quality(v, itag),
     })
 }
 
@@ -339,7 +414,26 @@ pub fn parse_innertube_player_response(
         )));
     }
 
+    // Do not turn an omitted ciphered format, manifest or language variant
+    // into a false "unavailable" and silently choose the next alternative.
+    let complete = |name: &str, count: usize| match sd.get(name) {
+        None => true,
+        Some(Value::Array(entries)) => {
+            entries.len() == count
+                && entries.iter().all(|f| {
+                    f.get("audioTrack").is_none()
+                        && f.get("drmFamilies").is_none()
+                        && f.get("isDrc").and_then(Value::as_bool) != Some(true)
+                })
+        }
+        _ => false,
+    };
+    let complete_for_selection = sd.get("dashManifestUrl").is_none()
+        && sd.get("hlsManifestUrl").is_none()
+        && complete("formats", progressive_formats.len())
+        && complete("adaptiveFormats", adaptive_formats.len());
     Ok(NativePlayerMetadata {
+        complete_for_selection,
         video_id: video_id.to_string(),
         title,
         description,
@@ -365,7 +459,51 @@ pub async fn fetch_player_info(
             "could not extract YouTube video ID from '{url_or_id}'"
         ))
     })?;
+    fetch_player_data(http, &video_id, parse_innertube_player_response).await
+}
 
+/// Resolve a selected search result without requiring a playable media stream.
+pub(super) async fn fetch_video_owner(
+    http: &reqwest::Client,
+    video_id: &str,
+) -> Result<(String, String)> {
+    if !is_valid_video_id(video_id) {
+        return Err(MonarrError::Parse("invalid YouTube video ID".into()));
+    }
+    fetch_player_data(http, video_id, |id, _, val| parse_video_owner(id, val)).await
+}
+
+fn parse_video_owner(video_id: &str, val: &Value) -> Result<(String, String)> {
+    let details = &val["videoDetails"];
+    if details["videoId"].as_str() != Some(video_id) {
+        return Err(MonarrError::Network(
+            "YouTube did not identify the selected video".into(),
+        ));
+    }
+    let metadata = &val["microformat"]["playerMicroformatRenderer"];
+    let owner = details["channelId"].as_str();
+    let external = metadata["externalChannelId"].as_str();
+    let channel_id = owner
+        .or(external)
+        .filter(|id| is_valid_channel_id(id) && external.is_none_or(|other| other == *id))
+        .ok_or_else(|| MonarrError::Network("YouTube did not identify a unique channel".into()))?;
+    let name = [
+        details["author"].as_str(),
+        metadata["ownerChannelName"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|s| !s.is_empty() && !s.contains(char::is_control))
+    .unwrap_or(channel_id);
+    Ok((channel_id.to_string(), name.to_string()))
+}
+
+async fn fetch_player_data<T>(
+    http: &reqwest::Client,
+    video_id: &str,
+    parse: impl Fn(&str, &str, &Value) -> Result<T>,
+) -> Result<T> {
     let mut errors = Vec::new();
     for profile in innertube_player_profiles() {
         let body = json!({
@@ -398,7 +536,7 @@ pub async fn fetch_player_info(
                 continue;
             }
         };
-        match parse_innertube_player_response(&video_id, profile.user_agent, &val) {
+        match parse(video_id, profile.user_agent, &val) {
             Ok(meta) => return Ok(meta),
             Err(e) => errors.push(format!("{}: {e}", profile.name)),
         }
@@ -445,6 +583,90 @@ fn codec_matches(codecs: &str, wanted: &str) -> bool {
         "av1" | "av01" => c.contains("av01"),
         "hevc" | "hev1" | "h265" => c.contains("hev1") || c.contains("hvc1"),
         other => c.contains(other),
+    }
+}
+
+/// Final validation is shared by exact IDs and ranked expressions.
+struct ItagSelector {
+    first: u32,
+    audio: Option<u32>,
+}
+
+impl ItagSelector {
+    pub(super) fn select(
+        self,
+        meta: &NativePlayerMetadata,
+        audio_only: bool,
+    ) -> Result<SelectedStreams> {
+        let unavailable = || {
+            MonarrError::Parse(
+                "explicit YouTube format unavailable, ambiguous or incompatible with native MP4"
+                    .into(),
+            )
+        };
+        if meta.is_live {
+            return Err(unavailable());
+        }
+        // Multiple tracks with the same itag (for example, dubbed audio)
+        // require a richer selector. Never substitute another bitrate or language.
+        let find = |id| {
+            let mut formats = meta
+                .adaptive_formats
+                .iter()
+                .chain(&meta.progressive_formats)
+                .filter(|f| f.itag == id);
+            let stream = formats.next()?;
+            let url = reqwest::Url::parse(&stream.url).ok()?;
+            (formats.next().is_none()
+                && url.scheme() == "https"
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none())
+            .then_some(stream)
+        };
+        let has_type = |f: &NativeStreamFormat, expected: &str| {
+            f.mime_type
+                .split(';')
+                .next()
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(expected))
+        };
+        let has_aac = |f: &NativeStreamFormat| {
+            f.codecs.split(',').any(|codec| {
+                matches!(
+                    codec.trim().to_ascii_lowercase().as_str(),
+                    "mp4a.40.2" | "mp4a.40.5" | "mp4a.40.29"
+                )
+            })
+        };
+        let is_aac =
+            |f: &NativeStreamFormat| !f.is_progressive && has_type(f, "audio/mp4") && has_aac(f);
+        let first = find(self.first).ok_or_else(unavailable)?;
+        let user_agent = meta.user_agent.clone();
+        match self.audio {
+            Some(id) if !audio_only && !first.is_progressive && has_type(first, "video/mp4") => {
+                let audio = find(id).filter(|f| is_aac(f)).ok_or_else(unavailable)?;
+                Ok(SelectedStreams::SeparateAv {
+                    video: first.clone(),
+                    audio: audio.clone(),
+                    user_agent,
+                })
+            }
+            None if audio_only && is_aac(first) => Ok(SelectedStreams::AudioOnly {
+                audio: first.clone(),
+                user_agent,
+            }),
+            None if !audio_only
+                && first.is_progressive
+                && has_aac(first)
+                && has_type(first, "video/mp4") =>
+            {
+                Ok(SelectedStreams::Progressive {
+                    stream: first.clone(),
+                    user_agent,
+                })
+            }
+            _ => Err(unavailable()),
+        }
     }
 }
 
@@ -604,11 +826,24 @@ where
             file.flush()
                 .await
                 .map_err(|e| MonarrError::Storage(format!("stream flush failed: {e}")))?;
+            if downloaded == 0 {
+                return Err(MonarrError::Network(
+                    "stream GET returned empty body".into(),
+                ));
+            }
+            if let Some(expected) = total_hdr {
+                if downloaded != expected {
+                    return Err(MonarrError::Network(format!(
+                        "stream GET truncated: expected {expected} bytes, got {downloaded}"
+                    )));
+                }
+            }
             return Ok(downloaded);
         };
 
         while downloaded < total {
             let end = (downloaded + CHUNK_SIZE_BYTES - 1).min(total - 1);
+            let expected_len = end - downloaded + 1;
             let range_hdr = format!("bytes={downloaded}-{end}");
             let mut attempt = 0u32;
             loop {
@@ -630,6 +865,11 @@ where
                             "range request returned HTTP {st}"
                         )));
                     }
+                    if downloaded > 0 && st != reqwest::StatusCode::PARTIAL_CONTENT {
+                        return Err(MonarrError::Network(format!(
+                            "range request ignored by server (HTTP {st})"
+                        )));
+                    }
                     let mut chunk_bytes = Vec::new();
                     while let Some(b) = tokio::select! {
                         _ = cancel.cancelled() => return Err(MonarrError::Policy("download cancelled".into())),
@@ -645,6 +885,12 @@ where
                     Ok(chunk_bytes) => {
                         if chunk_bytes.is_empty() {
                             return Err(MonarrError::Network("unexpected empty range chunk".into()));
+                        }
+                        if chunk_bytes.len() as u64 > expected_len {
+                            return Err(MonarrError::Network(format!(
+                                "range chunk exceeded requested length ({} > {expected_len})",
+                                chunk_bytes.len()
+                            )));
                         }
                         file.write_all(&chunk_bytes).await.map_err(|e| {
                             MonarrError::Storage(format!("range write failed: {e}"))
@@ -719,6 +965,355 @@ fn extract_text(val: Option<&Value>) -> Option<String> {
     None
 }
 
+// A byline's display name is not a stable identifier. Keep the linked owner and
+// its label together, even if another byline only contains display text.
+fn video_byline(vr: &Value) -> (Option<&str>, Option<String>) {
+    let mut name = None;
+    for field in ["ownerText", "longBylineText", "shortBylineText"] {
+        let Some(byline) = vr.get(field) else {
+            continue;
+        };
+        let label = extract_text(Some(byline)).filter(|text| !text.is_empty());
+        if let Some(id) = byline
+            .pointer("/runs/0/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+        {
+            return (Some(id), label.or(name));
+        }
+        name = name.or(label);
+    }
+    // Some renderers provide plain byline text and link the channel only
+    // through the avatar. Never infer an owner by searching the display name.
+    let owner = vr["channelId"].as_str().or_else(|| {
+        vr.pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/navigationEndpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+    });
+    (owner, name)
+}
+
+fn browse_entry_from_renderer(vr: &Value, vid: &str) -> YouTubeAtomEntry {
+    let title = extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
+    let thumbnail_url = vr
+        .get("thumbnail")
+        .and_then(|t| t.get("thumbnails"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .and_then(|t| t.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let published_at =
+        extract_text(vr.get("publishedTimeText")).and_then(|s| parse_relative_published_text(&s));
+    let is_short = vr
+        .get("navigationEndpoint")
+        .and_then(|e| e.get("reelWatchEndpoint"))
+        .is_some();
+    YouTubeAtomEntry {
+        video_id: vid.to_string(),
+        title,
+        url: format!("https://www.youtube.com/watch?v={vid}"),
+        published_at,
+        thumbnail_url,
+        description: None,
+        is_short,
+    }
+}
+
+fn innertube_web_context() -> Value {
+    json!({
+        "client": {
+            "clientName": "WEB",
+            "clientVersion": "2.20241120.01.00",
+            "hl": "en",
+            "gl": "US"
+        }
+    })
+}
+
+fn browse_request_body(
+    client_ctx: &Value,
+    continuation: Option<&str>,
+    browse_id: &str,
+    params: Option<&str>,
+) -> Value {
+    let mut body = json!({ "context": client_ctx });
+    if let Some(tok) = continuation {
+        body["continuation"] = Value::String(tok.to_string());
+    } else {
+        body["browseId"] = Value::String(browse_id.to_string());
+        if let Some(p) = params {
+            body["params"] = Value::String(p.to_string());
+        }
+    }
+    body
+}
+
+async fn post_innertube_browse(http: &reqwest::Client, body: &Value) -> Result<Value> {
+    let resp = http
+        .post(INNERTUBE_BROWSE_URL)
+        .header(reqwest::header::USER_AGENT, UA_WEB)
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| MonarrError::Network(format!("youtube browse request failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(MonarrError::Network(format!(
+            "youtube browse returned HTTP {}",
+            resp.status()
+        )));
+    }
+    resp.json()
+        .await
+        .map_err(|e| MonarrError::Network(format!("youtube browse invalid JSON: {e}")))
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ChannelUploadsPage {
+    pub(super) entries: Vec<(YouTubeAtomEntry, Option<u32>)>,
+    pub(super) continuation: Option<String>,
+    pub(super) title: Option<String>,
+}
+
+/// The public uploads playlist uses the channel's suffix with a UU prefix.
+/// Fetch one page at a time so large channels can be queued incrementally.
+pub(super) async fn fetch_channel_uploads_page(
+    http: &reqwest::Client,
+    channel_id: &str,
+    continuation: Option<&str>,
+) -> Result<ChannelUploadsPage> {
+    if !is_valid_channel_id(channel_id) {
+        return Err(MonarrError::Parse("invalid YouTube channel ID".into()));
+    }
+    let playlist_id = format!("UU{}", &channel_id[2..]);
+    let body = browse_request_body(
+        &innertube_web_context(),
+        continuation,
+        &format!("VL{playlist_id}"),
+        None,
+    );
+    let page = post_innertube_browse(http, &body).await?;
+    parse_channel_uploads_page(&page, channel_id, &playlist_id).map_err(|err| {
+        // Never include response contents, video IDs or continuation tokens in diagnostics.
+        tracing::warn!(first=continuation.is_none(), has_contents=page.get("contents").is_some(),
+            has_alert=page.get("alerts").is_some(), "YouTube uploads response could not be read");
+        let note=if continuation.is_none() {" No videos were queued. You can still choose individual videos."} else {""};
+        MonarrError::Network(format!("Could not read this channel’s uploads. {err}.{note}"))
+    })
+}
+
+// Only descend through the main browse tab. Sidebars, shelves and suggestions
+// can include unrelated videos and their own continuation commands.
+fn uploads_list(node: &Value) -> Option<&Value> {
+    if let Some(items) = node.as_array() {
+        return items.iter().find_map(uploads_list);
+    }
+    if node.get("selected").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    node.get("playlistVideoListRenderer")
+        .or_else(|| node.get("richGridRenderer"))
+        .or_else(|| node.get("gridRenderer"))
+        .or_else(|| {
+            [
+                "twoColumnBrowseResultsRenderer",
+                "singleColumnBrowseResultsRenderer",
+                "expandableTabRenderer",
+                "playlistVideoListContinuation",
+                "tabs",
+                "tabRenderer",
+                "content",
+                "sectionListRenderer",
+                "contents",
+                "itemSectionRenderer",
+            ]
+            .iter()
+            .filter_map(|field| node.get(*field))
+            .find_map(uploads_list)
+        })
+}
+
+// Rich grids can also contain recommendations. Only accept a video when
+// its owner AND playlist navigation identify this channel's actual uploads.
+fn upload_renderer(item: &Value) -> Option<(&Value, bool)> {
+    let inner = item.pointer("/richItemRenderer/content").unwrap_or(item);
+    if let Some(v) = inner.get("playlistVideoRenderer") {
+        return Some((v, false));
+    }
+    inner
+        .get("videoRenderer")
+        .or_else(|| inner.get("gridVideoRenderer"))
+        .map(|vr| (vr, true))
+}
+
+fn parse_channel_uploads_page(
+    page: &Value,
+    channel_id: &str,
+    playlist_id: &str,
+) -> Result<ChannelUploadsPage> {
+    let invalid_page =
+        || MonarrError::Parse("YouTube returned an unrecognized channel uploads page".into());
+    if page["alerts"]
+        .as_array()
+        .is_some_and(|alerts| alerts.iter().any(|a| a["alertRenderer"]["type"] == "ERROR"))
+    {
+        return Err(MonarrError::Network(
+            "YouTube says the uploads playlist is unavailable".into(),
+        ));
+    }
+    let list = page
+        .get("contents")
+        .and_then(uploads_list)
+        .or_else(|| page.pointer("/continuationContents/playlistVideoListContinuation"))
+        .or_else(|| page.pointer("/continuationContents/richGridContinuation"))
+        .or_else(|| {
+            [
+                "onResponseReceivedActions",
+                "onResponseReceivedEndpoints",
+                "onResponseReceivedCommands",
+            ]
+            .iter()
+            .filter_map(|field| page.get(*field)?.as_array())
+            .flatten()
+            .filter_map(|action| {
+                action
+                    .get("appendContinuationItemsAction")
+                    .or_else(|| action.get("reloadContinuationItemsCommand"))
+            })
+            .find(|action| {
+                action["continuationItems"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| upload_renderer(item).is_some()))
+            })
+        })
+        .ok_or_else(invalid_page)?;
+    if [
+        list.get("playlistId"),
+        page.pointer("/header/playlistHeaderRenderer/playlistId"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|id| id.as_str() != Some(playlist_id))
+    {
+        return Err(MonarrError::Parse(
+            "YouTube returned a different uploads playlist".into(),
+        ));
+    }
+    let items = list
+        .get("contents")
+        .or_else(|| list.get("continuationItems"))
+        .or_else(|| list.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_page)?;
+    let (owner, title) = video_byline(&page["header"]["playlistHeaderRenderer"]);
+    let mut result = ChannelUploadsPage {
+        title: title.filter(|_| owner.is_none_or(|id| id == channel_id)),
+        ..Default::default()
+    };
+    // Older playlist responses carry the cursor beside the items.
+    let tokens = list["continuations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|control| control.pointer("/nextContinuationData/continuation"))
+        .chain(
+            items
+                .iter()
+                .filter_map(|item| item.get("continuationItemRenderer"))
+                .map(|control| control.pointer("/continuationEndpoint/continuationCommand/token")),
+        );
+    for value in tokens {
+        let token = value
+            .and_then(Value::as_str)
+            .filter(|token| !token.trim().is_empty())
+            .ok_or_else(invalid_page)?;
+        if result
+            .continuation
+            .as_deref()
+            .is_some_and(|prev| prev != token)
+        {
+            return Err(invalid_page());
+        }
+        result.continuation = Some(token.to_string());
+    }
+    let mut saw_upload = false;
+    for item in items {
+        let Some((vr, needs_proof)) = upload_renderer(item) else {
+            continue;
+        };
+        if needs_proof
+            && (video_byline(vr).0 != Some(channel_id)
+                || vr
+                    .pointer("/navigationEndpoint/watchEndpoint/playlistId")
+                    .and_then(Value::as_str)
+                    != Some(playlist_id))
+        {
+            continue;
+        }
+        saw_upload = true;
+        let Some(vid) = vr["videoId"].as_str().filter(|id| is_valid_video_id(id)) else {
+            continue;
+        };
+        let (owner, name) = video_byline(vr);
+        let nav = &vr["navigationEndpoint"];
+        let watch = &nav["watchEndpoint"];
+        if owner.is_some_and(|id| id != channel_id)
+            || vr["channelId"].as_str().is_some_and(|id| id != channel_id)
+            || watch["playlistId"]
+                .as_str()
+                .is_some_and(|id| id != playlist_id)
+            || watch["videoId"].as_str().is_some_and(|id| id != vid)
+            || vr["isPlayable"] == false
+            || vr["isPrivate"] == true
+            || vr["isLive"] == true
+            || vr["isUpcoming"] == true
+            || vr.get("unplayableText").is_some()
+            || vr.get("upcomingEventData").is_some()
+        {
+            continue;
+        }
+        let mut entry = browse_entry_from_renderer(vr, vid);
+        if matches!(
+            entry.title.as_str(),
+            "[Private video]" | "[Deleted video]" | "[Unavailable video]"
+        ) {
+            continue;
+        }
+        let metadata = &nav["commandMetadata"]["webCommandMetadata"];
+        let mut styles = vr["thumbnailOverlays"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|overlay| overlay["thumbnailOverlayTimeStatusRenderer"]["style"].as_str());
+        if styles
+            .clone()
+            .any(|style| matches!(style, "LIVE" | "UPCOMING"))
+        {
+            continue;
+        }
+        entry.is_short |= vr["isShort"] == true
+            || metadata["webPageType"] == "WEB_PAGE_TYPE_SHORTS"
+            || metadata["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("/shorts/"))
+            || styles.any(|style| style == "SHORTS");
+        if result.title.is_none() {
+            result.title = name;
+        }
+        let duration_secs = vr["lengthSeconds"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| {
+                extract_text(vr.get("lengthText"))
+                    .and_then(|s| parse_duration_text(&s))
+                    .and_then(|n| u32::try_from(n).ok())
+            });
+        result.entries.push((entry, duration_secs));
+    }
+    if !saw_upload && !items.is_empty() {
+        return Err(invalid_page());
+    }
+    Ok(result)
+}
+
 fn collect_browse_videos(
     node: &Value,
     seen: &mut HashSet<String>,
@@ -738,31 +1333,7 @@ fn collect_browse_videos(
             {
                 if let Some(vid) = vr.get("videoId").and_then(Value::as_str) {
                     if is_valid_video_id(vid) && seen.insert(vid.to_string()) {
-                        let title =
-                            extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
-                        let thumbnail_url = vr
-                            .get("thumbnail")
-                            .and_then(|t| t.get("thumbnails"))
-                            .and_then(Value::as_array)
-                            .and_then(|a| a.last())
-                            .and_then(|t| t.get("url"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        let published_at = extract_text(vr.get("publishedTimeText"))
-                            .and_then(|s| parse_relative_published_text(&s));
-                        let is_short = vr
-                            .get("navigationEndpoint")
-                            .and_then(|e| e.get("reelWatchEndpoint"))
-                            .is_some();
-                        out.push(YouTubeAtomEntry {
-                            video_id: vid.to_string(),
-                            title,
-                            url: format!("https://www.youtube.com/watch?v={vid}"),
-                            published_at,
-                            thumbnail_url,
-                            description: None,
-                            is_short,
-                        });
+                        out.push(browse_entry_from_renderer(vr, vid));
                         if out.len() >= limit {
                             return;
                         }
@@ -837,48 +1408,17 @@ pub async fn fetch_channel_videos_innertube(
         )));
     };
 
-    let client_ctx = json!({
-        "client": {
-            "clientName": "WEB",
-            "clientVersion": "2.20241120.01.00",
-            "hl": "en",
-            "gl": "US"
-        }
-    });
+    let client_ctx = innertube_web_context();
 
     let mut seen = HashSet::new();
+    let mut requested_tokens = HashSet::new();
     let mut entries = Vec::new();
     let mut continuation: Option<String> = None;
     let mut pages = 0usize;
 
     loop {
-        let mut body = json!({ "context": client_ctx });
-        if let Some(ref tok) = continuation {
-            body["continuation"] = Value::String(tok.clone());
-        } else {
-            body["browseId"] = Value::String(bid.clone());
-            if let Some(p) = params {
-                body["params"] = Value::String(p.to_string());
-            }
-        }
-
-        let resp = http
-            .post(INNERTUBE_BROWSE_URL)
-            .header(reqwest::header::USER_AGENT, UA_WEB)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("youtube browse request failed: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(MonarrError::Network(format!(
-                "youtube browse returned HTTP {}",
-                resp.status()
-            )));
-        }
-        let val: Value = resp
-            .json()
-            .await
-            .map_err(|e| MonarrError::Network(format!("youtube browse invalid JSON: {e}")))?;
+        let body = browse_request_body(&client_ctx, continuation.as_deref(), &bid, params);
+        let val = post_innertube_browse(http, &body).await?;
 
         let prev_len = entries.len();
         let mut next_tokens = Vec::new();
@@ -888,13 +1428,312 @@ pub async fn fetch_channel_videos_innertube(
         if entries.len() >= limit || entries.len() == prev_len || pages >= 50 {
             break;
         }
-        continuation = next_tokens.into_iter().next();
-        if continuation.is_none() {
+        let Some(next) = next_tokens.into_iter().next() else {
+            break;
+        };
+        if !requested_tokens.insert(next.clone()) {
             break;
         }
+        continuation = Some(next);
     }
 
     Ok(entries)
+}
+
+/// Hard ceiling on entries in one playlist snapshot.
+const MAX_PLAYLIST_ENTRIES: usize = 5000;
+/// Browse pages carry about 100 entries, so 5,000 entries need 50 pages. The margin absorbs
+/// short pages. Reaching it with a continuation left marks the snapshot incomplete.
+const MAX_PLAYLIST_PAGES: usize = 60;
+
+/// Containers that hold playlist items on the first page and on continuation pages.
+const PLAYLIST_LIST_CONTAINERS: &[&str] = &[
+    "playlistVideoListRenderer",
+    "playlistVideoListContinuation",
+    "appendContinuationItemsAction",
+];
+
+/// Video renderers that carry no playlist occurrence. Seeing one means the response shape is
+/// not the one this parser understands, so the snapshot cannot be authoritative.
+const NON_PLAYLIST_VIDEO_RENDERERS: &[&str] = &[
+    "videoRenderer",
+    "gridVideoRenderer",
+    "compactVideoRenderer",
+    "playlistPanelVideoRenderer",
+    "reelItemRenderer",
+    "richItemRenderer",
+    "lockupViewModel",
+];
+
+/// Ordered playlist membership read from InnerTube browse pages.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PlaylistSnapshot {
+    /// Provider occurrence identifier (`setVideoId`) paired with its video, in provider order.
+    /// A video listed twice appears twice under distinct occurrence identifiers.
+    pub entries: Vec<(String, YouTubeAtomEntry)>,
+    /// True only when every page was read, every item carried consistent identifiers and no
+    /// cap, repeated token, provider alert or unrecognized content was met. Only a complete
+    /// snapshot may tombstone membership. No snapshot ever authorizes file removal.
+    pub complete: bool,
+}
+
+fn is_valid_playlist_id(s: &str) -> bool {
+    (2..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_occurrence_id(s: &str) -> bool {
+    (1..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+}
+
+fn playlist_id_from_url(source_url: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(source_url.trim())
+        .map_err(|e| MonarrError::Parse(format!("invalid YouTube URL '{source_url}': {e}")))?;
+    let mut lists = parsed
+        .query_pairs()
+        .filter(|(k, _)| k == "list")
+        .map(|(_, v)| v.into_owned());
+    let first = lists.next();
+    if lists.any(|other| Some(&other) != first.as_ref()) {
+        return Err(MonarrError::Parse(format!(
+            "youtube_innertube: conflicting playlist ids in '{source_url}'"
+        )));
+    }
+    match first {
+        Some(id) if is_valid_playlist_id(&id) => Ok(id),
+        _ => Err(MonarrError::Parse(format!(
+            "youtube_innertube: no valid playlist id in '{source_url}'"
+        ))),
+    }
+}
+
+#[derive(Default)]
+struct PlaylistPageScan<'a> {
+    renderers: Vec<&'a Value>,
+    tokens: Vec<String>,
+    saw_list: bool,
+    unknown: bool,
+}
+
+fn scan_playlist_page<'a>(node: &'a Value, scan: &mut PlaylistPageScan<'a>) {
+    match node {
+        Value::Object(map) => {
+            for (key, value) in map {
+                if key == "playlistVideoRenderer" {
+                    scan.renderers.push(value);
+                    continue;
+                }
+                if PLAYLIST_LIST_CONTAINERS.contains(&key.as_str()) {
+                    scan.saw_list = true;
+                }
+                if NON_PLAYLIST_VIDEO_RENDERERS.contains(&key.as_str()) {
+                    scan.unknown = true;
+                }
+                if key == "continuationCommand" {
+                    if let Some(tok) = value.get("token").and_then(Value::as_str) {
+                        if !tok.is_empty() && !scan.tokens.iter().any(|t| t == tok) {
+                            scan.tokens.push(tok.to_string());
+                        }
+                    }
+                }
+                scan_playlist_page(value, scan);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                scan_playlist_page(v, scan);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Returns `None` when an identifier is missing, malformed or contradicted inside the item.
+fn parse_playlist_item(vr: &Value, playlist_id: &str) -> Option<(String, YouTubeAtomEntry)> {
+    let vid = vr
+        .get("videoId")
+        .and_then(Value::as_str)
+        .filter(|v| is_valid_video_id(v))?;
+    let set_id = vr
+        .get("setVideoId")
+        .and_then(Value::as_str)
+        .filter(|s| is_valid_occurrence_id(s))?;
+    if let Some(watch) = vr
+        .get("navigationEndpoint")
+        .and_then(|e| e.get("watchEndpoint"))
+    {
+        let conflicts = |key: &str, expected: &str| {
+            watch.get(key).is_some_and(|v| v.as_str() != Some(expected))
+        };
+        if conflicts("videoId", vid) || conflicts("playlistId", playlist_id) {
+            return None;
+        }
+    }
+    Some((set_id.to_string(), browse_entry_from_renderer(vr, vid)))
+}
+
+/// Pagination state for one playlist snapshot. Every doubt clears `authoritative`.
+struct PlaylistPager {
+    playlist_id: String,
+    limit: usize,
+    entries: Vec<(String, YouTubeAtomEntry)>,
+    occurrences: HashSet<String>,
+    requested_tokens: HashSet<String>,
+    pages: usize,
+    authoritative: bool,
+}
+
+impl PlaylistPager {
+    fn new(playlist_id: &str, limit: usize) -> Self {
+        Self {
+            playlist_id: playlist_id.to_string(),
+            limit: limit.clamp(1, MAX_PLAYLIST_ENTRIES),
+            entries: Vec::new(),
+            occurrences: HashSet::new(),
+            requested_tokens: HashSet::new(),
+            pages: 0,
+            authoritative: true,
+        }
+    }
+
+    fn degrade(&mut self, reason: &str) {
+        if self.authoritative {
+            tracing::debug!(
+                playlist_id = %self.playlist_id,
+                page = self.pages,
+                reason,
+                "youtube playlist snapshot is not authoritative"
+            );
+        }
+        self.authoritative = false;
+    }
+
+    /// Ingests one browse response in request order and returns the continuation to request
+    /// next. `None` ends the snapshot.
+    fn ingest(&mut self, page: &Value) -> Option<String> {
+        self.pages += 1;
+        if page
+            .get("alerts")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        {
+            self.degrade("provider alert, entries may be hidden");
+        }
+        let mut scan = PlaylistPageScan::default();
+        scan_playlist_page(page, &mut scan);
+        if !scan.saw_list {
+            self.degrade("no playlist list container");
+        }
+        if scan.unknown {
+            self.degrade("unrecognized video renderer");
+        }
+
+        let mut added = 0usize;
+        for vr in scan.renderers {
+            let Some((set_id, entry)) = parse_playlist_item(vr, &self.playlist_id) else {
+                self.degrade("missing or conflicting identifiers");
+                continue;
+            };
+            if self.occurrences.contains(&set_id) {
+                self.degrade("repeated occurrence id");
+                continue;
+            }
+            if self.entries.len() >= self.limit {
+                self.degrade("entry cap reached");
+                break;
+            }
+            self.occurrences.insert(set_id.clone());
+            self.entries.push((set_id, entry));
+            added += 1;
+        }
+        if added == 0 {
+            self.degrade("page added no entries");
+            return None;
+        }
+
+        if scan.tokens.len() > 1 {
+            self.degrade("ambiguous continuation");
+        }
+        let next = scan.tokens.into_iter().next()?;
+        if self.entries.len() >= self.limit {
+            self.degrade("entry cap reached");
+            return None;
+        }
+        if !self.requested_tokens.insert(next.clone()) {
+            self.degrade("repeated continuation token");
+            return None;
+        }
+        if self.pages >= MAX_PLAYLIST_PAGES {
+            self.degrade("page cap reached");
+            return None;
+        }
+        Some(next)
+    }
+
+    fn finish(self) -> PlaylistSnapshot {
+        PlaylistSnapshot {
+            complete: self.authoritative && !self.entries.is_empty(),
+            entries: self.entries,
+        }
+    }
+}
+
+/// Drives the pager. A failed first page is an error. A later failure keeps the entries read so
+/// far and marks the snapshot incomplete so unseen entries stay untouched.
+async fn collect_playlist_snapshot<F, Fut>(
+    playlist_id: &str,
+    limit: usize,
+    mut fetch_page: F,
+) -> Result<PlaylistSnapshot>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let mut pager = PlaylistPager::new(playlist_id, limit);
+    let mut continuation: Option<String> = None;
+    loop {
+        let page = match fetch_page(continuation.take()).await {
+            Ok(page) => page,
+            Err(e) if pager.pages == 0 => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    %playlist_id,
+                    error = %e,
+                    "youtube playlist page failed, keeping partial snapshot"
+                );
+                pager.degrade("page request failed");
+                break;
+            }
+        };
+        match pager.ingest(&page) {
+            Some(next) => continuation = Some(next),
+            None => break,
+        }
+    }
+    Ok(pager.finish())
+}
+
+/// Fetch ordered playlist membership via InnerTube `/youtubei/v1/browse`.
+///
+/// Unlike [`fetch_channel_videos_innertube`] this keeps every occurrence in provider order,
+/// keyed by `setVideoId`, so a video listed twice appears twice. See [`PlaylistSnapshot`] for
+/// when the result is authoritative.
+pub async fn fetch_playlist_snapshot_innertube(
+    http: &reqwest::Client,
+    source_url: &str,
+    limit: usize,
+) -> Result<PlaylistSnapshot> {
+    let playlist_id = playlist_id_from_url(source_url)?;
+    let browse_id = format!("VL{playlist_id}");
+    let client_ctx = innertube_web_context();
+    collect_playlist_snapshot(&playlist_id, limit, |token: Option<String>| {
+        let body = browse_request_body(&client_ctx, token.as_deref(), &browse_id, None);
+        async move { post_innertube_browse(http, &body).await }
+    })
+    .await
 }
 
 /// Resolve `@handle` / `/c/...` / channel URL into `(channel_id, optional_title)` via InnerTube.
@@ -969,12 +1808,7 @@ fn collect_search_videos(
                     if is_valid_video_id(vid) && seen.insert(vid.to_string()) {
                         let title =
                             extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
-                        let channel = extract_text(
-                            vr.get("ownerText")
-                                .or_else(|| vr.get("longBylineText"))
-                                .or_else(|| vr.get("shortBylineText")),
-                        )
-                        .unwrap_or_default();
+                        let (owner_id, channel) = video_byline(vr);
                         let duration_secs = extract_text(vr.get("lengthText"))
                             .and_then(|s| parse_duration_text(&s));
                         let upload_date =
@@ -1000,7 +1834,8 @@ fn collect_search_videos(
                         out.push(json!({
                             "video_id": vid,
                             "title": title,
-                            "channel": channel,
+                            "channel": channel.unwrap_or_default(),
+                            "channel_id": owner_id.filter(|id| is_valid_channel_id(id)),
                             "duration_secs": duration_secs,
                             "upload_date": upload_date,
                             "thumbnail_url": thumbnail_url,
@@ -1196,23 +2031,10 @@ fn collect_channels_from_videos(
     match node {
         Value::Object(map) => {
             if let Some(vr) = map.get("videoRenderer") {
-                let cid = vr
-                    .pointer("/ownerText/runs/0/navigationEndpoint/browseEndpoint/browseId")
-                    .or_else(|| {
-                        vr.pointer(
-                            "/longBylineText/runs/0/navigationEndpoint/browseEndpoint/browseId",
-                        )
-                    })
-                    .and_then(Value::as_str)
-                    .filter(|s| s.starts_with("UC"));
-                if let Some(cid) = cid {
+                let (owner_id, channel) = video_byline(vr);
+                if let Some(cid) = owner_id.filter(|id| is_valid_channel_id(id)) {
                     if seen.insert(cid.to_string()) {
-                        let channel_title = extract_text(
-                            vr.get("ownerText")
-                                .or_else(|| vr.get("longBylineText"))
-                                .or_else(|| vr.get("shortBylineText")),
-                        )
-                        .unwrap_or_else(|| cid.to_string());
+                        let channel_title = channel.unwrap_or_else(|| cid.to_string());
                         let video_title = extract_text(vr.get("title"));
                         let raw_thumb = vr
                             .pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/thumbnail/thumbnails")
@@ -1355,6 +2177,12 @@ mod tests {
             "https://www.youtube.com/watch?v=jNQXAC9IVRw"
         ));
         assert!(!is_youtube_url("https://vimeo.com/123456"));
+        let embed = "https://www.youtube-nocookie.com/embed/jNQXAC9IVRw?start=4";
+        assert!(is_youtube_url(embed));
+        assert_eq!(extract_video_id(embed).as_deref(), Some("jNQXAC9IVRw"));
+        let unrelated = "https://www.youtube-nocookie.com.example/embed/jNQXAC9IVRw";
+        assert!(!is_youtube_url(unrelated));
+        assert!(extract_video_id(unrelated).is_none());
     }
 
     #[test]
@@ -1419,6 +2247,94 @@ mod tests {
 
         let audio_only = select_best_streams(&meta, "audio", "any", "m4a").unwrap();
         assert!(matches!(audio_only, SelectedStreams::AudioOnly { .. }));
+        let pick = |raw: &str, audio| FormatSelector::parse(raw).unwrap().select(&meta, audio);
+        for (raw, expected) in [
+            ("bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best", 136),
+            ("bv[width>=1280][fps>25][ext=mp4] + ba[acodec=mp4a.40.2] / b", 137),
+            ("bv[filesize<30000000][height!=1080]+140", 136),
+            ("999+140/136+140/18", 136),
+            ("137+ba[acodec^=mp4a]", 137),
+        ] {
+            assert!(matches!(pick(raw,false).unwrap(), SelectedStreams::SeparateAv { video, audio, .. } if video.itag == expected && audio.itag == 140), "{raw}");
+        }
+        for raw in [
+            "136+999/18",
+            "bv[height<360]+ba/b[ext=mp4]",
+            "best[height=360]",
+        ] {
+            assert!(
+                matches!(pick(raw,false).unwrap(), SelectedStreams::Progressive { stream, .. } if stream.itag == 18),
+                "{raw}"
+            );
+        }
+        assert!(
+            matches!(pick("bestaudio[ext=m4a]/best",true).unwrap(), SelectedStreams::AudioOnly { audio, .. } if audio.itag == 140)
+        );
+        // A matching WebM stream, uncertain ranking, or an unavailable filter
+        // with no alternative must not silently choose an unrelated MP4.
+        for raw in [
+            "247+140/18",
+            "bv[ext=webm]+ba/18",
+            "bv+ba/b",
+            "best[fps<=30]",
+            "best[height<360]",
+        ] {
+            assert!(pick(raw, false).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn explicit_itags_are_exact_and_ambiguous_tracks_defer_to_external() {
+        let payload = json!({
+            "playabilityStatus": { "status": "OK" },
+            "streamingData": {
+                "formats": [
+                    {"itag": 18, "url": "https://cdn.example/18", "mimeType": "video/mp4; codecs=\"avc1.42, mp4a.40.2\""}
+                ],
+                "adaptiveFormats": [
+                    {"itag": 137, "url": "https://cdn.example/137", "mimeType": "video/mp4; codecs=\"avc1.64\"", "height": 1080},
+                    {"itag": 136, "url": "https://cdn.example/136", "mimeType": "video/mp4; codecs=\"avc1.4d\"", "height": 720},
+                    {"itag": 247, "url": "https://cdn.example/247", "mimeType": "video/webm; codecs=\"vp9\""},
+                    {"itag": 140, "url": "https://cdn.example/140", "mimeType": "audio/mp4; CODECS = mp4a.40.2"},
+                    {"itag": 4294967436_u64, "url": "https://cdn.example/overflow", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\""}
+                ]
+            }
+        });
+        let mut meta = parse_innertube_player_response("dQw4w9WgXcQ", UA_IOS, &payload).unwrap();
+        let pair = FormatSelector::parse("136 + 140").unwrap();
+        assert!(matches!(pair.select(&meta, false).unwrap(),
+            SelectedStreams::SeparateAv { video, audio, .. } if video.itag == 136 && audio.itag == 140));
+        assert!(
+            matches!(FormatSelector::parse("18").unwrap().select(&meta, false).unwrap(),
+            SelectedStreams::Progressive { stream, .. } if stream.itag == 18)
+        );
+        assert!(
+            matches!(FormatSelector::parse("140").unwrap().select(&meta, true).unwrap(),
+            SelectedStreams::AudioOnly { audio, .. } if audio.itag == 140)
+        );
+        for raw in [
+            "bestvideo*+bestaudio*",
+            "136+140//18",
+            "0",
+            "140+140",
+            "137+140+18",
+            "4294967436",
+        ] {
+            assert!(FormatSelector::parse(raw).is_none(), "{raw}");
+        }
+        for raw in ["247+140", "137+999", "140+137", "18+140", "137"] {
+            assert!(
+                FormatSelector::parse(raw)
+                    .unwrap()
+                    .select(&meta, false)
+                    .is_err(),
+                "{raw}"
+            );
+        }
+        assert!(pair.select(&meta, true).is_err());
+        let dubbed = meta.adaptive_formats.last().unwrap().clone();
+        meta.adaptive_formats.push(dubbed);
+        assert!(pair.select(&meta, false).is_err());
     }
 
     #[test]
@@ -1466,6 +2382,380 @@ mod tests {
         assert_eq!(out[0].video_id, "RH9qr5iXpIA");
         assert_eq!(out[0].title, "Blippi Episode 1");
         assert_eq!(tokens, vec!["CONT_TOKEN_123"]);
+    }
+
+    const V1: &str = "aaaaaaaaaa1";
+    const V2: &str = "bbbbbbbbbb2";
+    const V3: &str = "cccccccccc3";
+
+    fn playlist_item(set_id: &str, vid: &str) -> Value {
+        json!({ "playlistVideoRenderer": {
+            "videoId": vid,
+            "setVideoId": set_id,
+            "title": { "runs": [{ "text": format!("Video {vid}") }] },
+            "navigationEndpoint": { "watchEndpoint": { "videoId": vid, "playlistId": "PLtest" } }
+        }})
+    }
+
+    fn continuation_item(token: &str) -> Value {
+        json!({ "continuationItemRenderer": {
+            "continuationEndpoint": { "continuationCommand": { "token": token } }
+        }})
+    }
+
+    fn first_playlist_page(items: Vec<Value>) -> Value {
+        json!({ "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": {
+            "content": { "sectionListRenderer": { "contents": [{ "itemSectionRenderer": {
+                "contents": [{ "playlistVideoListRenderer": { "contents": items } }]
+            }}]}}
+        }}]}}})
+    }
+
+    fn next_playlist_page(items: Vec<Value>) -> Value {
+        json!({ "onResponseReceivedActions": [{
+            "appendContinuationItemsAction": { "continuationItems": items }
+        }]})
+    }
+
+    const CHANNEL_ID: &str = "UC5PYHgAzJ1wLEidB58SK6Xw";
+    const UPLOADS_ID: &str = "UU5PYHgAzJ1wLEidB58SK6Xw";
+
+    fn owner_byline(id: &str) -> Value {
+        json!({ "runs": [{
+            "text": "Sample channel",
+            "navigationEndpoint": { "browseEndpoint": { "browseId": id } }
+        }] })
+    }
+
+    #[test]
+    fn video_owner_search_handles_name_only_bylines_without_guessing() {
+        let byline = json!({"simpleText": "Same display name"});
+        let payload = json!([
+            {"videoRenderer": {"videoId": V1, "ownerText": byline, "channelId": CHANNEL_ID}},
+            {"videoRenderer": {"videoId": V2, "shortBylineText": byline,
+                "channelThumbnailSupportedRenderers": {"channelThumbnailWithLinkRenderer": {
+                    "navigationEndpoint": {"browseEndpoint": {"browseId": CHANNEL_ID}}
+                }}
+            }},
+            {"videoRenderer": {"videoId": V3, "ownerText": byline}}
+        ]);
+        let rows = parse_innertube_search_response(&payload, 3);
+        assert_eq!(rows[0]["channel_id"], CHANNEL_ID);
+        assert_eq!(rows[1]["channel_id"], CHANNEL_ID);
+        assert_eq!(rows[1]["channel"], "Same display name");
+        assert!(rows[2]["channel_id"].is_null());
+    }
+
+    #[test]
+    fn video_owner_requires_matching_video_and_unambiguous_channel_without_streams() {
+        let mut payload = json!({"videoDetails": {
+            "videoId": V1, "channelId": CHANNEL_ID, "author": "Sample channel"
+        }});
+        let expected = (CHANNEL_ID.to_string(), "Sample channel".to_string());
+        assert_eq!(parse_video_owner(V1, &payload).unwrap(), expected);
+        assert!(parse_video_owner(V2, &payload).is_err());
+        payload["videoDetails"]["author"] = json!(" ");
+        assert_eq!(parse_video_owner(V1, &payload).unwrap().1, CHANNEL_ID);
+        payload["videoDetails"]["channelId"] = json!("UCinvalid");
+        assert!(parse_video_owner(V1, &payload).is_err());
+        payload["microformat"] = json!({"playerMicroformatRenderer": {
+            "externalChannelId": CHANNEL_ID, "ownerChannelName": "Sample channel"
+        }});
+        payload["videoDetails"]["channelId"] = json!("UCuAXFkgsw1L7xaCfnd5JJOw");
+        assert!(parse_video_owner(V1, &payload).is_err());
+        payload["videoDetails"]["channelId"] = Value::Null;
+        assert_eq!(parse_video_owner(V1, &payload).unwrap(), expected);
+        payload["videoDetails"]["videoId"] = Value::Null;
+        assert!(parse_video_owner(V1, &payload).is_err());
+    }
+
+    #[test]
+    fn channel_uploads_search_exposes_only_valid_owner_ids() {
+        let payload = json!([
+            {"videoRenderer": {"videoId": V1, "ownerText": owner_byline(CHANNEL_ID)}},
+            {"videoRenderer": {"videoId": V2, "shortBylineText": owner_byline("UCinvalid")}},
+            {"videoRenderer": {"videoId": V3, "longBylineText": owner_byline(CHANNEL_ID)}}
+        ]);
+        let rows = parse_innertube_search_response(&payload, 5);
+        assert_eq!(rows[0]["channel_id"], CHANNEL_ID);
+        assert!(rows[1]["channel_id"].is_null());
+        assert_eq!(rows[1]["channel"], "Sample channel");
+        assert_eq!(rows[2]["channel_id"], CHANNEL_ID);
+        assert_eq!(
+            parse_innertube_channel_search_response(&payload, 5).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn channel_uploads_page_scopes_entries_and_continuations_to_the_uploads_list() {
+        // Uploads have no setVideoId requirement, unlike playlist membership snapshots.
+        let mut first = first_playlist_page(vec![
+            json!({"playlistVideoRenderer": {
+                "videoId": V1, "shortBylineText": owner_byline(CHANNEL_ID),
+                "title": {"simpleText": "First upload"}, "lengthSeconds": "158",
+                "navigationEndpoint": {"watchEndpoint": {"playlistId": UPLOADS_ID, "videoId": V1}}
+            }}),
+            json!({"playlistVideoRenderer": {
+                "videoId": V2, "shortBylineText": owner_byline("UCuAXFkgsw1L7xaCfnd5JJOw")
+            }}),
+            playlist_item("foreign", V3),
+            json!({"playlistVideoRenderer": {"videoId": V2, "isPlayable": false}}),
+            json!({"playlistVideoRenderer": {
+                "videoId": V3, "title": {"simpleText": "[Private video]"}
+            }}),
+            continuation_item("next-uploads"),
+        ]);
+        first["sidebar"] = json!({"playlistVideoListRenderer": {"contents": [
+            {"playlistVideoRenderer": {"videoId": V3}}, continuation_item("recommendations")
+        ]}});
+        let page = parse_channel_uploads_page(&first, CHANNEL_ID, UPLOADS_ID).unwrap();
+        assert_eq!(page.title.as_deref(), Some("Sample channel"));
+        assert_eq!(page.entries.len(), 1);
+        let (first, duration) = &page.entries[0];
+        assert_eq!(first.video_id, V1);
+        assert_eq!(first.title, "First upload");
+        assert_eq!(*duration, Some(158));
+        assert!(!first.is_short);
+        assert_eq!(page.continuation.as_deref(), Some("next-uploads"));
+
+        let second = next_playlist_page(vec![
+            json!({"playlistVideoRenderer": {
+                "videoId": V2,
+                "thumbnailOverlays": [{"thumbnailOverlayTimeStatusRenderer": {"style": "SHORTS"}}]
+            }}),
+            json!({"playlistVideoRenderer": {
+                "videoId": V3, "navigationEndpoint": {"commandMetadata": {
+                    "webCommandMetadata": {"url": "/shorts/cccccccccc3"}
+                }}
+            }}),
+        ]);
+        let page = parse_channel_uploads_page(&second, CHANNEL_ID, UPLOADS_ID).unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert!(page.entries.iter().all(|(entry, _)| entry.is_short));
+        assert!(page.continuation.is_none());
+    }
+
+    #[test]
+    fn channel_uploads_page_accepts_scoped_rich_entries_and_rejects_suggestions() {
+        let upload = json!({"richItemRenderer":{"content":{"videoRenderer":{
+            "videoId":V1,"channelId":CHANNEL_ID,
+            "navigationEndpoint":{"watchEndpoint":{"playlistId":UPLOADS_ID,"videoId":V1}}
+        }}}});
+        let page = json!({"contents":{"singleColumnBrowseResultsRenderer":{"tabs":[{"tabRenderer":{
+            "selected":true,"content":{"richGridRenderer":{"contents":[upload,
+            {"richItemRenderer":{"content":{"videoRenderer":{"videoId":V2}}}},continuation_item("next")]}}}
+        }]}}});
+        let found = parse_channel_uploads_page(&page, CHANNEL_ID, UPLOADS_ID).unwrap();
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.entries[0].0.video_id, V1);
+        assert_eq!(found.continuation.as_deref(), Some("next"));
+        let unavailable = json!({"alerts":[{"alertRenderer":{"type":"ERROR"}}]});
+        assert!(parse_channel_uploads_page(&unavailable, CHANNEL_ID, UPLOADS_ID).is_err());
+    }
+
+    #[test]
+    fn channel_uploads_page_rejects_unknown_shapes_and_ambiguous_paging() {
+        let upload = json!({"playlistVideoRenderer": {"videoId": V1}});
+        for page in [
+            json!({"items": [upload]}),
+            first_playlist_page(vec![json!({"videoRenderer": {"videoId": V1}})]),
+            next_playlist_page(vec![upload, continuation_item("A"), continuation_item("B")]),
+        ] {
+            assert!(parse_channel_uploads_page(&page, CHANNEL_ID, UPLOADS_ID).is_err());
+        }
+    }
+
+    /// Serves pages by continuation token. An unlisted token is an injected page failure.
+    async fn snapshot_from_pages(
+        limit: usize,
+        pages: &[(Option<&str>, Value)],
+    ) -> (Result<PlaylistSnapshot>, Vec<Option<String>>) {
+        let mut requested = Vec::new();
+        let result = collect_playlist_snapshot("PLtest", limit, |token: Option<String>| {
+            requested.push(token.clone());
+            let page = pages
+                .iter()
+                .find(|(t, _)| *t == token.as_deref())
+                .map(|(_, page)| page.clone())
+                .ok_or_else(|| MonarrError::Network("injected page failure".into()));
+            async move { page }
+        })
+        .await;
+        (result, requested)
+    }
+
+    fn occurrences(snapshot: &PlaylistSnapshot) -> Vec<(&str, &str)> {
+        snapshot
+            .entries
+            .iter()
+            .map(|(set_id, e)| (set_id.as_str(), e.video_id.as_str()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn playlist_snapshot_keeps_ordered_duplicate_occurrences_across_pages() {
+        let pages = [
+            (
+                None,
+                first_playlist_page(vec![
+                    playlist_item("S1", V1),
+                    playlist_item("S2", V2),
+                    playlist_item("S3", V1),
+                    continuation_item("T1"),
+                ]),
+            ),
+            (
+                Some("T1"),
+                next_playlist_page(vec![playlist_item("S4", V3), playlist_item("S5", V2)]),
+            ),
+        ];
+        let (result, requested) = snapshot_from_pages(100, &pages).await;
+        let snapshot = result.expect("snapshot");
+        assert_eq!(requested, vec![None, Some("T1".to_string())]);
+        assert_eq!(
+            occurrences(&snapshot),
+            vec![("S1", V1), ("S2", V2), ("S3", V1), ("S4", V3), ("S5", V2)]
+        );
+        assert_eq!(snapshot.entries[2].1.title, format!("Video {V1}"));
+        assert!(snapshot.complete);
+    }
+
+    #[tokio::test]
+    async fn playlist_snapshot_repeated_token_stops_and_is_incomplete() {
+        let pages = [
+            (
+                None,
+                first_playlist_page(vec![playlist_item("S1", V1), continuation_item("T1")]),
+            ),
+            (
+                Some("T1"),
+                next_playlist_page(vec![playlist_item("S2", V2), continuation_item("T1")]),
+            ),
+        ];
+        let (result, requested) = snapshot_from_pages(100, &pages).await;
+        let snapshot = result.expect("snapshot");
+        assert_eq!(requested, vec![None, Some("T1".to_string())]);
+        assert_eq!(occurrences(&snapshot), vec![("S1", V1), ("S2", V2)]);
+        assert!(!snapshot.complete);
+    }
+
+    #[tokio::test]
+    async fn playlist_snapshot_cap_is_complete_only_when_nothing_remains() {
+        let exact = [(
+            None,
+            first_playlist_page(vec![playlist_item("S1", V1), playlist_item("S2", V2)]),
+        )];
+        let (result, _) = snapshot_from_pages(2, &exact).await;
+        assert!(result.expect("snapshot").complete);
+
+        let truncated_in_page = [(
+            None,
+            first_playlist_page(vec![
+                playlist_item("S1", V1),
+                playlist_item("S2", V2),
+                playlist_item("S3", V3),
+            ]),
+        )];
+        let (result, _) = snapshot_from_pages(2, &truncated_in_page).await;
+        let snapshot = result.expect("snapshot");
+        assert_eq!(occurrences(&snapshot), vec![("S1", V1), ("S2", V2)]);
+        assert!(!snapshot.complete);
+
+        let more_pages = [(
+            None,
+            first_playlist_page(vec![
+                playlist_item("S1", V1),
+                playlist_item("S2", V2),
+                continuation_item("T1"),
+            ]),
+        )];
+        let (result, requested) = snapshot_from_pages(2, &more_pages).await;
+        assert_eq!(requested, vec![None]);
+        assert!(!result.expect("snapshot").complete);
+    }
+
+    #[tokio::test]
+    async fn playlist_snapshot_failed_page_keeps_partial_and_first_failure_errors() {
+        let pages = [(
+            None,
+            first_playlist_page(vec![playlist_item("S1", V1), continuation_item("T1")]),
+        )];
+        let (result, requested) = snapshot_from_pages(100, &pages).await;
+        let snapshot = result.expect("partial snapshot");
+        assert_eq!(requested, vec![None, Some("T1".to_string())]);
+        assert_eq!(occurrences(&snapshot), vec![("S1", V1)]);
+        assert!(!snapshot.complete);
+
+        let (result, _) = snapshot_from_pages(100, &[]).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn playlist_snapshot_fails_closed_on_bad_identifiers_and_unknown_shapes() {
+        let mut missing_set_id = playlist_item("S2", V2);
+        missing_set_id["playlistVideoRenderer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("setVideoId");
+        let mut wrong_watch_video = playlist_item("S3", V3);
+        wrong_watch_video["playlistVideoRenderer"]["navigationEndpoint"]["watchEndpoint"]
+            ["videoId"] = json!(V1);
+        let mut wrong_playlist = playlist_item("S4", V3);
+        wrong_playlist["playlistVideoRenderer"]["navigationEndpoint"]["watchEndpoint"]
+            ["playlistId"] = json!("PLother");
+
+        let cases = [
+            ("missing setVideoId", missing_set_id),
+            ("conflicting watch video", wrong_watch_video),
+            ("foreign playlist", wrong_playlist),
+            (
+                "occurrence reused for another video",
+                playlist_item("S1", V2),
+            ),
+            (
+                "unknown renderer",
+                json!({ "videoRenderer": { "videoId": V3 } }),
+            ),
+        ];
+        for (label, extra) in cases {
+            let pages = [(
+                None,
+                first_playlist_page(vec![playlist_item("S1", V1), extra]),
+            )];
+            let (result, _) = snapshot_from_pages(100, &pages).await;
+            let snapshot = result.expect(label);
+            assert_eq!(occurrences(&snapshot), vec![("S1", V1)], "{label}");
+            assert!(!snapshot.complete, "{label}");
+        }
+
+        let mut alerted = first_playlist_page(vec![playlist_item("S1", V1)]);
+        alerted["alerts"] = json!([{ "alertWithButtonRenderer": {} }]);
+        let (result, _) = snapshot_from_pages(100, &[(None, alerted)]).await;
+        assert!(!result.expect("alerted").complete);
+
+        let (result, _) =
+            snapshot_from_pages(100, &[(None, first_playlist_page(Vec::new()))]).await;
+        let empty = result.expect("empty");
+        assert!(empty.entries.is_empty());
+        assert!(!empty.complete);
+
+        let shapeless = json!({ "items": [playlist_item("S1", V1)] });
+        let (result, _) = snapshot_from_pages(100, &[(None, shapeless)]).await;
+        assert!(!result.expect("shapeless").complete);
+    }
+
+    #[test]
+    fn playlist_id_parsing_rejects_missing_and_conflicting_lists() {
+        assert_eq!(
+            playlist_id_from_url("https://www.youtube.com/playlist?list=PLabc_-123").unwrap(),
+            "PLabc_-123"
+        );
+        assert!(playlist_id_from_url("https://www.youtube.com/@chan/videos").is_err());
+        assert!(playlist_id_from_url("https://www.youtube.com/playlist?list=PL%2F..").is_err());
+        assert!(
+            playlist_id_from_url("https://www.youtube.com/watch?v=x&list=PLa&list=PLb").is_err()
+        );
     }
 
     #[test]

@@ -1,19 +1,52 @@
 pub mod buckets;
+pub mod episode_orders;
 pub mod globe;
 pub mod horizon;
 pub mod livetv;
 pub mod metadata;
+pub mod playlist_occurrences;
 pub mod plex;
 pub mod quota;
+pub mod sports;
 pub mod telemetry_db;
+pub mod video_migration;
+pub mod video_repair_intents;
+pub mod video_reservations;
 pub mod youtube;
 
 mod actor;
+mod arr_backup;
 mod catalog;
+pub use catalog::MediaRevision;
 mod ecosystem;
+mod import_effects;
 mod profiles;
+mod reader_deliveries;
+pub use reader_deliveries::ReaderDeliveryAction;
+mod reader_pages;
+mod request_job_recovery;
+#[cfg(test)]
+mod request_job_tests;
+mod request_jobs;
 mod schema;
+mod transfer_recovery;
 mod transfers;
+pub use transfer_recovery::{RecoveryOutcome, RecoveryWork, RECOVERY_BATCH};
+mod catalog_coverage;
+pub use catalog_coverage::CatalogCoverage;
+mod catalog_packs;
+mod indexer_history;
+pub use indexer_history::IndexerEventTotals;
+mod indexer_resources;
+mod movie_owner;
+mod torrent_attempts;
+pub use torrent_attempts::TorrentAttempt;
+mod torrent_repair;
+pub use torrent_repair::{TorrentRepairClaim, TorrentRepairPlan};
+mod usenet;
+pub use usenet::{
+    NativeUsenetArticle, UsenetGroupSlot, UsenetImport, UsenetQueueIdentity, UsenetQueueLookup,
+};
 
 pub use buckets::{
     slugify_bucket_id, validate_bucket_fields, validate_safe_root_path, LibraryBucketPatch,
@@ -484,6 +517,9 @@ pub struct DatabaseOpenOptions {
 #[derive(Clone)]
 pub struct Database {
     pub(crate) actor: Arc<actor::DbActor>,
+    pub(crate) recovery_claim: Option<Arc<RecoveryWork>>,
+    pub(crate) request_scope: Option<Arc<(String, String)>>,
+    pub(crate) provision_session: uuid::Uuid,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

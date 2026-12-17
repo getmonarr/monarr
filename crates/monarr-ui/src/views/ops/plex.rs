@@ -3,6 +3,7 @@ use crate::api::{
     short_iso_time, spawn_req_cb, spawn_req_res, url_encode, ApiError,
 };
 use crate::components::dom::{self as d, IconKind};
+use crate::components::verification;
 use crate::json_lite::{json, Value};
 use crate::state::{AppState, DetailTarget, Route, SettingsTab};
 use leptos::prelude::*;
@@ -76,18 +77,21 @@ struct ScanCallout {
 }
 
 fn drawer_toggle_btn(open: Signal<bool>, on_click: Box<dyn Fn()>) -> AnyView {
-    view! {
-        <button
-            class=move || if open.get() { "ops-drawer-toggle active" } else { "ops-drawer-toggle" }
-            type="button"
-            aria-expanded=move || if open.get() { "true" } else { "false" }
-            on:click=move |_| on_click()
-        >
-            {d::icon(IconKind::Sliders, 14)}
-            <span>"Connection Settings"</span>
-        </button>
-    }
-    .into_any()
+    super::btn_expanded_kids(
+        Box::new(move || {
+            if open.get() {
+                "ops-drawer-toggle active"
+            } else {
+                "ops-drawer-toggle"
+            }
+        }),
+        Box::new(move || open.get()),
+        on_click,
+        vec![
+            d::icon(IconKind::Sliders, 14),
+            d::span_t("", "Connection Settings".to_string()),
+        ],
+    )
 }
 
 fn callout_cls(tone: &'static str) -> &'static str {
@@ -131,13 +135,28 @@ fn plex_field(
     )
 }
 
-fn plex_path_cell(path: String, max_w_cls: &'static str) -> AnyView {
-    if path.is_empty() {
+fn plex_path_cell(path: String, max_w_cls: &'static str, row: &Value, file: bool) -> AnyView {
+    let has_file = file && !path.is_empty();
+    let path_view = if path.is_empty() {
         d::span_t("field-hint", "—".to_string())
     } else {
         let t = path.clone();
         d::div_t_title(max_w_cls, t, path)
+    };
+    let mut parts = vec![path_view];
+    if has_file {
+        parts.push(verification::file_badge(row));
+    } else {
+        // A Plex scan path may be a directory, so only show explicit item status.
+        parts.extend(verification::item_badge(verification::flag(row), false));
     }
+    d::el("stack g-4 mw-0", parts)
+}
+
+fn plex_title_cell(row: &Value, title: String) -> AnyView {
+    let mut parts = vec![d::span_t("sensitive-text trunc", title)];
+    parts.extend(verification::item_badge(None, verification::tagged(row)));
+    d::el("fw-600 mw-0 stack g-4", parts)
 }
 
 fn lib_detail_btn(app: AppState, cid: String) -> AnyView {
@@ -519,7 +538,7 @@ pub fn plex_workspace() -> AnyView {
         (!st.is_null() || has_err) && !is_plex_connected(&st)
     });
 
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let seq = fetch_seq.get_untracked().wrapping_add(1);
         fetch_seq.set(seq);
@@ -581,7 +600,7 @@ pub fn plex_workspace() -> AnyView {
                 }
             }),
         );
-    });
+    }));
 
     let disabled_banner = d::show_if_boxed(
         Box::new(move || !app.module_active("plex")),
@@ -2073,14 +2092,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                     }
 
                     d::tr_cells(vec![
-                        d::td_ex(
-                            "",
-                            String::new(),
-                            vec![d::el(
-                                "fw-600 mw-0",
-                                vec![d::span_t("sensitive-text trunc", title_disp)],
-                            )],
-                        ),
+                        d::td_ex("", String::new(), vec![plex_title_cell(&it, title_disp)]),
                         d::td_ex(
                             "",
                             String::new(),
@@ -2092,6 +2104,8 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             vec![plex_path_cell(
                                 scan_path,
                                 "mono trunc sensitive-text maxw-340",
+                                &it,
+                                false,
                             )],
                         ),
                         d::td_ex("", String::new(), vec![d::el("flex wrap g-6", act_btns)]),
@@ -2170,14 +2184,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                 }
 
                 d::tr_cells(vec![
-                    d::td_ex(
-                        "",
-                        String::new(),
-                        vec![d::el(
-                            "fw-600 mw-0",
-                            vec![d::span_t("sensitive-text trunc", title_disp)],
-                        )],
-                    ),
+                    d::td_ex("", String::new(), vec![plex_title_cell(&it, title_disp)]),
                     d::td_ex(
                         "",
                         String::new(),
@@ -2195,6 +2202,8 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                         vec![plex_path_cell(
                             file_path,
                             "mono trunc sensitive-text maxw-300",
+                            &it,
+                            true,
                         )],
                     ),
                     d::td_ex(

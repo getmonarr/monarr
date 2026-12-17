@@ -1,0 +1,237 @@
+use super::*;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+#[tokio::test]
+async fn vault_qbit_distinguishes_anonymous_access_and_tests_only_the_selected_key() {
+    const SLOT: &str = "clients.qbittorrent.api_key";
+    const GOOD: &str = "qbt_1234567890123456789012345678";
+    const BAD: &str = "qbt_0000000000000000000000000000";
+
+    let tmp = TempDirGuard::new("monarr-vault-client");
+    let rt = build_test_runtime(&tmp.0).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    rt.config.write().await.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+        url: format!("http://{}", listener.local_addr().unwrap()),
+        api_key: Some(SecretString::new(GOOD)),
+        ..Default::default()
+    });
+
+    let server = tokio::spawn(async move {
+        for (expected, allowed) in [
+            (None, true),
+            (None, false),
+            (Some(GOOD), true),
+            (None, false),
+            (Some(BAD), false),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            assert!(request.starts_with("GET /api/v2/app/version "));
+            let mut authorization = None;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        authorization = Some(value.trim().to_owned());
+                    }
+                }
+            }
+            assert_eq!(authorization, expected.map(|key| format!("Bearer {key}")));
+            let (status, body) = if allowed {
+                ("200 OK", "v5.3.1")
+            } else {
+                ("403 Forbidden", BAD)
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let missing = rt
+        .verify_vault_secret_live("clients.qbittorrent.unknown.api_key")
+        .await
+        .unwrap();
+    assert_eq!(missing["ok"], false);
+    let anonymous = rt.secrets_test(SLOT).await.unwrap();
+    assert_eq!(anonymous["ok"], false);
+    assert_eq!(anonymous["status"], "not_needed");
+    let accepted = rt.secrets_test(SLOT).await.unwrap();
+    assert_eq!(accepted["ok"], true);
+    assert_eq!(accepted["status"], "verified");
+    assert_eq!(entry(&rt, SLOT).await["status"], "verified");
+    assert!(!accepted.to_string().contains(GOOD));
+
+    // A stale, working config key must not rescue the rejected vault key.
+    let (cipher, nonce) = rt.vault.seal(SLOT, BAD).unwrap();
+    rt.db
+        .upsert_vault_secret(SLOT, &cipher, &nonce, "test", "")
+        .await
+        .unwrap();
+    assert_eq!(entry(&rt, SLOT).await["status"], "untested");
+    let rejected = rt.secrets_test(SLOT).await.unwrap();
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(entry(&rt, SLOT).await["status"], "attention");
+    assert!(rejected["error"].is_string());
+    assert!(!rejected.to_string().contains(BAD));
+    tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+async fn entry(rt: &MonarrRuntime, key: &str) -> Value {
+    let v = rt.secrets_list().await.unwrap();
+    let mut items = v["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["key"] == key);
+    let row = items.next().expect("listed once").clone();
+    assert!(items.next().is_none());
+    row
+}
+
+#[tokio::test]
+async fn vault_checks_survive_reload_without_leaking_and_expire_on_rotation() {
+    let tmp = TempDirGuard::new("monarr-vault-checks");
+    let rt = build_test_runtime(&tmp.0).await;
+    let key = "web.seerr_compat_api_key";
+    let custom = "custom.private.password";
+    let value = "synthetic-access-value";
+    rt.secrets_set(key, json!({"value":value})).await.unwrap();
+    assert_eq!(entry(&rt, key).await["status"], "untested");
+    let result = rt.secrets_test(key).await.unwrap();
+    assert_eq!(result["status"], "verified");
+    assert!(!result.to_string().contains(value));
+    let local = rt
+        .secrets_set(custom, json!({"value":value,"verify":true}))
+        .await
+        .unwrap();
+    assert_eq!(local["verify_result"]["status"], "local");
+    let checks = rt.db.get_kv("vault:checks:v1").await.unwrap().unwrap();
+    assert!(!checks.to_string().contains(value));
+    assert!(!checks.to_string().contains("••••"));
+    *rt.vault_checks.lock().await = None;
+    let stored = entry(&rt, key).await;
+    assert_eq!(stored["tested_at"], result["tested_at"]);
+    assert_eq!(stored["status"], "verified");
+    assert!(stored.get("version").is_none());
+    assert_eq!(entry(&rt, custom).await["status"], "local");
+
+    // A runtime-only change invalidates the prior comparison even before a write to the vault.
+    rt.config.write().await.web.seerr_compat_api_key = Some(SecretString::new("changed"));
+    assert_eq!(entry(&rt, key).await["status"], "untested");
+    assert_eq!(rt.secrets_test(key).await.unwrap()["status"], "attention");
+    rt.secrets_set(key, json!({"value":"rotated"}))
+        .await
+        .unwrap();
+    let fresh = entry(&rt, key).await;
+    assert_eq!(fresh["status"], "untested");
+    assert!(fresh.get("tested_at").is_none());
+    rt.secrets_delete(key).await.unwrap();
+    assert_eq!(entry(&rt, key).await["status"], "optional");
+
+    rt.config.write().await.general.lock_runtime_mutations = true;
+    let prior = rt.db.get_kv("vault:checks:v1").await.unwrap();
+    rt.secrets_test(custom).await.unwrap();
+    assert_eq!(prior, rt.db.get_kv("vault:checks:v1").await.unwrap());
+}
+
+#[cfg(feature = "media-subtitles")]
+#[tokio::test]
+async fn vault_opensubtitles_plan_is_scoped_to_the_key_and_never_verifies_it() {
+    let tmp = TempDirGuard::new("monarr-vault-os-plan");
+    let rt = build_test_runtime(&tmp.0).await;
+    rt.config.write().await.modules.media_subtitles = true;
+    let api = "media.opensubtitles_api_key";
+    let user = "media.opensubtitles_username";
+    let mut label = json!({"action":"set_api_plan", "api_plan":"paid", "updated_at":null});
+    assert!(rt.secrets_set(api, label.clone()).await.is_err());
+    rt.secrets_set(api, json!({"value":"first-test-key"}))
+        .await
+        .unwrap();
+    let original = entry(&rt, api).await;
+    assert_eq!(original["api_plan"], "unknown");
+    label["updated_at"] = original["updated_at"].clone();
+    assert!(rt.secrets_set(user, label.clone()).await.is_err());
+    let mut invalid = label.clone();
+    invalid["api_plan"] = json!("vip");
+    assert!(rt.secrets_set(api, invalid).await.is_err());
+    let mut mixed = label.clone();
+    mixed["value"] = json!("cannot-replace-via-label");
+    assert!(rt.secrets_set(api, mixed).await.is_err());
+    rt.secrets_set(api, label.clone()).await.unwrap();
+    *rt.vault_checks.lock().await = None;
+    let saved = entry(&rt, api).await;
+    assert_eq!(saved["api_plan"], "paid");
+    assert_eq!(saved["updated_at"], original["updated_at"]);
+    assert_eq!(saved["status"], "untested");
+    assert!(saved["consumer_vip"].is_null());
+    assert!(entry(&rt, user).await["account_vip"].is_null());
+    rt.config.write().await.general.lock_runtime_mutations = true;
+    let mut free = label.clone();
+    free["api_plan"] = json!("free");
+    assert!(rt.secrets_set(api, free.clone()).await.is_err());
+    rt.config.write().await.general.lock_runtime_mutations = false;
+    rt.secrets_set(api, free).await.unwrap();
+    assert_eq!(entry(&rt, api).await["api_plan"], "free");
+    rt.secrets_set(api, json!({"value":"second-test-key"}))
+        .await
+        .unwrap();
+    assert_eq!(entry(&rt, api).await["api_plan"], "unknown");
+    assert!(rt.secrets_set(api, label).await.is_err());
+}
+
+#[cfg(feature = "media-subtitles")]
+#[tokio::test]
+async fn vault_subtitles_keep_key_independent_and_clear_stale_pair_failures() {
+    let tmp = TempDirGuard::new("monarr-vault-subtitle-catalog");
+    let rt = build_test_runtime(&tmp.0).await;
+    let api = "media.opensubtitles_api_key";
+    let user = "media.opensubtitles_username";
+    let pass = "media.opensubtitles_password";
+    rt.config.write().await.modules.media_subtitles = true;
+    assert_eq!(entry(&rt, user).await["status"], "optional");
+    rt.subtitles_handle_upsert_provider(&json!({"provider":"opensubtitles","enabled":true}))
+        .await
+        .unwrap();
+    assert_eq!(entry(&rt, api).await["status"], "attention");
+    rt.secrets_set(api, json!({"value":"fixture-key"}))
+        .await
+        .unwrap();
+    rt.secrets_set(user, json!({"value":"fixture-username"}))
+        .await
+        .unwrap();
+    let failed = rt.secrets_test(user).await.unwrap();
+    assert_eq!(failed["status"], "attention");
+    assert!(failed["status_detail"]
+        .as_str()
+        .unwrap()
+        .contains("password"));
+    assert_eq!(entry(&rt, api).await["status"], "untested");
+    assert_eq!(entry(&rt, pass).await["status"], "attention");
+    rt.secrets_set(pass, json!({"value":"fixture-password"}))
+        .await
+        .unwrap();
+    for key in [api, user, pass] {
+        let row = entry(&rt, key).await;
+        assert_eq!(row["service"], "OpenSubtitles");
+        assert_eq!(row["test_kind"], "service");
+        assert_eq!(row["status"], "untested");
+        assert!(row.get("tested_at").is_none());
+    }
+    rt.subtitles_handle_upsert_provider(&json!({"provider":"opensubtitles","enabled":false}))
+        .await
+        .unwrap();
+    assert_eq!(entry(&rt, api).await["status"], "not_needed");
+    assert_eq!(
+        rt.secrets_list().await.unwrap()["subtitle_providers"]["opensubtitles"],
+        false
+    );
+}

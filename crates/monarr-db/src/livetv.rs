@@ -1117,7 +1117,14 @@ impl Database {
                     row.updated_at,
                 ],
             )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+             .map_err(|e| {
+                if let rusqlite::Error::SqliteFailure(_, Some(ref reason)) = e {
+                    if reason == "UNIQUE constraint failed: livetv_channel_groups.name" {
+                        return MonarrError::Parse("A channel group with this name already exists".into());
+                    }
+                }
+                MonarrError::Database(e.to_string())
+            })?;
             Ok(())
         })
         .await
@@ -1881,7 +1888,16 @@ impl Database {
                     row.updated_at,
                 ],
             )
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            .map_err(|e| {
+                if let rusqlite::Error::SqliteFailure(_, Some(ref reason)) = e {
+                    if reason == "UNIQUE constraint failed: livetv_channel_profiles.name" {
+                        return MonarrError::Parse(
+                            "A channel profile with this name already exists".into(),
+                        );
+                    }
+                }
+                MonarrError::Database(e.to_string())
+            })?;
             tx.commit()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             Ok(())

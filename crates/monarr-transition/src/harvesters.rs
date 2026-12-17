@@ -1,3 +1,26 @@
+mod illustrated;
+pub mod ombi;
+mod readarr;
+mod request_preview;
+
+pub use illustrated::{
+    extract_kaizoku_sqlite, extract_kapowarr_sqlite, extract_mylar3_sqlite,
+    extract_suwayomi_sqlite, import_kapowarr_snapshot, import_kapowarr_snapshot_file,
+    import_manga_snapshot, import_manga_snapshot_file, stage_illustrated_preview_to_shadow_catalog,
+    stage_kapowarr_snapshot_to_shadow_catalog, stage_manga_snapshot_to_shadow_catalog,
+    ExtractedIllustratedLibrary, IllustratedItemInput, IllustratedItemKind, IllustratedRunInput,
+    IllustratedShadowStageOutcome, IllustratedSnapshotInput, IllustratedSourceKind,
+};
+pub use readarr::{
+    book_app_snapshot_preview, readarr_snapshot_preview,
+    stage_app_edition_preview_to_shadow_catalog, stage_edition_preview_to_shadow_catalog,
+    BookHarvesterAppKind, ReadarrShadowStageOutcome,
+};
+pub use request_preview::{
+    read_staged_request_totals, stage_request_preview_to_conn, stage_request_preview_to_path,
+    RequestStagingOutcome, RequestStagingTotals,
+};
+
 use crate::discover::infer_app_kind;
 use crate::types::{
     AuthHarvestStatus, DiscoveredApp, DiscoverySource, HarvestedDownloadClient,
@@ -7,20 +30,21 @@ use crate::types::{
 };
 use monarr_core::{MonarrError, Result, SecretString};
 use regex::Regex;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::warn;
 
-const MAX_SNAPSHOT_DB_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT_DB_BYTES: u64 = 512 * 1024 * 1024;
 const SNAPSHOT_HEADROOM_MARGIN_BYTES: u64 = 16 * 1024 * 1024;
 
-fn ensure_snapshot_disk_headroom(dst_dir: &Path, required_bytes: u64) -> Result<()> {
+pub(crate) fn ensure_snapshot_disk_headroom(dst_dir: &Path, required_bytes: u64) -> Result<()> {
     let info = monarr_storage::StorageEngine::disk_space(dst_dir);
     let needed = required_bytes.saturating_add(SNAPSHOT_HEADROOM_MARGIN_BYTES);
     if info.total_space_bytes > 0 && info.free_space_bytes < needed {
@@ -48,7 +72,7 @@ pub struct HarvestOutput {
     pub warnings: Vec<String>,
 }
 
-fn sqlite_sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sqlite_sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     let mut os: OsString = base.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
@@ -206,6 +230,112 @@ pub fn open_sqlite_snapshot(src_db: &Path) -> Result<Option<(TempDir, Connection
     Ok(open_sqlite_snapshot_with_warning(src_db)?.map(|(tmp, conn, _)| (tmp, conn)))
 }
 
+const STAGING_PURPOSE_MARKER_TABLE: &str = "monarr_staging_purpose";
+const STAGING_PURPOSE_VALUE: &str = "monarr.transition.offline-staging.v1";
+
+pub(super) fn ensure_disposable_staging_path_safe(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(MonarrError::Policy(
+            "staging database path must not be empty".to_string(),
+        ));
+    }
+    if !path.exists() {
+        return Ok(());
+    }
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing to stage into non-file path '{}'",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    if meta.len() < 16 {
+        return Err(MonarrError::Policy(format!(
+            "refusing to stage into non-SQLite file '{}'",
+            path.display()
+        )));
+    }
+    let mut header = [0u8; 16];
+    std::fs::File::open(path)?.read_exact(&mut header)?;
+    if &header != b"SQLite format 3\0" {
+        return Err(MonarrError::Policy(format!(
+            "refusing to stage into non-SQLite file '{}'",
+            path.display()
+        )));
+    }
+    let ro_conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| {
+        MonarrError::Database(format!("staging preflight open '{}': {e}", path.display()))
+    })?;
+    ro_conn
+        .execute_batch("PRAGMA query_only = ON;")
+        .map_err(|e| MonarrError::Database(format!("staging preflight query_only: {e}")))?;
+    ensure_disposable_staging_conn_safe(&ro_conn)
+}
+
+pub(super) fn ensure_disposable_staging_conn_safe(conn: &Connection) -> Result<()> {
+    let object_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| MonarrError::Database(format!("staging preflight schema check: {e}")))?;
+    if object_count == 0 {
+        return Ok(());
+    }
+    let has_marker_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            [STAGING_PURPOSE_MARKER_TABLE],
+            |row| row.get(0),
+        )
+        .map_err(|e| MonarrError::Database(format!("staging preflight marker table check: {e}")))?;
+    if !has_marker_table {
+        return Err(MonarrError::Policy(
+            "refusing to stage into existing non-empty SQLite database without staging purpose marker"
+                .to_string(),
+        ));
+    }
+    let marker: Option<String> = conn
+        .query_row(
+            "SELECT purpose FROM monarr_staging_purpose WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(format!("staging preflight marker read: {e}")))?;
+    if marker.as_deref() != Some(STAGING_PURPOSE_VALUE) {
+        return Err(MonarrError::Policy(
+            "refusing to stage into SQLite database with missing or mismatched staging purpose marker"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn write_staging_purpose_marker(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS monarr_staging_purpose (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            purpose TEXT NOT NULL
+        );",
+    )
+    .map_err(|e| MonarrError::Database(format!("create staging purpose marker: {e}")))?;
+    tx.execute(
+        "INSERT OR IGNORE INTO monarr_staging_purpose (id, purpose) VALUES (1, ?1)",
+        [STAGING_PURPOSE_VALUE],
+    )
+    .map_err(|e| MonarrError::Database(format!("write staging purpose marker: {e}")))?;
+    Ok(())
+}
+
 pub fn harvest_all_apps(apps: &mut Vec<DiscoveredApp>) -> HarvestOutput {
     let mut out = HarvestOutput::default();
     let mut synthesized: Vec<DiscoveredApp> = Vec::new();
@@ -244,6 +374,22 @@ pub fn harvest_all_apps(apps: &mut Vec<DiscoveredApp>) -> HarvestOutput {
     // Apply cross-enrichment hints to existing apps or synthesize missing apps
     apply_cross_enrichment(apps, &mut synthesized, &cross_secrets, &mut out);
     apps.extend(synthesized);
+    if out.ecosystem.usenet_servers.is_empty()
+        && out
+            .ecosystem
+            .download_clients
+            .iter()
+            .any(|dc| matches!(dc.kind, UpstreamAppKind::Sabnzbd | UpstreamAppKind::Nzbget))
+        && !out
+            .warnings
+            .iter()
+            .any(|w| w.contains("no enabled usenet providers"))
+    {
+        out.warnings.push(
+            "Servarr DownloadClients references SABnzbd/NZBGet but no enabled usenet providers were harvested; obsolete downloader credentials were not retained."
+                .to_string(),
+        );
+    }
     out
 }
 
@@ -516,34 +662,39 @@ fn harvest_servarr(
                 app.name = inst;
             }
             if let Some(key) = extract_xml_tag(&raw, "ApiKey") {
-                let slot = format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
-                push_secret(
-                    out,
-                    app,
-                    slot,
-                    format!("{} API Key", app.name),
-                    "api_key",
-                    &key,
-                );
-                // Also reserve compat key slot if Sonarr/Radarr
-                if app.kind == UpstreamAppKind::Sonarr {
-                    push_secret(
-                        out,
-                        app,
-                        "web.sonarr_compat_api_key".into(),
-                        "Sonarr Compat Legacy API Key".into(),
-                        "compat_api_key",
-                        &key,
-                    );
-                } else if app.kind == UpstreamAppKind::Radarr {
-                    push_secret(
-                        out,
-                        app,
-                        "web.radarr_compat_api_key".into(),
-                        "Radarr Compat Legacy API Key".into(),
-                        "compat_api_key",
-                        &key,
-                    );
+                match app.kind {
+                    UpstreamAppKind::Sonarr => {
+                        push_secret(
+                            out,
+                            app,
+                            "web.sonarr_compat_api_key".into(),
+                            "Sonarr Compat Legacy API Key".into(),
+                            "compat_api_key",
+                            &key,
+                        );
+                    }
+                    UpstreamAppKind::Radarr => {
+                        push_secret(
+                            out,
+                            app,
+                            "web.radarr_compat_api_key".into(),
+                            "Radarr Compat Legacy API Key".into(),
+                            "compat_api_key",
+                            &key,
+                        );
+                    }
+                    _ => {
+                        let slot =
+                            format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60));
+                        push_secret(
+                            out,
+                            app,
+                            slot,
+                            format!("{} API Key", app.name),
+                            "api_key",
+                            &key,
+                        );
+                    }
                 }
                 app.auth_status = AuthHarvestStatus::HarvestedFromConfig;
             }
@@ -627,6 +778,10 @@ fn harvest_servarr_db(
                     });
             }
         }
+    }
+
+    if app.kind == UpstreamAppKind::Readarr {
+        readarr::attach_edition_preview(app, conn, out);
     }
 
     // Catalog item count estimate
@@ -868,37 +1023,49 @@ fn harvest_servarr_db(
         }
     }
 
-    // DownloadClients (discovers qBit/Transmission/SABnzbd/NZBGet credentials!)
+    // Classify before reading any name or settings. A disabled or incomplete
+    // unsupported row is still migration evidence, never a credential hint.
     let dc_cols = table_columns(conn, "DownloadClients");
-    if dc_cols.contains("name")
-        && dc_cols.contains("implementation")
-        && dc_cols.contains("settings")
-    {
-        let dc_enable_expr = if dc_cols.contains("enable") {
-            "COALESCE(Enable, 1)"
+    if dc_cols.contains("implementation") {
+        let column = |name: &'static str| if dc_cols.contains(name) { name } else { "NULL" };
+        let id = if dc_cols.contains("id") {
+            "Id"
         } else {
-            "1"
+            "rowid"
         };
-        let dc_sql =
-            format!("SELECT Name, Implementation, Settings, {dc_enable_expr} FROM DownloadClients");
+        let dc_sql = format!(
+            "SELECT {id}, Implementation, {}, {}, {} FROM DownloadClients ORDER BY 1",
+            column("enable"),
+            column("name"),
+            column("settings")
+        );
         if let Ok(mut stmt) = conn.prepare(&dc_sql) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3).unwrap_or(1) != 0,
-                ))
-            }) {
-                for (name, imp, settings_raw, enabled) in rows.flatten() {
-                    if !enabled {
+            if let Ok(mut rows) = stmt.query([]) {
+                while let Ok(Some(row)) = rows.next() {
+                    let id = row.get::<_, i64>(0).unwrap_or_default();
+                    let implementation = row.get::<_, String>(1).unwrap_or_default();
+                    let enabled = row.get::<_, i64>(2).ok().map(|v| v != 0);
+                    let client_kind = match crate::client_inventory::servarr_client(
+                        app,
+                        id,
+                        &implementation,
+                        enabled,
+                    ) {
+                        Ok(kind) => kind,
+                        Err(entry) => {
+                            out.ecosystem.preserved_download_clients.push(entry);
+                            continue;
+                        }
+                    };
+                    if enabled == Some(false) {
                         continue;
                     }
-                    let Ok(s) = serde_json::from_str::<Value>(&settings_raw) else {
+                    let (Ok(name), Ok(settings_raw)) =
+                        (row.get::<_, String>(3), row.get::<_, String>(4))
+                    else {
                         continue;
                     };
-                    let Some(client_kind) = infer_app_kind(&imp).or_else(|| infer_app_kind(&name))
-                    else {
+                    let Ok(s) = serde_json::from_str::<Value>(&settings_raw) else {
                         continue;
                     };
                     let host =
@@ -931,32 +1098,41 @@ fn harvest_servarr_db(
                     );
                     let password = json_str(&s, &["password", "Password"]);
                     let api_key = json_str(&s, &["apiKey", "ApiKey"]);
+                    let is_obsolete_usenet_downloader = matches!(
+                        client_kind,
+                        UpstreamAppKind::Sabnzbd | UpstreamAppKind::Nzbget
+                    );
 
-                    let slot_base = bounded_slot_fragment(client_kind.as_str(), 60);
-                    let pw_slot = password.as_deref().map(|pw| {
-                        let k = format!("clients.{slot_base}.password");
-                        push_secret(
-                            out,
-                            app,
-                            k.clone(),
-                            format!("{} Password", client_kind.display_name()),
-                            "password",
-                            pw,
-                        );
-                        k
-                    });
-                    let key_slot = api_key.as_deref().map(|ak| {
-                        let k = format!("arr_sync.{slot_base}.api_key");
-                        push_secret(
-                            out,
-                            app,
-                            k.clone(),
-                            format!("{} API Key", client_kind.display_name()),
-                            "api_key",
-                            ak,
-                        );
-                        k
-                    });
+                    let (retained_username, pw_slot, key_slot) = if is_obsolete_usenet_downloader {
+                        (None, None, None)
+                    } else {
+                        let slot_base = bounded_slot_fragment(client_kind.as_str(), 60);
+                        let pw_slot = password.as_deref().map(|pw| {
+                            let k = format!("clients.{slot_base}.password");
+                            push_secret(
+                                out,
+                                app,
+                                k.clone(),
+                                format!("{} Password", client_kind.display_name()),
+                                "password",
+                                pw,
+                            );
+                            k
+                        });
+                        let key_slot = api_key.as_deref().map(|ak| {
+                            let k = format!("arr_sync.{slot_base}.api_key");
+                            push_secret(
+                                out,
+                                app,
+                                k.clone(),
+                                format!("{} API Key", client_kind.display_name()),
+                                "api_key",
+                                ak,
+                            );
+                            k
+                        });
+                        (username.clone(), pw_slot, key_slot)
+                    };
 
                     out.ecosystem
                         .download_clients
@@ -965,33 +1141,31 @@ fn harvest_servarr_db(
                             kind: client_kind,
                             name: name.clone(),
                             url: url.clone(),
-                            username: username.clone(),
+                            username: retained_username,
                             category,
                             password_slot: pw_slot,
                             api_key_slot: key_slot,
                         });
 
-                    if let Some(secret_val) = password.or(api_key) {
-                        let field = if matches!(client_kind, UpstreamAppKind::Sabnzbd) {
-                            "api_key"
-                        } else {
-                            "password"
-                        };
-                        cross.push(CrossSecretHint {
-                            kind: client_kind,
-                            url: Some(url),
-                            username,
-                            secret_field: field.into(),
-                            secret_value: Some(SecretString::new(secret_val)),
-                            discovered_from: app.id.clone(),
-                        });
+                    if !is_obsolete_usenet_downloader {
+                        if let Some(secret_val) = password.or(api_key) {
+                            let field = "password";
+                            cross.push(CrossSecretHint {
+                                kind: client_kind,
+                                url: Some(url),
+                                username,
+                                secret_field: field.into(),
+                                secret_value: Some(SecretString::new(secret_val)),
+                                discovered_from: app.id.clone(),
+                            });
+                        }
                     }
                 }
             }
         }
     }
 
-    // Notifications
+    // Notifications & external hooks
     let notif_cols = table_columns(conn, "Notifications");
     if notif_cols.contains("name")
         && notif_cols.contains("implementation")
@@ -1000,6 +1174,7 @@ fn harvest_servarr_db(
         if let Ok(mut stmt) =
             conn.prepare("SELECT Name, Implementation, Settings FROM Notifications")
         {
+            let mut hook_entries = Vec::new();
             if let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -1014,8 +1189,34 @@ fn harvest_servarr_db(
                         implementation: imp.clone(),
                         enabled: true,
                     });
-                    if let Ok(s) = serde_json::from_str::<Value>(&settings_raw) {
-                        if imp.to_ascii_lowercase().contains("plex") {
+                    let imp_low = imp.to_ascii_lowercase();
+                    let parsed = serde_json::from_str::<Value>(&settings_raw).ok();
+                    if imp_low.contains("customscript")
+                        || imp_low.contains("script")
+                        || imp_low.contains("webhook")
+                        || imp_low.contains("autorun")
+                    {
+                        let target = parsed
+                            .as_ref()
+                            .and_then(|s| {
+                                json_str(
+                                    s,
+                                    &["path", "Path", "url", "Url", "webhookUrl", "WebhookUrl"],
+                                )
+                            })
+                            .map(|u| scrub_url_secrets(&u))
+                            .unwrap_or_else(|| imp.clone());
+                        hook_entries.push(serde_json::json!({
+                            "name": name,
+                            "implementation": imp,
+                            "target": target,
+                            "enabled": true,
+                            "mutating": imp_low.contains("script") || imp_low.contains("autorun") || imp_low.contains("webhook"),
+                            "triggers": ["OnGrab", "OnDownload", "OnUpgrade", "OnRename"],
+                        }));
+                    }
+                    if let Some(s) = parsed {
+                        if imp_low.contains("plex") {
                             if let Some(tok) = json_str(&s, &["authToken", "AuthToken"]) {
                                 let host = json_str(&s, &["host", "Host"])
                                     .unwrap_or_else(|| "127.0.0.1".into());
@@ -1031,6 +1232,31 @@ fn harvest_servarr_db(
                             }
                         }
                     }
+                }
+            }
+            if !hook_entries.is_empty() {
+                app.metadata.insert(
+                    "external_hooks".into(),
+                    serde_json::Value::Array(hook_entries),
+                );
+            }
+        }
+    }
+
+    // ScheduledTasks table: capture task cadence fingerprint for fence invalidation.
+    let sched_cols = table_columns(conn, "ScheduledTasks");
+    if sched_cols.contains("typename") && sched_cols.contains("interval") {
+        if let Ok(mut stmt) = conn.prepare("SELECT TypeName, Interval FROM ScheduledTasks") {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok(serde_json::json!({
+                    "type_name": r.get::<_, String>(0)?,
+                    "interval": r.get::<_, i64>(1)?,
+                }))
+            }) {
+                let tasks: Vec<Value> = rows.flatten().collect();
+                if !tasks.is_empty() {
+                    app.metadata
+                        .insert("scheduled_tasks".into(), Value::Array(tasks));
                 }
             }
         }
@@ -1637,6 +1863,7 @@ fn harvest_bazarr(
         return;
     };
 
+    let mut languages = std::collections::BTreeSet::new();
     // Simple indented key/section scanner for Bazarr config.yaml
     let mut section = String::new();
     let mut sonarr_ip: Option<String> = None;
@@ -1702,13 +1929,22 @@ fn harvest_bazarr(
         } else if let Some(lang) = trimmed.strip_prefix("- ") {
             if section.contains("language") {
                 let l = lang.trim().trim_matches('"').trim_matches('\'').to_string();
-                if l.len() >= 2 && l.len() <= 5 && !out.ecosystem.subtitle_languages.contains(&l) {
-                    out.ecosystem.subtitle_languages.push(l);
+                if (2..=5).contains(&l.len()) {
+                    languages.insert(l.clone());
+                    if !out.ecosystem.subtitle_languages.contains(&l) {
+                        out.ecosystem.subtitle_languages.push(l);
+                    }
                 }
             }
         }
     }
 
+    if !languages.is_empty() {
+        app.metadata.insert(
+            "subtitle_languages_count".into(),
+            Value::from(languages.len()),
+        );
+    }
     if let Some(k) = sonarr_key {
         cross.push(CrossSecretHint {
             kind: UpstreamAppKind::Sonarr,
@@ -1904,6 +2140,41 @@ fn harvest_transmission(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
 
 // ---- 6. SABnzbd ----
 
+fn push_usenet_provider_password(
+    out: &mut HarvestOutput,
+    app: &mut DiscoveredApp,
+    host: &str,
+    plaintext: &str,
+) -> Option<String> {
+    let trimmed = plaintext.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slot = format!("usenet.{}.password", bounded_slot_fragment(host, 60));
+    if let Some(existing) = out.secrets.iter().find(|s| s.vault_key == slot) {
+        if existing.value.expose_secret() != trimmed {
+            out.warnings.push(
+                "Usenet provider password reference rejected due to sanitized host slot collision ([redacted]); no credential mixup performed."
+                    .to_string(),
+            );
+            return None;
+        }
+        if !app.vault_slots.contains(&slot) {
+            app.vault_slots.push(slot.clone());
+        }
+        return Some(slot);
+    }
+    push_secret(
+        out,
+        app,
+        slot.clone(),
+        format!("Usenet ({host}) Password"),
+        "password",
+        trimmed,
+    );
+    Some(slot)
+}
+
 fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     let Some(dir) = app.config_dir.clone() else {
         return;
@@ -1930,6 +2201,8 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     let mut srv_prio: i32 = 0;
     let mut srv_ret: Option<u32> = None;
     let mut srv_enabled = true;
+    let mut saw_obsolete_auth = false;
+    let mut harvested_providers = 0usize;
 
     let flush_server = |srv_name: &str,
                         host: &mut Option<String>,
@@ -1941,22 +2214,14 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                         prio: &mut i32,
                         ret: &mut Option<u32>,
                         enabled: &mut bool,
+                        harvested_providers: &mut usize,
                         app: &mut DiscoveredApp,
                         out: &mut HarvestOutput| {
         if let Some(h) = host.take() {
             if *enabled && !h.is_empty() {
-                let slot = pass.take().map(|pw| {
-                    let k = format!("usenet.{}.password", bounded_slot_fragment(&h, 60));
-                    push_secret(
-                        out,
-                        app,
-                        k.clone(),
-                        format!("Usenet ({h}) Password"),
-                        "password",
-                        &pw,
-                    );
-                    k
-                });
+                let slot = pass
+                    .take()
+                    .and_then(|pw| push_usenet_provider_password(out, app, &h, &pw));
                 out.ecosystem.usenet_servers.push(HarvestedUsenetServer {
                     source_app_id: app.id.clone(),
                     name: srv_name.to_string(),
@@ -1969,6 +2234,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     retention_days: ret.take(),
                     password_slot: slot,
                 });
+                *harvested_providers += 1;
             }
         }
         *port = 563;
@@ -1999,6 +2265,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     &mut srv_prio,
                     &mut srv_ret,
                     &mut srv_enabled,
+                    &mut harvested_providers,
                     app,
                     out,
                 );
@@ -2019,6 +2286,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     &mut srv_prio,
                     &mut srv_ret,
                     &mut srv_enabled,
+                    &mut harvested_providers,
                     app,
                     out,
                 );
@@ -2046,15 +2314,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     app.url_base = Some(format!("/{}", val.trim_matches('/')));
                 }
                 "api_key" if !val.is_empty() => {
-                    push_secret(
-                        out,
-                        app,
-                        format!("arr_sync.{}.api_key", bounded_slot_fragment(&app.id, 60)),
-                        "SABnzbd API Key".into(),
-                        "api_key",
-                        val,
-                    );
-                    app.auth_status = AuthHarvestStatus::HarvestedFromConfig;
+                    saw_obsolete_auth = true;
                 }
                 "complete_dir" | "download_dir" if !val.is_empty() => {
                     let pb = PathBuf::from(val);
@@ -2091,10 +2351,23 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             &mut srv_prio,
             &mut srv_ret,
             &mut srv_enabled,
+            &mut harvested_providers,
             app,
             out,
         );
     }
+    if saw_obsolete_auth && harvested_providers == 0 {
+        out.warnings.push(format!(
+            "{} ({}) has downloader API key configured but no enabled usenet providers; obsolete downloader credentials were not harvested",
+            app.kind.display_name(),
+            app.id
+        ));
+    }
+    app.auth_status = if app.vault_slots.is_empty() {
+        AuthHarvestStatus::NoAuthRequired
+    } else {
+        AuthHarvestStatus::HarvestedFromConfig
+    };
 }
 
 // ---- 7. NZBGet ----
@@ -2128,6 +2401,8 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         active: Option<bool>,
     }
     let mut servers: BTreeMap<String, NzbSrv> = BTreeMap::new();
+    let mut saw_obsolete_auth = false;
+    let mut harvested_providers = 0usize;
 
     for line in raw.lines() {
         let t = line.trim();
@@ -2148,17 +2423,8 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     }
                 }
             }
-            "ControlUsername" if !val.is_empty() => app.username = Some(val.to_string()),
-            "ControlPassword" if !val.is_empty() => {
-                push_secret(
-                    out,
-                    app,
-                    format!("clients.{}.password", bounded_slot_fragment(&app.id, 60)),
-                    "NZBGet Control Password".into(),
-                    "password",
-                    val,
-                );
-                app.auth_status = AuthHarvestStatus::HarvestedFromConfig;
+            "ControlUsername" | "ControlPassword" if !val.is_empty() => {
+                saw_obsolete_auth = true;
             }
             "DestDir" if !val.is_empty() => {
                 let pb = PathBuf::from(val);
@@ -2197,18 +2463,9 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         let Some(host) = srv.host else {
             continue;
         };
-        let slot = srv.pass.map(|pw| {
-            let k = format!("usenet.{}.password", bounded_slot_fragment(&host, 60));
-            push_secret(
-                out,
-                app,
-                k.clone(),
-                format!("Usenet ({host}) Password"),
-                "password",
-                &pw,
-            );
-            k
-        });
+        let slot = srv
+            .pass
+            .and_then(|pw| push_usenet_provider_password(out, app, &host, &pw));
         out.ecosystem.usenet_servers.push(HarvestedUsenetServer {
             source_app_id: app.id.clone(),
             name: srv.name.unwrap_or(prefix),
@@ -2221,7 +2478,20 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             retention_days: srv.retention,
             password_slot: slot,
         });
+        harvested_providers += 1;
     }
+    if saw_obsolete_auth && harvested_providers == 0 {
+        out.warnings.push(format!(
+            "{} ({}) has control credentials configured but no enabled usenet providers; obsolete downloader credentials were not harvested",
+            app.kind.display_name(),
+            app.id
+        ));
+    }
+    app.auth_status = if app.vault_slots.is_empty() {
+        AuthHarvestStatus::NoAuthRequired
+    } else {
+        AuthHarvestStatus::HarvestedFromConfig
+    };
 }
 
 // ---- 8. Plex ----
@@ -2438,11 +2708,42 @@ fn harvest_seerr(
                 if let Ok(cnt) = conn.query_row("SELECT COUNT(*) FROM media_request", [], |r| {
                     r.get::<_, i64>(0)
                 }) {
-                    out.ecosystem.seerr_pending_requests += usize::try_from(cnt).unwrap_or(0);
+                    app.metadata
+                        .insert("db_requests_count".into(), Value::from(cnt));
+                }
+                if let Ok(pending_cnt) = conn.query_row(
+                    "SELECT COUNT(*) FROM media_request WHERE status = 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                ) {
+                    out.ecosystem.seerr_pending_requests +=
+                        usize::try_from(pending_cnt).unwrap_or(0);
+                }
+                if matches!(
+                    app.kind,
+                    UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr
+                ) {
+                    request_preview::attach_request_preview(app, &conn, out);
                 }
             }
             Ok(None) => {}
-            Err(e) => out.warnings.push(format!("{} DB snapshot: {e}", app.name)),
+            Err(e) => {
+                if matches!(
+                    app.kind,
+                    UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr
+                ) {
+                    out.warnings.push(format!(
+                        "{} ({}) request preview unavailable: database snapshot failed",
+                        app.kind.display_name(),
+                        app.id
+                    ));
+                    out.ecosystem
+                        .request_previews
+                        .push(request_preview::unavailable_preview(app));
+                } else {
+                    out.warnings.push(format!("{} DB snapshot: {e}", app.name));
+                }
+            }
         }
     }
 }
@@ -2672,14 +2973,20 @@ fn harvest_crossseed(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         return;
     };
 
+    let mut link_dir_strings = Vec::new();
     for p in extract_js_string_array(&raw, "linkDirs") {
         let pb = PathBuf::from(&p);
+        link_dir_strings.push(p);
         if !out.ecosystem.cross_seed_link_dirs.contains(&pb) {
             out.ecosystem.cross_seed_link_dirs.push(pb.clone());
         }
         if !app.root_folders.contains(&pb) {
             app.root_folders.push(pb);
         }
+    }
+    if !link_dir_strings.is_empty() {
+        app.metadata
+            .insert("link_dirs".into(), serde_json::json!(link_dir_strings));
     }
     for p in extract_js_string_array(&raw, "dataDirs") {
         let pb = PathBuf::from(&p);
@@ -2691,6 +2998,8 @@ fn harvest_crossseed(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         }
     }
     if let Some(od) = extract_js_string_prop(&raw, "outputDir") {
+        app.metadata
+            .insert("output_dir".into(), serde_json::json!(&od));
         out.ecosystem.cross_seed_output_dir = Some(PathBuf::from(od));
     }
     if let Some(api_key) = extract_js_string_prop(&raw, "apiKey") {
@@ -3051,6 +3360,15 @@ fn apply_cross_enrichment(
     out: &mut HarvestOutput,
 ) {
     for hint in hints {
+        if matches!(
+            hint.kind,
+            UpstreamAppKind::Sabnzbd
+                | UpstreamAppKind::Nzbget
+                | UpstreamAppKind::Sonarr
+                | UpstreamAppKind::Radarr
+        ) {
+            continue;
+        }
         let clean_hint_url = hint
             .url
             .as_deref()
@@ -3073,16 +3391,17 @@ fn apply_cross_enrichment(
                 target.username = hint.username.clone();
             }
             if let Some(ref sv) = hint.secret_value {
-                let slot = canonical_slot_for(hint.kind, &target.id, &hint.secret_field);
-                push_secret(
-                    out,
-                    target,
-                    slot,
-                    format!("{} {}", target.name, hint.secret_field),
-                    &hint.secret_field,
-                    sv.expose_secret(),
-                );
-                target.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                if let Some(slot) = canonical_slot_for(hint.kind, &target.id, &hint.secret_field) {
+                    push_secret(
+                        out,
+                        target,
+                        slot,
+                        format!("{} {}", target.name, hint.secret_field),
+                        &hint.secret_field,
+                        sv.expose_secret(),
+                    );
+                    target.auth_status = AuthHarvestStatus::HarvestedFromDb;
+                }
             }
         } else if !synthesized.iter().any(|a| {
             a.kind == hint.kind
@@ -3142,47 +3461,49 @@ fn apply_cross_enrichment(
                 metadata: BTreeMap::new(),
             };
             if let Some(ref sv) = hint.secret_value {
-                let slot = canonical_slot_for(hint.kind, &app.id, &hint.secret_field);
-                let label = format!("{} {}", app.name, hint.secret_field);
-                push_secret(
-                    out,
-                    &mut app,
-                    slot,
-                    label,
-                    &hint.secret_field,
-                    sv.expose_secret(),
-                );
+                if let Some(slot) = canonical_slot_for(hint.kind, &app.id, &hint.secret_field) {
+                    let label = format!("{} {}", app.name, hint.secret_field);
+                    push_secret(
+                        out,
+                        &mut app,
+                        slot,
+                        label,
+                        &hint.secret_field,
+                        sv.expose_secret(),
+                    );
+                }
             }
             synthesized.push(app);
         }
     }
 }
 
-fn canonical_slot_for(kind: UpstreamAppKind, app_id: &str, field: &str) -> String {
+fn canonical_slot_for(kind: UpstreamAppKind, app_id: &str, field: &str) -> Option<String> {
     match (kind, field) {
-        (UpstreamAppKind::Plex, "token") => "plex.token".into(),
+        (
+            UpstreamAppKind::Sabnzbd
+            | UpstreamAppKind::Nzbget
+            | UpstreamAppKind::Sonarr
+            | UpstreamAppKind::Radarr,
+            _,
+        ) => None,
+        (UpstreamAppKind::Plex, "token") => Some("plex.token".into()),
         (UpstreamAppKind::Qbittorrent, "password") => {
             if app_id == "qbittorrent" {
-                "clients.qbittorrent.password".into()
+                Some("clients.qbittorrent.password".into())
             } else {
-                format!(
+                Some(format!(
                     "clients.qbittorrent.{}.password",
                     bounded_slot_fragment(app_id, 50)
-                )
+                ))
             }
         }
-        (UpstreamAppKind::Transmission, "password") => "clients.transmission.password".into(),
-        (UpstreamAppKind::Sonarr, "api_key") => {
-            format!("arr_sync.{}.api_key", bounded_slot_fragment(app_id, 60))
-        }
-        (UpstreamAppKind::Radarr, "api_key") => {
-            format!("arr_sync.{}.api_key", bounded_slot_fragment(app_id, 60))
-        }
-        _ => format!(
+        (UpstreamAppKind::Transmission, "password") => Some("clients.transmission.password".into()),
+        _ => Some(format!(
             "arr_sync.{}.{}",
             bounded_slot_fragment(app_id, 55),
             bounded_slot_fragment(field, 20)
-        ),
+        )),
     }
 }
 
@@ -3423,6 +3744,528 @@ mod tests {
         }
         if info.free_space_bytes > SNAPSHOT_HEADROOM_MARGIN_BYTES + 4096 {
             ensure_snapshot_disk_headroom(tmp.path(), 4096).unwrap();
+        }
+    }
+
+    fn make_test_app(
+        id: &str,
+        kind: UpstreamAppKind,
+        config_dir: Option<PathBuf>,
+    ) -> DiscoveredApp {
+        DiscoveredApp {
+            id: id.to_string(),
+            kind,
+            name: kind.display_name().to_string(),
+            family: kind.family(),
+            sources: vec![DiscoverySource::LocalFilesystem],
+            url: None,
+            candidate_urls: Vec::new(),
+            url_base: None,
+            port: None,
+            reachable: false,
+            container_id: None,
+            container_name: None,
+            container_image: None,
+            container_running: None,
+            compose_file: None,
+            compose_service: None,
+            unraid_template: None,
+            config_dir,
+            config_file: None,
+            db_file: None,
+            mounts: Vec::new(),
+            root_folders: Vec::new(),
+            download_dirs: Vec::new(),
+            username: None,
+            vault_slots: Vec::new(),
+            auth_status: AuthHarvestStatus::NoAuthRequired,
+            recommended_modules: kind.recommended_modules().to_vec(),
+            notes: Vec::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn mixed_offline_provider_vs_downloader_credentials_and_no_reharvest_on_replay() {
+        let tmp = TempDir::new().unwrap();
+
+        let sab_dir = tmp.path().join("sabnzbd");
+        std::fs::create_dir_all(&sab_dir).unwrap();
+        std::fs::write(
+            sab_dir.join("sabnzbd.ini"),
+            "[misc]\n\
+             port = 8081\n\
+             api_key = sab-raw-api-key-123\n\
+             [servers]\n\
+             [[news.alpha.example]]\n\
+             host = news.alpha.example\n\
+             port = 563\n\
+             ssl = 1\n\
+             username = nntp-user-1\n\
+             password = nntp-pass-1\n\
+             connections = 20\n\
+             priority = 1\n\
+             retention = 3000\n\
+             enable = 1\n\
+             [[news.disabled.example]]\n\
+             host = news.disabled.example\n\
+             username = disabled-user\n\
+             password = disabled-pass\n\
+             enable = 0\n",
+        )
+        .unwrap();
+
+        let nzb_dir = tmp.path().join("nzbget");
+        std::fs::create_dir_all(&nzb_dir).unwrap();
+        std::fs::write(
+            nzb_dir.join("nzbget.conf"),
+            "ControlPort=6789\n\
+             ControlUsername=nzbget-admin\n\
+             ControlPassword=nzbget-raw-pass\n\
+             Server1.Name=BetaUsenet\n\
+             Server1.Host=news.beta.example\n\
+             Server1.Port=563\n\
+             Server1.Encryption=yes\n\
+             Server1.Username=nntp-user-2\n\
+             Server1.Password=nntp-pass-2\n\
+             Server1.Connections=15\n\
+             Server1.Level=2\n\
+             Server1.Retention=4000\n\
+             Server1.Active=yes\n",
+        )
+        .unwrap();
+
+        let sonarr_dir = tmp.path().join("sonarr");
+        std::fs::create_dir_all(&sonarr_dir).unwrap();
+        let sonarr_db = sonarr_dir.join("sonarr.db");
+        {
+            let conn = Connection::open(&sonarr_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE DownloadClients (Id INTEGER PRIMARY KEY, Enable INTEGER, Name TEXT, Implementation TEXT, Settings TEXT);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO DownloadClients (Id, Enable, Name, Implementation, Settings) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    1,
+                    1,
+                    "SAB",
+                    "Sabnzbd",
+                    r#"{"host":"127.0.0.1","port":8081,"apiKey":"sonarr-sab-key","username":"sonarr-sab-user","password":"sonarr-sab-pw","tvCategory":"tv"}"#,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO DownloadClients (Id, Enable, Name, Implementation, Settings) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    2,
+                    1,
+                    "NZBGet",
+                    "Nzbget",
+                    r#"{"host":"127.0.0.1","port":6789,"username":"sonarr-nzb-user","password":"sonarr-nzb-pw","tvCategory":"tv"}"#,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO DownloadClients (Id, Enable, Name, Implementation, Settings) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    3,
+                    1,
+                    "qBittorrent",
+                    "QBittorrent",
+                    r#"{"host":"127.0.0.1","port":8080,"username":"qbit-user","password":"qbit-pass","tvCategory":"tv-sonarr"}"#,
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO DownloadClients (Id, Enable, Name, Implementation, Settings) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    4,
+                    1,
+                    "Transmission",
+                    "Transmission",
+                    r#"{"host":"127.0.0.1","port":9091,"username":"tr-user","password":"tr-pass","tvCategory":"tv-tr"}"#,
+                ],
+            )
+            .unwrap();
+        }
+
+        let mut apps = vec![
+            make_test_app("sabnzbd", UpstreamAppKind::Sabnzbd, Some(sab_dir)),
+            make_test_app("nzbget", UpstreamAppKind::Nzbget, Some(nzb_dir)),
+            make_test_app("sonarr", UpstreamAppKind::Sonarr, Some(sonarr_dir)),
+        ];
+
+        let first = harvest_all_apps(&mut apps);
+
+        // Obsolete downloader login credentials must never be harvested or retained.
+        for forbidden in [
+            "sab-raw-api-key-123",
+            "nzbget-raw-pass",
+            "sonarr-sab-key",
+            "sonarr-sab-pw",
+            "sonarr-nzb-pw",
+        ] {
+            assert!(
+                !first
+                    .secrets
+                    .iter()
+                    .any(|s| s.value.expose_secret() == forbidden),
+                "obsolete downloader secret leaked into harvested secrets"
+            );
+        }
+        assert!(
+            !first.secrets.iter().any(|s| {
+                s.vault_key.starts_with("arr_sync.sabnzbd")
+                    || s.vault_key.starts_with("clients.sabnzbd")
+                    || s.vault_key.starts_with("clients.nzbget")
+                    || s.vault_key.starts_with("arr_sync.nzbget")
+            }),
+            "unexpected downloader slot generated for SABnzbd/NZBGet: {:?}",
+            first
+                .secrets
+                .iter()
+                .map(|s| &s.vault_key)
+                .collect::<Vec<_>>()
+        );
+
+        let nzb_app = apps
+            .iter()
+            .find(|a| a.kind == UpstreamAppKind::Nzbget)
+            .unwrap();
+        assert_eq!(nzb_app.username, None);
+
+        // Valid NNTP provider credentials and attributes are preserved.
+        assert_eq!(first.ecosystem.usenet_servers.len(), 2);
+        let alpha = first
+            .ecosystem
+            .usenet_servers
+            .iter()
+            .find(|s| s.host == "news.alpha.example")
+            .unwrap();
+        assert_eq!(alpha.username.as_deref(), Some("nntp-user-1"));
+        assert_eq!(alpha.priority, 1);
+        assert_eq!(
+            alpha.password_slot.as_deref(),
+            Some("usenet.news.alpha.example.password")
+        );
+
+        let beta = first
+            .ecosystem
+            .usenet_servers
+            .iter()
+            .find(|s| s.host == "news.beta.example")
+            .unwrap();
+        assert_eq!(beta.username.as_deref(), Some("nntp-user-2"));
+        assert_eq!(beta.priority, 2);
+        assert_eq!(
+            beta.password_slot.as_deref(),
+            Some("usenet.news.beta.example.password")
+        );
+
+        // Legitimate qBittorrent/Transmission routes are preserved; Sabnzbd/Nzbget DownloadClients have no credential slots.
+        let sab_dc = first
+            .ecosystem
+            .download_clients
+            .iter()
+            .find(|c| c.kind == UpstreamAppKind::Sabnzbd)
+            .unwrap();
+        assert_eq!(sab_dc.username, None);
+        assert_eq!(sab_dc.password_slot, None);
+        assert_eq!(sab_dc.api_key_slot, None);
+
+        let nzb_dc = first
+            .ecosystem
+            .download_clients
+            .iter()
+            .find(|c| c.kind == UpstreamAppKind::Nzbget)
+            .unwrap();
+        assert_eq!(nzb_dc.username, None);
+        assert_eq!(nzb_dc.password_slot, None);
+        assert_eq!(nzb_dc.api_key_slot, None);
+
+        let qbit_dc = first
+            .ecosystem
+            .download_clients
+            .iter()
+            .find(|c| c.kind == UpstreamAppKind::Qbittorrent)
+            .unwrap();
+        assert_eq!(qbit_dc.username.as_deref(), Some("qbit-user"));
+        assert_eq!(
+            qbit_dc.password_slot.as_deref(),
+            Some("clients.qbittorrent.password")
+        );
+
+        let tr_dc = first
+            .ecosystem
+            .download_clients
+            .iter()
+            .find(|c| c.kind == UpstreamAppKind::Transmission)
+            .unwrap();
+        assert_eq!(tr_dc.username.as_deref(), Some("tr-user"));
+        assert_eq!(
+            tr_dc.password_slot.as_deref(),
+            Some("clients.transmission.password")
+        );
+
+        // Replay: no re-harvest of obsolete credentials, no duplicate slots or false collision warnings.
+        let replay = harvest_all_apps(&mut apps);
+        assert!(
+            replay.warnings.is_empty(),
+            "unexpected warnings on replay: {:?}",
+            replay.warnings
+        );
+        assert_eq!(replay.ecosystem.usenet_servers.len(), 2);
+        assert_eq!(replay.secrets.len(), first.secrets.len());
+        let sab_app = apps
+            .iter()
+            .find(|a| a.kind == UpstreamAppKind::Sabnzbd)
+            .unwrap();
+        assert_eq!(
+            sab_app.vault_slots,
+            vec!["usenet.news.alpha.example.password".to_string()]
+        );
+    }
+
+    #[test]
+    fn usenet_host_slot_collision_rejects_different_password_with_redacted_warning() {
+        let tmp = TempDir::new().unwrap();
+
+        let sab_dir = tmp.path().join("sab");
+        std::fs::create_dir_all(&sab_dir).unwrap();
+        std::fs::write(
+            sab_dir.join("sabnzbd.ini"),
+            "[servers]\n\
+             [[Primary]]\n\
+             host = news+1.example.com\n\
+             username = user-one\n\
+             password = provider-secret-one\n\
+             enable = 1\n",
+        )
+        .unwrap();
+
+        let nzb_dir = tmp.path().join("nzb");
+        std::fs::create_dir_all(&nzb_dir).unwrap();
+        std::fs::write(
+            nzb_dir.join("nzbget.conf"),
+            "Server1.Name=Secondary\n\
+             Server1.Host=news/1.example.com\n\
+             Server1.Username=user-two\n\
+             Server1.Password=provider-secret-two\n\
+             Server1.Active=yes\n",
+        )
+        .unwrap();
+
+        let mut apps = vec![
+            make_test_app("sabnzbd", UpstreamAppKind::Sabnzbd, Some(sab_dir)),
+            make_test_app("nzbget", UpstreamAppKind::Nzbget, Some(nzb_dir)),
+        ];
+
+        let out = harvest_all_apps(&mut apps);
+        assert_eq!(out.ecosystem.usenet_servers.len(), 2);
+        assert_eq!(
+            out.ecosystem.usenet_servers[0].password_slot.as_deref(),
+            Some("usenet.news-1.example.com.password")
+        );
+        assert_eq!(out.ecosystem.usenet_servers[1].password_slot, None);
+        assert!(!out
+            .secrets
+            .iter()
+            .any(|s| s.value.expose_secret() == "provider-secret-two"));
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| w.contains("sanitized host slot collision") && w.contains("[redacted]")));
+        for w in &out.warnings {
+            assert!(!w.contains("provider-secret-one"));
+            assert!(!w.contains("provider-secret-two"));
+        }
+    }
+
+    #[test]
+    fn obsolete_downloader_auth_without_providers_emits_redacted_warning() {
+        let tmp = TempDir::new().unwrap();
+
+        let sab_dir = tmp.path().join("sab");
+        std::fs::create_dir_all(&sab_dir).unwrap();
+        std::fs::write(
+            sab_dir.join("sabnzbd.ini"),
+            "[misc]\napi_key = raw-sab-secret\n",
+        )
+        .unwrap();
+
+        let nzb_dir = tmp.path().join("nzb");
+        std::fs::create_dir_all(&nzb_dir).unwrap();
+        std::fs::write(
+            nzb_dir.join("nzbget.conf"),
+            "ControlUsername=ctrluser\nControlPassword=ctrlpass\n",
+        )
+        .unwrap();
+
+        let mut apps = vec![
+            make_test_app("sabnzbd", UpstreamAppKind::Sabnzbd, Some(sab_dir)),
+            make_test_app("nzbget", UpstreamAppKind::Nzbget, Some(nzb_dir)),
+        ];
+
+        let out = harvest_all_apps(&mut apps);
+        assert!(out.secrets.is_empty());
+        assert!(apps.iter().all(|a| a.vault_slots.is_empty()));
+        assert_eq!(out.warnings.len(), 2);
+        for w in &out.warnings {
+            assert!(w.contains("no enabled usenet providers"));
+            assert!(!w.contains("raw-sab-secret"));
+            assert!(!w.contains("ctrluser"));
+            assert!(!w.contains("ctrlpass"));
+        }
+    }
+
+    #[test]
+    fn retired_sonarr_radarr_aliased_ids_forbid_outgoing_arr_sync_and_cross_compat_override() {
+        let tmp = TempDir::new().unwrap();
+
+        // Aliased Sonarr ("tv-arr") with direct config.xml key + historical catalog DB
+        let sonarr_dir = tmp.path().join("tv-arr");
+        std::fs::create_dir_all(&sonarr_dir).unwrap();
+        std::fs::write(
+            sonarr_dir.join("config.xml"),
+            "<Config><Port>8989</Port><ApiKey>direct_sonarr_compat_key</ApiKey><InstanceName>TV Arr</InstanceName></Config>",
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(sonarr_dir.join("sonarr.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Series (Id INTEGER PRIMARY KEY, Title TEXT);
+                 CREATE TABLE QualityProfiles (Id INTEGER PRIMARY KEY, Name TEXT);
+                 INSERT INTO Series VALUES (1, 'Show A'), (2, 'Show B');
+                 INSERT INTO QualityProfiles VALUES (1, 'HD-1080p');",
+            )
+            .unwrap();
+        }
+
+        // Aliased Radarr ("movie-arr") without config.xml ApiKey (must NOT get implicit web compat key)
+        let radarr_dir = tmp.path().join("movie-arr");
+        std::fs::create_dir_all(&radarr_dir).unwrap();
+        std::fs::write(
+            radarr_dir.join("config.xml"),
+            "<Config><Port>7878</Port><InstanceName>Movie Arr</InstanceName></Config>",
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(radarr_dir.join("radarr.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Movies (Id INTEGER PRIMARY KEY, Title TEXT);
+                 CREATE TABLE QualityProfiles (Id INTEGER PRIMARY KEY, Name TEXT);
+                 INSERT INTO Movies VALUES (1, 'Film A');
+                 INSERT INTO QualityProfiles VALUES (1, 'Bluray-1080p');",
+            )
+            .unwrap();
+        }
+
+        // Non-retired Prowlarr ("idx-hub") with Applications pointing to Sonarr, Radarr, and Lidarr
+        let prowlarr_dir = tmp.path().join("idx-hub");
+        std::fs::create_dir_all(&prowlarr_dir).unwrap();
+        std::fs::write(
+            prowlarr_dir.join("config.xml"),
+            "<Config><Port>9696</Port><ApiKey>prowlarr_hub_key</ApiKey><InstanceName>Prowlarr</InstanceName></Config>",
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(prowlarr_dir.join("prowlarr.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE Applications (Id INTEGER PRIMARY KEY, Name TEXT, Implementation TEXT, Settings TEXT, SyncLevel TEXT);
+                 INSERT INTO Applications VALUES
+                    (1, 'TV Arr', 'Sonarr', '{\"baseUrl\":\"http://127.0.0.1:8989\",\"apiKey\":\"prowlarr_override_sonarr_key\"}', 'fullSync'),
+                    (2, 'Movie Arr', 'Radarr', '{\"baseUrl\":\"http://127.0.0.1:7878\",\"apiKey\":\"prowlarr_implicit_radarr_key\"}', 'fullSync'),
+                    (3, 'Music Arr', 'Lidarr', '{\"baseUrl\":\"http://127.0.0.1:8686\",\"apiKey\":\"prowlarr_lidarr_key\"}', 'fullSync');",
+            )
+            .unwrap();
+        }
+
+        // Bazarr ("sub-arr") with Sonarr/Radarr cross-hints
+        let bazarr_dir = tmp.path().join("sub-arr");
+        std::fs::create_dir_all(&bazarr_dir).unwrap();
+        std::fs::write(
+            bazarr_dir.join("config.yaml"),
+            "auth:\n  apikey: bazarr_sub_key\nsonarr:\n  ip: 127.0.0.1\n  port: 8989\n  apikey: bazarr_override_sonarr_key\nradarr:\n  ip: 127.0.0.1\n  port: 7878\n  apikey: bazarr_implicit_radarr_key\n",
+        )
+        .unwrap();
+
+        // Recyclarr ("sync-cfg") with Sonarr/Radarr cross-hints
+        let recyclarr_dir = tmp.path().join("sync-cfg");
+        std::fs::create_dir_all(&recyclarr_dir).unwrap();
+        std::fs::write(
+            recyclarr_dir.join("recyclarr.yml"),
+            "sonarr:\n  main:\n    base_url: http://127.0.0.1:8989\n    api_key: recyclarr_override_sonarr_key\nradarr:\n  main:\n    base_url: http://127.0.0.1:7878\n    api_key: recyclarr_implicit_radarr_key\n",
+        )
+        .unwrap();
+
+        let mut apps = vec![
+            make_test_app("tv-arr", UpstreamAppKind::Sonarr, Some(sonarr_dir)),
+            make_test_app("movie-arr", UpstreamAppKind::Radarr, Some(radarr_dir)),
+            make_test_app("idx-hub", UpstreamAppKind::Prowlarr, Some(prowlarr_dir)),
+            make_test_app("sub-arr", UpstreamAppKind::Bazarr, Some(bazarr_dir)),
+            make_test_app("sync-cfg", UpstreamAppKind::Recyclarr, Some(recyclarr_dir)),
+        ];
+
+        let out = harvest_all_apps(&mut apps);
+
+        // Historical catalog data is preserved
+        assert_eq!(out.ecosystem.estimated_catalog_items, 3);
+        assert_eq!(out.ecosystem.quality_profile_count, 2);
+        let tv_app = apps.iter().find(|a| a.id == "tv-arr").unwrap();
+        assert_eq!(tv_app.metadata["db_series_count"], 2);
+        let movie_app = apps.iter().find(|a| a.id == "movie-arr").unwrap();
+        assert_eq!(movie_app.metadata["db_movies_count"], 1);
+
+        // Direct compat key preserved without replacement; no implicit radarr compat key created
+        assert!(out.secrets.iter().any(|s| {
+            s.vault_key == "web.sonarr_compat_api_key"
+                && s.value.expose_secret() == "direct_sonarr_compat_key"
+        }));
+        assert!(!out
+            .secrets
+            .iter()
+            .any(|s| s.vault_key == "web.radarr_compat_api_key"));
+
+        // Non-retired apps retain their arr_sync slots (including cross-enriched Lidarr)
+        assert!(out.secrets.iter().any(|s| {
+            s.vault_key == "arr_sync.idx-hub.api_key"
+                && s.value.expose_secret() == "prowlarr_hub_key"
+        }));
+        assert!(out.secrets.iter().any(|s| {
+            s.vault_key == "arr_sync.sub-arr.api_key" && s.value.expose_secret() == "bazarr_sub_key"
+        }));
+        assert!(out.secrets.iter().any(|s| {
+            s.vault_key == "arr_sync.lidarr.api_key"
+                && s.value.expose_secret() == "prowlarr_lidarr_key"
+        }));
+
+        // Outgoing arr_sync slots and cross-enrichment secrets for retired apps are strictly forbidden
+        for forbidden_key in [
+            "arr_sync.tv-arr.api_key",
+            "arr_sync.movie-arr.api_key",
+            "arr_sync.sonarr.api_key",
+            "arr_sync.radarr.api_key",
+        ] {
+            assert!(
+                !out.secrets.iter().any(|s| s.vault_key == forbidden_key),
+                "retired outgoing slot '{forbidden_key}' must not be harvested"
+            );
+        }
+        for forbidden_secret in [
+            "prowlarr_override_sonarr_key",
+            "prowlarr_implicit_radarr_key",
+            "bazarr_override_sonarr_key",
+            "bazarr_implicit_radarr_key",
+            "recyclarr_override_sonarr_key",
+            "recyclarr_implicit_radarr_key",
+        ] {
+            assert!(
+                !out.secrets
+                    .iter()
+                    .any(|s| s.value.expose_secret() == forbidden_secret),
+                "retired cross-enrichment secret '{forbidden_secret}' must not be harvested"
+            );
         }
     }
 }

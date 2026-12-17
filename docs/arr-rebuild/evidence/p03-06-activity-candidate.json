@@ -1,0 +1,113 @@
+{
+  "api": 1015,
+  "baseline_path_candidates": 196,
+  "candidate": {
+    "base": "4ef2e47ca4af53c479727add217c32f12f0f6c1f",
+    "declared_features": {
+      "arr-ecosystem": [
+        "arr-ecosystem",
+        "collections",
+        "integrity",
+        "live-tv",
+        "media-feeds",
+        "notifications",
+        "policy-sync",
+        "requests",
+        "retention",
+        "transcode"
+      ],
+      "default": [
+        "bt-external",
+        "collections",
+        "crossseed",
+        "default",
+        "full",
+        "guardian",
+        "horizon",
+        "indexers",
+        "integrity",
+        "live-tv",
+        "maker",
+        "mcp",
+        "media-feeds",
+        "media-movies",
+        "media-subtitles",
+        "media-tv",
+        "mediaserver",
+        "notifications",
+        "plex",
+        "policy-sync",
+        "racer",
+        "requests",
+        "retention",
+        "transcode",
+        "usenet",
+        "web"
+      ],
+      "nas-mediacenter": [
+        "bt-external",
+        "collections",
+        "crossseed",
+        "guardian",
+        "horizon",
+        "indexers",
+        "live-tv",
+        "mcp",
+        "media-feeds",
+        "media-movies",
+        "media-subtitles",
+        "media-tv",
+        "nas-mediacenter",
+        "plex",
+        "policy-sync",
+        "racer",
+        "requests",
+        "retention",
+        "web"
+      ],
+      "web": [
+        "web"
+      ]
+    },
+    "dirty": true,
+    "lock_sha256": "2f3e328bfe09c5fbcefe245d3c2e5c4737478cf29641eef31f826ca05c141b6d",
+    "rustc": [
+      "rustc 1.88.0 (6b00bc388 2025-06-23)",
+      "binary: rustc",
+      "commit-hash: 6b00bc3880198600130e1cf62b8f8a93494488cc",
+      "commit-date: 2025-06-23",
+      "host: aarch64-apple-darwin",
+      "release: 1.88.0",
+      "LLVM version: 20.1.5"
+    ],
+    "source_sha256": "4688674075d4ce173f16d825248cf0e43cca3c38e8eabc169695350e10a3483f"
+  },
+  "case_sensitive": 207,
+  "discovered": 25,
+  "path_candidates": 207,
+  "routers": {
+    "Lidarr": {
+      "case_sensitive": 0,
+      "operations": 226
+    },
+    "Prowlarr": {
+      "case_sensitive": 37,
+      "operations": 118
+    },
+    "Radarr": {
+      "case_sensitive": 72,
+      "operations": 228
+    },
+    "Seerr": {
+      "case_sensitive": 17,
+      "operations": 217
+    },
+    "Sonarr": {
+      "case_sensitive": 81,
+      "operations": 226
+    }
+  },
+  "unmatched": 808,
+  "workflows": 95,
+  "workflows_with_tests": 49
+}

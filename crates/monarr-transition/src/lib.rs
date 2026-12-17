@@ -1,13 +1,22 @@
+mod backup;
+mod client_inventory;
+pub use backup::verify_transition_backup;
 pub mod cutover;
 pub mod discover;
 pub mod dispatcharr;
+mod eligibility;
+pub mod fence;
 pub mod harvesters;
+pub mod lidarr;
 pub mod parity;
 pub mod plan;
+pub mod readarr;
 pub mod topology;
 pub mod types;
 
-pub use cutover::{build_cutover_patch, build_cutover_patch_with_options};
+pub use cutover::{
+    build_cutover_patch, build_cutover_patch_with_options, build_fenced_cutover_plan,
+};
 pub use discover::{
     discover_raw_stack, infer_app_kind, is_running_in_container, parse_compose_file,
     parse_unraid_template,
@@ -17,6 +26,20 @@ pub use dispatcharr::{
     new_dispatcharr_discovered_app, rollback_dispatcharr_import, DispatcharrCredentials,
     DispatcharrImportDiff, DispatcharrImportOutcome, DispatcharrRollbackOutcome,
 };
+pub use eligibility::{instance_capabilities, InstanceCapability};
+pub use fence::{
+    canonical_paths_overlap, collect_protected_resources, compute_fence_fingerprints,
+    compute_plan_digest, evaluate_cutover_exclusivity, normalize_canonical_root,
+    required_writer_ids_for_cutover, required_writer_ids_for_journal, revalidate_journal_for_write,
+    revalidate_journal_static_checks, validate_fence_observer_evidence, ExclusivityCheckInput,
+    ExclusivityVerdict, ExpectedPriorValues, ExternalHighWaterMark, ExternalHookClaim,
+    ExternalSchedulerClaim, FenceEvidenceInput, FenceEvidenceValidation, FenceFingerprints,
+    FenceValidationContext, FencedCutoverPlan, ObservedFenceRecord, ObservedWriterStatus,
+    ProtectedResourceClaim, ProtectedResourceGraph, ProtectedResourceId, ReadbackVerification,
+    ResourceConflict, ResourceConflictKind, ResourceEffect, ResourceSourceKind, StepOutcome,
+    StepStatus, WriterFenceJournal, WriterOwnershipState, WriterRuntimeState,
+    DEFAULT_MAX_FENCE_AGE_SECONDS, WRITER_FENCE_JOURNAL_KV_KEY,
+};
 pub use harvesters::{
     harvest_all_apps, is_strict_whitelist_domain, open_sqlite_snapshot, scrub_url_secrets,
 };
@@ -24,7 +47,8 @@ pub use parity::{collect_unresolved_secrets, compute_parity_scorecard};
 pub use plan::{
     build_artifacts, build_artifacts_with_options, build_proxy_snippets,
     build_proxy_snippets_for_target, build_runbooks, build_transition_plan,
-    build_transition_plan_with_options, module_config_key, preferred_default_backend,
+    build_transition_plan_with_options, catalog_proxy_snippets, module_config_key,
+    preferred_default_backend,
 };
 pub use topology::{analyze_topology, translate_container_path};
 pub use types::*;
@@ -40,10 +64,13 @@ pub struct DiscoveryBundle {
 /// Returns a strictly secret-free `DiscoveryReport` alongside in-memory `HarvestedSecretEntry` items
 /// for immediate sealing into `SecretVault`.
 pub async fn discover_and_harvest(req: &DiscoverRequest) -> DiscoveryBundle {
-    let raw = discover_raw_stack(req).await;
+    harvest_stack(discover_raw_stack(req).await).await
+}
+
+async fn harvest_stack(raw: discover::RawDiscoveredStack) -> DiscoveryBundle {
     let mut warnings = raw.warnings;
     let mut apps = raw.apps;
-    let harvest = match tokio::task::spawn_blocking(move || {
+    let mut harvest = match tokio::task::spawn_blocking(move || {
         let out = harvest_all_apps(&mut apps);
         (apps, out)
     })
@@ -61,6 +88,10 @@ pub async fn discover_and_harvest(req: &DiscoverRequest) -> DiscoveryBundle {
         }
     };
 
+    harvest
+        .ecosystem
+        .preserved_download_clients
+        .extend(raw.preserved_download_clients);
     warnings.extend(harvest.warnings);
 
     let secrets_sealed_count = harvest.secrets.len();
@@ -95,6 +126,168 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
+
+    async fn local_inventory(root: &Path) -> DiscoveryBundle {
+        let (apps, preserved_download_clients) =
+            discover::discover_local_filesystem(&[root.to_owned()]);
+        harvest_stack(discover::RawDiscoveredStack {
+            apps,
+            preserved_download_clients,
+            docker_available: false,
+            docker_error: None,
+            warnings: Vec::new(),
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn preserved_clients_servarr_rows_never_select_adapters_or_cross_enrich() {
+        use PreservedClientKind::*;
+        let root = tempdir().unwrap();
+        let db =
+            create_servarr_fixture(root.path(), "sonarr", "sonarr.db", "Sonarr", 8989, "", true);
+        Connection::open(&db).unwrap().execute_batch(r#"
+            UPDATE DownloadClients SET Enable=0;
+            INSERT INTO DownloadClients VALUES
+            (2,'qBittorrent','Deluge','{"host":"private.invalid","password":"sensitive","apiKey":"sensitive"}',1),
+            (3,'http://private.invalid/sensitive','RTorrent','bad settings',0),
+            (4,'Transmission','Aria2',NULL,NULL),
+            (5,'qBit','monarr-bt','{"host":"private.invalid","password":"sensitive"}',1),
+            (6,'Transmission','Other.Transmission','{"host":"private.invalid","password":"sensitive"}',1);
+        "#).unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let DiscoveryBundle { report, secrets } = local_inventory(root.path()).await;
+        assert!(secrets.is_empty());
+        assert_eq!(report.apps.len(), 1);
+        assert!(report.ecosystem.download_clients.is_empty());
+        let plan = build_transition_plan(&report, &TopologyReport::default());
+        let rows = &plan.preserved_download_clients;
+        assert_eq!(rows, &report.ecosystem.preserved_download_clients);
+        assert_eq!(
+            rows.iter().map(|r| r.engine).collect::<Vec<_>>(),
+            [Deluge, Rtorrent, Aria2, MonarrBt, Unknown]
+        );
+        assert_eq!(rows[1].source_enabled, Some(false));
+        assert_eq!(rows[2].source_enabled, None);
+        assert_eq!(
+            rows[3].disposition,
+            ClientDisposition::HistoricalDisabledReadOnly
+        );
+        assert_eq!(
+            rows[0].evidence,
+            ClientEvidence::Servarr {
+                application: UpstreamAppKind::Sonarr,
+                row_id: 2
+            }
+        );
+        assert!(plan.default_backend.is_none());
+        assert!(!plan.recommended_modules.contains(&ModuleId::BtExternal));
+        assert!(plan.shadow_config_patch.get("clients").is_none());
+        assert!(
+            plan.artifacts.stop_commands.is_empty() && plan.artifacts.rollback_commands.is_empty()
+        );
+        let cut = build_cutover_patch(&report, &CutoverRequest::default());
+        assert!(cut.domains.is_empty() && cut.stop_commands.is_empty());
+        assert!(cut
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported download client")));
+        let parity = compute_parity_scorecard(
+            &report,
+            &TopologyReport::default(),
+            &MonarrLiveSnapshot::default(),
+        );
+        assert!(parity
+            .dimensions
+            .iter()
+            .any(|d| d.key == "preserved_download_clients"
+                && d.upstream_count == 5
+                && d.monarr_count == 0));
+        let rendered = serde_json::to_string(&(&report, &plan, &cut, &parity)).unwrap();
+        assert!(!rendered.contains("sensitive") && !rendered.contains("private.invalid"));
+        assert_eq!(before, std::fs::read(&db).unwrap());
+
+        // A genuine enabled qBittorrent client coexists with archived records.
+        Connection::open(&db)
+            .unwrap()
+            .execute_batch("UPDATE DownloadClients SET Enable=(Id=1)")
+            .unwrap();
+        let mixed = local_inventory(root.path()).await;
+        assert_eq!(mixed.report.ecosystem.download_clients.len(), 1);
+        assert!(!mixed.secrets.is_empty());
+        assert!(mixed
+            .secrets
+            .iter()
+            .all(|s| s.value.expose_secret() == "super_secret_qb_pw"));
+        let refreshed = build_transition_plan(&mixed.report, &TopologyReport::default());
+        assert_eq!(refreshed.preserved_download_clients.len(), 5);
+        assert_eq!(
+            refreshed.default_backend,
+            Some(TransferBackendKind::Qbittorrent)
+        );
+        assert_eq!(
+            refreshed.shadow_config_patch["clients"]["qbittorrent"]["read_only"],
+            true
+        );
+        let cut = build_cutover_patch(&mixed.report, &CutoverRequest::default());
+        assert!(!cut
+            .warnings
+            .iter()
+            .any(|w| w.contains("unsupported download client")));
+    }
+
+    #[tokio::test]
+    async fn preserved_clients_local_exports_require_explicit_evidence_and_reload_old_plans() {
+        use std::fs;
+        let root = tempdir().unwrap();
+        for (path, data) in [
+            ("monarr.toml", "[modules]\nbt_native=true\n[bt_native]\nurl='http://sensitive.invalid'"),
+            ("old/monarr.toml", "[clients]\ndefault_backend='monarr-bt'\n[clients.tracker_routes]\nprivate='native_bt'"),
+            ("unrelated/monarr.toml", "[bt]\nenabled=true"),
+            ("deluge/core.conf", "{\"file\":1}\n{\"daemon_port\":58846,\"listen_ports\":[1,2],\"password\":\"sensitive\"}"),
+            ("another/deluge/core.conf", "{\"port\":58846}"),
+            (".rtorrent.rc", "network.xmlrpc.dialect.set = i8"),
+            ("aria2.conf", "rpc-secret=sensitive"),
+        ] {
+            let file = root.path().join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, data).unwrap();
+        }
+        let DiscoveryBundle { report, secrets } = local_inventory(root.path()).await;
+        assert!(report.apps.is_empty() && secrets.is_empty());
+        let plan = build_transition_plan(&report, &TopologyReport::default());
+        let rows = &plan.preserved_download_clients;
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.engine == PreservedClientKind::MonarrBt)
+                .count(),
+            2
+        );
+        assert!(rows
+            .iter()
+            .all(|r| r.evidence == ClientEvidence::LocalConfig));
+        assert!(
+            plan.default_backend.is_none() && plan.shadow_config_patch.get("clients").is_none()
+        );
+        let serialized = serde_json::to_string(&(&report, &plan)).unwrap();
+        assert!(!serialized.contains("sensitive"));
+        let (reopened, reloaded): (DiscoveryReport, TransitionPlan) =
+            serde_json::from_str(&serialized).unwrap();
+        assert_eq!(rows, &reopened.ecosystem.preserved_download_clients);
+        assert_eq!(rows, &reloaded.preserved_download_clients);
+        let mut legacy = serde_json::to_value(plan).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("preserved_download_clients");
+        let loaded: TransitionPlan = serde_json::from_value(legacy).unwrap();
+        assert!(loaded.preserved_download_clients.is_empty());
+        assert!(serde_json::to_value(loaded)
+            .unwrap()
+            .get("preserved_download_clients")
+            .is_none());
+    }
 
     fn create_servarr_fixture(
         root: &Path,
@@ -366,6 +559,27 @@ mod tests {
             toml::from_str(&plan.artifacts.monarr_toml).expect("valid generated monarr.toml");
         assert_eq!(parsed_toml.web.bind_addr, "0.0.0.0:8787");
         assert_eq!(parsed_toml.general.data_dir, PathBuf::from("/config"));
+        assert!(parsed_toml.usenet.queues.is_empty());
+        assert!(plan.shadow_config_patch.pointer("/usenet/queues").is_none());
+        assert!(!plan.artifacts.monarr_toml.contains("[[usenet.queues]]"));
+        assert!(!parsed_toml.modules.usenet);
+        assert_eq!(parsed_toml.usenet.servers.len(), 1);
+        assert_eq!(parsed_toml.usenet.servers[0].host, "news.example.com");
+        assert_eq!(parsed_toml.usenet.download_dir, dl_dir);
+        assert!(parsed_toml.modules.media_tv && parsed_toml.modules.media_movies);
+        assert!(!parsed_toml.arr_sync.iter().any(|a| matches!(
+            a.kind,
+            monarr_core::config::ArrAppKind::Sonarr | monarr_core::config::ArrAppKind::Radarr
+        )));
+        assert!(plan
+            .shadow_config_patch
+            .get("arr_sync")
+            .and_then(|v| v.as_array())
+            .is_none_or(|items| items
+                .iter()
+                .all(|item| !matches!(item["kind"].as_str(), Some("sonarr" | "radarr")))));
+        assert!(!plan.artifacts.monarr_toml.contains("kind = \"sonarr\""));
+        assert!(!plan.artifacts.monarr_toml.contains("kind = \"radarr\""));
 
         // Verify zero-secret-leak across all serializable outputs!
         let serialized = format!(
@@ -420,8 +634,10 @@ mod tests {
             .collect(),
         };
         let scorecard = compute_parity_scorecard(&bundle.report, &topology, &live);
-        assert_eq!(scorecard.readiness, CutoverReadiness::Ready);
-        assert_eq!(scorecard.overall_score, 100);
+        assert_eq!(scorecard.readiness, CutoverReadiness::Blocked);
+        assert!(scorecard.overall_score < 100);
+        assert!(plan.artifacts.stop_commands.is_empty());
+        assert!(plan.artifacts.rollback_commands.is_empty());
 
         let cut = build_cutover_patch(
             &bundle.report,
@@ -432,10 +648,17 @@ mod tests {
                 dry_run: true,
             },
         );
-        assert_eq!(cut.stop_commands.len(), 1);
-        assert_eq!(cut.stop_commands[0].kind, UpstreamAppKind::Sonarr);
+        assert!(cut.stop_commands.is_empty());
         assert_eq!(cut.config_patch["media"]["tv_automation_dry_run"], false);
         assert_eq!(cut.config_patch["web"]["enable_sonarr_compat"], true);
+        for snippet in [
+            cut.proxy_snippets.caddy,
+            cut.proxy_snippets.nginx,
+            cut.proxy_snippets.traefik,
+        ] {
+            assert!(snippet.contains("/sonarr"));
+            assert!(!snippet.contains("/radarr") && !snippet.contains("/qbit"));
+        }
     }
 
     #[cfg(unix)]
@@ -601,12 +824,19 @@ mod tests {
         assert!(!long_idx.url.contains("embedded_pw"));
         assert!(!long_idx.url.contains("url_api_secret"));
 
-        // Radarr cross-enriched from Prowlarr Applications
-        assert!(bundle
+        // Retired Radarr must not be cross-enriched with outgoing arr_sync or implicit compat key
+        assert!(!bundle
             .secrets
             .iter()
             .any(|s| s.vault_key == "arr_sync.radarr.api_key"
-                && s.value.expose_secret() == "radarr_cross_secret"));
+                || s.vault_key == "arr_sync.sonarr.api_key"
+                || s.vault_key == "web.radarr_compat_api_key"
+                || s.value.expose_secret() == "radarr_cross_secret"));
+        assert!(bundle
+            .secrets
+            .iter()
+            .any(|s| s.vault_key == "web.sonarr_compat_api_key"
+                && s.value.expose_secret() == "sonarr_v4_secret"));
 
         // Prowlarr metadata captured AppProfiles & Applications cleanly
         let prowlarr = bundle
@@ -1170,11 +1400,10 @@ mod tests {
                 compiled_modules: plan_opts.compiled_modules.clone(),
             },
         );
-        assert_eq!(cut.default_backend, Some(TransferBackendKind::Qbittorrent));
-        assert_eq!(
-            cut.config_patch["clients"]["default_backend"],
-            "qbittorrent"
-        );
+        assert!(cut.default_backend.is_none());
+        assert_eq!(cut.config_patch, serde_json::json!({}));
+        assert!(cut.domains.is_empty());
+        assert!(cut.stop_commands.is_empty());
         assert!(cut.skipped_modules.contains(&ModuleId::MediaTv));
         assert!(cut.warnings.iter().any(|w| w.contains("music")));
 
@@ -1203,7 +1432,7 @@ mod tests {
             .collect(),
         };
         let bad_score = compute_parity_scorecard(&report, &topo, &live_unhealthy);
-        assert_eq!(bad_score.readiness, CutoverReadiness::ReadyWithWarnings);
+        assert_eq!(bad_score.readiness, CutoverReadiness::Blocked);
         assert!(bad_score.overall_score < 100);
 
         // Parity: missing landof.tv from tracker_routes blocks cutover!
@@ -1213,6 +1442,117 @@ mod tests {
         live_missing_landof.tracker_routes.remove("landof.tv");
         let blocked_score = compute_parity_scorecard(&report, &topo, &live_missing_landof);
         assert_eq!(blocked_score.readiness, CutoverReadiness::Blocked);
+    }
+
+    #[test]
+    fn unsupported_catalogs_adapters_and_web_only_profiles_never_propose_retirement() {
+        use UpstreamAppKind::*;
+        let app = |kind: UpstreamAppKind| -> DiscoveredApp {
+            serde_json::from_value(serde_json::json!({
+                "id": kind.as_str(), "kind": kind, "name": kind.as_str(), "family": kind.family(),
+                "url": "http://127.0.0.1:9999", "reachable": true, "sources": [],
+                "mounts": [], "root_folders": [], "download_dirs": [], "vault_slots": [],
+                "auth_status": AuthHarvestStatus::HarvestedFromConfig, "notes": []
+            }))
+            .unwrap()
+        };
+        let mut report = DiscoveryReport {
+            discovered_at: chrono::Utc::now(),
+            docker_available: false,
+            docker_error: None,
+            apps: vec![],
+            ecosystem: Default::default(),
+            secrets_sealed_count: 0,
+            unresolved_secrets: vec![],
+            warnings: vec![],
+        };
+        let check = |report: &DiscoveryReport| {
+            let topology = TopologyReport::default();
+            let score = compute_parity_scorecard(
+                report,
+                &topology,
+                &MonarrLiveSnapshot {
+                    qbit_reachable: true,
+                    ..Default::default()
+                },
+            );
+            assert!(score.overall_score < 100);
+            assert_eq!(score.readiness, CutoverReadiness::Blocked);
+            let cut = build_cutover_patch(report, &CutoverRequest::default());
+            assert!(cut.stop_commands.is_empty() && cut.domains.is_empty());
+            assert_eq!(cut.config_patch, serde_json::json!({}));
+            let artifacts = build_transition_plan(report, &topology).artifacts;
+            assert!(artifacts.stop_commands.is_empty());
+            assert!(artifacts.caddy_snippet.is_empty());
+            assert!(artifacts.nginx_snippet.is_empty());
+            assert!(artifacts.traefik_snippet.is_empty());
+        };
+        report.apps = vec![app(Lidarr), app(Readarr)];
+        check(&report);
+        report.apps = vec![
+            app(Sabnzbd),
+            app(Nzbget),
+            app(Qbittorrent),
+            app(Transmission),
+        ];
+        check(&report);
+        report.apps = vec![app(Sonarr)];
+        check(&report);
+        report.apps[0]
+            .metadata
+            .insert("db_series_count".into(), serde_json::json!(0));
+        check(&report);
+        let rows = instance_capabilities(&report, &[], &monarr_core::MonarrConfig::default());
+        assert_eq!(rows[0].inventory_count, Some(0));
+        assert!(rows[0]
+            .blockers
+            .iter()
+            .any(|b| b.contains("empty inventory")));
+        assert!(rows[0].blockers.iter().any(|b| b.contains("root")));
+        report.apps[0]
+            .metadata
+            .insert("db_series_count".into(), serde_json::json!(1));
+        report.apps[0]
+            .root_folders
+            .push(PathBuf::from("/synthetic/tv"));
+        let plan = build_cutover_patch(&report, &CutoverRequest::default());
+        assert_eq!(
+            plan.config_patch,
+            serde_json::json!({
+                "modules": {"media_tv":true},
+                "media": {"tv_automation_enabled":true, "tv_automation_dry_run":false},
+                "web": {"enable_sonarr_compat":true}
+            })
+        );
+        assert!(plan.stop_commands.is_empty());
+        let mut twin = report.apps[0].clone();
+        twin.id = "sonarr-2".into();
+        report.apps.push(twin);
+        check(&report);
+        report.apps.pop();
+        let web = vec![ModuleId::Web];
+        let cut = build_cutover_patch_with_options(
+            &report,
+            &CutoverRequest::default(),
+            &CutoverOptions {
+                compiled_modules: Some(web.clone()),
+            },
+        );
+        assert_eq!(cut.skipped_modules, [ModuleId::MediaTv]);
+        assert!(cut.domains.is_empty() && cut.proxy_snippets.nginx.is_empty());
+        assert_eq!(cut.config_patch, serde_json::json!({}));
+        let shadow = build_transition_plan_with_options(
+            &report,
+            &TopologyReport::default(),
+            &TransitionPlanOptions {
+                compiled_modules: Some(web),
+                ..Default::default()
+            },
+        );
+        assert_eq!(shadow.shadow_config_patch, serde_json::json!({}));
+        let exported: monarr_core::MonarrConfig =
+            toml::from_str(&shadow.artifacts.monarr_toml).unwrap();
+        assert!(!exported.modules.media_tv && exported.arr_sync.is_empty());
     }
 
     #[tokio::test]
@@ -1250,6 +1590,724 @@ mod tests {
         for app in &bundle.report.apps {
             assert!(app.url.is_none());
             assert!(!app.reachable);
+        }
+    }
+
+    fn synthetic_seerr_app(
+        id: &str,
+        kind: UpstreamAppKind,
+        port: u16,
+        config_dir: PathBuf,
+    ) -> DiscoveredApp {
+        DiscoveredApp {
+            id: id.into(),
+            kind,
+            name: format!("Synthetic {}", kind.display_name()),
+            family: AppFamily::MediaAndCompanions,
+            sources: vec![DiscoverySource::LocalFilesystem],
+            url: Some(format!("http://127.0.0.1:{port}")),
+            candidate_urls: Vec::new(),
+            url_base: None,
+            port: Some(port),
+            reachable: false,
+            container_id: None,
+            container_name: None,
+            container_image: None,
+            container_running: None,
+            compose_file: None,
+            compose_service: None,
+            unraid_template: None,
+            config_dir: Some(config_dir),
+            config_file: None,
+            db_file: None,
+            mounts: Vec::new(),
+            root_folders: Vec::new(),
+            download_dirs: Vec::new(),
+            username: None,
+            vault_slots: Vec::new(),
+            auth_status: AuthHarvestStatus::NoAuthRequired,
+            recommended_modules: kind.recommended_modules().to_vec(),
+            notes: Vec::new(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    fn create_seerr_sqlite_fixture(
+        root: &Path,
+        dir_name: &str,
+        decoy_token: &str,
+        schema_and_seed_sql: &str,
+    ) -> (PathBuf, PathBuf) {
+        let dir = root.join(dir_name);
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            format!(r#"{{"main":{{"apiKey":"{decoy_token}"}}}}"#),
+        )
+        .unwrap();
+        let db_path = db_dir.join("db.sqlite3");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE user (
+                id INTEGER PRIMARY KEY,
+                userType INTEGER,
+                permissions INTEGER,
+                movieQuotaLimit INTEGER,
+                movieQuotaDays INTEGER,
+                tvQuotaLimit INTEGER,
+                tvQuotaDays INTEGER
+             );
+             CREATE TABLE media (
+                id INTEGER PRIMARY KEY,
+                tmdbId INTEGER,
+                tvdbId INTEGER
+             );
+             CREATE TABLE media_request (
+                id INTEGER PRIMARY KEY,
+                status INTEGER,
+                createdAt TEXT,
+                updatedAt TEXT,
+                type TEXT,
+                mediaId INTEGER,
+                requestedById INTEGER,
+                modifiedById INTEGER,
+                is4k INTEGER
+             );
+             CREATE TABLE season_request (
+                id INTEGER PRIMARY KEY,
+                requestId INTEGER,
+                seasonNumber INTEGER,
+                status INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute_batch(schema_and_seed_sql).unwrap();
+        (dir, db_path)
+    }
+
+    #[test]
+    fn seerr_request_previews_preserve_distinct_sources_quotas_missing_owners_and_zero_secrets() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        let (overseerr_dir, overseerr_db) = create_seerr_sqlite_fixture(
+            root,
+            "overseerr",
+            "decoy_overseerr_token_1",
+            "INSERT INTO user VALUES (1, 1, 32, 17, 29, 37, 43);
+             INSERT INTO media VALUES (1, 550, NULL), (2, 1396, 81189);
+             INSERT INTO media_request VALUES
+                (1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'movie', 1, 1, NULL, 0),
+                (2, 2, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z', 'tv', 2, 1, 1, 0),
+                (3, 3, '2026-01-03T00:00:00Z', '2026-01-03T00:00:00Z', 'movie', 1, NULL, 1, 1),
+                (4, 4, '2026-01-04T00:00:00Z', '2026-01-04T00:00:00Z', 'tv', 2, 999, NULL, 0);
+             INSERT INTO season_request VALUES (1, 2, 1, 2);",
+        );
+
+        let (jellyseerr_dir, jellyseerr_db) = create_seerr_sqlite_fixture(
+            root,
+            "jellyseerr",
+            "decoy_jellyseerr_token_2",
+            "INSERT INTO user VALUES (1, 1, 64, 53, 61, 71, 83);
+             INSERT INTO media VALUES (1, 603, NULL), (2, 1399, 121361);
+             INSERT INTO media_request VALUES
+                (1, 1, '2026-02-01T00:00:00Z', '2026-02-01T00:00:00Z', 'movie', 1, 1, NULL, 0),
+                (2, 1, '2026-02-02T00:00:00Z', '2026-02-02T00:00:00Z', 'tv', 2, NULL, NULL, 1),
+                (3, 5, '2026-02-03T00:00:00Z', '2026-02-03T00:00:00Z', 'movie', 1, 1, 1, 0),
+                (4, 99, '2026-02-04T00:00:00Z', '2026-02-04T00:00:00Z', 'tv', 2, 888, NULL, 0);
+             INSERT INTO season_request VALUES (1, 2, 1, 1);",
+        );
+
+        let overseerr_before = std::fs::read(&overseerr_db).unwrap();
+        let jellyseerr_before = std::fs::read(&jellyseerr_db).unwrap();
+
+        let mut apps_first = vec![
+            synthetic_seerr_app(
+                "overseerr-a",
+                UpstreamAppKind::Overseerr,
+                5055,
+                overseerr_dir.clone(),
+            ),
+            synthetic_seerr_app(
+                "jellyseerr-b",
+                UpstreamAppKind::Jellyseerr,
+                5056,
+                jellyseerr_dir.clone(),
+            ),
+        ];
+        let out_first = harvest_all_apps(&mut apps_first);
+
+        let mut apps_second = vec![
+            synthetic_seerr_app(
+                "overseerr-a",
+                UpstreamAppKind::Overseerr,
+                5055,
+                overseerr_dir,
+            ),
+            synthetic_seerr_app(
+                "jellyseerr-b",
+                UpstreamAppKind::Jellyseerr,
+                5056,
+                jellyseerr_dir,
+            ),
+        ];
+        let out_second = harvest_all_apps(&mut apps_second);
+
+        assert_eq!(out_first.ecosystem.request_previews.len(), 2);
+        assert_eq!(out_first.ecosystem.seerr_pending_requests, 3);
+        assert_eq!(out_second.ecosystem.seerr_pending_requests, 3);
+
+        let serialized_first = serde_json::to_value(&out_first.ecosystem.request_previews).unwrap();
+        let serialized_second =
+            serde_json::to_value(&out_second.ecosystem.request_previews).unwrap();
+        assert_eq!(serialized_first, serialized_second);
+
+        let rendered = serde_json::to_string(&out_first.ecosystem.request_previews).unwrap();
+        assert!(rendered.contains("overseerr-a"));
+        assert!(rendered.contains("jellyseerr-b"));
+        for quota_marker in ["17", "29", "37", "43", "53", "61", "71", "83"] {
+            assert!(
+                rendered.contains(quota_marker),
+                "expected quota window value {quota_marker} in request_previews: {rendered}"
+            );
+        }
+        for missing_owner_media in ["550", "1399"] {
+            assert!(
+                rendered.contains(missing_owner_media),
+                "expected request with missing owner for media {missing_owner_media} to be preserved: {rendered}"
+            );
+        }
+
+        let eco_rendered = serde_json::to_string(&out_first.ecosystem).unwrap();
+        for decoy in ["decoy_overseerr_token_1", "decoy_jellyseerr_token_2"] {
+            assert!(!rendered.contains(decoy));
+            assert!(!eco_rendered.contains(decoy));
+        }
+
+        assert_eq!(overseerr_before, std::fs::read(&overseerr_db).unwrap());
+        assert_eq!(jellyseerr_before, std::fs::read(&jellyseerr_db).unwrap());
+        assert!(!overseerr_db.with_file_name("db.sqlite3-shm").exists());
+        assert!(!jellyseerr_db.with_file_name("db.sqlite3-shm").exists());
+    }
+
+    #[test]
+    fn seerr_request_previews_handle_missing_tables_gracefully() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("overseerr-empty");
+        let db_dir = dir.join("db");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let db_path = db_dir.join("db.sqlite3");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+
+        let mut apps = vec![synthetic_seerr_app(
+            "overseerr-empty",
+            UpstreamAppKind::Overseerr,
+            5055,
+            dir,
+        )];
+        let out = harvest_all_apps(&mut apps);
+
+        assert_eq!(out.ecosystem.seerr_pending_requests, 0);
+        assert!(out.ecosystem.request_previews.len() <= 1);
+        assert_eq!(before, std::fs::read(&db_path).unwrap());
+    }
+
+    #[tokio::test]
+    async fn mixed_offline_retired_usenet_and_qbit_plan_is_deterministic_and_secret_safe() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        let sonarr_db = create_servarr_fixture(
+            root,
+            "sonarr",
+            "sonarr.db",
+            "Sonarr",
+            8989,
+            "super_secret_sonarr_api",
+            true,
+        );
+        let sonarr_cfg = root.join("sonarr/config.xml");
+
+        // Legitimate qBittorrent with its own download directory
+        let qb_dl_dir = root.join("media/downloads");
+        std::fs::create_dir_all(&qb_dl_dir).unwrap();
+        let qb_dir = root.join("qbittorrent/qBittorrent");
+        std::fs::create_dir_all(qb_dir.join("BT_backup")).unwrap();
+        let qb_conf = qb_dir.join("qBittorrent.conf");
+        std::fs::write(
+            &qb_conf,
+            format!(
+                "[Preferences]\nWebUI\\Port=8080\nWebUI\\Username=legit_qbit_user\nDownloads\\SavePath={}\n",
+                qb_dl_dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(qb_dir.join("BT_backup/legit.torrent"), b"d8:announce0:e").unwrap();
+
+        // Retired downloaders with legacy paths, distinctive login markers, enabled NNTP creds, and disabled providers
+        let sab_complete_dir = root.join("legacy-sab/complete");
+        let sab_download_dir = root.join("legacy-sab/incomplete");
+        let nzbget_dest_dir = root.join("legacy-nzbget/dest");
+        std::fs::create_dir_all(&sab_complete_dir).unwrap();
+        std::fs::create_dir_all(&sab_download_dir).unwrap();
+        std::fs::create_dir_all(&nzbget_dest_dir).unwrap();
+
+        let sab_dir = root.join("sabnzbd");
+        std::fs::create_dir_all(&sab_dir).unwrap();
+        let sab_ini = sab_dir.join("sabnzbd.ini");
+        std::fs::write(
+            &sab_ini,
+            format!(
+                "[misc]\n\
+                 port = 8081\n\
+                 url_base = /sab-legacy-ui\n\
+                 api_key = sab_login_api_key_marker\n\
+                 nzb_key = sab_nzb_key_marker\n\
+                 username = sab_webui_login_marker\n\
+                 password = sab_webui_pw_marker\n\
+                 complete_dir = {}\n\
+                 download_dir = {}\n\
+                 [servers]\n\
+                 [[news.sab-primary.example]]\n\
+                 host = news.sab-primary.example\n\
+                 port = 563\n\
+                 ssl = 1\n\
+                 username = sab_nntp_user\n\
+                 password = sab_nntp_secret_pw\n\
+                 connections = 20\n\
+                 priority = 0\n\
+                 retention = 1500\n\
+                 enable = 1\n\
+                 [[news.sab-disabled.example]]\n\
+                 host = news.sab-disabled.example\n\
+                 port = 563\n\
+                 ssl = 1\n\
+                 username = sab_disabled_user\n\
+                 password = sab_disabled_nntp_pw\n\
+                 connections = 10\n\
+                 priority = 1\n\
+                 enable = 0\n",
+                sab_complete_dir.display(),
+                sab_download_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        let nzbget_dir = root.join("nzbget");
+        std::fs::create_dir_all(&nzbget_dir).unwrap();
+        let nzbget_conf = nzbget_dir.join("nzbget.conf");
+        std::fs::write(
+            &nzbget_conf,
+            format!(
+                "ControlPort=6789\n\
+                 ControlUsername=nzbget_control_user_marker\n\
+                 ControlPassword=nzbget_control_pw_marker\n\
+                 DestDir={}\n\
+                 Server1.Active=yes\n\
+                 Server1.Name=NzbgetPrimary\n\
+                 Server1.Host=news.nzbget-primary.example\n\
+                 Server1.Port=563\n\
+                 Server1.Encryption=yes\n\
+                 Server1.Username=nzbget_nntp_user\n\
+                 Server1.Password=nzbget_nntp_secret_pw\n\
+                 Server1.Connections=12\n\
+                 Server1.Level=0\n\
+                 Server1.Retention=2000\n\
+                 Server2.Active=no\n\
+                 Server2.Name=NzbgetDisabled\n\
+                 Server2.Host=news.nzbget-disabled.example\n\
+                 Server2.Port=563\n\
+                 Server2.Encryption=yes\n\
+                 Server2.Username=nzbget_disabled_user\n\
+                 Server2.Password=nzbget_disabled_nntp_pw\n\
+                 Server2.Connections=8\n",
+                nzbget_dest_dir.display(),
+            ),
+        )
+        .unwrap();
+
+        let snapshot_bytes = |paths: &[&Path]| -> Vec<Vec<u8>> {
+            paths.iter().map(|p| std::fs::read(p).unwrap()).collect()
+        };
+        let tracked_sources = [
+            sonarr_db.as_path(),
+            sonarr_cfg.as_path(),
+            qb_conf.as_path(),
+            sab_ini.as_path(),
+            nzbget_conf.as_path(),
+        ];
+        let before_bytes = snapshot_bytes(&tracked_sources);
+
+        let req = DiscoverRequest {
+            search_roots: vec![root.to_path_buf()],
+            compose_files: Vec::new(),
+            docker_socket: None,
+            docker_host: None,
+            probe_localhost: false,
+            use_default_paths: false,
+            remote_apps: Vec::new(),
+        };
+
+        let bundle = discover_and_harvest(&req).await;
+        let topology = analyze_topology(&bundle.report);
+        let plan = build_transition_plan(&bundle.report, &topology);
+
+        // Deterministic replay check
+        let bundle_replay = discover_and_harvest(&req).await;
+        let topology_replay = analyze_topology(&bundle_replay.report);
+        let plan_replay = build_transition_plan(&bundle_replay.report, &topology_replay);
+
+        assert_eq!(before_bytes, snapshot_bytes(&tracked_sources));
+        assert!(!root.join("sonarr/sonarr.db-shm").exists());
+        assert!(!root.join("sonarr/sonarr.db-wal").exists());
+
+        let normalize_secrets = |entries: &[HarvestedSecretEntry]| {
+            let mut rows: Vec<(String, String, String, String)> = entries
+                .iter()
+                .map(|s| {
+                    (
+                        s.vault_key.clone(),
+                        s.app_id.clone(),
+                        s.field.clone(),
+                        s.value.expose_secret().to_string(),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            normalize_secrets(&bundle.secrets),
+            normalize_secrets(&bundle_replay.secrets)
+        );
+        assert_eq!(
+            serde_json::to_value(&bundle.report.ecosystem).unwrap(),
+            serde_json::to_value(&bundle_replay.report.ecosystem).unwrap()
+        );
+        assert_eq!(
+            topology.resolved_download_roots,
+            topology_replay.resolved_download_roots
+        );
+        assert_eq!(plan.recommended_modules, plan_replay.recommended_modules);
+        assert_eq!(plan.shadow_config_patch, plan_replay.shadow_config_patch);
+        assert_eq!(
+            plan.artifacts.monarr_toml,
+            plan_replay.artifacts.monarr_toml
+        );
+
+        // Secrets: NNTP server passwords + qBittorrent password present; SAB api_key & NZBGet ControlPassword absent
+        assert!(bundle.secrets.iter().any(|s| {
+            s.vault_key == "usenet.news.sab-primary.example.password"
+                && s.value.expose_secret() == "sab_nntp_secret_pw"
+        }));
+        assert!(bundle.secrets.iter().any(|s| {
+            s.vault_key == "usenet.news.nzbget-primary.example.password"
+                && s.value.expose_secret() == "nzbget_nntp_secret_pw"
+        }));
+        assert!(bundle.secrets.iter().any(|s| {
+            s.vault_key == "clients.qbittorrent.password"
+                && s.value.expose_secret() == "super_secret_qb_pw"
+        }));
+
+        for forbidden_secret in [
+            "sab_login_api_key_marker",
+            "sab_nzb_key_marker",
+            "sab_webui_pw_marker",
+            "nzbget_control_pw_marker",
+            "sab_disabled_nntp_pw",
+            "nzbget_disabled_nntp_pw",
+        ] {
+            assert!(
+                !bundle
+                    .secrets
+                    .iter()
+                    .any(|s| s.value.expose_secret() == forbidden_secret),
+                "forbidden retired/disabled secret '{forbidden_secret}' must not be in bundle.secrets"
+            );
+        }
+        let expected_vault_keys = BTreeSet::from([
+            "web.sonarr_compat_api_key",
+            "clients.qbittorrent.password",
+            "usenet.news.sab-primary.example.password",
+            "usenet.news.nzbget-primary.example.password",
+        ]);
+        let expected_usenet_keys = BTreeSet::from([
+            "usenet.news.sab-primary.example.password",
+            "usenet.news.nzbget-primary.example.password",
+        ]);
+        for (label, secrets) in [
+            ("fresh", &bundle.secrets),
+            ("replay", &bundle_replay.secrets),
+        ] {
+            let actual_vault_keys: BTreeSet<&str> =
+                secrets.iter().map(|s| s.vault_key.as_str()).collect();
+            assert_eq!(
+                secrets.len(),
+                expected_vault_keys.len(),
+                "{label} harvested secrets must not contain duplicate vault keys: {:?}",
+                secrets
+                    .iter()
+                    .map(|s| s.vault_key.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                actual_vault_keys, expected_vault_keys,
+                "{label} harvested vault keys must match exact allowlist"
+            );
+
+            let usenet_keys: BTreeSet<&str> = secrets
+                .iter()
+                .filter(|s| s.vault_key.starts_with("usenet."))
+                .map(|s| s.vault_key.as_str())
+                .collect();
+            assert_eq!(
+                usenet_keys, expected_usenet_keys,
+                "{label} usenet vault keys must contain only the two enabled native NNTP slots"
+            );
+
+            assert!(
+                !secrets.iter().any(|s| {
+                    !s.vault_key.starts_with("usenet.")
+                        && (s.vault_key.contains("sabnzbd") || s.vault_key.contains("nzbget"))
+                }),
+                "{label} retired downloader vault keys must not be harvested outside native usenet slots: {:?}",
+                secrets
+                    .iter()
+                    .map(|s| s.vault_key.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                secrets.iter().any(|s| {
+                    s.vault_key == "web.sonarr_compat_api_key"
+                        && s.value.expose_secret() == "super_secret_sonarr_api"
+                }),
+                "{label} desired Sonarr compat key must be preserved"
+            );
+            assert!(
+                !secrets.iter().any(|s| {
+                    s.vault_key.starts_with("arr_sync.")
+                        || s.vault_key.ends_with(".api_key")
+                        || s.vault_key.ends_with(".nzb_key")
+                        || s.vault_key.ends_with(".control_password")
+                        || s.vault_key.ends_with(".webui_password")
+                        || (s.vault_key.starts_with("clients.")
+                            && s.vault_key != "clients.qbittorrent.password")
+                }),
+                "{label} retired API or client credentials must not be harvested in any namespace: {:?}",
+                secrets
+                    .iter()
+                    .map(|s| s.vault_key.as_str())
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // Generated settings: legitimate qBittorrent + enabled NNTP servers + non-retired download_dir
+        let parsed_toml: monarr_core::MonarrConfig =
+            toml::from_str(&plan.artifacts.monarr_toml).expect("valid generated monarr.toml");
+        assert_eq!(
+            parsed_toml.clients.default_backend,
+            TransferBackendKind::Qbittorrent
+        );
+        let qbit_cfg = parsed_toml
+            .clients
+            .qbittorrent
+            .as_ref()
+            .expect("legitimate qBittorrent emitted");
+        assert_eq!(qbit_cfg.url, "http://127.0.0.1:8080");
+        assert_eq!(qbit_cfg.username, "legit_qbit_user");
+        assert!(qbit_cfg.password.is_empty());
+
+        assert_eq!(parsed_toml.usenet.download_dir, qb_dl_dir);
+        let server_hosts: BTreeSet<&str> = parsed_toml
+            .usenet
+            .servers
+            .iter()
+            .map(|s| s.host.as_str())
+            .collect();
+        assert_eq!(
+            server_hosts,
+            BTreeSet::from(["news.sab-primary.example", "news.nzbget-primary.example"])
+        );
+        assert!(plan
+            .artifacts
+            .monarr_toml
+            .contains("${secret:usenet.news.sab-primary.example.password}"));
+        assert!(plan
+            .artifacts
+            .monarr_toml
+            .contains("${secret:usenet.news.nzbget-primary.example.password}"));
+        assert!(parsed_toml.arr_sync.iter().all(|a| !matches!(
+            a.kind,
+            monarr_core::config::ArrAppKind::Sonarr | monarr_core::config::ArrAppKind::Radarr
+        )));
+
+        // Generated plan & settings never point to retired downloader URLs/logins/folders or disabled providers
+        let generated_settings = format!(
+            "{}\n{}",
+            serde_json::to_string(&plan.shadow_config_patch).unwrap(),
+            plan.artifacts.monarr_toml
+        );
+        for forbidden_marker in [
+            "sab_login_api_key_marker",
+            "sab_nzb_key_marker",
+            "sab_webui_login_marker",
+            "sab_webui_pw_marker",
+            "nzbget_control_user_marker",
+            "nzbget_control_pw_marker",
+            "/sab-legacy-ui",
+            ":8081",
+            ":6789",
+            "legacy-sab",
+            "legacy-nzbget",
+            "news.sab-disabled.example",
+            "sab_disabled_user",
+            "sab_disabled_nntp_pw",
+            "news.nzbget-disabled.example",
+            "nzbget_disabled_user",
+            "nzbget_disabled_nntp_pw",
+            "sab_nntp_secret_pw",
+            "nzbget_nntp_secret_pw",
+            "super_secret_qb_pw",
+            "super_secret_sonarr_api",
+        ] {
+            assert!(
+                !generated_settings.contains(forbidden_marker),
+                "generated settings must not contain '{forbidden_marker}'"
+            );
+        }
+
+        let report_json = serde_json::to_string(&bundle.report).unwrap();
+        for secret in [
+            "sab_login_api_key_marker",
+            "sab_nzb_key_marker",
+            "sab_webui_pw_marker",
+            "nzbget_control_pw_marker",
+            "sab_disabled_nntp_pw",
+            "nzbget_disabled_nntp_pw",
+            "sab_nntp_secret_pw",
+            "nzbget_nntp_secret_pw",
+            "super_secret_qb_pw",
+            "super_secret_sonarr_api",
+        ] {
+            assert!(
+                !report_json.contains(secret),
+                "DiscoveryReport must not leak secret '{secret}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_host_spelling_with_retired_downloader_names_preserves_only_native_usenet_slots(
+    ) {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        let sab_dir = root.join("sabnzbd");
+        std::fs::create_dir_all(&sab_dir).unwrap();
+        std::fs::write(
+            sab_dir.join("sabnzbd.ini"),
+            "[misc]\n\
+             port = 8081\n\
+             api_key = sab_retired_api_key\n\
+             nzb_key = sab_retired_nzb_key\n\
+             username = sab_retired_user\n\
+             password = sab_retired_webui_pw\n\
+             [servers]\n\
+             [[news.sabnzbd-host.example]]\n\
+             host = news.sabnzbd-host.example\n\
+             port = 563\n\
+             ssl = 1\n\
+             username = sab_host_user\n\
+             password = native_sabnzbd_host_pw\n\
+             enable = 1\n",
+        )
+        .unwrap();
+
+        let nzbget_dir = root.join("nzbget");
+        std::fs::create_dir_all(&nzbget_dir).unwrap();
+        std::fs::write(
+            nzbget_dir.join("nzbget.conf"),
+            "ControlPort=6789\n\
+             ControlUsername=nzbget_retired_user\n\
+             ControlPassword=nzbget_retired_control_pw\n\
+             Server1.Active=yes\n\
+             Server1.Name=NzbgetNamedHost\n\
+             Server1.Host=news.nzbget-host.example\n\
+             Server1.Port=563\n\
+             Server1.Encryption=yes\n\
+             Server1.Username=nzbget_host_user\n\
+             Server1.Password=native_nzbget_host_pw\n",
+        )
+        .unwrap();
+
+        let req = DiscoverRequest {
+            search_roots: vec![root.to_path_buf()],
+            compose_files: Vec::new(),
+            docker_socket: None,
+            docker_host: None,
+            probe_localhost: false,
+            use_default_paths: false,
+            remote_apps: Vec::new(),
+        };
+
+        let bundle = discover_and_harvest(&req).await;
+        let bundle_replay = discover_and_harvest(&req).await;
+
+        let expected_keys = BTreeSet::from([
+            "usenet.news.sabnzbd-host.example.password",
+            "usenet.news.nzbget-host.example.password",
+        ]);
+        for (label, secrets) in [
+            ("fresh", &bundle.secrets),
+            ("replay", &bundle_replay.secrets),
+        ] {
+            let actual_keys: BTreeSet<&str> =
+                secrets.iter().map(|s| s.vault_key.as_str()).collect();
+            assert_eq!(secrets.len(), expected_keys.len(), "{label} duplicate keys");
+            assert_eq!(
+                actual_keys, expected_keys,
+                "{label} must emit only the two native usenet provider slots"
+            );
+            assert!(secrets.iter().any(|s| {
+                s.vault_key == "usenet.news.sabnzbd-host.example.password"
+                    && s.value.expose_secret() == "native_sabnzbd_host_pw"
+            }));
+            assert!(secrets.iter().any(|s| {
+                s.vault_key == "usenet.news.nzbget-host.example.password"
+                    && s.value.expose_secret() == "native_nzbget_host_pw"
+            }));
+            for retired in [
+                "sab_retired_api_key",
+                "sab_retired_nzb_key",
+                "sab_retired_webui_pw",
+                "nzbget_retired_control_pw",
+            ] {
+                assert!(
+                    !secrets.iter().any(|s| s.value.expose_secret() == retired),
+                    "{label} must not harvest retired credential '{retired}'"
+                );
+            }
+        }
+
+        let report_json = serde_json::to_string(&bundle.report).unwrap();
+        for secret in [
+            "sab_retired_api_key",
+            "sab_retired_nzb_key",
+            "sab_retired_webui_pw",
+            "nzbget_retired_control_pw",
+            "native_sabnzbd_host_pw",
+            "native_nzbget_host_pw",
+        ] {
+            assert!(
+                !report_json.contains(secret),
+                "DiscoveryReport must not leak secret '{secret}'"
+            );
         }
     }
 }

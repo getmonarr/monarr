@@ -146,7 +146,7 @@
 
   --ink-1: oklch(0.205 0.018 252);
   --ink-2: oklch(0.36 0.018 252);
-  --ink-3: oklch(0.51 0.016 252);
+  --ink-3: oklch(0.42 0.016 252);
   --ink-on-accent: oklch(0.99 0.004 220);
 
   --accent: oklch(0.51 0.16 226);
@@ -215,4 +215,14 @@
 :root[data-incognito="true"] .sensitive-text:hover {
   filter: blur(0px);
   transition: filter 0.15s ease 0.2s;
+}
+
+/* Poster art can spell out the title even while its caption is masked. */
+:root[data-incognito="true"] .poster-card :is(.poster-art img,.poster-fallback,.poster-title) {
+  filter:blur(14px);
+  transition:filter .15s ease;
+}
+:root[data-incognito="true"] .poster-card :is(.poster-art img,.poster-fallback,.poster-title):hover {
+  filter:none;
+  transition-delay:.2s;
 }

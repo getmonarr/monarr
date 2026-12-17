@@ -2,106 +2,35 @@
 (() => {
   'use strict';
 
+  const $id = (id) => document.getElementById(id);
+  const $txt = (id, t) => { const e = $id(id); if (e) e.textContent = t; };
+  const $tog = (id, c, v) => { const e = $id(id); if (e) e.classList.toggle(c, Boolean(v)); };
+  const $el = (tag, cls, txt) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (txt != null) n.textContent = txt;
+    return n;
+  };
+  const $on = (e, ev, fn, o) => e?.addEventListener(ev, fn, o);
+  const getDpr = () => Math.min(window.devicePixelRatio || 1, 2);
+  const SANS = 'ui-sans-serif,system-ui,-apple-system,sans-serif';
   const DEG = Math.PI / 180;
   const RAD = 180 / Math.PI;
   const MAX_ARCS = 250;
   const GOLDEN_ANGLE = 137.50776405003785 * DEG;
   const REPLAY_MAX_FRAMES = 120; // 60s @ 500ms
 
-  const HOME_PRESETS = [
-    { label: 'New York, US', lat: 40.71, lon: -74.01 },
-    { label: 'London, GB', lat: 51.51, lon: -0.13 },
-    { label: 'Amsterdam, NL', lat: 52.37, lon: 4.90 },
-    { label: 'Frankfurt, DE', lat: 50.11, lon: 8.68 },
-    { label: 'Tokyo, JP', lat: 35.68, lon: 139.77 },
-    { label: 'Singapore, SG', lat: 1.35, lon: 103.82 },
-    { label: 'Sydney, AU', lat: -33.87, lon: 151.21 },
-  ];
+  const gstep = (o, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, k = 0) => geometry.geo_step(o, a, b, c, d, e, f, g, h, k);
 
-  const GEO_CONTINENTS = [
-    ['NORTH AMERICA', 46, -101],
-    ['SOUTH AMERICA', -15, -59],
-    ['EUROPE', 51, 15],
-    ['AFRICA', 7, 21],
-    ['ASIA', 44, 92],
-    ['OCEANIA', -25, 136],
-  ];
-
-  // Natural Earth 110m countries: [name, iso2, labelLat, labelLon, tier (1=major, 2=regional, 3=detail)]
-  const GEO_COUNTRIES = [["Argentina","AR",-33.5,-64.17,1],["Australia","AU",-24.13,134.05,1],["Brazil","BR",-12.1,-49.56,1],["Canada","CA",60.32,-101.91,1],["Chile","CL",-38.15,-72.32,1],["China","CN",32.5,106.34,1],["Colombia","CO",3.37,-73.17,1],["Egypt","EG",26.19,29.45,1],["Ethiopia","ET",8.03,39.09,1],["Finland","FI",63.25,27.28,1],["France","FR",46.7,2.55,1],["Germany","DE",50.96,9.68,1],["India","IN",22.69,79.36,1],["Indonesia","ID",-0.95,101.89,1],["Italy","IT",44.73,11.08,1],["Japan","JP",36.14,138.44,1],["Kenya","KE",0.55,37.91,1],["Mexico","MX",23.92,-102.29,1],["Netherlands","NL",52.42,5.61,1],["New Zealand","NZ",-39.76,172.79,1],["Nigeria","NG",9.44,7.5,1],["Norway","NO",61.36,9.68,1],["Peru","PE",-12.98,-72.9,1],["Poland","PL",51.99,19.49,1],["Russia","RU",58.25,44.69,1],["Saudi Arabia","SA",23.81,44.7,1],["South Africa","ZA",-29.71,23.67,1],["South Korea","KR",36.38,128.13,1],["Spain","ES",40.09,-3.46,1],["Sweden","SE",65.86,19.02,1],["Thailand","TH",15.46,101.07,1],["Turkey","TR",39.35,34.51,1],["Ukraine","UA",49.72,32.14,1],["United Kingdom","GB",54.4,-2.12,1],["United States","US",39.54,-97.48,1],["Vietnam","VN",21.72,105.39,1],["Afghanistan","AF",34.16,66.5,2],["Algeria","DZ",27.4,2.81,2],["Angola","AO",-12.18,17.98,2],["Austria","AT",47.52,14.13,2],["Bahamas","BS",26.4,-77.15,2],["Bangladesh","BD",24.21,89.68,2],["Belarus","BY",53.82,28.42,2],["Belgium","BE",50.79,4.8,2],["Bolivia","BO",-16.67,-64.59,2],["Botswana","BW",-22.1,24.18,2],["Bulgaria","BG",42.51,25.16,2],["Burkina Faso","BF",12.67,-1.36,2],["Cambodia","KH",12.65,104.5,2],["Cameroon","CM",4.59,12.47,2],["Central African Rep.","CF",6.99,20.91,2],["Chad","TD",15.14,18.65,2],["Congo","CG",0.14,15.9,2],["Cuba","CU",21.33,-77.98,2],["DR Congo","CD",-1.86,23.46,2],["Denmark","DK",55.97,9.02,2],["Ecuador","EC",-1.26,-78.19,2],["Eq. Guinea","GQ",2.33,8.99,2],["Eritrea","ER",15.79,38.29,2],["Gabon","GA",-0.44,11.84,2],["Ghana","GH",7.72,-1.04,2],["Greece","GR",39.49,21.73,2],["Greenland","GL",74.32,-39.34,2],["Guatemala","GT",14.98,-90.5,2],["Guinea","GN",10.62,-10.02,2],["Guyana","GY",5.12,-58.94,2],["Iceland","IS",64.78,-18.67,2],["Iran","IR",32.17,54.93,2],["Iraq","IQ",33.09,43.26,2],["Ireland","IE",53.08,-7.8,2],["Israel","IL",30.91,34.85,2],["Ivory Coast","CI",7.49,-5.57,2],["Jamaica","JM",18.14,-77.32,2],["Jordan","JO",30.81,36.38,2],["Kazakhstan","KZ",49.05,68.69,2],["Kyrgyzstan","KG",41.67,74.53,2],["Laos","LA",19.43,102.53,2],["Liberia","LR",6.45,-9.46,2],["Libya","LY",26.64,18.01,2],["Madagascar","MG",-18.63,46.7,2],["Malaysia","MY",2.53,113.84,2],["Mali","ML",18.69,-2.04,2],["Mauritania","MR",19.59,-9.74,2],["Mongolia","MN",46.0,104.15,2],["Morocco","MA",31.65,-7.19,2],["Mozambique","MZ",-13.94,37.84,2],["Myanmar","MM",21.57,95.8,2],["Namibia","NA",-20.58,17.11,2],["Nepal","NP",28.3,83.64,2],["New Caledonia","NC",-21.06,165.08,2],["Niger","NE",17.45,9.5,2],["North Korea","KP",39.89,126.44,2],["Oman","OM",22.12,57.34,2],["Pakistan","PK",29.33,68.55,2],["Panama","PA",8.72,-80.35,2],["Papua New Guinea","PG",-5.7,143.91,2],["Paraguay","PY",-21.67,-60.15,2],["Philippines","PH",11.2,122.47,2],["Portugal","PT",39.61,-8.27,2],["Romania","RO",45.73,24.97,2],["Rwanda","RW",-1.9,30.1,2],["Senegal","SN",15.14,-14.78,2],["Sierra Leone","SL",8.62,-11.76,2],["Solomon Is.","SB",-8.03,159.17,2],["South Sudan","SS",7.23,30.39,2],["Sri Lanka","LK",7.58,80.7,2],["Sudan","SD",16.33,29.26,2],["Suriname","SR",4.14,-55.91,2],["Switzerland","CH",46.72,7.46,2],["Syria","SY",35.01,38.28,2],["Taiwan","TW",23.65,120.87,2],["Tajikistan","TJ",38.2,72.59,2],["Tanzania","TZ",-6.05,34.96,2],["Tunisia","TN",33.69,9.01,2],["Turkmenistan","TM",39.86,58.68,2],["Uganda","UG",1.97,32.95,2],["United Arab Emirates","AE",23.47,54.55,2],["Uruguay","UY",-32.96,-55.97,2],["Uzbekistan","UZ",41.69,64.01,2],["Vanuatu","VU",-15.37,166.91,2],["Venezuela","VE",7.18,-64.6,2],["Yemen","YE",15.33,45.87,2],["Zambia","ZM",-14.66,26.4,2],["Zimbabwe","ZW",-18.91,29.93,2],["eSwatini","SZ",-26.53,31.47,2],["Albania","AL",40.65,20.11,3],["Armenia","AM",40.46,44.8,3],["Azerbaijan","AZ",40.4,47.21,3],["Belize","BZ",17.2,-88.71,3],["Benin","BJ",10.32,2.35,3],["Bhutan","BT",27.54,90.04,3],["Bosnia & Herz.","BA",44.09,18.07,3],["Brunei","BN",4.45,114.55,3],["Burundi","BI",-3.33,29.92,3],["Costa Rica","CR",10.07,-84.08,3],["Croatia","HR",45.81,16.37,3],["Cyprus","CY",34.91,33.08,3],["Czechia","CZ",49.88,15.38,3],["Djibouti","DJ",11.98,42.5,3],["Dominican Rep.","DO",19.1,-70.65,3],["El Salvador","SV",13.69,-88.89,3],["Estonia","EE",58.72,25.87,3],["Falkland Is.","FK",-51.61,-58.74,3],["Fiji","FJ",-17.83,177.98,3],["Gambia","GM",13.64,-15.0,3],["Georgia","GE",41.87,43.74,3],["Guinea-Bissau","GW",12.16,-14.52,3],["Haiti","HT",19.26,-72.22,3],["Honduras","HN",14.79,-86.89,3],["Hungary","HU",47.09,19.45,3],["Kosovo","XK",42.59,20.86,3],["Kuwait","KW",29.41,47.31,3],["Latvia","LV",57.07,25.46,3],["Lebanon","LB",34.13,35.99,3],["Lesotho","LS",-29.48,28.25,3],["Lithuania","LT",55.1,24.09,3],["Luxembourg","LU",49.73,6.08,3],["Malawi","MW",-13.39,33.61,3],["Moldova","MD",47.43,28.49,3],["Montenegro","ME",42.8,19.14,3],["Nicaragua","NI",12.67,-85.07,3],["North Macedonia","MK",41.56,21.56,3],["Palestine","PS",32.05,35.29,3],["Puerto Rico","PR",18.23,-66.48,3],["Qatar","QA",25.24,51.14,3],["Serbia","RS",44.19,20.79,3],["Slovakia","SK",48.73,19.05,3],["Slovenia","SI",46.06,14.92,3],["Somalia","SO",3.57,45.19,3],["Timor-Leste","TL",-8.8,125.85,3],["Togo","TG",8.81,1.06,3],["Trinidad and Tobago","TT",11.0,-60.92,3],["W. Sahara","EH",23.97,-12.63,3]];
-
-  const OFFLINE_CITIES = [
-    ['New York, NY, US', 40.71, -74.01], ['Los Angeles, CA, US', 34.05, -118.24],
-    ['Chicago, IL, US', 41.88, -87.63], ['Houston, TX, US', 29.76, -95.37],
-    ['Phoenix, AZ, US', 33.45, -112.07], ['Philadelphia, PA, US', 39.95, -75.17],
-    ['San Antonio, TX, US', 29.42, -98.49], ['San Diego, CA, US', 32.72, -117.16],
-    ['Dallas, TX, US', 32.78, -96.80], ['Austin, TX, US', 30.27, -97.74],
-    ['San Jose, CA, US', 37.34, -121.89], ['San Francisco, CA, US', 37.77, -122.42],
-    ['Seattle, WA, US', 47.61, -122.33], ['Denver, CO, US', 39.74, -104.99],
-    ['Washington, DC, US', 38.91, -77.04], ['Boston, MA, US', 42.36, -71.06],
-    ['Atlanta, GA, US', 33.75, -84.39], ['Miami, FL, US', 25.76, -80.19],
-    ['Orlando, FL, US', 28.54, -81.38], ['Tampa, FL, US', 27.95, -82.46],
-    ['Charlotte, NC, US', 35.23, -80.84], ['Raleigh, NC, US', 35.78, -78.64],
-    ['Nashville, TN, US', 36.16, -86.78], ['Detroit, MI, US', 42.33, -83.05],
-    ['Minneapolis, MN, US', 44.98, -93.27], ['Portland, OR, US', 45.52, -122.68],
-    ['Las Vegas, NV, US', 36.17, -115.14], ['Salt Lake City, UT, US', 40.76, -111.89],
-    ['Kansas City, MO, US', 39.10, -94.58], ['St. Louis, MO, US', 38.63, -90.20],
-    ['Pittsburgh, PA, US', 40.44, -80.00], ['Columbus, OH, US', 39.96, -83.00],
-    ['Cleveland, OH, US', 41.50, -81.69], ['Indianapolis, IN, US', 39.77, -86.16],
-    ['New Orleans, LA, US', 29.95, -90.07], ['Honolulu, HI, US', 21.31, -157.86],
-    ['Anchorage, AK, US', 61.22, -149.90],
-    ['Toronto, ON, CA', 43.65, -79.38], ['Montreal, QC, CA', 45.50, -73.57],
-    ['Vancouver, BC, CA', 49.28, -123.12], ['Calgary, AB, CA', 51.04, -114.07],
-    ['Ottawa, ON, CA', 45.42, -75.70], ['Edmonton, AB, CA', 53.55, -113.49],
-    ['Mexico City, MX', 19.43, -99.13], ['Guadalajara, MX', 20.66, -103.35],
-    ['Monterrey, MX', 25.69, -100.32], ['Sao Paulo, BR', -23.55, -46.63],
-    ['Rio de Janeiro, BR', -22.91, -43.17], ['Buenos Aires, AR', -34.60, -58.38],
-    ['Santiago, CL', -33.45, -70.67], ['Bogota, CO', 4.71, -74.07],
-    ['Lima, PE', -12.05, -77.04],
-    ['London, GB', 51.51, -0.13], ['Manchester, GB', 53.48, -2.24],
-    ['Edinburgh, GB', 55.95, -3.19], ['Dublin, IE', 53.35, -6.26],
-    ['Amsterdam, NL', 52.37, 4.90], ['Rotterdam, NL', 51.92, 4.48],
-    ['Brussels, BE', 50.85, 4.35], ['Paris, FR', 48.86, 2.35],
-    ['Lyon, FR', 45.76, 4.84], ['Marseille, FR', 43.30, 5.37],
-    ['Frankfurt, DE', 50.11, 8.68], ['Berlin, DE', 52.52, 13.40],
-    ['Munich, DE', 48.14, 11.58], ['Hamburg, DE', 53.55, 9.99],
-    ['Zurich, CH', 47.37, 8.54], ['Geneva, CH', 46.20, 6.14],
-    ['Vienna, AT', 48.21, 16.37], ['Madrid, ES', 40.42, -3.70],
-    ['Barcelona, ES', 41.39, 2.17], ['Lisbon, PT', 38.72, -9.14],
-    ['Rome, IT', 41.90, 12.50], ['Milan, IT', 45.46, 9.19],
-    ['Stockholm, SE', 59.33, 18.07], ['Oslo, NO', 59.91, 10.75],
-    ['Copenhagen, DK', 55.68, 12.57], ['Helsinki, FI', 60.17, 24.94],
-    ['Warsaw, PL', 52.23, 21.01], ['Prague, CZ', 50.08, 14.44],
-    ['Bucharest, RO', 44.43, 26.10], ['Athens, GR', 37.98, 23.73],
-    ['Istanbul, TR', 41.01, 28.98], ['Kyiv, UA', 50.45, 30.52],
-    ['Moscow, RU', 55.76, 37.62], ['Cairo, EG', 30.04, 31.24],
-    ['Johannesburg, ZA', -26.20, 28.05], ['Cape Town, ZA', -33.92, 18.42],
-    ['Lagos, NG', 6.52, 3.38], ['Nairobi, KE', -1.29, 36.82],
-    ['Dubai, AE', 25.20, 55.27], ['Tel Aviv, IL', 32.09, 34.78],
-    ['Riyadh, SA', 24.71, 46.68], ['Mumbai, IN', 19.08, 72.88],
-    ['New Delhi, IN', 28.61, 77.21], ['Bengaluru, IN', 12.97, 77.59],
-    ['Singapore, SG', 1.35, 103.82], ['Bangkok, TH', 13.76, 100.50],
-    ['Jakarta, ID', -6.21, 106.85], ['Manila, PH', 14.60, 120.98],
-    ['Kuala Lumpur, MY', 3.14, 101.69], ['Ho Chi Minh City, VN', 10.82, 106.63],
-    ['Hong Kong, HK', 22.32, 114.17], ['Taipei, TW', 25.03, 121.57],
-    ['Shanghai, CN', 31.23, 121.47], ['Beijing, CN', 39.90, 116.41],
-    ['Seoul, KR', 37.57, 126.98], ['Tokyo, JP', 35.68, 139.77],
-    ['Osaka, JP', 34.69, 135.50], ['Sydney, AU', -33.87, 151.21],
-    ['Melbourne, AU', -37.81, 144.96], ['Brisbane, AU', -27.47, 153.03],
-    ['Perth, AU', -31.95, 115.86], ['Auckland, NZ', -36.85, 174.76],
-  ];
+  // Static gazetteer tables, geodesy helpers, orbital shell and backoff policy live in lazy monarr-globe WASM.
 
   // ---- Pure Geodesy & Quaternion Math ----
-  const GlobeMath = {
+  const GM = {
     clamp(v, lo, hi) {
       return v < lo ? lo : v > hi ? hi : v;
     },
     wrapLon(lonDeg) {
       return ((((lonDeg + 180) % 360) + 360) % 360) - 180;
-    },
-    shortestLonDelta(fromDeg, toDeg) {
-      let d = ((toDeg - fromDeg + 540) % 360) - 180;
-      return d < -180 ? d + 360 : d;
     },
     latLonToVec(latDeg, lonDeg) {
       const phi = latDeg * DEG;
@@ -205,92 +134,19 @@
       return out;
     },
     arcHeight(u0, u1) {
-      const theta = Math.acos(this.clamp(this.dot(u0, u1), -1, 1));
-      return this.clamp(0.035 + 0.30 * Math.pow(theta / Math.PI, 0.78), 0.035, 0.36);
+      return gstep(2, u0[0], u0[1], u0[2], u1[0], u1[1], u1[2])[0];
     },
     slerpArcPoint(u0, u1, t, altScale, binormalOffset) {
-      const d = this.clamp(this.dot(u0, u1), -1, 1);
-      let dir;
-      if (d > 0.99995) {
-        dir = this.norm([
-          u0[0] + (u1[0] - u0[0]) * t,
-          u0[1] + (u1[1] - u0[1]) * t,
-          u0[2] + (u1[2] - u0[2]) * t,
-        ]);
-      } else if (d < -0.9995) {
-        const up = Math.abs(u0[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
-        const ortho = this.norm(this.cross(u0, up));
-        const ang = Math.PI * t;
-        dir = [
-          u0[0] * Math.cos(ang) + ortho[0] * Math.sin(ang),
-          u0[1] * Math.cos(ang) + ortho[1] * Math.sin(ang),
-          u0[2] * Math.cos(ang) + ortho[2] * Math.sin(ang),
-        ];
-      } else {
-        const theta = Math.acos(d);
-        const s = Math.sin(theta);
-        const w0 = Math.sin((1 - t) * theta) / s;
-        const w1 = Math.sin(t * theta) / s;
-        dir = [u0[0] * w0 + u1[0] * w1, u0[1] * w0 + u1[1] * w1, u0[2] * w0 + u1[2] * w1];
-      }
-      const lift = Math.sin(Math.PI * t);
-      const r = 1.005 + altScale * lift;
-      let px = dir[0] * r, py = dir[1] * r, pz = dir[2] * r;
-      if (binormalOffset !== 0) {
-        const b = this.cross(u0, u1);
-        const bl = Math.hypot(b[0], b[1], b[2]);
-        if (bl > 1e-4) {
-          const off = binormalOffset * lift;
-          px += (b[0] / bl) * off;
-          py += (b[1] / bl) * off;
-          pz += (b[2] / bl) * off;
-        }
-      }
-      return [px, py, pz];
+      const pt = gstep(3, u0[0], u0[1], u0[2], u1[0], u1[1], u1[2], t, altScale, binormalOffset);
+      return [pt[0], pt[1], pt[2]];
     },
     subsolarDir(epochMs) {
-      const ms = epochMs || Date.now();
-      const d = new Date(ms);
-      const start = Date.UTC(d.getUTCFullYear(), 0, 1);
-      const doy = (ms - start) / 86400000;
-      const decl = -23.44 * Math.cos(((360 / 365) * (doy + 10)) * DEG);
-      const utcHrs = d.getUTCHours() + d.getUTCMinutes() / 60 + d.getUTCSeconds() / 3600;
-      const subLon = (12 - utcHrs) * 15;
-      return this.latLonToVec(decl, subLon);
+      const dir = gstep(1, epochMs || Date.now());
+      return [dir[0], dir[1], dir[2]];
     },
     equalEarth(latDeg, lonDeg) {
-      const A1 = 1.340264, A2 = -0.081106, A3 = 0.000893, A4 = 0.003796;
-      const sinTheta = (Math.sqrt(3) / 2) * Math.sin(latDeg * DEG);
-      const theta = Math.asin(this.clamp(sinTheta, -1, 1));
-      const t2 = theta * theta;
-      const t6 = t2 * t2 * t2;
-      const lam = lonDeg * DEG;
-      const x = (2 * Math.sqrt(3) * lam * Math.cos(theta)) / (3 * (A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2)));
-      const y = theta * (A1 + A2 * t2 + t6 * (A3 + A4 * t2));
-      return [x / 2.75, y / 2.75];
-    },
-    equalEarthInverse(nx, ny) {
-      const x = nx * 2.75;
-      const y = ny * 2.75;
-      if (Math.abs(y) > 1.32) return null;
-      const A1 = 1.340264, A2 = -0.081106, A3 = 0.000893, A4 = 0.003796;
-      let theta = y / A1;
-      for (let i = 0; i < 6; i++) {
-        const t2 = theta * theta;
-        const t6 = t2 * t2 * t2;
-        const f = theta * (A1 + A2 * t2 + t6 * (A3 + A4 * t2)) - y;
-        const df = A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2);
-        theta -= f / (df || 1);
-      }
-      const t2 = theta * theta;
-      const t6 = t2 * t2 * t2;
-      const denom = 2 * Math.sqrt(3) * Math.cos(theta);
-      if (Math.abs(denom) < 1e-5) return null;
-      const lam = (3 * x * (A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2))) / denom;
-      if (Math.abs(lam) > Math.PI) return null;
-      const sinLat = (2 / Math.sqrt(3)) * Math.sin(theta);
-      if (Math.abs(sinLat) > 1) return null;
-      return { lat: Math.asin(sinLat) * RAD, lon: lam * RAD };
+      const xy = gstep(0, latDeg, lonDeg);
+      return [xy[0], xy[1]];
     },
     hashStr(s) {
       let h = 2166136261;
@@ -301,19 +157,7 @@
       return h >>> 0;
     },
     logScore(rateBps) {
-      if (!rateBps || rateBps <= 0) return 0.14;
-      const s = Math.log10(1 + rateBps / 1024) / Math.log10(1 + 100000);
-      return this.clamp(s, 0.16, 1.0);
-    },
-    greatCircleKm(lat1, lon1, lat2, lon2) {
-      const p1 = lat1 * DEG;
-      const p2 = lat2 * DEG;
-      const dp = p2 - p1;
-      const dl = (lon2 - lon1) * DEG;
-      const sp = Math.sin(dp * 0.5);
-      const sl = Math.sin(dl * 0.5);
-      const a = sp * sp + Math.cos(p1) * Math.cos(p2) * sl * sl;
-      return 12742.0 * Math.asin(Math.min(1.0, Math.sqrt(Math.max(0.0, a))));
+      return gstep(6, rateBps || 0)[0];
     },
   };
 
@@ -340,583 +184,212 @@
     return kind || 'Client';
   }
 
-  function themePalette() {
-    const light = document.documentElement.dataset.theme === 'light';
-    return {
-      light,
-      bg: light ? [0.89, 0.92, 0.96] : [0.025, 0.037, 0.062],
-      oceanDay: light ? [0.74, 0.83, 0.92] : [0.043, 0.094, 0.165],
-      oceanNight: light ? [0.62, 0.72, 0.84] : [0.022, 0.048, 0.088],
-      landDay: light ? [0.94, 0.96, 0.99] : [0.165, 0.248, 0.365],
-      landNight: light ? [0.82, 0.87, 0.93] : [0.105, 0.160, 0.242],
-      coastCol: light ? [0.32, 0.44, 0.58] : [0.38, 0.62, 0.86],
-      borderCol: light ? [0.56, 0.65, 0.76] : [0.30, 0.45, 0.63],
-      graticule: light ? [0.46, 0.56, 0.70, 0.22] : [0.22, 0.34, 0.48, 0.22],
-      rim: light ? [0.08, 0.52, 0.82] : [0.22, 0.74, 0.97],
-      subseaCol: light ? [0.05, 0.44, 0.58, 0.34] : [0.10, 0.56, 0.68, 0.36],
-      overlandCol: light ? [0.38, 0.46, 0.56, 0.26] : [0.42, 0.54, 0.70, 0.26],
-      subseaHex2d: light ? 'rgba(14, 116, 144, 0.36)' : 'rgba(34, 180, 210, 0.34)',
-      overlandHex2d: light ? 'rgba(100, 116, 139, 0.28)' : 'rgba(125, 155, 195, 0.26)',
-      satBeamRgb: light ? [0.02, 0.58, 0.85] : [0.45, 0.88, 1.0],
-      satBeamHex2d: light ? '#0284c7' : '#7dd3fc',
-      satDotRgb: light ? [0.06, 0.24, 0.44] : [0.82, 0.94, 1.0],
-      satActiveRgb: light ? [0.01, 0.48, 0.78] : [0.95, 0.99, 1.0],
-      inbound: light ? '#0284c7' : '#38bdf8',
-      outbound: light ? '#d97706' : '#f59e0b',
-      both: light ? '#7c3aed' : '#a78bfa',
-      choked: light ? '#64748b' : '#64748b',
-      ban: '#ef4444',
-      have: light ? '#0d9488' : '#2dd4bf',
-      home: light ? '#0f172a' : '#ffffff',
-      inboundRgb: light ? [0.01, 0.52, 0.78] : [0.22, 0.74, 0.97],
-      outboundRgb: light ? [0.85, 0.47, 0.02] : [0.96, 0.62, 0.04],
-      bothRgb: light ? [0.49, 0.23, 0.93] : [0.65, 0.55, 0.98],
-      chokedRgb: [0.42, 0.50, 0.61],
-      homeRgb: light ? [0.06, 0.09, 0.16] : [1.0, 1.0, 1.0],
-      haveRgb: light ? [0.05, 0.58, 0.53] : [0.18, 0.83, 0.75],
-      banRgb: [0.94, 0.27, 0.27],
-    };
+  const _pal = [0, 1].map((light) => ({
+    light: Boolean(light),
+    bg: light ? [0.89, 0.92, 0.96] : [0.025, 0.037, 0.062],
+    oceanDay: light ? [0.74, 0.83, 0.92] : [0.043, 0.094, 0.165],
+    oceanNight: light ? [0.62, 0.72, 0.84] : [0.022, 0.048, 0.088],
+    landDay: light ? [0.94, 0.96, 0.99] : [0.165, 0.248, 0.365],
+    landNight: light ? [0.82, 0.87, 0.93] : [0.105, 0.160, 0.242],
+    coastCol: light ? [0.32, 0.44, 0.58] : [0.38, 0.62, 0.86],
+    borderCol: light ? [0.56, 0.65, 0.76] : [0.30, 0.45, 0.63],
+    graticule: light ? [0.46, 0.56, 0.70, 0.22] : [0.22, 0.34, 0.48, 0.22],
+    rim: light ? [0.08, 0.52, 0.82] : [0.22, 0.74, 0.97],
+    subseaCol: light ? [0.05, 0.44, 0.58, 0.34] : [0.10, 0.56, 0.68, 0.36],
+    overlandCol: light ? [0.38, 0.46, 0.56, 0.26] : [0.42, 0.54, 0.70, 0.26],
+    subseaHex2d: light ? 'rgba(14, 116, 144, 0.36)' : 'rgba(34, 180, 210, 0.34)',
+    overlandHex2d: light ? 'rgba(100, 116, 139, 0.28)' : 'rgba(125, 155, 195, 0.26)',
+    satBeamRgb: light ? [0.02, 0.58, 0.85] : [0.45, 0.88, 1.0],
+    satBeamHex2d: light ? '#0284c7' : '#7dd3fc',
+    satDotRgb: light ? [0.06, 0.24, 0.44] : [0.82, 0.94, 1.0],
+    satActiveRgb: light ? [0.01, 0.48, 0.78] : [0.95, 0.99, 1.0],
+    inbound: light ? '#0284c7' : '#38bdf8',
+    outbound: light ? '#d97706' : '#f59e0b',
+    both: light ? '#7c3aed' : '#a78bfa',
+    choked: '#64748b',
+    ban: '#ef4444',
+    have: light ? '#0d9488' : '#2dd4bf',
+    home: light ? '#0f172a' : '#ffffff',
+    inboundRgb: light ? [0.01, 0.52, 0.78] : [0.22, 0.74, 0.97],
+    outboundRgb: light ? [0.85, 0.47, 0.02] : [0.96, 0.62, 0.04],
+    bothRgb: light ? [0.49, 0.23, 0.93] : [0.65, 0.55, 0.98],
+    chokedRgb: [0.42, 0.50, 0.61],
+    homeRgb: light ? [0.06, 0.09, 0.16] : [1.0, 1.0, 1.0],
+    haveRgb: light ? [0.05, 0.58, 0.53] : [0.18, 0.83, 0.75],
+    banRgb: [0.94, 0.27, 0.27],
+  }));
+  const themePalette = () => _pal[document.documentElement.dataset.theme === 'light' ? 1 : 0];
+
+  // Load the Rust map, route and camera module only on the globe tab.
+  let geometry;
+  async function loadGeometry() {
+    if (geometry) return;
+    const module = await import('/assets/monarr-globe.js?v=__GLOBE_JS_V__');
+    await module.default({ module_or_path: '/assets/monarr-globe.wasm?v=__GLOBE_WASM_V__' });
+    geometry = module;
   }
 
-  // Parse MWLD binary coastline asset
-  function parseWorldLand(buf) {
-    const dv = new DataView(buf);
-    if (buf.byteLength < 6) return [];
-    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-    if (magic !== 'MWLD') return [];
-    const ringCount = dv.getUint16(4, true);
-    let off = 6;
-    const rings = [];
-    for (let r = 0; r < ringCount && off + 2 <= buf.byteLength; r++) {
-      const ptCount = dv.getUint16(off, true);
-      off += 2;
-      const pts = [];
-      for (let i = 0; i < ptCount && off + 4 <= buf.byteLength; i++) {
-        const lon = dv.getInt16(off, true) / 100;
-        const lat = dv.getInt16(off + 2, true) / 100;
-        off += 4;
-        pts.push([lat, lon]);
-      }
-      if (pts.length >= 2) rings.push(pts);
-    }
-    return rings;
+  async function mapAsset(response) {
+    const limit = 512 * 1024;
+    if (!response?.ok || Number(response.headers.get('Content-Length')) > limit) return null;
+    const buf = await response.arrayBuffer();
+    return buf.byteLength <= limit ? new Uint8Array(buf) : null;
   }
 
-  // Parse MWBD binary country & state borders asset
-  function parseWorldBorders(buf) {
-    const dv = new DataView(buf);
-    if (buf.byteLength < 8) return { intlLines: [], stateLines: [] };
-    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-    if (magic !== 'MWBD') return { intlLines: [], stateLines: [] };
-    let off = 4;
-    const readGroup = () => {
-      if (off + 2 > buf.byteLength) return [];
-      const count = dv.getUint16(off, true);
-      off += 2;
-      const out = [];
-      for (let r = 0; r < count && off + 2 <= buf.byteLength; r++) {
-        const ptCount = dv.getUint16(off, true);
-        off += 2;
-        const pts = [];
-        for (let i = 0; i < ptCount && off + 4 <= buf.byteLength; i++) {
-          const lon = dv.getInt16(off, true) / 100;
-          const lat = dv.getInt16(off + 2, true) / 100;
-          off += 4;
-          pts.push([lat, lon]);
-        }
-        if (pts.length >= 2) out.push(pts);
-      }
-      return out;
-    };
-    const intlLines = readGroup();
-    const stateLines = readGroup();
-    return { intlLines, stateLines };
+  function tuples(data, width) {
+    const out = [];
+    for (let i = 0; i < data.length; i += width) out.push(data.subarray(i, i + width));
+    return out;
   }
 
-  // Parse MWFB v1 global undersea + overland fiber topology binary asset
-  function parseWorldFiber(buf) {
-    const dv = new DataView(buf);
-    if (buf.byteLength < 12) return null;
-    const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-    if (magic !== 'MWFB') return null;
-    const version = dv.getUint16(4, true);
-    if (version !== 1) return null;
-    const nodeCount = dv.getUint16(6, true);
-    const edgeCount = dv.getUint16(8, true);
-    const nameCount = dv.getUint16(10, true);
-    let off = 12;
-    const dec = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
-    const readStr = (len) => {
-      if (len === 0) return '';
-      const slice = new Uint8Array(buf, off, len);
-      off += len;
-      if (dec) return dec.decode(slice);
-      let s = '';
-      for (let i = 0; i < slice.length; i++) s += String.fromCharCode(slice[i]);
-      return s;
-    };
-
-    const cableNames = [];
-    for (let i = 0; i < nameCount && off < buf.byteLength; i++) {
-      const len = dv.getUint8(off++);
-      cableNames.push(readStr(len));
+  // Rust emits [group, count, ...[lat, lon, normalizedX, normalizedY]].
+  function unpackLines(data, visit) {
+    if (!data) return;
+    let i = 0;
+    while (i < data.length) {
+      const kind = data[i++];
+      const count = data[i++];
+      visit(kind, tuples(data.subarray(i, i + 4 * count), 4));
+      i += 4 * count;
     }
-
-    const nodes = [];
-    for (let i = 0; i < nodeCount && off + 6 <= buf.byteLength; i++) {
-      const lon = dv.getInt16(off, true) / 100;
-      const lat = dv.getInt16(off + 2, true) / 100;
-      const kind = dv.getUint8(off + 4);
-      const nlen = dv.getUint8(off + 5);
-      off += 6;
-      const name = readStr(nlen);
-      nodes.push({ lat, lon, kind, name, vec: GlobeMath.latLonToVec(lat, lon) });
-    }
-
-    const edges = [];
-    const adj = Array.from({ length: nodes.length }, () => []);
-    for (let i = 0; i < edgeCount && off + 11 <= buf.byteLength; i++) {
-      const u = dv.getUint16(off, true);
-      const v = dv.getUint16(off + 2, true);
-      const kind = dv.getUint8(off + 4);
-      const nameIdx = dv.getUint16(off + 5, true);
-      const distKm = dv.getUint16(off + 7, true);
-      const ptCount = dv.getUint16(off + 9, true);
-      off += 11;
-      const pts = [];
-      if (u < nodes.length) pts.push([nodes[u].lat, nodes[u].lon]);
-      for (let k = 0; k < ptCount && off + 4 <= buf.byteLength; k++) {
-        const lon = dv.getInt16(off, true) / 100;
-        const lat = dv.getInt16(off + 2, true) / 100;
-        off += 4;
-        pts.push([lat, lon]);
-      }
-      if (v < nodes.length) pts.push([nodes[v].lat, nodes[v].lon]);
-      const eIdx = edges.length;
-      const cableName = cableNames[nameIdx] || '';
-      edges.push({ u, v, kind, name: cableName, distKm, pts });
-      if (u < nodes.length && v < nodes.length && u !== v) {
-        const w = distKm * (kind === 0 ? 1.0 : 1.06);
-        adj[u].push({ to: v, edgeIdx: eIdx, weight: w });
-        adj[v].push({ to: u, edgeIdx: eIdx, weight: w });
-      }
-    }
-    return { nodes, edges, cableNames, adj };
   }
 
-  // ---- Starlink LEO Orbital Constellation Helper ----
+  // ---- Starlink LEO Orbital Constellation Helper (backed by monarr-globe WASM) ----
+  let _geoContinentsCache = [];
+  let _geoCountriesCache = [];
+  let _homePresetsCache = [];
+  let _offlineCitiesCache = [];
+  const _searchOffline = (q) => {
+    const fold = (name) => name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const lq = fold(q), hits = [];
+    for (const [label, lat, lon] of _offlineCitiesCache) {
+      if (fold(label).includes(lq) && hits.push({ label, detail: 'Major City', lat, lon }) >= 6) break;
+    }
+    if (hits.length < 6) {
+      for (const [n, iso, lat, lon] of _geoCountriesCache) {
+        if ((fold(n).includes(lq) || iso.toLowerCase() === lq) && hits.push({ label: `${n}, ${iso}`, detail: 'Country', lat, lon }) >= 8) break;
+      }
+    }
+    return hits;
+  };
   const StarlinkShell = {
-    ORBIT_R: 1.105,
-    INCLINATION: 53.2 * DEG,
     isStarlinkNetwork(label) {
-      return /\bAS14593\b|\bstarlink\b|\bspacex\b/i.test(label || '');
+      return /\b(starlink|spacex|as14593)\b/i.test(label || '');
     },
     computeSatellites(nowSec) {
-      const planes = 6;
-      const perPlane = 6;
-      const inc = this.INCLINATION;
-      const sinI = Math.sin(inc);
-      const cosI = Math.cos(inc);
-      const r = this.ORBIT_R;
+      if (!geometry) return [];
+      const flat = gstep(4, nowSec || 0);
       const sats = [];
-      const phaseSpin = (nowSec || 0) * 0.022;
-      for (let p = 0; p < planes; p++) {
-        const raan = (p * Math.PI) / 3;
-        const cosO = Math.cos(raan);
-        const sinO = Math.sin(raan);
-        for (let s = 0; s < perPlane; s++) {
-          const u = (s * 2 * Math.PI) / perPlane + p * (Math.PI / 6) + phaseSpin;
-          const x0 = Math.cos(u);
-          const su = Math.sin(u);
-          const y0 = su * sinI;
-          const z0 = su * cosI;
-          const ux = x0 * cosO - z0 * sinO;
-          const uy = y0;
-          const uz = x0 * sinO + z0 * cosO;
-          const ll = GlobeMath.vecToLatLon(ux, uy, uz);
-          sats.push({
-            id: `SL-${p + 1}.${s + 1}`,
-            unitVec: [ux, uy, uz],
-            vec: [ux * r, uy * r, uz * r],
-            lat: ll.lat,
-            lon: ll.lon,
-            synth: false,
-          });
-        }
+      for (let i = 0, s = 0; i + 7 < flat.length; i += 8, s++) {
+        const plane = (s / 6) | 0;
+        const slot = s % 6;
+        sats.push({
+          id: `SL-${plane + 1}.${slot + 1}`,
+          unitVec: [flat[i], flat[i + 1], flat[i + 2]],
+          vec: [flat[i + 3], flat[i + 4], flat[i + 5]],
+          lat: flat[i + 6],
+          lon: flat[i + 7],
+          synth: false,
+        });
       }
+      sats._now = nowSec || 0;
       return sats;
     },
     pickOverheadSatellite(sats, targetUnitVec) {
-      let best = null;
-      let bestDot = -1;
-      if (sats && sats.length > 0) {
-        for (let i = 0; i < sats.length; i++) {
-          const d = GlobeMath.dot(sats[i].unitVec, targetUnitVec);
-          if (d > bestDot) {
-            bestDot = d;
-            best = sats[i];
-          }
-        }
-      }
-      if (best && bestDot > 0.90) return best;
-      const u = GlobeMath.norm(targetUnitVec);
-      const ll = GlobeMath.vecToLatLon(u[0], u[1], u[2]);
+      const p = gstep(5, (sats && sats._now) || 0, targetUnitVec[0], targetUnitVec[1], targetUnitVec[2]);
+      const idx = p[0] | 0;
+      const synth = idx < 0;
       return {
-        id: 'SL-ZENITH',
-        unitVec: u,
-        vec: [u[0] * this.ORBIT_R, u[1] * this.ORBIT_R, u[2] * this.ORBIT_R],
-        lat: ll.lat,
-        lon: ll.lon,
-        synth: true,
+        id: synth ? 'SL-ZENITH' : (sats[idx]?.id || 'SL-ZENITH'),
+        unitVec: [p[1], p[2], p[3]],
+        vec: [p[4], p[5], p[6]],
+        lat: p[7],
+        lon: p[8],
+        synth,
       };
     },
   };
 
-  // ---- Shortest-Path Global Fiber Router (Single-Source Dijkstra from Home) ----
+  // Reuse GPU-ready JS views for identical peers. The Rust graph owns the
+  // shortest-path tree and all geographic, distance and topology decisions.
   class FiberRouter {
     constructor(fiber) {
-      this.fiber = fiber;
-      this.ready = Boolean(fiber && fiber.nodes && fiber.nodes.length > 0);
+      this.graph = fiber.graph;
+      this.ready = true;
       this.homeKey = '';
-      this.homeLat = 0;
-      this.homeLon = 0;
-      const n = this.ready ? fiber.nodes.length : 0;
-      this.distToNode = new Float64Array(n);
-      this.prevNode = new Int32Array(n);
-      this.prevEdge = new Int32Array(n);
       this.routeCache = new Map();
     }
 
-    _nearestNodes(lat, lon, maxCount = 6, maxKm = 1800) {
-      const nodes = this.fiber.nodes;
-      const within = [];
-      for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
-        if (Math.abs(n.lat - lat) > maxKm / 90) continue;
-        const d = GlobeMath.greatCircleKm(lat, lon, n.lat, n.lon);
-        if (d <= maxKm) within.push({ idx: i, distKm: d });
-      }
-      if (within.length > 0) {
-        within.sort((a, b) => a.distKm - b.distKm);
-        return within.slice(0, maxCount);
-      }
-      const fallback = [];
-      for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
-        fallback.push({ idx: i, distKm: GlobeMath.greatCircleKm(lat, lon, n.lat, n.lon) });
-      }
-      fallback.sort((a, b) => a.distKm - b.distKm);
-      return fallback.slice(0, Math.min(3, maxCount));
-    }
-
     setHome(lat, lon) {
-      if (!this.ready) return;
-      const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+      const key = lat.toFixed(2) + ',' + lon.toFixed(2);
       if (key === this.homeKey) return;
-      this.homeKey = key;
+      this.routeCache.clear();
+      this.homeKey = this.graph.set_home(lat, lon) ? key : '';
       this.homeLat = lat;
       this.homeLon = lon;
-      this.routeCache.clear();
-
-      const adj = this.fiber.adj;
-      const dist = this.distToNode;
-      const prevN = this.prevNode;
-      const prevE = this.prevEdge;
-      dist.fill(Infinity);
-      prevN.fill(-1);
-      prevE.fill(-1);
-
-      const heap = [];
-      const push = (w, node) => {
-        heap.push([w, node]);
-        let i = heap.length - 1;
-        while (i > 0) {
-          const p = (i - 1) >> 1;
-          if (heap[p][0] <= heap[i][0]) break;
-          const tmp = heap[p];
-          heap[p] = heap[i];
-          heap[i] = tmp;
-          i = p;
-        }
-      };
-      const pop = () => {
-        const top = heap[0];
-        const last = heap.pop();
-        if (heap.length > 0) {
-          heap[0] = last;
-          let i = 0;
-          const len = heap.length;
-          while (true) {
-            let s = i;
-            const l = i * 2 + 1;
-            const r = l + 1;
-            if (l < len && heap[l][0] < heap[s][0]) s = l;
-            if (r < len && heap[r][0] < heap[s][0]) s = r;
-            if (s === i) break;
-            const tmp = heap[i];
-            heap[i] = heap[s];
-            heap[s] = tmp;
-            i = s;
-          }
-        }
-        return top;
-      };
-
-      const seeds = this._nearestNodes(lat, lon, 6, 1800);
-      for (const s of seeds) {
-        const w0 = s.distKm * 1.35;
-        if (w0 < dist[s.idx]) {
-          dist[s.idx] = w0;
-          push(w0, s.idx);
-        }
-      }
-
-      while (heap.length > 0) {
-        const [d, cur] = pop();
-        if (d > dist[cur]) continue;
-        const nbrs = adj[cur];
-        for (let i = 0; i < nbrs.length; i++) {
-          const nb = nbrs[i];
-          const nd = d + nb.weight;
-          if (nd < dist[nb.to]) {
-            dist[nb.to] = nd;
-            prevN[nb.to] = cur;
-            prevE[nb.to] = nb.edgeIdx;
-            push(nd, nb.to);
-          }
-        }
-      }
-    }
-
-    _densify3D(ptsLatLon, r = 1.0045) {
-      const pts3D = [];
-      const cumLen = [];
-      let totalLen = 0;
-      const pushPt = (v) => {
-        const p = [v[0] * r, v[1] * r, v[2] * r];
-        if (pts3D.length > 0) {
-          const prev = pts3D[pts3D.length - 1];
-          const seg = Math.hypot(p[0] - prev[0], p[1] - prev[1], p[2] - prev[2]);
-          if (seg < 1e-5) return;
-          totalLen += seg;
-        }
-        pts3D.push(p);
-        cumLen.push(totalLen);
-      };
-
-      for (let i = 0; i < ptsLatLon.length; i++) {
-        const v1 = GlobeMath.latLonToVec(ptsLatLon[i][0], ptsLatLon[i][1]);
-        if (i === 0) {
-          pushPt(v1);
-          continue;
-        }
-        const v0 = GlobeMath.latLonToVec(ptsLatLon[i - 1][0], ptsLatLon[i - 1][1]);
-        const dot = GlobeMath.clamp(GlobeMath.dot(v0, v1), -1, 1);
-        const theta = Math.acos(dot);
-        const steps = Math.max(1, Math.ceil(theta / (1.5 * DEG)));
-        if (steps === 1) {
-          pushPt(v1);
-        } else {
-          const sinT = Math.sin(theta) || 1;
-          for (let s = 1; s <= steps; s++) {
-            const t = s / steps;
-            const w0 = Math.sin((1 - t) * theta) / sinT;
-            const w1 = Math.sin(t * theta) / sinT;
-            pushPt([
-              v0[0] * w0 + v1[0] * w1,
-              v0[1] * w0 + v1[1] * w1,
-              v0[2] * w0 + v1[2] * w1,
-            ]);
-          }
-        }
-      }
-      return { pts3D, cumLen: new Float32Array(cumLen), totalLen };
-    }
-
-    _directRoute(peerLat, peerLon, directKm) {
-      const ptsLatLon = [[this.homeLat, this.homeLon], [peerLat, peerLon]];
-      const geom = this._densify3D(ptsLatLon, 1.0045);
-      return {
-        ptsLatLon,
-        pts3D: geom.pts3D,
-        cumLen: geom.cumLen,
-        totalLen: geom.totalLen,
-        totalKm: Math.round(directKm),
-        subseaKm: 0,
-        overlandKm: Math.round(directKm),
-        cables: [],
-        landings: [],
-        junctionVecs: [],
-      };
     }
 
     routeTo(peerLat, peerLon, cacheKey) {
-      if (!this.ready) return null;
-      const cKey = cacheKey || `${peerLat.toFixed(2)},${peerLon.toFixed(2)}`;
-      const cached = this.routeCache.get(cKey);
+      if (!this.homeKey) return null;
+      const key = cacheKey || peerLat.toFixed(2) + ',' + peerLon.toFixed(2);
+      const cached = this.routeCache.get(key);
       if (cached) return cached;
-
-      const directKm = GlobeMath.greatCircleKm(this.homeLat, this.homeLon, peerLat, peerLon);
-      let route = null;
-      if (directKm < 160) {
-        route = this._directRoute(peerLat, peerLon, directKm);
-      } else {
-        const ends = this._nearestNodes(peerLat, peerLon, 6, 1800);
-        let bestIdx = -1;
-        let bestCost = Infinity;
-        for (const e of ends) {
-          const d = this.distToNode[e.idx];
-          if (!Number.isFinite(d)) continue;
-          const tot = d + e.distKm * 1.35;
-          if (tot < bestCost) {
-            bestCost = tot;
-            bestIdx = e.idx;
-          }
-        }
-        if (bestIdx < 0 || bestCost > Math.max(4500, directKm * 3.2)) {
-          route = this._directRoute(peerLat, peerLon, directKm);
-        } else {
-          const edgeSeq = [];
-          let cur = bestIdx;
-          while (this.prevEdge[cur] !== -1) {
-            edgeSeq.push({ edgeIdx: this.prevEdge[cur], toNode: cur, fromNode: this.prevNode[cur] });
-            cur = this.prevNode[cur];
-          }
-          edgeSeq.reverse();
-
-          const nodes = this.fiber.nodes;
-          const edges = this.fiber.edges;
-          const startNode = cur;
-          const firstMileKm = GlobeMath.greatCircleKm(this.homeLat, this.homeLon, nodes[startNode].lat, nodes[startNode].lon);
-          const lastMileKm = GlobeMath.greatCircleKm(nodes[bestIdx].lat, nodes[bestIdx].lon, peerLat, peerLon);
-          let subseaKm = 0;
-          let overlandKm = firstMileKm + lastMileKm;
-          const cables = [];
-          const cableSet = new Set();
-          const landings = [];
-          const landingSet = new Set();
-          const junctionVecs = [];
-
-          const ptsLatLon = [[this.homeLat, this.homeLon]];
-          const pushLatLon = (pt) => {
-            const last = ptsLatLon[ptsLatLon.length - 1];
-            if (!last || Math.abs(last[0] - pt[0]) > 1e-4 || Math.abs(last[1] - pt[1]) > 1e-4) {
-              ptsLatLon.push(pt);
-            }
-          };
-
-          if (edgeSeq.length === 0) {
-            pushLatLon([nodes[startNode].lat, nodes[startNode].lon]);
-          } else {
-            for (const step of edgeSeq) {
-              const e = edges[step.edgeIdx];
-              const forward = e.u === step.fromNode;
-              const ePts = e.pts;
-              if (forward) {
-                for (let k = 0; k < ePts.length; k++) pushLatLon(ePts[k]);
-              } else {
-                for (let k = ePts.length - 1; k >= 0; k--) pushLatLon(ePts[k]);
-              }
-              if (e.kind === 0) {
-                subseaKm += e.distKm;
-                if (e.name && !cableSet.has(e.name)) {
-                  cableSet.add(e.name);
-                  cables.push(e.name);
-                }
-                for (const nid of [step.fromNode, step.toNode]) {
-                  const nd = nodes[nid];
-                  if (nd && nd.kind === 0) {
-                    const jKey = `${nd.lat.toFixed(2)},${nd.lon.toFixed(2)}`;
-                    if (!landingSet.has(jKey)) {
-                      landingSet.add(jKey);
-                      if (nd.name) landings.push(nd.name);
-                      junctionVecs.push(nd.vec);
-                    }
-                  }
-                }
-              } else {
-                overlandKm += e.distKm;
-              }
-            }
-          }
-          pushLatLon([peerLat, peerLon]);
-
-          const geom = this._densify3D(ptsLatLon, 1.0045);
-          route = {
-            ptsLatLon,
-            pts3D: geom.pts3D,
-            cumLen: geom.cumLen,
-            totalLen: geom.totalLen,
-            totalKm: Math.round(subseaKm + overlandKm),
-            subseaKm: Math.round(subseaKm),
-            overlandKm: Math.round(overlandKm),
-            cables,
-            landings,
-            junctionVecs,
-          };
-        }
+      const path = this.graph.route(peerLat, peerLon);
+      if (!path) return null;
+      try {
+        const cables = path.cables();
+        const landings = path.landings();
+        const route = {
+          ptsLatLon: tuples(path.coordinates(), 2),
+          pts3D: tuples(path.take_vertices(), 3),
+          cumLen: path.take_lengths(),
+          totalLen: path.total_length,
+          totalKm: path.subsea_km + path.overland_km,
+          subseaKm: path.subsea_km,
+          overlandKm: path.overland_km,
+          cables: cables ? cables.split('\0') : [],
+          landings: landings ? landings.split('\0') : [],
+          junctionVecs: tuples(path.take_junctions(), 3),
+        };
+        if (this.routeCache.size >= 2048) this.routeCache.clear();
+        this.routeCache.set(key, route);
+        return route;
+      } finally {
+        path.free();
       }
-
-      if (this.routeCache.size >= 2048) this.routeCache.clear();
-      this.routeCache.set(cKey, route);
-      return route;
     }
 
     buildHybridPath(route, homeVec, peerVec, homeSat, peerSat) {
-      const fPts = route.pts3D;
-      const beamSegs3D = [];
-      const fullPts3D = [];
-      const fullPtsLatLon = [];
-      const push3D = (pt) => {
-        fullPts3D.push(pt);
-      };
-
+      const fPts = route.pts3D, ll = route.ptsLatLon, beamSegs3D = [], fullPts3D = [], fullPtsLatLon = [];
+      const surf = (v) => [v[0] * 1.006, v[1] * 1.006, v[2] * 1.006];
       const startGround = fPts.length >= 2 ? fPts[1] : fPts[0];
       const endGround = fPts.length >= 2 ? fPts[fPts.length - 2] : fPts[fPts.length - 1];
-      const homeSurface = [homeVec[0] * 1.006, homeVec[1] * 1.006, homeVec[2] * 1.006];
-      const peerSurface = [peerVec[0] * 1.006, peerVec[1] * 1.006, peerVec[2] * 1.006];
-
-      let fibStartIdx = 0;
-      let fibEndIdx = fPts.length - 1;
-
+      const homeSurface = surf(homeVec), peerSurface = surf(peerVec);
+      let fibStart = 0, fibEnd = fPts.length - 1;
       if (homeSat) {
-        push3D(homeSurface);
-        push3D(homeSat.vec);
-        beamSegs3D.push([homeSurface, homeSat.vec]);
-        beamSegs3D.push([homeSat.vec, startGround]);
-        fibStartIdx = fPts.length >= 2 ? 1 : 0;
+        fullPts3D.push(homeSurface, homeSat.vec);
+        beamSegs3D.push([homeSurface, homeSat.vec], [homeSat.vec, startGround]);
+        fibStart = fPts.length >= 2 ? 1 : 0;
         fullPtsLatLon.push([this.homeLat, this.homeLon], [homeSat.lat, homeSat.lon]);
       }
-
-      const llStart = homeSat && route.ptsLatLon.length >= 2 ? 1 : 0;
-      const llEnd = peerSat && route.ptsLatLon.length >= 2 ? route.ptsLatLon.length - 2 : route.ptsLatLon.length - 1;
-      for (let i = llStart; i <= llEnd; i++) {
-        fullPtsLatLon.push(route.ptsLatLon[i]);
-      }
-
-      if (peerSat && fPts.length >= 2) {
-        fibEndIdx = fPts.length - 2;
-      }
-
+      const llStart = homeSat && ll.length >= 2 ? 1 : 0;
+      const llEnd = peerSat && ll.length >= 2 ? ll.length - 2 : ll.length - 1;
+      for (let i = llStart; i <= llEnd; i++) fullPtsLatLon.push(ll[i]);
+      if (peerSat && fPts.length >= 2) fibEnd = fPts.length - 2;
       const fiberPts3D = [];
-      for (let i = fibStartIdx; i <= fibEndIdx; i++) {
-        push3D(fPts[i]);
+      for (let i = fibStart; i <= fibEnd; i++) {
+        fullPts3D.push(fPts[i]);
         fiberPts3D.push(fPts[i]);
       }
-
       if (peerSat) {
-        push3D(peerSat.vec);
-        push3D(peerSurface);
-        beamSegs3D.push([endGround, peerSat.vec]);
-        beamSegs3D.push([peerSat.vec, peerSurface]);
-        fullPtsLatLon.push([peerSat.lat, peerSat.lon], route.ptsLatLon[route.ptsLatLon.length - 1]);
+        fullPts3D.push(peerSat.vec, peerSurface);
+        beamSegs3D.push([endGround, peerSat.vec], [peerSat.vec, peerSurface]);
+        fullPtsLatLon.push([peerSat.lat, peerSat.lon], ll[ll.length - 1]);
       }
-
       const cumLen = new Float32Array(fullPts3D.length);
       let totalLen = 0;
       for (let i = 1; i < fullPts3D.length; i++) {
-        const a = fullPts3D[i - 1];
-        const b = fullPts3D[i];
+        const a = fullPts3D[i - 1], b = fullPts3D[i];
         totalLen += Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
         cumLen[i] = totalLen;
       }
@@ -926,7 +399,7 @@
     samplePolyline3D(pts, cum, totalLen, frac, lateralOff = 0, clampToSurface = true) {
       if (!pts || pts.length === 0) return [0, 0, 0];
       if (pts.length === 1 || totalLen <= 1e-6) return pts[0];
-      const target = GlobeMath.clamp(frac, 0, 1) * totalLen;
+      const target = GM.clamp(frac, 0, 1) * totalLen;
       let lo = 0;
       let hi = cum.length - 1;
       while (lo + 1 < hi) {
@@ -942,7 +415,7 @@
       let px = a[0] + (b[0] - a[0]) * segT;
       let py = a[1] + (b[1] - a[1]) * segT;
       let pz = a[2] + (b[2] - a[2]) * segT;
-      const pos = GlobeMath.norm([px, py, pz]);
+      const pos = GM.norm([px, py, pz]);
       if (clampToSurface) {
         const r = 1.0065;
         px = pos[0] * r;
@@ -951,7 +424,7 @@
       }
       if (lateralOff !== 0) {
         const tan = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-        const latVec = GlobeMath.cross(pos, tan);
+        const latVec = GM.cross(pos, tan);
         const ll = Math.hypot(latVec[0], latVec[1], latVec[2]);
         if (ll > 1e-6) {
           px += (latVec[0] / ll) * lateralOff;
@@ -972,90 +445,43 @@
   function buildEarthMaskCanvas(rings, borders) {
     const W = 4096;
     const H = 2048;
-    const cvs = document.createElement('canvas');
+    const cvs = $el('canvas');
     cvs.width = W;
     cvs.height = H;
     const ctx = cvs.getContext('2d');
-    if (!ctx || !rings || rings.length === 0) return cvs;
-
-    const toX = (lon) => ((lon + 180) / 360) * W;
-    const toY = (lat) => ((90 - lat) / 180) * H;
-
-    ctx.fillStyle = '#000000';
+    if (!ctx || !rings?.length) return cvs;
+    const toX = (lon) => ((lon + 180) / 360) * W, toY = (lat) => ((90 - lat) / 180) * H;
+    ctx.fillStyle = '#000';
     ctx.fillRect(0, 0, W, H);
-
-    // 1. Red channel: crisp filled landmass polygons
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.fillStyle = '#ff0000';
+    ctx.fillStyle = '#f00';
     for (const ring of rings) {
       ctx.beginPath();
-      for (let i = 0; i < ring.length; i++) {
-        const x = toX(ring[i][1]);
-        const y = toY(ring[i][0]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      }
+      ring.forEach((p, i) => ctx[i ? 'lineTo' : 'moveTo'](toX(p[1]), toY(p[0])));
       ctx.closePath();
       ctx.fill();
     }
-    ctx.restore();
-
-    // 2. Green channel: sharp coastline contours (skip antimeridian edge jump)
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    ctx.strokeStyle = '#00ff00';
-    ctx.lineWidth = 2.6;
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    for (const ring of rings) {
-      let prevX = 0;
-      for (let i = 0; i < ring.length; i++) {
-        const x = toX(ring[i][1]);
-        const y = toY(ring[i][0]);
-        if (i === 0 || Math.abs(x - prevX) > W * 0.5) {
-          ctx.moveTo(x, y);
-        } else {
-          ctx.lineTo(x, y);
-        }
-        prevX = x;
-      }
-    }
-    ctx.stroke();
-    ctx.restore();
-
-    // 3. Blue channel: international borders (bright) + US/CA state lines (subtle)
-    const strokeLines = (lines, color, lineWidth) => {
-      if (!lines || lines.length === 0) return;
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.strokeStyle = color;
-      ctx.lineWidth = lineWidth;
-      ctx.lineJoin = 'round';
-      ctx.lineCap = 'round';
+    const strokeLines = (lines, color, lw) => {
+      if (!lines?.length) return;
+      ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.lineJoin = ctx.lineCap = 'round';
       ctx.beginPath();
       for (const line of lines) {
-        let prevX = 0;
+        let px = 0;
         for (let i = 0; i < line.length; i++) {
-          const x = toX(line[i][1]);
-          const y = toY(line[i][0]);
-          if (i === 0 || Math.abs(x - prevX) > W * 0.5) {
-            ctx.moveTo(x, y);
-          } else {
-            ctx.lineTo(x, y);
-          }
-          prevX = x;
+          const x = toX(line[i][1]), y = toY(line[i][0]);
+          ctx[!i || Math.abs(x - px) > W * 0.5 ? 'moveTo' : 'lineTo'](x, y);
+          px = x;
         }
       }
       ctx.stroke();
-      ctx.restore();
     };
+    strokeLines(rings, '#0f0', 2.6);
     if (borders) {
-      strokeLines(borders.stateLines, 'rgba(0,0,255,0.42)', 1.25);
-      strokeLines(borders.intlLines, '#0000ff', 2.0);
+      strokeLines(borders.stateLines, 'rgba(0,0,255,.42)', 1.25);
+      strokeLines(borders.intlLines, '#00f', 2);
     }
-
+    ctx.restore();
     return cvs;
   }
 
@@ -1089,9 +515,9 @@
     }
 
     _prog(vs, fs) {
-      const gl = this.gl;
-      const vsh = this._compile(gl.VERTEX_SHADER, vs);
-      const fsh = this._compile(gl.FRAGMENT_SHADER, fs);
+      const gl = this.gl, v = '#version 300 es\n';
+      const vsh = this._compile(gl.VERTEX_SHADER, v + vs);
+      const fsh = this._compile(gl.FRAGMENT_SHADER, v + 'precision highp float;' + fs);
       const p = gl.createProgram();
       gl.attachShader(p, vsh);
       gl.attachShader(p, fsh);
@@ -1158,7 +584,7 @@
         const lat = -90 + (180 * i) / latSteps;
         for (let j = 0; j <= lonSteps; j++) {
           const lon = -180 + (360 * j) / lonSteps;
-          const v = GlobeMath.latLonToVec(lat, lon);
+          const v = GM.latLonToVec(lat, lon);
           sPos.push(v[0], v[1], v[2]);
         }
       }
@@ -1185,286 +611,58 @@
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sIdx), gl.STATIC_DRAW);
 
       // 2. Earth equirectangular mask texture (Land / Coast / Country Borders)
-      const maskCanvas = buildEarthMaskCanvas(this.rings, this.borders);
       this.earthTex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, this.earthTex);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, maskCanvas);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, buildEarthMaskCanvas(this.rings, this.borders));
+      for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.REPEAT], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]]) {
+        gl.texParameteri(gl.TEXTURE_2D, k, v);
+      }
       gl.generateMipmap(gl.TEXTURE_2D);
       const aniso = gl.getExtension('EXT_texture_filter_anisotropic');
-      if (aniso) {
-        const maxA = gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-        gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, maxA || 4));
-      }
+      if (aniso) gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 4));
 
+      const uLocs = (prog, names) => {
+        const out = {};
+        for (const k of names.split(',')) out[k] = gl.getUniformLocation(prog, 'u_' + k);
+        return out;
+      };
+      const bindAttr = (specs, stride = 0, div = 0) => {
+        for (const [i, n, off] of specs) {
+          gl.enableVertexAttribArray(i);
+          gl.vertexAttribPointer(i, n, gl.FLOAT, false, stride, off);
+          if (div) gl.vertexAttribDivisor(i, div);
+        }
+      };
       this.sphereProg = this._prog(
-        `#version 300 es
-         layout(location=0) in vec3 a_pos;
-         uniform mat4 u_mvp;
-         uniform mat4 u_model;
-         out vec3 v_local;
-         out vec3 v_world;
-         void main() {
-           v_local = a_pos;
-           v_world = (u_model * vec4(a_pos, 1.0)).xyz;
-           gl_Position = u_mvp * vec4(a_pos, 1.0);
-         }`,
-        `#version 300 es
-         precision highp float;
-         in vec3 v_local;
-         in vec3 v_world;
-         uniform sampler2D u_earthTex;
-         uniform vec3 u_sun;
-         uniform float u_useTerm;
-         uniform float u_showBorders;
-         uniform vec3 u_oceanDay;
-         uniform vec3 u_oceanNight;
-         uniform vec3 u_landDay;
-         uniform vec3 u_landNight;
-         uniform vec3 u_coastCol;
-         uniform vec3 u_borderCol;
-         uniform vec3 u_rim;
-         uniform vec4 u_grat;
-         out vec4 fragColor;
-         void main() {
-           vec3 n = normalize(v_local);
-           vec3 wn = normalize(v_world);
-           float lat = asin(clamp(n.y, -1.0, 1.0));
-           float lon = atan(-n.z, n.x);
-           vec2 uv = vec2(fract(lon / 6.28318530718 + 0.5), clamp(0.5 - lat / 3.14159265359, 0.001, 0.999));
-
-           vec3 mask = texture(u_earthTex, uv).rgb;
-           float land = smoothstep(0.28, 0.65, mask.r);
-           float coast = mask.g;
-           float border = mask.b * u_showBorders;
-
-           float sunDot = dot(n, normalize(u_sun));
-           float dayMix = u_useTerm > 0.5 ? smoothstep(-0.22, 0.26, sunDot) : 0.78;
-
-           vec3 ocean = mix(u_oceanNight, u_oceanDay, dayMix);
-           vec3 landCol = mix(u_landNight, u_landDay, dayMix);
-           vec3 col = mix(ocean, landCol, land);
-
-           // Country & state borders over landmasses
-           col = mix(col, u_borderCol, clamp(border * land * mix(0.62, 0.92, dayMix), 0.0, 0.90));
-
-           // Crisp coastline highlight
-           col = mix(col, u_coastCol, clamp(coast * mix(0.58, 0.92, dayMix), 0.0, 0.95));
-
-           // Subtle ocean specular sheen from camera-aligned key light
-           vec3 keyDir = normalize(vec3(-0.35, 0.45, 0.82));
-           vec3 halfVec = normalize(keyDir + vec3(0.0, 0.0, 1.0));
-           float spec = (1.0 - land) * pow(max(dot(wn, halfVec), 0.0), 30.0) * 0.06;
-           col += u_rim * spec;
-
-           // Anti-aliased 30-degree cartographic graticule (ocean-only so borders stay clean)
-           float gLat = abs(fract(lat / 0.52359877 + 0.5) - 0.5);
-           float gLon = abs(fract(lon / 0.52359877 + 0.5) - 0.5);
-           float fwLat = max(fwidth(lat / 0.52359877), 0.002);
-           float fwLon = max(fwidth(lon / 0.52359877), 0.002);
-           float lLat = 1.0 - smoothstep(0.0, fwLat * 1.35, gLat);
-           float lLon = 1.0 - smoothstep(0.0, fwLon * 1.35, gLon);
-           float gLine = max(lLat, lLon) * (1.0 - land);
-           col = mix(col, u_grat.rgb, gLine * u_grat.a);
-
-           // Subtle solar terminator twilight band
-           if (u_useTerm > 0.5) {
-             float twi = exp(-pow(sunDot * 7.5, 2.0)) * 0.07;
-             col += u_rim * twi;
-           }
-
-           // Tight atmospheric Fresnel limb on front face
-           float fresnel = pow(1.0 - clamp(wn.z, 0.0, 1.0), 4.4);
-           col += u_rim * fresnel * 0.30;
-           fragColor = vec4(col, 1.0);
-         }`
+        `layout(location=0)in vec3 a_pos;uniform mat4 u_mvp,u_model;out vec3 v_local,v_world;void main(){v_local=a_pos;v_world=(u_model*vec4(a_pos,1.)).xyz;gl_Position=u_mvp*vec4(a_pos,1.);}`,
+        `in vec3 v_local,v_world;uniform sampler2D u_earthTex;uniform vec3 u_sun,u_oceanDay,u_oceanNight,u_landDay,u_landNight,u_coastCol,u_borderCol,u_rim;uniform float u_useTerm,u_showBorders;uniform vec4 u_grat;out vec4 fragColor;void main(){vec3 n=normalize(v_local),wn=normalize(v_world);float lat=asin(clamp(n.y,-1.,1.)),lon=atan(-n.z,n.x);vec2 uv=vec2(fract(lon/6.28318530718+.5),clamp(.5-lat/3.14159265359,.001,.999));vec3 mask=texture(u_earthTex,uv).rgb;float land=smoothstep(.28,.65,mask.r),coast=mask.g,border=mask.b*u_showBorders,sunDot=dot(n,normalize(u_sun)),dayMix=u_useTerm>.5?smoothstep(-.22,.26,sunDot):.78;vec3 col=mix(mix(u_oceanNight,u_oceanDay,dayMix),mix(u_landNight,u_landDay,dayMix),land);col=mix(col,u_borderCol,clamp(border*land*mix(.62,.92,dayMix),0.,.9));col=mix(col,u_coastCol,clamp(coast*mix(.58,.92,dayMix),0.,.95));vec3 hv=normalize(normalize(vec3(-.35,.45,.82))+vec3(0.,0.,1.));col+=u_rim*((1.-land)*pow(max(dot(wn,hv),0.),30.)*.06);float gLat=abs(fract(lat/.52359877+.5)-.5),gLon=abs(fract(lon/.52359877+.5)-.5),fLat=max(fwidth(lat/.52359877),.002),fLon=max(fwidth(lon/.52359877),.002);col=mix(col,u_grat.rgb,max(1.-smoothstep(0.,fLat*1.35,gLat),1.-smoothstep(0.,fLon*1.35,gLon))*(1.-land)*u_grat.a);if(u_useTerm>.5)col+=u_rim*(exp(-pow(sunDot*7.5,2.))*.07);fragColor=vec4(col+u_rim*pow(1.-clamp(wn.z,0.,1.),4.4)*.3,1.);}`
       );
-      this.uSphere = {
-        mvp: gl.getUniformLocation(this.sphereProg, 'u_mvp'),
-        model: gl.getUniformLocation(this.sphereProg, 'u_model'),
-        earthTex: gl.getUniformLocation(this.sphereProg, 'u_earthTex'),
-        sun: gl.getUniformLocation(this.sphereProg, 'u_sun'),
-        useTerm: gl.getUniformLocation(this.sphereProg, 'u_useTerm'),
-        showBorders: gl.getUniformLocation(this.sphereProg, 'u_showBorders'),
-        oceanDay: gl.getUniformLocation(this.sphereProg, 'u_oceanDay'),
-        oceanNight: gl.getUniformLocation(this.sphereProg, 'u_oceanNight'),
-        landDay: gl.getUniformLocation(this.sphereProg, 'u_landDay'),
-        landNight: gl.getUniformLocation(this.sphereProg, 'u_landNight'),
-        coastCol: gl.getUniformLocation(this.sphereProg, 'u_coastCol'),
-        borderCol: gl.getUniformLocation(this.sphereProg, 'u_borderCol'),
-        rim: gl.getUniformLocation(this.sphereProg, 'u_rim'),
-        grat: gl.getUniformLocation(this.sphereProg, 'u_grat'),
-      };
+      this.uSphere = uLocs(this.sphereProg, 'mvp,model,earthTex,sun,useTerm,showBorders,oceanDay,oceanNight,landDay,landNight,coastCol,borderCol,rim,grat');
 
-      // 3. Outer Atmosphere Halo Program (back-sphere additive scatter)
       this.haloProg = this._prog(
-        `#version 300 es
-         layout(location=0) in vec3 a_pos;
-         uniform mat4 u_mvp;
-         uniform mat4 u_model;
-         out vec3 v_world;
-         void main() {
-           vec3 p = a_pos * 1.068;
-           v_world = normalize((u_model * vec4(a_pos, 1.0)).xyz);
-           gl_Position = u_mvp * vec4(p, 1.0);
-         }`,
-        `#version 300 es
-         precision highp float;
-         in vec3 v_world;
-         uniform vec3 u_rim;
-         out vec4 fragColor;
-         void main() {
-           float intensity = pow(clamp(0.72 - v_world.z, 0.0, 1.0), 3.4);
-           fragColor = vec4(u_rim, intensity * 0.22);
-         }`
+        `layout(location=0)in vec3 a_pos;uniform mat4 u_mvp,u_model;out vec3 v_world;void main(){v_world=normalize((u_model*vec4(a_pos,1.)).xyz);gl_Position=u_mvp*vec4(a_pos*1.068,1.);}`,
+        `in vec3 v_world;uniform vec3 u_rim;out vec4 fragColor;void main(){fragColor=vec4(u_rim,pow(clamp(.72-v_world.z,0.,1.),3.4)*.22);}`
       );
-      this.uHalo = {
-        mvp: gl.getUniformLocation(this.haloProg, 'u_mvp'),
-        model: gl.getUniformLocation(this.haloProg, 'u_model'),
-        rim: gl.getUniformLocation(this.haloProg, 'u_rim'),
-      };
+      this.uHalo = uLocs(this.haloProg, 'mvp,model,rim');
 
-      // 4. Camera-Facing Anti-Aliased Arc Ribbon Program
       this.arcProg = this._prog(
-        `#version 300 es
-         layout(location=0) in vec3 a_p0;
-         layout(location=1) in vec3 a_p1;
-         layout(location=2) in vec2 a_uv;
-         layout(location=3) in float a_width;
-         layout(location=4) in vec4 a_col;
-         uniform mat4 u_mvp;
-         uniform vec2 u_res;
-         out vec4 v_col;
-         out float v_side;
-         out float v_hw;
-         void main() {
-           vec4 c0 = u_mvp * vec4(a_p0, 1.0);
-           vec4 c1 = u_mvp * vec4(a_p1, 1.0);
-           vec2 s0 = (c0.xy / max(c0.w, 0.001)) * u_res * 0.5;
-           vec2 s1 = (c1.xy / max(c1.w, 0.001)) * u_res * 0.5;
-           vec2 seg = s1 - s0;
-           float segLen = length(seg);
-           vec2 fwd = segLen > 0.001 ? seg / segLen : vec2(1.0, 0.0);
-           vec2 perp = vec2(-fwd.y, fwd.x);
-           vec4 c = mix(c0, c1, a_uv.x);
-           float pad = a_width + 1.0;
-           vec2 pxOff = perp * (a_uv.y * pad) * (2.0 / u_res);
-           gl_Position = c + vec4(pxOff * c.w, 0.0, 0.0);
-           v_col = a_col;
-           v_side = a_uv.y;
-           v_hw = a_width;
-         }`,
-        `#version 300 es
-         precision highp float;
-         in vec4 v_col;
-         in float v_side;
-         in float v_hw;
-         out vec4 fragColor;
-         void main() {
-           float distPx = abs(v_side) * (v_hw + 1.0);
-           float aa = 1.0 - smoothstep(max(0.0, v_hw - 0.55), v_hw + 0.85, distPx);
-           if (aa <= 0.01) discard;
-           fragColor = vec4(v_col.rgb, v_col.a * aa);
-         }`
+        `layout(location=0)in vec3 a_p0;layout(location=1)in vec3 a_p1;layout(location=2)in vec2 a_uv;layout(location=3)in float a_width;layout(location=4)in vec4 a_col;uniform mat4 u_mvp;uniform vec2 u_res;out vec4 v_col;out float v_side,v_hw;void main(){vec4 c0=u_mvp*vec4(a_p0,1.),c1=u_mvp*vec4(a_p1,1.);vec2 s0=(c0.xy/max(c0.w,.001))*u_res*.5,s1=(c1.xy/max(c1.w,.001))*u_res*.5,seg=s1-s0;float l=length(seg);vec2 f=l>.001?seg/l:vec2(1.,0.),p=vec2(-f.y,f.x),px=p*(a_uv.y*(a_width+1.))*(2./u_res);vec4 c=mix(c0,c1,a_uv.x);gl_Position=c+vec4(px*c.w,0.,0.);v_col=a_col;v_side=a_uv.y;v_hw=a_width;}`,
+        `in vec4 v_col;in float v_side,v_hw;out vec4 fragColor;void main(){float d=abs(v_side)*(v_hw+1.),aa=1.-smoothstep(max(0.,v_hw-.55),v_hw+.85,d);if(aa<=.01)discard;fragColor=vec4(v_col.rgb,v_col.a*aa);}`
       );
-      this.uArc = {
-        mvp: gl.getUniformLocation(this.arcProg, 'u_mvp'),
-        res: gl.getUniformLocation(this.arcProg, 'u_res'),
-      };
+      this.uArc = uLocs(this.arcProg, 'mvp,res');
 
       this.arcVao = gl.createVertexArray();
       this.arcVbo = gl.createBuffer();
       gl.bindVertexArray(this.arcVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.arcVbo);
-      const arcStride = 13 * 4;
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, arcStride, 0);
-      gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, arcStride, 12);
-      gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 2, gl.FLOAT, false, arcStride, 24);
-      gl.enableVertexAttribArray(3);
-      gl.vertexAttribPointer(3, 1, gl.FLOAT, false, arcStride, 32);
-      gl.enableVertexAttribArray(4);
-      gl.vertexAttribPointer(4, 4, gl.FLOAT, false, arcStride, 36);
+      bindAttr([[0,3,0],[1,3,12],[2,2,24],[3,1,32],[4,4,36]], 52);
 
-      // 5. Instanced SDF Nodes / Pulses / Ripples
       this.nodeProg = this._prog(
-        `#version 300 es
-         layout(location=0) in vec2 a_quad;
-         layout(location=1) in vec3 a_center;
-         layout(location=2) in float a_size;
-         layout(location=3) in vec4 a_col;
-         layout(location=4) in float a_kind; // 0=dot, 1=ring/ripple, 2=home
-         uniform mat4 u_mvp;
-         uniform mat4 u_model;
-         uniform vec2 u_res;
-         out vec2 v_uv;
-         out vec4 v_col;
-         out float v_kind;
-         out float v_vis;
-         void main() {
-           vec4 w = u_model * vec4(a_center, 1.0);
-           float isOrbit = step(1.04, length(a_center));
-           float surfVis = smoothstep(0.04, 0.16, w.z);
-           float orbVis = w.z >= 0.0 ? 1.0 : smoothstep(0.99, 1.03, length(w.xy));
-           v_vis = mix(surfVis, orbVis, isOrbit);
-           vec4 clip = u_mvp * vec4(a_center, 1.0);
-           vec2 px = a_quad * a_size * 2.0 / u_res;
-           gl_Position = clip + vec4(px * clip.w, 0.0, 0.0);
-           v_uv = a_quad;
-           v_col = a_col;
-           v_kind = a_kind;
-         }`,
-        `#version 300 es
-         precision highp float;
-         in vec2 v_uv;
-         in vec4 v_col;
-         in float v_kind;
-         in float v_vis;
-         out vec4 fragColor;
-         void main() {
-           if (v_vis <= 0.01) discard;
-           float d = length(v_uv);
-           if (d > 1.0) discard;
-           float alpha = 0.0;
-           vec3 rgb = v_col.rgb;
-           if (v_kind < 0.5) {
-             float core = 1.0 - smoothstep(0.30, 0.50, d);
-             float halo = (1.0 - smoothstep(0.35, 1.0, d)) * 0.48;
-             alpha = (core + halo) * v_col.a;
-             rgb = mix(rgb, vec3(1.0), core * 0.35);
-           } else if (v_kind < 1.5) {
-             float ring = exp(-pow((d - 0.72) * 7.5, 2.0));
-             alpha = ring * v_col.a;
-           } else if (v_kind < 2.5) {
-             float core = 1.0 - smoothstep(0.24, 0.42, d);
-             float ring = exp(-pow((d - 0.74) * 6.5, 2.0)) * 0.78;
-             alpha = (core + ring) * v_col.a;
-           } else {
-             vec2 p = abs(v_uv);
-             float bus = (1.0 - smoothstep(0.14, 0.22, p.x)) * (1.0 - smoothstep(0.20, 0.28, p.y));
-             float boom = (1.0 - smoothstep(0.86, 0.94, p.x)) * (1.0 - smoothstep(0.03, 0.08, p.y));
-             float wingX = smoothstep(0.22, 0.28, p.x) * (1.0 - smoothstep(0.88, 0.96, p.x));
-             float wingY = 1.0 - smoothstep(0.13, 0.21, p.y);
-             float wings = wingX * wingY;
-             float glow = (1.0 - smoothstep(0.15, 0.78, d)) * 0.28;
-             float shape = max(bus, max(wings * 0.92, boom * 0.75));
-             alpha = clamp(shape + glow, 0.0, 1.0) * v_col.a;
-             rgb = mix(rgb, vec3(1.0), bus * 0.45);
-           }
-           fragColor = vec4(rgb, alpha * v_vis);
-         }`
+        `layout(location=0)in vec2 a_quad;layout(location=1)in vec3 a_center;layout(location=2)in float a_size;layout(location=3)in vec4 a_col;layout(location=4)in float a_kind;uniform mat4 u_mvp,u_model;uniform vec2 u_res;out vec2 v_uv;out vec4 v_col;out float v_kind,v_vis;void main(){vec4 w=u_model*vec4(a_center,1.);float io=step(1.04,length(a_center));v_vis=mix(smoothstep(.04,.16,w.z),w.z>=0.?1.:smoothstep(.99,1.03,length(w.xy)),io);vec4 clip=u_mvp*vec4(a_center,1.);gl_Position=clip+vec4((a_quad*a_size*2./u_res)*clip.w,0.,0.);v_uv=a_quad;v_col=a_col;v_kind=a_kind;}`,
+        `in vec2 v_uv;in vec4 v_col;in float v_kind,v_vis;out vec4 fragColor;void main(){if(v_vis<=.01)discard;float d=length(v_uv);if(d>1.)discard;float a=0.;vec3 rgb=v_col.rgb;if(v_kind<.5){float c=1.-smoothstep(.3,.5,d);a=(c+(1.-smoothstep(.35,1.,d))*.48)*v_col.a;rgb=mix(rgb,vec3(1.),c*.35);}else if(v_kind<1.5){a=exp(-pow((d-.72)*7.5,2.))*v_col.a;}else if(v_kind<2.5){a=((1.-smoothstep(.24,.42,d))+exp(-pow((d-.74)*6.5,2.))*.78)*v_col.a;}else{vec2 p=abs(v_uv);float bus=(1.-smoothstep(.14,.22,p.x))*(1.-smoothstep(.2,.28,p.y)),boom=(1.-smoothstep(.86,.94,p.x))*(1.-smoothstep(.03,.08,p.y)),wings=smoothstep(.22,.28,p.x)*(1.-smoothstep(.88,.96,p.x))*(1.-smoothstep(.13,.21,p.y));a=clamp(max(bus,max(wings*.92,boom*.75))+(1.-smoothstep(.15,.78,d))*.28,0.,1.)*v_col.a;rgb=mix(rgb,vec3(1.),bus*.45);}fragColor=vec4(rgb,a*v_vis);}`
       );
-      this.uNode = {
-        mvp: gl.getUniformLocation(this.nodeProg, 'u_mvp'),
-        model: gl.getUniformLocation(this.nodeProg, 'u_model'),
-        res: gl.getUniformLocation(this.nodeProg, 'u_res'),
-      };
+      this.uNode = uLocs(this.nodeProg, 'mvp,model,res');
 
       this.nodeVao = gl.createVertexArray();
       gl.bindVertexArray(this.nodeVao);
@@ -1472,74 +670,22 @@
       this.qVbo = qVbo;
       gl.bindBuffer(gl.ARRAY_BUFFER, qVbo);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      bindAttr([[0, 2, 0]]);
 
       this.nodeInstVbo = gl.createBuffer();
       gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeInstVbo);
-      const stride = 9 * 4;
-      gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 0);
-      gl.vertexAttribDivisor(1, 1);
-      gl.enableVertexAttribArray(2);
-      gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 12);
-      gl.vertexAttribDivisor(2, 1);
-      gl.enableVertexAttribArray(3);
-      gl.vertexAttribPointer(3, 4, gl.FLOAT, false, stride, 16);
-      gl.vertexAttribDivisor(3, 1);
-      gl.enableVertexAttribArray(4);
-      gl.vertexAttribPointer(4, 1, gl.FLOAT, false, stride, 32);
-      gl.vertexAttribDivisor(4, 1);
+      bindAttr([[1,3,0],[2,1,12],[3,4,16],[4,1,32]], 36, 1);
 
-      // 6. Global Undersea & Overland Fiberoptic Cable Network (Static GL_LINES)
       this.fiberProg = this._prog(
-        `#version 300 es
-         layout(location=0) in vec3 a_pos;
-         layout(location=1) in float a_kind;
-         uniform mat4 u_mvp;
-         uniform mat4 u_model;
-         out float v_kind;
-         out float v_vis;
-         void main() {
-           vec4 w = u_model * vec4(a_pos, 1.0);
-           v_vis = smoothstep(-0.02, 0.14, w.z);
-           v_kind = a_kind;
-           gl_Position = u_mvp * vec4(a_pos, 1.0);
-         }`,
-        `#version 300 es
-         precision highp float;
-         in float v_kind;
-         in float v_vis;
-         uniform vec4 u_subseaCol;
-         uniform vec4 u_overlandCol;
-         uniform float u_showSubsea;
-         uniform float u_showOverland;
-         out vec4 fragColor;
-         void main() {
-           if (v_vis <= 0.01) discard;
-           float isLand = step(0.5, v_kind);
-           float visFlag = mix(u_showSubsea, u_showOverland, isLand);
-           if (visFlag <= 0.5) discard;
-           vec4 col = mix(u_subseaCol, u_overlandCol, isLand);
-           fragColor = vec4(col.rgb, col.a * v_vis);
-         }`
+        `layout(location=0)in vec3 a_pos;layout(location=1)in float a_kind;uniform mat4 u_mvp,u_model;out float v_kind,v_vis;void main(){v_vis=smoothstep(-.02,.14,(u_model*vec4(a_pos,1.)).z);v_kind=a_kind;gl_Position=u_mvp*vec4(a_pos,1.);}`,
+        `in float v_kind,v_vis;uniform vec4 u_subseaCol,u_overlandCol;uniform float u_showSubsea,u_showOverland;out vec4 fragColor;void main(){if(v_vis<=.01)discard;float il=step(.5,v_kind);if(mix(u_showSubsea,u_showOverland,il)<=.5)discard;vec4 col=mix(u_subseaCol,u_overlandCol,il);fragColor=vec4(col.rgb,col.a*v_vis);}`
       );
-      this.uFiber = {
-        mvp: gl.getUniformLocation(this.fiberProg, 'u_mvp'),
-        model: gl.getUniformLocation(this.fiberProg, 'u_model'),
-        subseaCol: gl.getUniformLocation(this.fiberProg, 'u_subseaCol'),
-        overlandCol: gl.getUniformLocation(this.fiberProg, 'u_overlandCol'),
-        showSubsea: gl.getUniformLocation(this.fiberProg, 'u_showSubsea'),
-        showOverland: gl.getUniformLocation(this.fiberProg, 'u_showOverland'),
-      };
+      this.uFiber = uLocs(this.fiberProg, 'mvp,model,subseaCol,overlandCol,showSubsea,showOverland');
       this.fiberVao = gl.createVertexArray();
       this.fiberVbo = gl.createBuffer();
       gl.bindVertexArray(this.fiberVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.fiberVbo);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 16, 0);
-      gl.enableVertexAttribArray(1);
-      gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 16, 12);
+      bindAttr([[0, 3, 0], [1, 1, 12]], 16);
 
       gl.bindVertexArray(null);
     }
@@ -1551,42 +697,11 @@
         this.fiberVertCount = 0;
         return;
       }
-      const verts = [];
-      const r = 1.0018;
-      const pushSeg = (a, b, kind) => {
-        verts.push(a[0] * r, a[1] * r, a[2] * r, kind, b[0] * r, b[1] * r, b[2] * r, kind);
-      };
-      for (let ei = 0; ei < fiber.edges.length; ei++) {
-        const e = fiber.edges[ei];
-        const pts = e.pts;
-        const kind = e.kind === 0 ? 0.0 : 1.0;
-        for (let i = 0; i < pts.length - 1; i++) {
-          const v0 = GlobeMath.latLonToVec(pts[i][0], pts[i][1]);
-          const v1 = GlobeMath.latLonToVec(pts[i + 1][0], pts[i + 1][1]);
-          const dot = GlobeMath.clamp(GlobeMath.dot(v0, v1), -1, 1);
-          const theta = Math.acos(dot);
-          const steps = Math.max(1, Math.ceil(theta / (2.0 * DEG)));
-          if (steps === 1) {
-            pushSeg(v0, v1, kind);
-          } else {
-            const sinT = Math.sin(theta) || 1;
-            let prev = v0;
-            for (let s = 1; s <= steps; s++) {
-              const t = s / steps;
-              const w0 = Math.sin((1 - t) * theta) / sinT;
-              const w1 = Math.sin(t * theta) / sinT;
-              const cur = [
-                v0[0] * w0 + v1[0] * w1,
-                v0[1] * w0 + v1[1] * w1,
-                v0[2] * w0 + v1[2] * w1,
-              ];
-              pushSeg(prev, cur, kind);
-              prev = cur;
-            }
-          }
-        }
+      const arr = fiber.graph.vertices();
+      if (!arr) {
+        this.fiberVertCount = 0;
+        return;
       }
-      const arr = new Float32Array(verts);
       this.fiberVertCount = arr.length / 4;
       gl.bindBuffer(gl.ARRAY_BUFFER, this.fiberVbo);
       gl.bufferData(gl.ARRAY_BUFFER, arr, gl.STATIC_DRAW);
@@ -1600,23 +715,15 @@
       const h = this.canvas.height;
       if (w <= 0 || h <= 0) return;
 
-      const pal = scene.palette;
+      const pal = scene.palette, uM = (l, v) => gl.uniformMatrix4fv(l, false, v), u3 = (l, v) => gl.uniform3fv(l, v), u4 = (l, v) => gl.uniform4fv(l, v), u1 = (l, v) => gl.uniform1f(l, v);
       gl.viewport(0, 0, w, h);
       gl.clearColor(pal.bg[0], pal.bg[1], pal.bg[2], 1.0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-      const model = GlobeMath.quatToMat4(scene.quat);
-      const view = new Float32Array([
-        1, 0, 0, 0,
-        0, 1, 0, 0,
-        0, 0, 1, 0,
-        0, 0, -scene.dist, 1,
-      ]);
-      const proj = GlobeMath.perspective(38 * DEG, w / h, 0.1, 20.0);
-      const mv = GlobeMath.mulMat4(view, model);
-      const mvp = GlobeMath.mulMat4(proj, mv);
+      const model = GM.quatToMat4(scene.quat);
+      const view = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-scene.dist,1]);
+      const mvp = GM.mulMat4(GM.perspective(38 * DEG, w / h, 0.1, 20.0), GM.mulMat4(view, model));
 
-      // 1. Outer atmospheric halo (back-face sphere slightly enlarged)
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
       gl.disable(gl.DEPTH_TEST);
@@ -1624,12 +731,11 @@
       gl.cullFace(gl.FRONT);
       gl.useProgram(this.haloProg);
       gl.bindVertexArray(this.sphereVao);
-      gl.uniformMatrix4fv(this.uHalo.mvp, false, mvp);
-      gl.uniformMatrix4fv(this.uHalo.model, false, model);
-      gl.uniform3fv(this.uHalo.rim, pal.rim);
+      uM(this.uHalo.mvp, mvp);
+      uM(this.uHalo.model, model);
+      u3(this.uHalo.rim, pal.rim);
       gl.drawElements(gl.TRIANGLES, this.sphereIdxCount, gl.UNSIGNED_SHORT, 0);
 
-      // 2. Main Earth Sphere (Land, Coastlines, Ocean, Graticule, Solar Terminator)
       gl.enable(gl.DEPTH_TEST);
       gl.depthMask(true);
       gl.cullFace(gl.BACK);
@@ -1639,22 +745,16 @@
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.earthTex);
       gl.uniform1i(this.uSphere.earthTex, 0);
-      gl.uniformMatrix4fv(this.uSphere.mvp, false, mvp);
-      gl.uniformMatrix4fv(this.uSphere.model, false, model);
-      gl.uniform3fv(this.uSphere.sun, scene.sunDir);
-      gl.uniform1f(this.uSphere.useTerm, scene.useTerminator ? 1.0 : 0.0);
-      gl.uniform1f(this.uSphere.showBorders, scene.showBorders ? 1.0 : 0.0);
-      gl.uniform3fv(this.uSphere.oceanDay, pal.oceanDay);
-      gl.uniform3fv(this.uSphere.oceanNight, pal.oceanNight);
-      gl.uniform3fv(this.uSphere.landDay, pal.landDay);
-      gl.uniform3fv(this.uSphere.landNight, pal.landNight);
-      gl.uniform3fv(this.uSphere.coastCol, pal.coastCol);
-      gl.uniform3fv(this.uSphere.borderCol, pal.borderCol);
-      gl.uniform3fv(this.uSphere.rim, pal.rim);
-      gl.uniform4fv(this.uSphere.grat, pal.graticule);
+      uM(this.uSphere.mvp, mvp);
+      uM(this.uSphere.model, model);
+      u1(this.uSphere.useTerm, scene.useTerminator ? 1 : 0);
+      u1(this.uSphere.showBorders, scene.showBorders ? 1 : 0);
+      for (const [k, v] of [['sun', scene.sunDir], ['oceanDay', pal.oceanDay], ['oceanNight', pal.oceanNight], ['landDay', pal.landDay], ['landNight', pal.landNight], ['coastCol', pal.coastCol], ['borderCol', pal.borderCol], ['rim', pal.rim]]) {
+        u3(this.uSphere[k], v);
+      }
+      u4(this.uSphere.grat, pal.graticule);
       gl.drawElements(gl.TRIANGLES, this.sphereIdxCount, gl.UNSIGNED_SHORT, 0);
 
-      // 2b. Global Undersea & Overland Fiberoptic Cable Network
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
@@ -1662,35 +762,33 @@
       if (this.fiberVertCount > 0 && (scene.showSubsea || scene.showOverland)) {
         gl.useProgram(this.fiberProg);
         gl.bindVertexArray(this.fiberVao);
-        gl.uniformMatrix4fv(this.uFiber.mvp, false, mvp);
-        gl.uniformMatrix4fv(this.uFiber.model, false, model);
-        gl.uniform4fv(this.uFiber.subseaCol, pal.subseaCol);
-        gl.uniform4fv(this.uFiber.overlandCol, pal.overlandCol);
-        gl.uniform1f(this.uFiber.showSubsea, scene.showSubsea ? 1.0 : 0.0);
-        gl.uniform1f(this.uFiber.showOverland, scene.showOverland ? 1.0 : 0.0);
+        uM(this.uFiber.mvp, mvp);
+        uM(this.uFiber.model, model);
+        u4(this.uFiber.subseaCol, pal.subseaCol);
+        u4(this.uFiber.overlandCol, pal.overlandCol);
+        u1(this.uFiber.showSubsea, scene.showSubsea ? 1 : 0);
+        u1(this.uFiber.showOverland, scene.showOverland ? 1 : 0);
         gl.drawArrays(gl.LINES, 0, this.fiberVertCount);
       }
 
-      // 3. Geodesic Arc / Fiber Ribbons (depth-tested against sphere, depthMask false)
       if (scene.arcVerts.length > 0) {
         gl.useProgram(this.arcProg);
         gl.bindVertexArray(this.arcVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.arcVbo);
         gl.bufferData(gl.ARRAY_BUFFER, scene.arcVerts, gl.DYNAMIC_DRAW);
-        gl.uniformMatrix4fv(this.uArc.mvp, false, mvp);
+        uM(this.uArc.mvp, mvp);
         gl.uniform2f(this.uArc.res, w, h);
         gl.drawArrays(gl.TRIANGLES, 0, scene.arcVerts.length / 13);
       }
 
-      // 4. Nodes, Pulses & Ripples (Instanced)
       if (scene.nodeData.length > 0) {
         gl.disable(gl.DEPTH_TEST);
         gl.useProgram(this.nodeProg);
         gl.bindVertexArray(this.nodeVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, this.nodeInstVbo);
         gl.bufferData(gl.ARRAY_BUFFER, scene.nodeData, gl.DYNAMIC_DRAW);
-        gl.uniformMatrix4fv(this.uNode.mvp, false, mvp);
-        gl.uniformMatrix4fv(this.uNode.model, false, model);
+        uM(this.uNode.mvp, mvp);
+        uM(this.uNode.model, model);
         gl.uniform2f(this.uNode.res, w, h);
         gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, scene.nodeData.length / 9);
       }
@@ -1704,7 +802,7 @@
       const w = this.canvas.width;
       const h = this.canvas.height;
       if (!w || !h) return null;
-      const rot = GlobeMath.quatRotateVec(scene.quat, vec3);
+      const rot = GM.quatRotateVec(scene.quat, vec3);
       if (rot[2] <= 0.05) return null;
       const f = 1 / Math.tan(19 * DEG);
       const aspect = w / h;
@@ -1712,7 +810,7 @@
       if (zCam >= -0.05) return null;
       const ndcX = (rot[0] * f / aspect) / -zCam;
       const ndcY = (rot[1] * f) / -zCam;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = getDpr();
       return {
         x: ((ndcX + 1) * 0.5) * (w / dpr),
         y: ((1 - ndcY) * 0.5) * (h / dpr),
@@ -1721,24 +819,15 @@
     }
 
     unprojectScreen(cssX, cssY, scene) {
-      const w = this.canvas.width;
-      const h = this.canvas.height;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const ndcX = ((cssX * dpr) / w) * 2 - 1;
-      const ndcY = 1 - ((cssY * dpr) / h) * 2;
-      const f = 1 / Math.tan(19 * DEG);
-      const aspect = w / h;
-      const rayDir = GlobeMath.norm([(ndcX * aspect) / f, ndcY / f, -1]);
-      const origin = [0, 0, scene.dist];
-      const b = GlobeMath.dot(origin, rayDir);
-      const c = GlobeMath.dot(origin, origin) - 1.0;
-      const disc = b * b - c;
+      const w = this.canvas.width, h = this.canvas.height, dpr = getDpr();
+      const ndcX = ((cssX * dpr) / w) * 2 - 1, ndcY = 1 - ((cssY * dpr) / h) * 2;
+      const f = 1 / Math.tan(19 * DEG), rayDir = GM.norm([(ndcX * (w / h)) / f, ndcY / f, -1]);
+      const origin = [0, 0, scene.dist], b = GM.dot(origin, rayDir), disc = b * b - (GM.dot(origin, origin) - 1);
       if (disc < 0) return null;
       const t = -b - Math.sqrt(disc);
       if (t < 0) return null;
-      const hitCam = [origin[0] + rayDir[0] * t, origin[1] + rayDir[1] * t, origin[2] + rayDir[2] * t];
-      const local = GlobeMath.quatRotateVec(GlobeMath.quatConjugate(scene.quat), hitCam);
-      return GlobeMath.vecToLatLon(local[0], local[1], local[2]);
+      const local = GM.quatRotateVec(GM.quatConjugate(scene.quat), [origin[0] + rayDir[0] * t, origin[1] + rayDir[1] * t, origin[2] + rayDir[2] * t]);
+      return GM.vecToLatLon(local[0], local[1], local[2]);
     }
   }
 
@@ -1767,7 +856,7 @@
 
     project2D(lat, lon, w, h) {
       const { cx, cy, scale } = this._mapLayout(w, h);
-      const [nx, ny] = GlobeMath.equalEarth(lat, lon);
+      const [nx, ny] = GM.equalEarth(lat, lon);
       return { x: cx + nx * scale, y: cy - ny * scale };
     }
 
@@ -1776,36 +865,27 @@
       const { cx, cy, scale } = this._mapLayout(rect.width, rect.height);
       const nx = (cssX - cx) / scale;
       const ny = (cy - cssY) / scale;
-      return GlobeMath.equalEarthInverse(nx, ny);
+      const point = geometry.unproject(nx, ny);
+      return point ? { lat: point[0], lon: point[1] } : null;
     }
 
     render(scene, items, homeAnchor) {
       const ctx = this.ctx;
       if (!ctx) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = this.canvas.width / dpr;
-      const h = this.canvas.height / dpr;
+      const dpr = getDpr(), w = this.canvas.width / dpr, h = this.canvas.height / dpr;
       if (w <= 0 || h <= 0) return;
 
       ctx.save();
       ctx.scale(dpr, dpr);
-      const pal = scene.palette;
+      const pal = scene.palette, { cx, cy, scale } = this._mapLayout(w, h);
       ctx.fillStyle = pal.light ? '#e4ebf3' : '#070b12';
       ctx.fillRect(0, 0, w, h);
+      const mapPoint = point => ({ x: cx + point[2] * scale, y: cy - point[3] * scale });
+      const stepTo = (lat, lon, mv) => { const p = this.project2D(lat, lon, w, h); ctx[mv ? 'moveTo' : 'lineTo'](p.x, p.y); };
 
-      const { scale } = this._mapLayout(w, h);
-
-      // Equal Earth ocean oval
       ctx.beginPath();
-      for (let lat = -90; lat <= 90; lat += 4) {
-        const p = this.project2D(lat, 180, w, h);
-        if (lat === -90) ctx.moveTo(p.x, p.y);
-        else ctx.lineTo(p.x, p.y);
-      }
-      for (let lat = 90; lat >= -90; lat -= 4) {
-        const p = this.project2D(lat, -180, w, h);
-        ctx.lineTo(p.x, p.y);
-      }
+      for (let lat = -90; lat <= 90; lat += 4) stepTo(lat, 180, lat === -90);
+      for (let lat = 90; lat >= -90; lat -= 4) stepTo(lat, -180, false);
       ctx.closePath();
       ctx.fillStyle = pal.light ? '#c7d6e6' : '#0b1422';
       ctx.fill();
@@ -1813,25 +893,11 @@
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      // Clip to oval and draw 30-degree graticule + filled landmasses + coastlines
       ctx.save();
       ctx.clip();
-
       ctx.beginPath();
-      for (let lat = -60; lat <= 60; lat += 30) {
-        for (let lon = -180; lon <= 180; lon += 6) {
-          const p = this.project2D(lat, lon, w, h);
-          if (lon === -180) ctx.moveTo(p.x, p.y);
-          else ctx.lineTo(p.x, p.y);
-        }
-      }
-      for (let lon = -150; lon <= 150; lon += 30) {
-        for (let lat = -90; lat <= 90; lat += 6) {
-          const p = this.project2D(lat, lon, w, h);
-          if (lat === -90) ctx.moveTo(p.x, p.y);
-          else ctx.lineTo(p.x, p.y);
-        }
-      }
+      for (let lat = -60; lat <= 60; lat += 30) for (let lon = -180; lon <= 180; lon += 6) stepTo(lat, lon, lon === -180);
+      for (let lon = -150; lon <= 150; lon += 30) for (let lat = -90; lat <= 90; lat += 6) stepTo(lat, lon, lat === -90);
       ctx.strokeStyle = pal.light ? 'rgba(100,116,139,0.22)' : 'rgba(56,92,132,0.22)';
       ctx.lineWidth = 0.7;
       ctx.stroke();
@@ -1841,7 +907,7 @@
       for (const ring of this.rings) {
         ctx.beginPath();
         for (let i = 0; i < ring.length; i++) {
-          const p = this.project2D(ring[i][0], ring[i][1], w, h);
+          const p = mapPoint(ring[i]);
           if (i === 0) ctx.moveTo(p.x, p.y);
           else ctx.lineTo(p.x, p.y);
         }
@@ -1849,208 +915,100 @@
         ctx.fill();
       }
 
-      // Country & state borders
-      if (scene.showBorders && this.borders) {
-        const drawBorderSet = (lines, color, lw) => {
-          if (!lines || lines.length === 0) return;
-          ctx.beginPath();
-          for (const line of lines) {
-            let prevX = 0;
-            for (let i = 0; i < line.length; i++) {
-              const p = this.project2D(line[i][0], line[i][1], w, h);
-              if (i === 0 || Math.abs(p.x - prevX) > scale * 0.8) ctx.moveTo(p.x, p.y);
-              else ctx.lineTo(p.x, p.y);
-              prevX = p.x;
-            }
+      const strokePts = (lines, color, lw) => {
+        if (!lines || lines.length === 0) return;
+        ctx.beginPath();
+        for (const line of lines) {
+          let prevX = 0;
+          for (let i = 0; i < line.length; i++) {
+            const p = mapPoint(line[i]);
+            if (i === 0 || Math.abs(p.x - prevX) > scale * 0.8) ctx.moveTo(p.x, p.y);
+            else ctx.lineTo(p.x, p.y);
+            prevX = p.x;
           }
-          ctx.strokeStyle = color;
-          ctx.lineWidth = lw;
-          ctx.stroke();
-        };
-        drawBorderSet(this.borders.stateLines, pal.light ? 'rgba(100,116,139,0.22)' : 'rgba(100,140,185,0.24)', 0.6);
-        drawBorderSet(this.borders.intlLines, pal.light ? 'rgba(71,85,105,0.45)' : 'rgba(120,165,215,0.52)', 0.85);
-      }
-
-      // Crisp coastlines
-      ctx.beginPath();
-      for (const ring of this.rings) {
-        let prevX = 0;
-        for (let i = 0; i < ring.length; i++) {
-          const p = this.project2D(ring[i][0], ring[i][1], w, h);
-          if (i === 0 || Math.abs(p.x - prevX) > scale * 0.8) {
-            ctx.moveTo(p.x, p.y);
-          } else {
-            ctx.lineTo(p.x, p.y);
-          }
-          prevX = p.x;
         }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.stroke();
+      };
+      if (scene.showBorders && this.borders) {
+        strokePts(this.borders.stateLines, pal.light ? 'rgba(100,116,139,0.22)' : 'rgba(100,140,185,0.24)', 0.6);
+        strokePts(this.borders.intlLines, pal.light ? 'rgba(71,85,105,0.45)' : 'rgba(120,165,215,0.52)', 0.85);
       }
-      ctx.strokeStyle = pal.light ? 'rgba(51,65,85,0.65)' : 'rgba(98,162,224,0.72)';
-      ctx.lineWidth = 1.0;
-      ctx.stroke();
-
-      // Global undersea & overland fiberoptic cable backdrop
-      if (this.fiber && this.fiber.edges && (scene.showSubsea || scene.showOverland)) {
-        const strokeFiberKind = (kindVal, strokeStyle, lw) => {
-          ctx.beginPath();
-          for (const e of this.fiber.edges) {
-            if (e.kind !== kindVal) continue;
-            const pts = e.pts;
-            let prevX = 0;
-            for (let i = 0; i < pts.length; i++) {
-              const p = this.project2D(pts[i][0], pts[i][1], w, h);
-              if (i === 0 || Math.abs(p.x - prevX) > scale * 0.8) {
-                ctx.moveTo(p.x, p.y);
-              } else {
-                ctx.lineTo(p.x, p.y);
-              }
-              prevX = p.x;
-            }
-          }
-          ctx.strokeStyle = strokeStyle;
-          ctx.lineWidth = lw;
-          ctx.stroke();
-        };
-        if (scene.showSubsea) strokeFiberKind(0, pal.subseaHex2d, 0.85);
-        if (scene.showOverland) strokeFiberKind(1, pal.overlandHex2d, 0.75);
+      strokePts(this.rings, pal.light ? 'rgba(51,65,85,0.65)' : 'rgba(98,162,224,0.72)', 1.0);
+      if (this.fiber && this.fiber.edges) {
+        if (scene.showSubsea) strokePts(this.fiber.edges.filter((e) => e.kind === 0).map((e) => e.pts), pal.subseaHex2d, 0.85);
+        if (scene.showOverland) strokePts(this.fiber.edges.filter((e) => e.kind === 1).map((e) => e.pts), pal.overlandHex2d, 0.75);
       }
       ctx.restore();
 
+      const dot2 = (x, y, r, col, a, stroke, lw) => {
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.globalAlpha = a;
+        if (stroke) { ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.stroke(); }
+        else { ctx.fillStyle = col; ctx.fill(); }
+      };
       const hp = this.project2D(homeAnchor.lat, homeAnchor.lon, w, h);
       const nowSec = performance.now() * 0.001;
+      const strokeArc = (col, it, dim) => { ctx.strokeStyle = col; ctx.globalAlpha = it.alpha * dim; ctx.lineWidth = it.width; ctx.stroke(); };
       for (const it of items) {
-        const pp = this.project2D(it.lat, it.lon, w, h);
-        const dim = scene.selectedKey && scene.selectedKey !== it.key ? 0.14 : 1.0;
+        const pp = this.project2D(it.lat, it.lon, w, h), dim = scene.selectedKey && scene.selectedKey !== it.key ? 0.14 : 1;
+        const doPulse = !scene.reducedMotion && it.pulseDir !== 0 && !it.isClusterIdle;
+        const phase = doPulse ? (nowSec * it.pulseSpeed + it.phaseOffset) % 1 : 0;
         if (it.showArc) {
-          const routePts =
-            scene.routeMode === 'fiber' && it.hybrid && it.hybrid.fullPtsLatLon
-              ? it.hybrid.fullPtsLatLon
-              : scene.routeMode === 'fiber' && it.route && it.route.ptsLatLon
-              ? it.route.ptsLatLon
-              : null;
-          if (routePts && routePts.length >= 2) {
-            const pts2 = [];
-            const cum2 = [0];
+          const routePts = scene.routeMode === 'fiber' ? (it.hybrid?.fullPtsLatLon || it.route?.ptsLatLon) : null;
+          if (routePts?.length >= 2) {
+            const pts2 = [], cum2 = [0];
             let prevP = null;
             for (const ll of routePts) {
               const pt = this.project2D(ll[0], ll[1], w, h);
-              const prevLen = cum2[cum2.length - 1];
               const jump = prevP && Math.abs(pt.x - prevP.x) > scale * 0.8;
-              const seg = prevP && !jump ? Math.hypot(pt.x - prevP.x, pt.y - prevP.y) : 0;
               pts2.push({ x: pt.x, y: pt.y, jump: Boolean(jump) });
-              if (pts2.length > 1) cum2.push(prevLen + seg);
+              if (pts2.length > 1) cum2.push(cum2[cum2.length - 1] + (prevP && !jump ? Math.hypot(pt.x - prevP.x, pt.y - prevP.y) : 0));
               prevP = pt;
             }
             ctx.beginPath();
-            for (let i = 0; i < pts2.length; i++) {
-              if (i === 0 || pts2[i].jump) ctx.moveTo(pts2[i].x, pts2[i].y);
-              else ctx.lineTo(pts2[i].x, pts2[i].y);
-            }
-            ctx.strokeStyle = it.hybrid ? pal.satBeamHex2d : it.colorHex;
-            ctx.globalAlpha = it.alpha * dim;
-            ctx.lineWidth = it.width;
-            ctx.stroke();
-
+            pts2.forEach((pt, i) => ctx[i === 0 || pt.jump ? 'moveTo' : 'lineTo'](pt.x, pt.y));
+            strokeArc(it.hybrid ? pal.satBeamHex2d : it.colorHex, it, dim);
             const total2 = cum2[cum2.length - 1];
-            if (!scene.reducedMotion && it.pulseDir !== 0 && !it.isClusterIdle && total2 > 2) {
-              const phase = (nowSec * it.pulseSpeed + it.phaseOffset) % 1;
-              const t = it.pulseDir > 0 ? phase : 1 - phase;
-              const target = t * total2;
-              let lo = 0;
-              let hi = cum2.length - 1;
-              while (lo + 1 < hi) {
-                const mid = (lo + hi) >> 1;
-                if (cum2[mid] <= target) lo = mid;
-                else hi = mid;
-              }
-              const span = cum2[hi] - cum2[lo];
-              const st = span > 0 ? (target - cum2[lo]) / span : 0;
-              const px = pts2[lo].x + (pts2[hi].x - pts2[lo].x) * st;
-              const py = pts2[lo].y + (pts2[hi].y - pts2[lo].y) * st;
-              ctx.beginPath();
-              ctx.arc(px, py, 2.6, 0, Math.PI * 2);
-              ctx.fillStyle = it.colorHex;
-              ctx.globalAlpha = 0.95 * dim;
-              ctx.fill();
+            if (doPulse && total2 > 2) {
+              const target = (it.pulseDir > 0 ? phase : 1 - phase) * total2;
+              let lo = 0, hi = cum2.length - 1;
+              while (lo + 1 < hi) { const m = (lo + hi) >> 1; if (cum2[m] <= target) lo = m; else hi = m; }
+              const span = cum2[hi] - cum2[lo], st = span > 0 ? (target - cum2[lo]) / span : 0;
+              dot2(pts2[lo].x + (pts2[hi].x - pts2[lo].x) * st, pts2[lo].y + (pts2[hi].y - pts2[lo].y) * st, 2.6, it.colorHex, 0.95 * dim);
             }
           } else {
-            const mx = (hp.x + pp.x) * 0.5;
-            const my = (hp.y + pp.y) * 0.5 - Math.hypot(pp.x - hp.x, pp.y - hp.y) * 0.18;
-            ctx.beginPath();
-            ctx.moveTo(hp.x, hp.y);
-            ctx.quadraticCurveTo(mx, my, pp.x, pp.y);
-            ctx.strokeStyle = it.colorHex;
-            ctx.globalAlpha = it.alpha * dim;
-            ctx.lineWidth = it.width;
-            ctx.stroke();
-
-            if (!scene.reducedMotion && it.pulseDir !== 0 && !it.isClusterIdle) {
-              const phase = (nowSec * it.pulseSpeed + it.phaseOffset) % 1;
-              const t = it.pulseDir > 0 ? 1 - phase : phase;
-              const omt = 1 - t;
-              const px = omt * omt * hp.x + 2 * omt * t * mx + t * t * pp.x;
-              const py = omt * omt * hp.y + 2 * omt * t * my + t * t * pp.y;
-              ctx.beginPath();
-              ctx.arc(px, py, 2.6, 0, Math.PI * 2);
-              ctx.fillStyle = it.colorHex;
-              ctx.globalAlpha = 0.95 * dim;
-              ctx.fill();
+            const mx = (hp.x + pp.x) * 0.5, my = (hp.y + pp.y) * 0.5 - Math.hypot(pp.x - hp.x, pp.y - hp.y) * 0.18;
+            ctx.beginPath(); ctx.moveTo(hp.x, hp.y); ctx.quadraticCurveTo(mx, my, pp.x, pp.y);
+            strokeArc(it.colorHex, it, dim);
+            if (doPulse) {
+              const t = it.pulseDir > 0 ? 1 - phase : phase, o = 1 - t;
+              dot2(o * o * hp.x + 2 * o * t * mx + t * t * pp.x, o * o * hp.y + 2 * o * t * my + t * t * pp.y, 2.6, it.colorHex, 0.95 * dim);
             }
           }
         }
-        ctx.beginPath();
-        ctx.arc(pp.x, pp.y, it.nodeSize * 0.5, 0, Math.PI * 2);
-        ctx.fillStyle = it.colorHex;
-        ctx.globalAlpha = (it.isCluster ? 0.94 : 0.88) * dim;
-        ctx.fill();
+        dot2(pp.x, pp.y, it.nodeSize * 0.5, it.colorHex, (it.isCluster ? 0.94 : 0.88) * dim);
       }
 
-      // Starlink LEO satellites (2D projection — scaled solar-wing icons)
       if (scene.showSatellites && scene.starlinkSats) {
         const drawSat2D = (sp, active) => {
-          const wingSpan = active ? 8.0 : 5.5;
-          const wingH = active ? 3.2 : 2.4;
-          const busR = active ? 3.2 : 2.2;
+          const ws = active ? 8 : 5.5, wh = active ? 3.2 : 2.4, br = active ? 3.2 : 2.2, a = active ? 0.98 : 0.86;
           const col = active ? pal.satBeamHex2d : (pal.light ? '#0f3b66' : '#bae6fd');
-          ctx.globalAlpha = active ? 0.98 : 0.86;
+          ctx.globalAlpha = a;
           ctx.fillStyle = col;
-          ctx.fillRect(sp.x - wingSpan, sp.y - wingH * 0.5, wingSpan - busR * 0.7, wingH);
-          ctx.fillRect(sp.x + busR * 0.7, sp.y - wingH * 0.5, wingSpan - busR * 0.7, wingH);
-          ctx.beginPath();
-          ctx.arc(sp.x, sp.y, busR, 0, Math.PI * 2);
-          ctx.fill();
-          if (active) {
-            ctx.beginPath();
-            ctx.arc(sp.x, sp.y, 9.5, 0, Math.PI * 2);
-            ctx.strokeStyle = pal.satBeamHex2d;
-            ctx.lineWidth = 1.4;
-            ctx.stroke();
-          }
+          ctx.fillRect(sp.x - ws, sp.y - wh * 0.5, ws - br * 0.7, wh);
+          ctx.fillRect(sp.x + br * 0.7, sp.y - wh * 0.5, ws - br * 0.7, wh);
+          dot2(sp.x, sp.y, br, col, a);
+          if (active) dot2(sp.x, sp.y, 9.5, pal.satBeamHex2d, a, true, 1.4);
         };
-        for (const sat of scene.starlinkSats) {
-          const sp = this.project2D(sat.lat, sat.lon, w, h);
-          const active = Boolean(scene.activeSatIds && scene.activeSatIds.has(sat.id));
-          drawSat2D(sp, active);
-        }
-        if (scene.activeSats) {
-          for (const sat of scene.activeSats) {
-            if (!sat.synth) continue;
-            drawSat2D(this.project2D(sat.lat, sat.lon, w, h), true);
-          }
-        }
+        for (const sat of scene.starlinkSats) drawSat2D(this.project2D(sat.lat, sat.lon, w, h), scene.activeSatIds?.has(sat.id));
+        for (const sat of (scene.activeSats || [])) if (sat.synth) drawSat2D(this.project2D(sat.lat, sat.lon, w, h), true);
       }
 
-      // Home beacon
-      ctx.globalAlpha = 1.0;
-      ctx.beginPath();
-      ctx.arc(hp.x, hp.y, 5, 0, Math.PI * 2);
-      ctx.fillStyle = pal.home;
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(hp.x, hp.y, 9 + Math.sin(nowSec * 3) * 2, 0, Math.PI * 2);
-      ctx.strokeStyle = pal.inbound;
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
+      dot2(hp.x, hp.y, 5, pal.home, 1);
+      dot2(hp.x, hp.y, 9 + Math.sin(nowSec * 3) * 2, pal.inbound, 1, true, 1.6);
 
       ctx.restore();
     }
@@ -2069,114 +1027,29 @@
       this.fiberRouter = null;
       this.landLoaded = false;
 
-      this.mode = 'live'; // live | timelapse | cumulative
-      this.proj = '3d'; // 3d | 2d
-      this.routeMode = 'fiber'; // fiber | arc
-      this.backendFilter = 'all'; // all | qbittorrent | <instance_id> | transmission
-      this.dirFilter = 'all'; // all | feeding_us | we_feed | choked
-      this.hashFilter = '';
-      this.cumLens = 'net'; // net | sources | destinations
-      this.historyRange = '24h';
-      this.layers = {
-        subseaCables: true,
-        overlandCables: true,
-        satellites: true,
-        homeStarlink: false,
-        borders: true,
-        geoLabels: true,
-        pulses: true,
-        ripples: true,
-        idleTethers: true,
-        clusters: true,
-        terminator: true,
-        labels: true,
-      };
-      this.privacyMask = document.documentElement?.dataset?.incognito === 'true';
-      this._armedBanToken = null;
-      this._armedBanTimer = 0;
+      Object.assign(this, {
+        mode: 'live', proj: '3d', routeMode: 'fiber', backendFilter: 'all', dirFilter: 'all', hashFilter: '', cumLens: 'net', historyRange: '24h',
+        layers: { subseaCables: true, overlandCables: true, satellites: true, homeStarlink: false, borders: true, geoLabels: true, pulses: true, ripples: true, idleTethers: true, clusters: true, terminator: true, labels: true },
+        privacyMask: document.documentElement?.dataset?.incognito === 'true',
+        _armedBanToken: null, _armedBanTimer: 0, autoOrbit: false,
+        reducedMotion: Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches),
+        dropPinMode: false, homeDraft: false, _initialHomeSnapped: false, _homeFarSide: null,
+        _searchDebounce: 0, _liveUiTimer: 0, _liveNeedsFullSync: false,
+        centerLat: 40.71, centerLon: -74.01, dist: 3.2, quat: GM.quatForTarget(40.71, -74.01), camera: null,
+        home: { lat: 40.71, lon: -74.01, label: 'Local Node', configured: false },
+        atlas: null, backends: [], torrents: [], stats: {}, livePeers: new Map(), replayRing: [], livePaused: false, replayIdx: -1,
+        timelapse: null, tlIndex: 0, tlPlaying: false, tlSpeed: 1, tlLastStep: 0, cumulative: null, ripples: [],
+        selectedKey: null, hoverKey: null, tableOpen: false, settingsOpen: false, renderedItems: [],
+        glRenderer: null, c2dRenderer: null, use2DFallback: false, _glCtxCanvas: null, _onGlContextLost: null, _onGlContextRestored: null,
+        _lifecycleGen: 0, _boundSection: null, _boundStage: null, _globalListenersBound: false, _mountPromise: null,
+        _stageRect: null, _overlayRect: null, _stageObserver: null, _hoverRaf: 0, _pendingHover: null, _labelWidthCache: new Map(),
+        _dirty: true, _hasActivePulses: false, _lastThemeLight: null, _lastTermBucket: -1,
+        _wsReconnectTimer: null, _wsStableTimer: 0, _wsAttempt: 0, _wsOpened: false, _wsStopReason: null, _wsDeferred: false, _wsGen: 0,
+      });
       if (typeof MutationObserver !== 'undefined' && document.documentElement) {
-        this._incognitoObserver = new MutationObserver(() => {
-          const active = document.documentElement.dataset.incognito === 'true';
-          this.setPrivacyMask(active);
-        });
-        this._incognitoObserver.observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ['data-incognito'],
-        });
+        this._incognitoObserver = new MutationObserver(() => this.setPrivacyMask(document.documentElement.dataset.incognito === 'true'));
+        this._incognitoObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-incognito'] });
       }
-      this.autoOrbit = false;
-      this.reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-      this.dropPinMode = false;
-      this.atlasBannerDismissed = false;
-      this._initialHomeSnapped = false;
-      this._homeFarSide = null;
-      this._searchDebounce = 0;
-      this._liveUiTimer = 0;
-      this._liveNeedsFullSync = false;
-
-      // North-up camera state (centerLat/centerLon -> quat)
-      this.centerLat = 40.71;
-      this.centerLon = -74.01;
-      this.velLat = 0;
-      this.velLon = 0;
-      this.dist = 3.2;
-      this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
-      this.flyAnim = null;
-
-      // Data state
-      this.home = { lat: 40.71, lon: -74.01, label: 'Local Node', configured: false };
-      this.atlas = null;
-      this.backends = [];
-      this.torrents = [];
-      this.stats = {};
-      this.livePeers = new Map();
-      this.replayRing = [];
-      this.livePaused = false;
-      this.replayIdx = -1;
-
-      this.timelapse = null;
-      this.tlIndex = 0;
-      this.tlPlaying = false;
-      this.tlSpeed = 1;
-      this.tlLastStep = 0;
-
-      this.cumulative = null;
-      this.ripples = [];
-      this.selectedKey = null;
-      this.hoverKey = null;
-      this.tableOpen = false;
-      this.settingsOpen = false;
-
-      this.renderedItems = [];
-      this.glRenderer = null;
-      this.c2dRenderer = null;
-      this.use2DFallback = false;
-      this._glCtxCanvas = null;
-      this._onGlContextLost = null;
-      this._onGlContextRestored = null;
-      this._everMounted = false;
-      this._lifecycleGen = 0;
-      this._boundSection = null;
-      this._boundStage = null;
-      this._globalListenersBound = false;
-      this._mountPromise = null;
-      this._stageRect = null;
-      this._overlayRect = null;
-      this._stageObserver = null;
-      this._hoverRaf = 0;
-      this._pendingHover = null;
-      this._labelWidthCache = new Map();
-      this._dirty = true;
-      this._hasActivePulses = false;
-      this._lastThemeLight = null;
-      this._lastTermBucket = -1;
-      this._wsReconnectTimer = null;
-      this._wsStableTimer = 0;
-      this._wsAttempt = 0;
-      this._wsOpened = false;
-      this._wsStopReason = null;
-      this._wsDeferred = false;
-      this._wsGen = 0;
     }
 
     _markDirty() {
@@ -2191,7 +1064,7 @@
 
     _getStageRect() {
       if (this._stageRect) return this._stageRect;
-      const stage = document.getElementById('globe-stage');
+      const stage = $id('globe-stage');
       if (!stage) return { left: 0, top: 0, width: 0, height: 0 };
       this._stageRect = stage.getBoundingClientRect();
       return this._stageRect;
@@ -2199,7 +1072,7 @@
 
     _getOverlayRect() {
       if (this._overlayRect) return this._overlayRect;
-      const overlay = document.getElementById('globe-label-canvas');
+      const overlay = $id('globe-label-canvas');
       if (!overlay) return { left: 0, top: 0, width: 0, height: 0 };
       this._overlayRect = overlay.getBoundingClientRect();
       return this._overlayRect;
@@ -2227,7 +1100,14 @@
 
     async _apiJson(url, opts = {}) {
       const headers = Object.assign({}, this._authHeader(), opts.headers || {});
-      const r = await fetch(url, Object.assign({}, opts, { headers }));
+      const method = String(opts.method || 'GET').toUpperCase();
+      const fetchOpts = Object.assign({}, opts, { headers });
+      if (method !== 'GET' && method !== 'HEAD') {
+        fetchOpts.referrerPolicy = 'origin';
+        fetchOpts.mode = 'same-origin';
+        fetchOpts.redirect = 'error';
+      }
+      const r = await fetch(url, fetchOpts);
       let body = null;
       try {
         body = await r.json();
@@ -2240,17 +1120,11 @@
     }
 
     _toast(msg, tone = 'info') {
-      const stack = document.getElementById('toast-stack');
-      if (!stack) return;
-      const div = document.createElement('div');
-      div.className = 'toast ' + tone;
-      div.textContent = msg;
-      stack.appendChild(div);
-      setTimeout(() => div.remove(), 4000);
+      window.monarrGlobeNotice?.(['bad','error'].includes(tone) ? 'danger' : tone, String(msg));
     }
 
     _announce(text) {
-      const el = document.getElementById('globe-a11y-live');
+      const el = $id('globe-a11y-live');
       if (el) el.textContent = text;
     }
 
@@ -2269,6 +1143,7 @@
         if (this._onGlContextRestored) {
           this._glCtxCanvas.removeEventListener('webglcontextrestored', this._onGlContextRestored);
         }
+        delete this._glCtxCanvas.dataset.glState;
       }
       this._glCtxCanvas = null;
       this._onGlContextLost = null;
@@ -2307,19 +1182,20 @@
       this._lastThemeLight = null;
       this._lastTermBucket = -1;
       this._dirty = true;
-      const tip = document.getElementById('globe-tooltip');
-      if (tip) tip.classList.add('hidden');
+      $tog('globe-tooltip', 'hidden', true);
     }
+
+    _is2d() { return this.proj === '2d' || this.use2DFallback || !this.glRenderer; }
 
     async mount(filterHash) {
       if (typeof filterHash === 'string') {
         this.hashFilter = filterHash.trim().toLowerCase();
       }
       const gen = this._lifecycleGen;
-      const section = document.getElementById('tab-globe');
-      const stage = document.getElementById('globe-stage');
-      const glCanvas = document.getElementById('globe-canvas');
-      const c2dCanvas = document.getElementById('globe-2d-canvas');
+      const section = $id('tab-globe');
+      const stage = $id('globe-stage');
+      const glCanvas = $id('globe-canvas');
+      const c2dCanvas = $id('globe-2d-canvas');
       if (!section || !section.isConnected || !stage || !stage.isConnected) {
         return;
       }
@@ -2337,11 +1213,24 @@
         }
         if (!this._mountPromise) {
           this._mountPromise = (async () => {
-            await this._ensureLand();
+            try {
+              await this._ensureLand();
+            } catch (_) {
+              if (gen === this._lifecycleGen) {
+                const error = 'Globe assets unavailable. Reopen the globe to retry.';
+                this._toast(error, 'error');
+                this._announce(error);
+              }
+              return;
+            }
             if (gen !== this._lifecycleGen) return;
-            const curSection = document.getElementById('tab-globe');
-            const curStage = document.getElementById('globe-stage');
+            const curSection = $id('tab-globe');
+            const curStage = $id('globe-stage');
             if (!curSection || !curSection.isConnected || !curStage || !curStage.isConnected) return;
+            if (!this.camera) {
+              this.camera = geometry.Camera.create(this.centerLat, this.centerLon, this._idealDefaultDist());
+              this._syncCamera();
+            }
             this._initRenderers();
             this._bindDom();
             this.mounted = true;
@@ -2352,7 +1241,7 @@
         await this._mountPromise;
       }
       if (gen !== this._lifecycleGen || !this.mounted) return;
-      const liveSection = document.getElementById('tab-globe');
+      const liveSection = $id('tab-globe');
       if (!liveSection || !liveSection.isConnected) {
         this._teardownDom();
         return;
@@ -2360,10 +1249,6 @@
 
       this._resize();
       this.privacyMask = document.documentElement?.dataset?.incognito === 'true';
-      if (!this._everMounted) {
-        this._everMounted = true;
-        this.dist = this._idealDefaultDist();
-      }
       this.running = true;
       this._markDirty();
       this._startLoop();
@@ -2405,7 +1290,7 @@
 
     setFilterHash(hash) {
       this.hashFilter = (hash || '').trim().toLowerCase();
-      const sel = document.getElementById('globe-torrent-select');
+      const sel = $id('globe-torrent-select');
       if (sel) sel.value = this.hashFilter;
       this._markDirty();
       this._pushWsFilterOrReload();
@@ -2437,36 +1322,38 @@
 
     async _ensureLand() {
       if (this.landLoaded) return;
-      try {
-        const [landRes, borderRes, fiberRes] = await Promise.all([
-          fetch('/assets/world-land.bin', { headers: this._authHeader() }),
-          fetch('/assets/world-borders.bin', { headers: this._authHeader() }).catch(() => null),
-          fetch('/assets/world-fiber.bin', { headers: this._authHeader() }).catch(() => null),
-        ]);
-        if (landRes && landRes.ok) {
-          const buf = await landRes.arrayBuffer();
-          this.landRings = parseWorldLand(buf);
-        }
-        if (borderRes && borderRes.ok) {
-          const bBuf = await borderRes.arrayBuffer();
-          this.borders = parseWorldBorders(bBuf);
-        }
-        if (fiberRes && fiberRes.ok) {
-          const fBuf = await fiberRes.arrayBuffer();
-          this.fiberData = parseWorldFiber(fBuf);
-          if (this.fiberData) {
-            this.fiberRouter = new FiberRouter(this.fiberData);
-            if (this.glRenderer) this.glRenderer.setFiberData(this.fiberData);
-            if (this.c2dRenderer) this.c2dRenderer.setFiberData(this.fiberData);
-          }
-        }
-      } catch (_) {}
+      const request = url => fetch(url, { headers: this._authHeader() }).then(mapAsset).catch(() => null);
+      const [land, borders, fiber] = await Promise.all([
+        request('/assets/world-land.bin'),
+        request('/assets/world-borders.bin'),
+        request('/assets/world-fiber.bin'),
+        loadGeometry(),
+      ]);
+      this.landRings = [];
+      this.borders = { intlLines: [], stateLines: [] };
+      const [contTsv, countryTsv, presetTsv, cityTsv] = geometry.geo_tables().split('\x1e');
+      const rows = (t) => t.split('\n').filter(Boolean).map((l) => l.split('\t'));
+      _geoContinentsCache = rows(contTsv).map(([n, a, b]) => [n, +a, +b]);
+      _geoCountriesCache = rows(countryTsv).map(([n, i, a, b, t]) => [n, i, +a, +b, +t]);
+      _homePresetsCache = rows(presetTsv).map(([label, a, b]) => ({ label, lat: +a, lon: +b }));
+      _offlineCitiesCache = rows(cityTsv).map(([n, a, b]) => [n, +a, +b]);
+      if (land) unpackLines(geometry.map_lines(land, false), (_, line) => this.landRings.push(line));
+      if (borders) unpackLines(geometry.map_lines(borders, true), (group, line) => {
+        (group ? this.borders.stateLines : this.borders.intlLines).push(line);
+      });
+      const graph = fiber && geometry.FiberGraph.parse(fiber);
+      if (graph) {
+        const edges = [];
+        unpackLines(graph.lines(), (kind, pts) => edges.push({ kind, pts }));
+        this.fiberData = { graph, edges };
+        this.fiberRouter = new FiberRouter(this.fiberData);
+      }
       this.landLoaded = true;
     }
 
     _initRenderers() {
-      const glCanvas = document.getElementById('globe-canvas');
-      const c2dCanvas = document.getElementById('globe-2d-canvas');
+      const glCanvas = $id('globe-canvas');
+      const c2dCanvas = $id('globe-2d-canvas');
       if (this.glRenderer && (this.glRenderer.canvas !== glCanvas || this.glRenderer.disposed)) {
         this._unbindGlContextListeners();
         this.glRenderer.destroy();
@@ -2486,11 +1373,14 @@
             this.glRenderer = renderer;
             this._unbindGlContextListeners();
             this._glCtxCanvas = glCanvas;
+            glCanvas.dataset.glState = 'webgl2';
             this._onGlContextLost = (e) => {
               e.preventDefault();
               if (renderer.disposed || this.glRenderer !== renderer) return;
               renderer.lost = true;
               this.use2DFallback = true;
+              glCanvas.dataset.glState = 'lost-2d';
+              this._announce('WebGL context lost — switched to 2D map fallback');
               this._markDirty();
             };
             this._onGlContextRestored = () => {
@@ -2498,13 +1388,17 @@
               try {
                 if (renderer.restore(this.landRings, this.borders, this.fiberData)) {
                   this.use2DFallback = false;
+                  glCanvas.dataset.glState = 'webgl2';
+                  this._announce('WebGL2 context restored');
                   this._resize();
+                  this._markDirty();
                   if (this.running && !document.hidden) this._startLoop();
                   return;
                 }
               } catch (_) {}
               renderer.lost = true;
               this.use2DFallback = true;
+              glCanvas.dataset.glState = 'lost-2d';
               this._markDirty();
             };
             glCanvas.addEventListener('webglcontextlost', this._onGlContextLost);
@@ -2512,6 +1406,7 @@
           }
         } catch (_) {
           this.use2DFallback = true;
+          glCanvas.dataset.glState = '2d-fallback';
         }
       } else {
         this.use2DFallback = true;
@@ -2520,15 +1415,13 @@
 
     _resize() {
       this._invalidateRects();
-      const host = document.getElementById('globe-stage');
-      const glCanvas = document.getElementById('globe-canvas');
-      const c2dCanvas = document.getElementById('globe-2d-canvas');
-      const overlay = document.getElementById('globe-label-canvas');
+      const host = $id('globe-stage');
+      const glCanvas = $id('globe-canvas');
+      const c2dCanvas = $id('globe-2d-canvas');
+      const overlay = $id('globe-label-canvas');
       if (!host) return;
       const rect = this._getStageRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(1, Math.floor(rect.width * dpr));
-      const h = Math.max(1, Math.floor(rect.height * dpr));
+      const dpr = getDpr(), w = Math.max(1, Math.floor(rect.width * dpr)), h = Math.max(1, Math.floor(rect.height * dpr));
       for (const c of [glCanvas, c2dCanvas, overlay]) {
         if (c && (c.width !== w || c.height !== h)) {
           c.width = w;
@@ -2539,92 +1432,68 @@
     }
 
     _bindDom() {
-      const section = document.getElementById('tab-globe');
+      const section = $id('tab-globe');
       this._boundSection = section || null;
       if (section) {
-        section.addEventListener('click', (ev) => {
-          const btn = ev.target && ev.target.closest ? ev.target.closest('[data-gbackend]') : null;
-          if (btn && section.contains(btn)) {
-            this.setBackendFilter(btn.dataset.gbackend);
+        const gActs = {
+          toggleProjection: () => this.toggleProjection(),
+          togglePrivacy: () => this.togglePrivacy(),
+          toggleTable: () => this.toggleTable(),
+          toggleSettings: () => this.toggleSettings(),
+          clearSelection: () => this.selectItem(null),
+          downloadAtlas: () => this.downloadFreeAtlas('city'),
+          downloadAsnAtlas: () => this.downloadFreeAtlas('asn'),
+          startDropPin: () => this.startDropPin(),
+          resetHomeWan: () => this.resetHomeToWan(),
+          exitGlobe: () => { if (window.leaveGlobe) window.leaveGlobe(); },
+          searchHomeLocation: () => this.searchHomeLocation(true),
+          saveHome: () => this.saveHome($id('globe-home-lat')?.value, $id('globe-home-lon')?.value, $id('globe-home-label')?.value),
+          toggleLivePause: () => this.toggleLivePause(),
+          toggleTimelapsePlay: () => this.toggleTimelapsePlay(),
+          cycleTimelapseSpeed: () => this.cycleTimelapseSpeed(),
+          zoomIn: () => this.zoomBy(0.84),
+          zoomOut: () => this.zoomBy(1.18),
+          toggleOrbit: () => this.toggleOrbit(),
+          flyHome: () => this.flyHome(),
+          flyTopFlow: () => this.flyTopFlow(),
+          resetView: () => this.resetView(),
+        };
+      $on(section, 'click', (ev) => {
+          const btn = ev.target?.closest?.('[data-gbackend],[data-gmode],[data-gdir],[data-groute],[data-grange],[data-glens],[data-gaction]');
+          if (!btn || !section.contains(btn)) return;
+          const d = btn.dataset;
+          for (const [k, m] of [['gbackend','setBackendFilter'],['gmode','setMode'],['gdir','setDirFilter'],['groute','setRouteMode'],['grange','setHistoryRange'],['glens','setCumLens']]) {
+            if (d[k]) return this[m](d[k]);
+          }
+          if (d.gaction && gActs[d.gaction]) gActs[d.gaction]();
+        });
+        $on(section, 'change', (ev) => {
+          const cb = ev.target?.closest?.('[data-glayer]');
+          if (cb && section.contains(cb)) this.toggleLayer(cb.dataset.glayer);
+        });
+        $on($id('globe-torrent-select'), 'change', (e) => this.setFilterHash(e.target.value));
+        $on($id('globe-replay-slider'), 'input', (e) => this.scrubReplay(e.target.value));
+        $on($id('globe-tl-slider'), 'input', (e) => this.scrubTimelapse(e.target.value));
+        $on($id('globe-location'), 'input', (e) => {
+          if (e.target.id !== 'globe-home-search') {
+            this.homeDraft = true;
+            this._clearSearch();
           }
         });
-        section.querySelectorAll('[data-gmode]').forEach((b) => {
-          b.addEventListener('click', () => this.setMode(b.dataset.gmode));
-        });
-        section.querySelectorAll('[data-gdir]').forEach((b) => {
-          b.addEventListener('click', () => this.setDirFilter(b.dataset.gdir));
-        });
-        section.querySelectorAll('[data-groute]').forEach((b) => {
-          b.addEventListener('click', () => this.setRouteMode(b.dataset.groute));
-        });
-        section.querySelectorAll('[data-grange]').forEach((b) => {
-          b.addEventListener('click', () => this.setHistoryRange(b.dataset.grange));
-        });
-        section.querySelectorAll('[data-glens]').forEach((b) => {
-          b.addEventListener('click', () => this.setCumLens(b.dataset.glens));
-        });
-        section.querySelectorAll('[data-glayer]').forEach((cb) => {
-          cb.addEventListener('change', () => this.toggleLayer(cb.dataset.glayer));
-        });
-        section.querySelectorAll('[data-gaction]').forEach((b) => {
-          b.addEventListener('click', () => {
-            switch (b.dataset.gaction) {
-              case 'toggleProjection': this.toggleProjection(); break;
-              case 'togglePrivacy': this.togglePrivacy(); break;
-              case 'toggleTable': this.toggleTable(); break;
-              case 'toggleSettings': this.toggleSettings(); break;
-              case 'clearSelection': this.selectItem(null); break;
-              case 'downloadAtlas': this.downloadFreeAtlas('city'); break;
-              case 'downloadAsnAtlas': this.downloadFreeAtlas('asn'); break;
-              case 'dismissAtlasBanner':
-                this.atlasBannerDismissed = true;
-                this._syncControls();
-                break;
-              case 'startDropPin': this.startDropPin(); break;
-              case 'resetHomeWan': this.resetHomeToWan(); break;
-              case 'exitGlobe': if (window.leaveGlobe) window.leaveGlobe(); break;
-              case 'searchHomeLocation': this.searchHomeLocation(true); break;
-              case 'saveHome': {
-                const lat = document.getElementById('globe-home-lat')?.value;
-                const lon = document.getElementById('globe-home-lon')?.value;
-                const lbl = document.getElementById('globe-home-label')?.value;
-                this.saveHome(lat, lon, lbl);
-                break;
-              }
-              case 'toggleLivePause': this.toggleLivePause(); break;
-              case 'toggleTimelapsePlay': this.toggleTimelapsePlay(); break;
-              case 'cycleTimelapseSpeed': this.cycleTimelapseSpeed(); break;
-              case 'zoomIn': this.zoomBy(0.84); break;
-              case 'zoomOut': this.zoomBy(1.18); break;
-              case 'toggleOrbit': this.toggleOrbit(); break;
-              case 'flyHome': this.flyHome(); break;
-              case 'flyTopFlow': this.flyTopFlow(); break;
-              case 'resetView': this.resetView(); break;
-            }
-          });
-        });
-        const sel = document.getElementById('globe-torrent-select');
-        if (sel) sel.addEventListener('change', () => this.setFilterHash(sel.value));
-        const rSl = document.getElementById('globe-replay-slider');
-        if (rSl) rSl.addEventListener('input', () => this.scrubReplay(rSl.value));
-        const tlSl = document.getElementById('globe-tl-slider');
-        if (tlSl) tlSl.addEventListener('input', () => this.scrubTimelapse(tlSl.value));
-        const hsIn = document.getElementById('globe-home-search');
+        const hsIn = $id('globe-home-search');
         if (hsIn) {
-          hsIn.addEventListener('input', () => {
+          $on(hsIn, 'input', () => {
             clearTimeout(this._searchDebounce);
-            this._searchDebounce = setTimeout(() => this.searchHomeLocation(false), 80);
+            this.searchHomeLocation(false);
           });
-          hsIn.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              this.searchHomeLocation(true);
-            }
+          $on(hsIn, 'keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); this.searchHomeLocation(true); }
           });
         }
       }
 
-      const stage = document.getElementById('globe-stage');
+      const onResize = () => { this._invalidateRects(); if (this.running) this._resize(); };
+      const stage = $id('globe-stage');
       this._boundStage = stage || null;
       if (stage) {
         if (this._stageObserver) {
@@ -2632,10 +1501,7 @@
           this._stageObserver = null;
         }
         if (typeof ResizeObserver === 'function') {
-          this._stageObserver = new ResizeObserver(() => {
-            this._invalidateRects();
-            if (this.running) this._resize();
-          });
+          this._stageObserver = new ResizeObserver(onResize);
           this._stageObserver.observe(stage);
         }
         let dragging = false;
@@ -2650,9 +1516,7 @@
           moved = false;
           lastX = e.clientX;
           lastY = e.clientY;
-          this.velLat = 0;
-          this.velLon = 0;
-          this.flyAnim = null;
+          this.camera.cancel();
           stage.style.cursor = 'grabbing';
           stage.setPointerCapture(e.pointerId);
         });
@@ -2667,12 +1531,8 @@
             if (Math.hypot(dx, dy) > 2) moved = true;
             lastX = e.clientX;
             lastY = e.clientY;
-            const degPerPx = 0.16 * Math.max(0.32, (this.dist - 1.0) * 0.55);
-            const dLon = -dx * degPerPx;
-            const dLat = dy * degPerPx;
-            this._panLatLon(dLat, dLon);
-            this.velLat = dLat;
-            this.velLon = dLon;
+            this.camera.drag(dx, dy);
+            this._syncCamera();
             this.autoOrbit = false;
             this._syncOrbitBtn();
             this._markDirty();
@@ -2707,8 +1567,8 @@
           if (e.target.closest('.globe-drawer, .globe-table-drawer, .globe-popover')) return;
           e.preventDefault();
           if (this.proj === '3d') {
-            const factor = Math.exp(e.deltaY * 0.0011);
-            this.dist = GlobeMath.clamp(this.dist * factor, 1.42, 5.2);
+            this.camera.wheel(e.deltaY);
+            this._syncCamera();
             this._markDirty();
           }
         }, { passive: false });
@@ -2716,20 +1576,12 @@
 
       if (!this._globalListenersBound) {
         this._globalListenersBound = true;
-        window.addEventListener('resize', () => {
-          this._invalidateRects();
-          if (this.running) this._resize();
-        });
+        window.addEventListener('resize', onResize);
         document.addEventListener('visibilitychange', () => {
-          if (!this.mounted || !document.getElementById('tab-globe')?.isConnected) return;
+          if (!this.mounted || !$id('tab-globe')?.isConnected) return;
           if (document.visibilityState === 'hidden') {
-            if (this.rafId) {
-              cancelAnimationFrame(this.rafId);
-              this.rafId = 0;
-            }
-            if (this._hoverRaf) {
-              cancelAnimationFrame(this._hoverRaf);
-              this._hoverRaf = 0;
+            for (const [k, fn] of [['rafId', cancelAnimationFrame], ['_hoverRaf', cancelAnimationFrame]]) {
+              if (this[k]) { fn(this[k]); this[k] = 0; }
             }
           } else if (this.running) {
             this._markDirty();
@@ -2740,97 +1592,66 @@
             }
           }
         });
-        window.addEventListener('offline', () => {
-          this._wsStopReason = 'offline';
-          this._disconnectWs();
-        });
+        window.addEventListener('offline', () => { this._wsStopReason = 'offline'; this._disconnectWs(); });
         window.addEventListener('online', () => {
           if (this.running && this.mode === 'live' && this._wsStopReason !== 'auth' && !this.ws) {
-            this._wsStopReason = null;
-            this._wsAttempt = 0;
-            this._wsDeferred = false;
-            this._connectWs();
+            this._wsStopReason = null; this._wsAttempt = 0; this._wsDeferred = false; this._connectWs();
           }
         });
+        const panMap = { ArrowLeft: [0, -6], a: [0, -6], ArrowRight: [0, 6], d: [0, 6], ArrowUp: [5, 0], w: [5, 0], ArrowDown: [-5, 0], s: [-5, 0] };
+        const actMap = { h: () => this.flyHome(), m: () => this.toggleProjection(), f: () => this.setRouteMode(this.routeMode === 'fiber' ? 'arc' : 'fiber'), p: () => this.togglePrivacy() };
         document.addEventListener('keydown', (e) => {
-          if (!this.running || !this.mounted || !document.getElementById('tab-globe')?.isConnected) return;
-          const tag = (document.activeElement && document.activeElement.tagName) || '';
-          if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-          switch (e.key) {
-            case '1': this.setBackendFilter('all'); break;
-            case '2':
-            case '3':
-            case '4':
-            case '5':
-            case '6':
-            case '7':
-            case '8':
-            case '9': {
-              const seg = document.getElementById('globe-backend-seg');
-              const pills = seg ? Array.from(seg.querySelectorAll('[data-gbackend]')) : [];
-              const target = pills[Number(e.key) - 1];
-              if (target && target.dataset.gbackend) {
-                this.setBackendFilter(target.dataset.gbackend);
-              } else if (e.key === '2') {
-                this.setBackendFilter('qbittorrent');
-              }
-              break;
-            }
-            case 'ArrowLeft': case 'a': case 'A':
-              this.autoOrbit = false; this._panLatLon(0, -6); this._syncOrbitBtn(); break;
-            case 'ArrowRight': case 'd': case 'D':
-              this.autoOrbit = false; this._panLatLon(0, 6); this._syncOrbitBtn(); break;
-            case 'ArrowUp': case 'w': case 'W':
-              this.autoOrbit = false; this._panLatLon(5, 0); this._syncOrbitBtn(); break;
-            case 'ArrowDown': case 's': case 'S':
-              this.autoOrbit = false; this._panLatLon(-5, 0); this._syncOrbitBtn(); break;
-            case '+': case '=':
-              this.zoomBy(0.86); break;
-            case '-': case '_':
-              this.zoomBy(1.16); break;
-            case ' ':
-              e.preventDefault();
-              if (this.mode === 'live') this.toggleLivePause();
-              else if (this.mode === 'timelapse') this.toggleTimelapsePlay();
-              break;
-            case 'h': case 'H':
-              this.flyHome(); break;
-            case 'm': case 'M':
-              this.toggleProjection(); break;
-            case 'f': case 'F':
-              this.setRouteMode(this.routeMode === 'fiber' ? 'arc' : 'fiber'); break;
-            case 'p': case 'P':
-              this.togglePrivacy(); break;
-            case 'Escape': {
-              const cmdPal = document.getElementById('cmd-palette');
-              if (e.defaultPrevented || (cmdPal && !cmdPal.classList.contains('hidden'))) break;
-              const hadOverlay = Boolean(this.dropPinMode || this.settingsOpen || this.tableOpen || this.selectedKey);
-              if (hadOverlay) {
-                this.dropPinMode = false;
-                this.settingsOpen = false;
-                this.tableOpen = false;
-                this.selectItem(null);
-                this._syncControls();
-              } else if (window.leaveGlobe) {
-                window.leaveGlobe();
-              }
-              break;
-            }
+          if (!this.running || !this.mounted || !$id('tab-globe')?.isConnected) return;
+          if (e.key !== 'Escape' && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement?.tagName || '')) return;
+          const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+          if (k === '1') return this.setBackendFilter('all');
+          if (k >= '2' && k <= '9') {
+            const pills = Array.from($id('globe-backend-seg')?.querySelectorAll('[data-gbackend]') || []);
+            const b = pills[Number(k) - 1]?.dataset?.gbackend || (k === '2' ? 'qbittorrent' : '');
+            if (b) this.setBackendFilter(b);
+            return;
+          }
+          if (panMap[k]) { this.autoOrbit = false; this._panLatLon(...panMap[k]); return this._syncOrbitBtn(); }
+          if (k === '+' || k === '=') return this.zoomBy(0.86);
+          if (k === '-' || k === '_') return this.zoomBy(1.16);
+          if (k === ' ') {
+            e.preventDefault();
+            if (this.mode === 'live') this.toggleLivePause();
+            else if (this.mode === 'timelapse') this.toggleTimelapsePlay();
+          } else if (actMap[k]) {
+            actMap[k]();
+          } else if (k === 'Escape') {
+            const cmdPal = $id('cmd-palette');
+            if (e.defaultPrevented || (cmdPal && !cmdPal.classList.contains('hidden'))) return;
+            if (this.dropPinMode || this.settingsOpen || this.tableOpen || this.selectedKey) {
+              this.homeDraft = this.dropPinMode = this.settingsOpen = this.tableOpen = false;
+              this._clearSearch();
+              $id('globe-settings-btn')?.focus();
+              this.selectItem(null);
+              this._syncControls();
+            } else if (window.leaveGlobe) window.leaveGlobe();
           }
         });
       }
     }
 
+    _syncCamera() {
+      this.centerLat = this.camera.latitude();
+      this.centerLon = this.camera.longitude();
+      this.dist = this.camera.distance();
+      this.quat = GM.quatForTarget(this.centerLat, this.centerLon);
+    }
+
     _panLatLon(dLat, dLon) {
-      this.centerLat = GlobeMath.clamp(this.centerLat + dLat, -82, 82);
-      this.centerLon = GlobeMath.wrapLon(this.centerLon + dLon);
-      this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
+      this.camera.pan(dLat, dLon);
+      this._syncCamera();
       this._markDirty();
     }
 
     zoomBy(factor) {
-      if (this.proj !== '3d') return;
-      this.dist = GlobeMath.clamp(this.dist * factor, 1.42, 5.2);
+      if (this.proj !== '3d' || !this.camera) return;
+      this.camera.zoom(factor);
+      this._syncCamera();
       this._markDirty();
     }
 
@@ -2841,32 +1662,15 @@
     }
 
     _syncOrbitBtn() {
-      const btn = document.getElementById('globe-orbit-btn');
+      const btn = $id('globe-orbit-btn');
       if (btn) btn.classList.toggle('active', this.autoOrbit && !this.reducedMotion);
     }
 
     flyToLatLon(lat, lon, targetDist = 2.4) {
-      if (this.proj !== '3d') return;
-      const toLat = GlobeMath.clamp(lat, -82, 82);
-      const toLon = GlobeMath.wrapLon(lon);
+      if (this.proj !== '3d' || !this.camera) return;
+      this.camera.fly(lat, lon, targetDist, performance.now(), this.reducedMotion);
+      this._syncCamera();
       this._markDirty();
-      if (this.reducedMotion) {
-        this.centerLat = toLat;
-        this.centerLon = toLon;
-        this.dist = targetDist;
-        this.quat = GlobeMath.quatForTarget(toLat, toLon);
-        return;
-      }
-      this.flyAnim = {
-        fromLat: this.centerLat,
-        fromLon: this.centerLon,
-        toLat,
-        dLon: GlobeMath.shortestLonDelta(this.centerLon, toLon),
-        fromD: this.dist,
-        toD: targetDist,
-        start: performance.now(),
-        dur: 620,
-      };
     }
 
     flyHome() {
@@ -2893,8 +1697,7 @@
     }
 
     resetView() {
-      this.velLat = 0;
-      this.velLon = 0;
+      this.camera?.cancel();
       this.autoOrbit = false;
       this._syncOrbitBtn();
       this.flyToLatLon(this.home.lat, this.home.lon, this._idealDefaultDist());
@@ -2925,6 +1728,9 @@
       const next = Boolean(enabled);
       if (this.privacyMask === next) return;
       this.privacyMask = next;
+      this.homeDraft = this.dropPinMode = false;
+      this._clearSearch();
+      $txt('globe-home-feedback', '');
       this._markDirty();
       this._syncControls();
       this._renderInspector();
@@ -2991,270 +1797,203 @@
 
     toggleTable() {
       this.tableOpen = !this.tableOpen;
-      if (this.tableOpen) {
-        this.settingsOpen = false;
-        const p = document.getElementById('globe-settings-popover');
-        if (p) p.classList.add('hidden');
-      }
-      const d = document.getElementById('globe-table-drawer');
-      if (d) d.classList.toggle('hidden', !this.tableOpen);
-      const tb = document.getElementById('globe-table-btn');
-      if (tb) tb.classList.toggle('active', this.tableOpen);
+      if (this.tableOpen) { this.settingsOpen = this.dropPinMode = false; this._syncControls(); $tog('globe-settings-popover', 'hidden', true); }
+      $tog('globe-table-drawer', 'hidden', !this.tableOpen);
+      $tog('globe-table-btn', 'active', this.tableOpen);
       this._renderTable();
     }
 
     toggleSettings() {
+      this.dropPinMode = false;
       this.settingsOpen = !this.settingsOpen;
+      if (this.settingsOpen) this.tableOpen = false;
+      this.homeDraft = false;
+      this._clearSearch();
+      $txt('globe-home-feedback', 'Review your selection and save to move the pin.');
+      this._syncControls();
+      if (this.settingsOpen) { this.selectedKey = null; this._renderInspector(); }
+      $tog('globe-settings-popover', 'hidden', !this.settingsOpen);
       if (this.settingsOpen) {
-        this.selectedKey = null;
-        this._renderInspector();
-      }
-      const p = document.getElementById('globe-settings-popover');
-      if (p) p.classList.toggle('hidden', !this.settingsOpen);
-      if (this.settingsOpen) this._refreshStatus();
+        $id('globe-settings-popover').scrollTop = 0;
+        this._refreshStatus();
+        $id('globe-home-search')?.focus();
+      } else $id('globe-settings-btn')?.focus();
     }
 
     startDropPin() {
       this.dropPinMode = true;
       this.settingsOpen = false;
-      const p = document.getElementById('globe-settings-popover');
-      if (p) p.classList.add('hidden');
-      this._toast('Click anywhere on the globe or map to place your Home Anchor', 'info');
+      $tog('globe-settings-popover', 'hidden', true);
+      this.autoOrbit = false; this._syncOrbitBtn();
       this._syncControls();
     }
 
-    async searchHomeLocation(remote) {
-      const inp = document.getElementById('globe-home-search');
-      const box = document.getElementById('globe-home-search-results');
+    _clearSearch() {
+      const inp = $id('globe-home-search');
+      if (inp) inp.value = '';
+      $tog('globe-home-search-results', 'hidden', true);
+    }
+
+    _pickHome(lat, lon, label) {
+      if (this.privacyMask) return;
+      this._clearSearch();
+      if (!this.settingsOpen) this.toggleSettings();
+      this.homeDraft = true;
+      $id('globe-home-label').value = label;
+      $id('globe-home-lat').value = Number(lat).toFixed(2);
+      $id('globe-home-lon').value = Number(lon).toFixed(2);
+      $txt('globe-home-feedback', 'Review the coordinates, then save your location.');
+      $id('globe-home-label').focus();
+    }
+
+    async searchHomeLocation(remote, worldwide = false) {
+      const inp = $id('globe-home-search'), box = $id('globe-home-search-results');
       if (!inp || !box) return;
       const q = inp.value.trim();
-      if (q.length < 2) {
-        box.classList.add('hidden');
-        box.replaceChildren();
-        return;
-      }
-
-      const qLow = q.toLowerCase();
-      const offlineHits = [];
-      for (const [label, lat, lon] of OFFLINE_CITIES) {
-        if (label.toLowerCase().includes(qLow)) {
-          offlineHits.push({ label, detail: 'Major City', lat, lon });
-        }
-        if (offlineHits.length >= 6) break;
-      }
-      if (offlineHits.length < 6) {
-        for (const [name, iso, lat, lon] of GEO_COUNTRIES) {
-          if (name.toLowerCase().includes(qLow) || (iso && iso.toLowerCase() === qLow)) {
-            offlineHits.push({ label: iso ? `${name}, ${iso}` : name, detail: 'Country', lat, lon });
-          }
-          if (offlineHits.length >= 8) break;
-        }
-      }
-
-      const renderList = (rows, showRemoteBtn) => {
-        const nodes = [];
-        for (const r of rows) {
-          const btn = document.createElement('button');
+      $txt('globe-home-feedback', remote && q.length < 2 ? 'Enter at least two letters.' : '');
+      if (q.length < 2) { box.classList.add('hidden'); return box.replaceChildren(); }
+      const offlineHits = _searchOffline(q);
+      const renderList = (rows, showMore) => {
+        const nodes = rows.map((r) => {
+          const btn = $el('button', 'globe-search-item');
           btn.type = 'button';
-          btn.className = 'globe-search-item';
-          const left = document.createElement('span');
-          left.className = 'trunc';
-          left.textContent = r.label;
-          const right = document.createElement('span');
-          right.className = 'globe-search-meta mono';
-          right.textContent = `${Number(r.lat).toFixed(2)}, ${Number(r.lon).toFixed(2)}`;
-          btn.append(left, right);
-          btn.onclick = () => this.saveHome(r.lat, r.lon, r.label);
-          nodes.push(btn);
-        }
-        if (showRemoteBtn) {
-          const more = document.createElement('button');
-          more.type = 'button';
-          more.className = 'globe-search-item';
-          more.style.color = 'var(--info-fg)';
-          more.textContent = `Search worldwide for "${q}"...`;
-          more.onclick = () => this.searchHomeLocation(true);
+          btn.append($el('span', 'trunc', r.label), $el('span', 'globe-search-meta mono', `${Number(r.lat).toFixed(2)}, ${Number(r.lon).toFixed(2)}`));
+          btn.onclick = () => this._pickHome(r.lat, r.lon, r.label);
+          return btn;
+        });
+        if (showMore) {
+          const more = $el('button', 'globe-search-item', `Search worldwide for "${q}"...`);
+          more.type = 'button'; more.style.color = 'var(--info-fg)';
+          more.onclick = () => this.searchHomeLocation(true, true);
           nodes.push(more);
         }
-        if (nodes.length === 0) {
-          const empty = document.createElement('div');
-          empty.className = 'small muted';
+        if (!nodes.length) {
+          const empty = $el('div', 'small muted', 'No matching locations found.');
           empty.style.padding = '6px 8px';
-          empty.textContent = 'No matching locations found.';
           nodes.push(empty);
         }
         box.replaceChildren(...nodes);
         box.classList.remove('hidden');
       };
-
-      if (!remote) {
-        renderList(offlineHits, true);
-        return;
-      }
-
-      const btn = document.getElementById('globe-home-search-btn');
-      if (btn) { btn.disabled = true; btn.textContent = 'Searching...'; }
+      if (!remote) return renderList(offlineHits, true);
+      if (offlineHits.length === 1 && !worldwide) return this._pickHome(offlineHits[0].lat, offlineHits[0].lon, offlineHits[0].label);
+      if (!worldwide && offlineHits.length) return renderList(offlineHits, true);
+      const btn = $id('globe-home-search-btn');
+      if (btn.disabled) return;
+      btn.disabled = true; btn.textContent = 'Searching…';
       try {
-        const data = await this._apiJson(`/api/v1/globe/geocode?q=${encodeURIComponent(q)}`);
-        const remoteRows = (data && data.results) || [];
-        const merged = [...remoteRows];
+        const merged = [...(((await this._apiJson(`/api/v1/globe/geocode?q=${encodeURIComponent(q)}`))?.results) || [])];
         for (const off of offlineHits) {
-          if (!merged.some((r) => Math.abs(r.lat - off.lat) < 0.25 && Math.abs(r.lon - off.lon) < 0.25)) {
-            merged.push(off);
-          }
+          if (!merged.some((r) => Math.abs(r.lat - off.lat) < 0.25 && Math.abs(r.lon - off.lon) < 0.25)) merged.push(off);
         }
-        renderList(merged.slice(0, 8), false);
+        if (q === inp.value.trim()) renderList(merged.slice(0, 8), false);
       } catch (e) {
-        renderList(offlineHits, false);
-        this._toast('Worldwide lookup unavailable: ' + e.message, 'warn');
+        if (q !== inp.value.trim()) return;
+        renderList(offlineHits, true);
+        $txt('globe-home-feedback', 'Online search is unavailable. Pick a point on the globe or enter coordinates.');
       } finally {
         if (btn) { btn.disabled = false; btn.textContent = 'Search'; }
       }
     }
 
+    _post(path, body) {
+      return this._apiJson(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    }
+
+    _finishHomeSave(res, toastMsg) {
+      this.homeDraft = false;
+      this._clearSearch();
+      this.home = res;
+      this.dropPinMode = this.settingsOpen = false;
+      this._initialHomeSnapped = true;
+      this._homeSaveVersion = (this._homeSaveVersion || 0) + 1;
+      const box = $id('globe-home-search-results');
+      if (box) { box.classList.add('hidden'); box.replaceChildren(); }
+      $tog('globe-settings-popover', 'hidden', true);
+      this._toast(toastMsg, 'ok');
+      $id('globe-settings-btn')?.focus();
+      this.flyHome();
+      this._syncControls();
+    }
+
     async saveHome(lat, lon, label) {
-      const latNum = Number(lat);
-      const lonNum = Number(lon);
-      if (
-        lat === '' ||
-        lon === '' ||
-        lat == null ||
-        lon == null ||
-        !Number.isFinite(latNum) ||
-        !Number.isFinite(lonNum)
-      ) {
-        this._toast('Disable Privacy Mask or enter valid coordinates before saving Home', 'warn');
-        return;
+      const latNum = Number(lat), lonNum = Number(lon);
+      const field = $id('globe-location');
+      if (field.disabled || this.privacyMask) return;
+      if ($id('globe-home-search').value.trim()) {
+        return $txt('globe-home-feedback', 'Choose a search result before saving, or clear the search to use the coordinates.');
       }
+      if (lat === '' || lon === '' || !(Math.abs(latNum) <= 90 && Math.abs(lonNum) <= 180)) {
+        return $txt('globe-home-feedback', 'Latitude must be −90 to 90. Longitude must be −180 to 180.');
+      }
+      field.disabled = true;
       try {
-        const res = await this._apiJson('/api/v1/globe/home', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ lat: latNum, lon: lonNum, label: String(label || 'Local Node') }),
-        });
-        this.home = res;
-        this.dropPinMode = false;
-        this._initialHomeSnapped = true;
-        const box = document.getElementById('globe-home-search-results');
-        if (box) { box.classList.add('hidden'); box.replaceChildren(); }
-        this.settingsOpen = false;
-        const p = document.getElementById('globe-settings-popover');
-        if (p) p.classList.add('hidden');
-        this._toast(
-          this.privacyMask
-            ? 'Home Anchor updated (Masked)'
-            : `Home Anchor placed at ${res.label} (${res.lat.toFixed(2)}, ${res.lon.toFixed(2)})`,
-          'ok'
-        );
-        this.flyHome();
-        this._syncControls();
-      } catch (e) {
-        this._toast('Failed setting home: ' + e.message, 'bad');
-      }
+        const res = await this._post('/api/v1/globe/home', { lat: latNum, lon: lonNum, label: String(label || 'Home') });
+        $txt('globe-home-feedback', '');
+        this._finishHomeSave(res, 'Home location saved.');
+      } catch (e) { $txt('globe-home-feedback', 'Could not save. ' + e.message); }
+      finally { field.disabled = false; }
     }
 
     async resetHomeToWan() {
+      const field = $id('globe-location');
+      if (this.privacyMask || field.disabled || !window.confirm('Look up the server’s approximate city once? An external service will see its public IP address. Your pin stays unchanged until you save.')) return;
+      field.disabled = true;
+      $txt('globe-home-feedback', 'Locating the server…');
       try {
-        const res = await this._apiJson('/api/v1/globe/home', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ auto: true }),
-        });
-        this.home = res;
-        this.dropPinMode = false;
-        this._initialHomeSnapped = true;
-        const box = document.getElementById('globe-home-search-results');
-        if (box) { box.classList.add('hidden'); box.replaceChildren(); }
-        this.settingsOpen = false;
-        const p = document.getElementById('globe-settings-popover');
-        if (p) p.classList.add('hidden');
-        this._toast(`Anchored to WAN location: ${res.label} (${res.lat.toFixed(2)}, ${res.lon.toFixed(2)})`, 'ok');
-        this.flyHome();
-        this._syncControls();
-      } catch (e) {
-        this._toast('Failed resolving WAN location: ' + e.message, 'bad');
-      }
+        const res = await this._post('/api/v1/globe/home', { lookup_once: true });
+        if (this.settingsOpen && field.isConnected) this._pickHome(res.lat, res.lon, res.label);
+      } catch (e) { $txt('globe-home-feedback', 'WAN lookup failed. Choose a city or click the globe.'); }
+      finally { field.disabled = false; }
     }
 
     async downloadFreeAtlas(kind = 'city') {
-      const k = kind === 'asn' ? 'asn' : 'city';
-      const btn = document.getElementById('globe-atlas-dl-btn');
-      const asnBtn = document.getElementById('globe-asn-dl-btn');
-      const bannerBtn = document.getElementById('globe-atlas-banner-btn');
-      const st = document.getElementById('globe-atlas-status');
-      const asnSt = document.getElementById('globe-asn-status');
-      if (k === 'asn') {
-        if (asnBtn) { asnBtn.disabled = true; asnBtn.textContent = 'Downloading & verifying ASN MMDB...'; }
-      } else {
-        if (btn) { btn.disabled = true; btn.textContent = 'Downloading & verifying MMDB...'; }
-        if (bannerBtn) { bannerBtn.disabled = true; bannerBtn.textContent = 'Installing...'; }
-      }
+      const buttons = [$id('globe-atlas-dl-btn'), $id('globe-asn-dl-btn')];
+      if (buttons[0].disabled) return;
+      for (const b of buttons) b.disabled = true;
+      const note = (msg) => $txt('globe-download-feedback', msg);
+      note('Downloading and verifying ' + (kind === 'asn' ? 'network' : 'city') + ' data…');
       try {
-        const res = await this._apiJson('/api/v1/globe/atlas/download', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ kind: k }),
-        });
+        const res = await this._post('/api/v1/globe/atlas/download', { kind });
+        if (!(kind === 'asn' ? res.asn_loaded : res.city_loaded)) throw new Error('Atlas did not activate.');
         this.atlas = res;
-        this._toast(
-          k === 'asn'
-            ? 'DB-IP Lite ASN/ISP Atlas installed & activated!'
-            : 'DB-IP Lite City Atlas installed & activated!',
-          'ok'
-        );
-        if (k === 'asn') {
-          if (asnSt) asnSt.textContent = 'ASN/ISP Active · DB-IP Lite ASN';
-        } else if (st) {
-          st.textContent = `City MMDB Active · ${res.attribution}`;
+        note('Installed and active.');
+        if (this.mode === 'live' && this.ws?.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ hash: this.hashFilter || null, backend: this.backendFilter === 'all' ? 'all' : this.backendFilter }));
         }
-        if (this.mode === 'live' && this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(JSON.stringify({
-            hash: this.hashFilter || null,
-            backend: this.backendFilter === 'all' ? 'all' : this.backendFilter,
-          }));
-        }
-      } catch (e) {
-        this._toast('Atlas download failed: ' + e.message, 'bad');
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = 'Download Free City Atlas (DB-IP Lite)'; }
-        if (asnBtn) { asnBtn.disabled = false; asnBtn.textContent = 'Download Free ASN/ISP Atlas (DB-IP Lite)'; }
-        if (bannerBtn) { bannerBtn.disabled = false; bannerBtn.textContent = 'Install City Atlas'; }
+      } catch (e) { note('Could not install. ' + e.message); }
+      finally {
+        for (const b of buttons) b.disabled = false;
         this._syncControls();
       }
     }
 
     async banPeerToken(peerToken) {
       try {
-        await this._apiJson('/api/v1/globe/ban-peer', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ peer_token: peerToken }),
-        });
+        await this._post('/api/v1/globe/ban-peer', { peer_token: peerToken });
         this._toast('Peer banned via opaque token (IP never exposed)', 'ok');
         const it = this.renderedItems.find(x => x.key === this.selectedKey || (x.peers && x.peers.some(p => p.peer_token === peerToken)));
-        if (it) {
-          this.ripples.push({
-            vec: GlobeMath.latLonToVec(it.lat, it.lon),
-            colorRgb: themePalette().banRgb,
-            startMs: performance.now(),
-            durationMs: 2400,
-          });
-        }
+        if (it) this.ripples.push({ vec: GM.latLonToVec(it.lat, it.lon), colorRgb: themePalette().banRgb, startMs: performance.now(), durationMs: 2400 });
         this.selectItem(null);
         this._markDirty();
-      } catch (e) {
-        this._toast('Ban failed: ' + e.message, 'bad');
-      }
+      } catch (e) { this._toast('Ban failed: ' + e.message, 'bad'); }
     }
 
     async _refreshStatus() {
       try {
+        const version = this._homeSaveVersion;
         const st = await this._apiJson('/api/v1/globe/status');
-        if (st.home) this.home = st.home;
+        if (st.home && version === this._homeSaveVersion) this.home = st.home;
         if (st.atlas) this.atlas = st.atlas;
         this._markDirty();
         this._syncControls();
-      } catch (_) {}
+      } catch (_) {
+        if (!this.atlas) $txt('globe-atlas-status', 'Could not check atlas status. Reopen setup to retry.');
+      }
     }
 
     async loadHistory(mode) {
@@ -3300,7 +2039,7 @@
 
     scrubTimelapse(idx) {
       if (!this.timelapse || !this.timelapse.buckets) return;
-      this.tlIndex = GlobeMath.clamp(Number(idx), 0, Math.max(0, this.timelapse.buckets.length - 1));
+      this.tlIndex = GM.clamp(Number(idx), 0, Math.max(0, this.timelapse.buckets.length - 1));
       this.tlPlaying = false;
       this._markDirty();
       this._syncControls();
@@ -3322,6 +2061,9 @@
         const r = await fetch('/api/v1/auth/ws-ticket', {
           method: 'POST',
           credentials: 'include',
+          mode: 'same-origin',
+          redirect: 'error',
+          referrerPolicy: 'origin',
           headers: {
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + tok,
@@ -3383,10 +2125,9 @@
     }
 
     _scheduleWsBackoff(myGen) {
-      const sched = [1000, 2000, 4000, 8000, 16000, 30000];
-      const base = sched[Math.min(this._wsAttempt || 0, sched.length - 1)];
-      this._wsAttempt = (this._wsAttempt || 0) + 1;
-      const delay = Math.round(base * (0.75 + Math.random() * 0.5));
+      const attempt = this._wsAttempt || 0;
+      this._wsAttempt = attempt + 1;
+      const delay = geometry ? gstep(7, attempt, Math.random())[0] : 1000;
       this._scheduleWsDelay(delay, myGen);
     }
 
@@ -3478,38 +2219,28 @@
         if (myGen !== this._wsGen || this.ws !== ws) return;
         let msg;
         try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        const upsertPeers = (arr) => { for (const p of arr || []) this.livePeers.set(`${p.torrent_hash}:${p.peer_token}`, p); };
         if (msg.type === 'snapshot' && msg.data) {
           const s = msg.data;
           this.home = s.home || this.home;
           if (!this._initialHomeSnapped && this.home) {
             this._initialHomeSnapped = true;
-            this.centerLat = GlobeMath.clamp(this.home.lat ?? 40.71, -82, 82);
-            this.centerLon = GlobeMath.wrapLon(this.home.lon ?? -74.01);
-            this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
+            this.camera.fly(this.home.lat ?? 40.71, this.home.lon ?? -74.01, this.dist, 0, true);
+            this._syncCamera();
           }
-          this.atlas = s.atlas || this.atlas;
-          this.backends = s.backends || this.backends;
+          for (const k of ['atlas', 'backends']) this[k] = s[k] || this[k];
           this.stats = s.stats || {};
           this.torrents = s.torrents || [];
           this.livePeers.clear();
-          for (const p of (s.peers || [])) {
-            this.livePeers.set(`${p.torrent_hash}:${p.peer_token}`, p);
-          }
+          upsertPeers(s.peers);
           this._pushPulses(s.pulses || []);
           this._recordReplayFrame();
           this._markDirty();
           this._scheduleLiveUiSync(true);
         } else if (msg.type === 'delta') {
-          if (msg.home) this.home = msg.home;
-          if (msg.backends) this.backends = msg.backends;
-          if (msg.stats) this.stats = msg.stats;
-          if (msg.torrents) this.torrents = msg.torrents;
-          for (const rk of (msg.remove || [])) {
-            this.livePeers.delete(rk);
-          }
-          for (const p of (msg.upsert || [])) {
-            this.livePeers.set(`${p.torrent_hash}:${p.peer_token}`, p);
-          }
+          for (const k of ['home', 'backends', 'stats', 'torrents']) if (msg[k]) this[k] = msg[k];
+          for (const rk of (msg.remove || [])) this.livePeers.delete(rk);
+          upsertPeers(msg.upsert);
           this._pushPulses(msg.pulses || []);
           this._recordReplayFrame();
           if (!this.livePaused) {
@@ -3587,7 +2318,7 @@
         const colorRgb =
           p.kind === 'banned' ? pal.banRgb : p.kind === 'have' ? pal.haveRgb : pal.inboundRgb;
         this.ripples.push({
-          vec: GlobeMath.latLonToVec(p.lat, p.lon),
+          vec: GM.latLonToVec(p.lat, p.lon),
           colorRgb,
           startMs: now,
           durationMs: p.kind === 'banned' ? 2400 : 1200,
@@ -3606,7 +2337,7 @@
         this.replayRing.shift();
         if (this.replayIdx > 0) this.replayIdx--;
       }
-      const slider = document.getElementById('globe-replay-slider');
+      const slider = $id('globe-replay-slider');
       if (slider) {
         slider.max = String(Math.max(0, this.replayRing.length - 1));
         if (this.replayIdx < 0) slider.value = slider.max;
@@ -3618,6 +2349,23 @@
       let rawPeers = [];
       let sunEpoch = Date.now();
 
+      const mkHist = (f, state) => ({
+        peer_token: f.geo_key,
+        torrent_hash: this.hashFilter || 'all',
+        torrent_name: this.hashFilter || 'All Torrents',
+        area_label: f.area_label,
+        country_code: f.country_code,
+        geo_key: f.geo_key,
+        lat: f.lat,
+        lon: f.lon,
+        dl_bps: f.bytes_in,
+        ul_bps: f.bytes_out,
+        downloaded_bytes: f.bytes_in,
+        uploaded_bytes: f.bytes_out,
+        state,
+        have_rx_count: f.have_pulses,
+        isHistory: true,
+      });
       if (this.mode === 'live') {
         if (this.replayIdx >= 0 && this.replayRing[this.replayIdx]) {
           const frame = this.replayRing[this.replayIdx];
@@ -3627,54 +2375,20 @@
           rawPeers = Array.from(this.livePeers.values());
         }
       } else if (this.mode === 'timelapse') {
-        const buckets = this.timelapse?.buckets || [];
-        const b = buckets[this.tlIndex];
+        const b = (this.timelapse?.buckets || [])[this.tlIndex];
         if (b) {
           sunEpoch = Date.parse(b.bucket_ts) || Date.now();
-          rawPeers = (b.flows || []).map((f) => ({
-            peer_token: f.geo_key,
-            torrent_hash: this.hashFilter || 'all',
-            torrent_name: this.hashFilter || 'All Torrents',
-            area_label: f.area_label,
-            country_code: f.country_code,
-            geo_key: f.geo_key,
-            lat: f.lat,
-            lon: f.lon,
-            dl_bps: f.bytes_in,
-            ul_bps: f.bytes_out,
-            downloaded_bytes: f.bytes_in,
-            uploaded_bytes: f.bytes_out,
-            state: f.bytes_in > 0 && f.bytes_out > 0 ? 'bidirectional' : f.bytes_in > 0 ? 'feeding_us' : 'we_feed',
-            have_rx_count: f.have_pulses,
-            isHistory: true,
-          }));
+          rawPeers = (b.flows || []).map((f) => mkHist(f, f.bytes_in > 0 && f.bytes_out > 0 ? 'bidirectional' : f.bytes_in > 0 ? 'feeding_us' : 'we_feed'));
         }
       } else if (this.mode === 'cumulative') {
-        const flows = this.cumulative?.flows || [];
-        rawPeers = flows.map((f) => {
-          let state = 'bidirectional';
-          if (this.cumLens === 'sources') state = 'feeding_us';
-          else if (this.cumLens === 'destinations') state = 'we_feed';
-          else if (f.bytes_in > f.bytes_out * 2) state = 'feeding_us';
-          else if (f.bytes_out > f.bytes_in * 2) state = 'we_feed';
-          return {
-            peer_token: f.geo_key,
-            torrent_hash: this.hashFilter || 'all',
-            torrent_name: this.hashFilter || 'All Torrents',
-            area_label: f.area_label,
-            country_code: f.country_code,
-            geo_key: f.geo_key,
-            lat: f.lat,
-            lon: f.lon,
-            dl_bps: f.bytes_in,
-            ul_bps: f.bytes_out,
-            downloaded_bytes: f.bytes_in,
-            uploaded_bytes: f.bytes_out,
-            state,
-            have_rx_count: f.have_pulses,
-            isHistory: true,
-          };
-        });
+        rawPeers = (this.cumulative?.flows || []).map((f) => mkHist(
+          f,
+          this.cumLens === 'sources' || f.bytes_in > f.bytes_out * 2
+            ? 'feeding_us'
+            : this.cumLens === 'destinations' || f.bytes_out > f.bytes_in * 2
+            ? 'we_feed'
+            : 'bidirectional',
+        ));
       }
 
       const filtered = rawPeers.filter((p) => {
@@ -3741,11 +2455,11 @@
           let lat = p.lat;
           let lon = p.lon;
           if (idx > 0 && this.mode === 'live') {
-            const h = GlobeMath.hashStr(p.peer_token || String(idx));
+            const h = GM.hashStr(p.peer_token || String(idx));
             const ang = idx * GOLDEN_ANGLE + (h % 360) * 0.002;
             const rad = 0.28 * Math.sqrt(idx);
-            lat = GlobeMath.clamp(lat + Math.sin(ang) * rad, -88, 88);
-            lon = GlobeMath.wrapLon(lon + Math.cos(ang) * rad);
+            lat = GM.clamp(lat + Math.sin(ang) * rad, -88, 88);
+            lon = GM.wrapLon(lon + Math.cos(ang) * rad);
           }
           items.push(this._peerToItem(p, lat, lon, pal));
         }
@@ -3785,7 +2499,7 @@
     }
 
     _stateStyle(state, rateIn, rateOut, pal) {
-      const mag = GlobeMath.logScore(rateIn + rateOut);
+      const mag = GM.logScore(rateIn + rateOut);
       const isIdle = state === 'choked' || state === 'snubbed';
       let colorHex = pal.choked;
       let colorRgb = pal.chokedRgb;
@@ -3805,7 +2519,7 @@
         colorHex,
         colorRgb,
         pulseDir,
-        phaseOffset: (GlobeMath.hashStr(String(rateIn + rateOut)) % 1000) / 1000,
+        phaseOffset: (GM.hashStr(String(rateIn + rateOut)) % 1000) / 1000,
       };
     }
 
@@ -3835,125 +2549,62 @@
         }
       }
 
-      let cameraMoved = false;
-      if (this.proj === '3d') {
-        if (this.flyAnim) {
-          const t = GlobeMath.clamp((now - this.flyAnim.start) / this.flyAnim.dur, 0, 1);
-          const ease = 1 - Math.pow(1 - t, 3);
-          this.centerLat = this.flyAnim.fromLat + (this.flyAnim.toLat - this.flyAnim.fromLat) * ease;
-          this.centerLon = GlobeMath.wrapLon(this.flyAnim.fromLon + this.flyAnim.dLon * ease);
-          this.dist = this.flyAnim.fromD + (this.flyAnim.toD - this.flyAnim.fromD) * ease;
-          this.quat = GlobeMath.quatForTarget(this.centerLat, this.centerLon);
-          if (t >= 1) this.flyAnim = null;
-          cameraMoved = true;
-        } else if (Math.abs(this.velLat) > 1e-3 || Math.abs(this.velLon) > 1e-3) {
-          this._panLatLon(this.velLat, this.velLon);
-          this.velLat *= 0.91;
-          this.velLon *= 0.91;
-          if (Math.abs(this.velLat) <= 1e-3) this.velLat = 0;
-          if (Math.abs(this.velLon) <= 1e-3) this.velLon = 0;
-          cameraMoved = true;
-        } else if (this.autoOrbit && !this.reducedMotion && !this.selectedKey) {
-          this._panLatLon(0, 0.04);
-          cameraMoved = true;
-        }
-      }
+      const cameraMoved = this.proj === '3d' &&
+        this.camera.advance(now, this.autoOrbit && !this.reducedMotion && !this.selectedKey);
+      if (cameraMoved) this._syncCamera();
 
-      const pal = themePalette();
-      const use2D = this.proj === '2d' || this.use2DFallback || !this.glRenderer;
+      const pal = themePalette(), use2D = this._is2d();
       const termBucket = this.layers.terminator ? Math.floor(Date.now() / 15000) : -1;
-      const hasRipples = Boolean(this.layers.ripples && this.ripples.length > 0);
+      const hasRipples = Boolean(this.layers.ripples && this.ripples.length);
       const hasPulses = Boolean(this.layers.pulses && !this.reducedMotion && this._hasActivePulses);
       const hasSats = Boolean(this.layers.satellites && !this.reducedMotion);
-      const envChanged = pal.light !== this._lastThemeLight || termBucket !== this._lastTermBucket;
-
-      if (this.proj === '3d' && !use2D && !this._dirty && !cameraMoved && !tlStepped && !hasRipples && !hasPulses && !hasSats && !envChanged) {
-        return;
-      }
+      if (this.proj === '3d' && !use2D && !this._dirty && !cameraMoved && !tlStepped && !hasRipples && !hasPulses && !hasSats && pal.light === this._lastThemeLight && termBucket === this._lastTermBucket) return;
 
       this._lastThemeLight = pal.light;
       this._lastTermBucket = termBucket;
       this._dirty = false;
 
       const { items, sunEpoch } = this._buildDisplayItems();
-      const homeVec = GlobeMath.latLonToVec(this.home.lat, this.home.lon);
+      const homeVec = GM.latLonToVec(this.home.lat, this.home.lon);
       const sats = this.layers.satellites ? StarlinkShell.computeSatellites(now * 0.001) : [];
-      const homeSat = (this.layers.satellites && this.layers.homeStarlink)
-        ? StarlinkShell.pickOverheadSatellite(sats, homeVec)
-        : null;
+      const homeSat = (this.layers.satellites && this.layers.homeStarlink) ? StarlinkShell.pickOverheadSatellite(sats, homeVec) : null;
       const activeSatMap = new Map();
       if (homeSat) activeSatMap.set(homeSat.id, homeSat);
 
-      if (this.routeMode === 'fiber' && this.fiberRouter && this.fiberRouter.ready) {
+      if (this.routeMode === 'fiber' && this.fiberRouter?.ready) {
         this.fiberRouter.setHome(this.home.lat, this.home.lon);
         const cap = Math.min(items.length, MAX_ARCS);
         for (let i = 0; i < cap; i++) {
           const it = items[i];
-          if (it.showArc) {
-            it.route = this.fiberRouter.routeTo(
-              it.lat,
-              it.lon,
-              `${it.lat.toFixed(2)},${it.lon.toFixed(2)}`
-            );
-            const peerSat = (this.layers.satellites && it.isStarlink)
-              ? StarlinkShell.pickOverheadSatellite(sats, GlobeMath.latLonToVec(it.lat, it.lon))
-              : null;
-            if (peerSat) activeSatMap.set(peerSat.id, peerSat);
-            if ((homeSat || peerSat) && it.route) {
-              it.hybrid = this.fiberRouter.buildHybridPath(
-                it.route,
-                homeVec,
-                GlobeMath.latLonToVec(it.lat, it.lon),
-                homeSat,
-                peerSat
-              );
-            } else {
-              it.hybrid = null;
-            }
-          }
+          if (!it.showArc) continue;
+          it.route = this.fiberRouter.routeTo(it.lat, it.lon, `${it.lat.toFixed(2)},${it.lon.toFixed(2)}`);
+          const peerVec = GM.latLonToVec(it.lat, it.lon);
+          const peerSat = (this.layers.satellites && it.isStarlink) ? StarlinkShell.pickOverheadSatellite(sats, peerVec) : null;
+          if (peerSat) activeSatMap.set(peerSat.id, peerSat);
+          it.hybrid = (homeSat || peerSat) && it.route ? this.fiberRouter.buildHybridPath(it.route, homeVec, peerVec, homeSat, peerSat) : null;
         }
       }
       this.renderedItems = items;
 
       const scene = {
-        quat: this.quat,
-        dist: this.dist,
-        sunDir: this.layers.terminator ? GlobeMath.subsolarDir(sunEpoch) : [0.5, 0.3, 0.8],
-        useTerminator: this.layers.terminator,
-        showBorders: this.layers.borders,
-        showSubsea: this.layers.subseaCables,
-        showOverland: this.layers.overlandCables,
-        showSatellites: this.layers.satellites,
-        routeMode: this.routeMode,
-        starlinkSats: sats,
-        activeSatIds: new Set(activeSatMap.keys()),
-        activeSats: Array.from(activeSatMap.values()),
-        palette: pal,
-        selectedKey: this.selectedKey,
-        reducedMotion: this.reducedMotion,
+        quat: this.quat, dist: this.dist,
+        sunDir: this.layers.terminator ? GM.subsolarDir(sunEpoch) : [0.5, 0.3, 0.8],
+        useTerminator: this.layers.terminator, showBorders: this.layers.borders,
+        showSubsea: this.layers.subseaCables, showOverland: this.layers.overlandCables,
+        showSatellites: this.layers.satellites, routeMode: this.routeMode,
+        starlinkSats: sats, activeSatIds: new Set(activeSatMap.keys()), activeSats: Array.from(activeSatMap.values()),
+        palette: pal, selectedKey: this.selectedKey, reducedMotion: this.reducedMotion,
       };
 
-      if (this.proj === '3d') {
-        const homeVec = GlobeMath.latLonToVec(this.home.lat, this.home.lon);
-        const homeRot = GlobeMath.quatRotateVec(this.quat, homeVec);
-        const farSide = homeRot[2] <= 0.08;
-        if (farSide !== this._homeFarSide) {
-          this._homeFarSide = farSide;
-          const btn = document.getElementById('globe-snap-home-btn');
-          const lbl = document.getElementById('globe-snap-home-label');
-          if (btn) btn.classList.toggle('is-farside', farSide);
-          if (lbl) lbl.textContent = farSide ? 'Snap to Home (Far Side)' : 'Snap to Home';
-        }
-      } else if (this._homeFarSide) {
-        this._homeFarSide = false;
-        const btn = document.getElementById('globe-snap-home-btn');
-        const lbl = document.getElementById('globe-snap-home-label');
-        if (btn) btn.classList.remove('is-farside');
-        if (lbl) lbl.textContent = 'Snap to Home';
+      const farSide = this.proj === '3d' && GM.quatRotateVec(this.quat, homeVec)[2] <= 0.08;
+      if (farSide !== this._homeFarSide) {
+        this._homeFarSide = farSide;
+        $tog('globe-snap-home-btn', 'is-farside', farSide);
+        $txt('globe-snap-home-label', farSide ? 'Snap to Home (Far Side)' : 'Snap to Home');
       }
 
-      const glCanvas = document.getElementById('globe-canvas');
-      const c2dCanvas = document.getElementById('globe-2d-canvas');
+      const glCanvas = $id('globe-canvas');
+      const c2dCanvas = $id('globe-2d-canvas');
       if (glCanvas) glCanvas.style.display = use2D ? 'none' : 'block';
       if (c2dCanvas) c2dCanvas.style.display = use2D ? 'block' : 'none';
 
@@ -3982,216 +2633,92 @@
     }
 
     _renderWebGL(scene, items, pal, now) {
-      const homeVec = GlobeMath.latLonToVec(this.home.lat, this.home.lon);
+      const homeVec = GM.latLonToVec(this.home.lat, this.home.lon);
       const arcFloats = [];
       const nodeFloats = [];
 
-      // Home beacon
-      nodeFloats.push(
-        homeVec[0] * 1.006, homeVec[1] * 1.006, homeVec[2] * 1.006,
-        12.5,
-        pal.homeRgb[0], pal.homeRgb[1], pal.homeRgb[2], 0.98,
-        2.0
-      );
-
-      const segs = 24;
-      const nowSec = now * 0.001;
-      const arcCap = Math.min(items.length, MAX_ARCS);
+      const pushN = (v, scale, sz, rgb, a, kind) =>
+        nodeFloats.push(v[0] * scale, v[1] * scale, v[2] * scale, sz, rgb[0], rgb[1], rgb[2], a, kind);
+      pushN(homeVec, 1.006, 12.5, pal.homeRgb, 0.98, 2.0);
+      const segs = 24, nowSec = now * 0.001, arcCap = Math.min(items.length, MAX_ARCS);
       let anyActivePulses = false;
+      const emitPulses = (it, li, lanes, rgb, dim, sampleAt) => {
+        if (!this.layers.pulses || this.reducedMotion || it.pulseDir === 0) return;
+        anyActivePulses = true;
+        const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
+        const num = it.strength > 0.6 ? 2 : 1;
+        for (let k = 0; k < num; k++) {
+          const ph = (nowSec * it.pulseSpeed + it.phaseOffset + k / num) % 1;
+          pushN(sampleAt(dir > 0 ? ph : 1 - ph), 1, 4.8 + it.strength * 2.6, rgb, 0.96 * dim, 0.0);
+        }
+      };
 
       for (let idx = 0; idx < items.length; idx++) {
         const it = items[idx];
-        const pVec = GlobeMath.latLonToVec(it.lat, it.lon);
+        const pVec = GM.latLonToVec(it.lat, it.lon);
         const dim = this.selectedKey && this.selectedKey !== it.key ? 0.16 : 1.0;
-
-        nodeFloats.push(
-          pVec[0] * 1.006, pVec[1] * 1.006, pVec[2] * 1.006,
-          it.nodeSize,
-          it.colorRgb[0], it.colorRgb[1], it.colorRgb[2], (it.isCluster ? 0.96 : 0.90) * dim,
-          0.0
-        );
+        pushN(pVec, 1.006, it.nodeSize, it.colorRgb, (it.isCluster ? 0.96 : 0.90) * dim, 0.0);
         if (it.isCluster || this.selectedKey === it.key || this.hoverKey === it.key) {
-          nodeFloats.push(
-            pVec[0] * 1.006, pVec[1] * 1.006, pVec[2] * 1.006,
-            it.nodeSize * 1.85,
-            it.colorRgb[0], it.colorRgb[1], it.colorRgb[2], 0.78 * dim,
-            1.0
-          );
+          pushN(pVec, 1.006, it.nodeSize * 1.85, it.colorRgb, 0.78 * dim, 1.0);
         }
-
-        if (idx < arcCap && it.showArc) {
-          if (this.routeMode === 'fiber' && it.route && it.route.pts3D && it.route.pts3D.length >= 2) {
-            const lanes = it.state === 'bidirectional' ? [-0.0024, 0.0024] : [0];
-            const halfW = it.width * 0.72;
-            const offsetSurfacePt = (p, tan, off) => {
-              if (off === 0) return p;
-              const latV = GlobeMath.cross(p, tan);
-              const ll = Math.hypot(latV[0], latV[1], latV[2]);
-              if (ll <= 1e-6) return p;
-              return [
-                p[0] + (latV[0] / ll) * off,
-                p[1] + (latV[1] / ll) * off,
-                p[2] + (latV[2] / ll) * off,
-              ];
-            };
-            const fPts = it.hybrid ? it.hybrid.fiberPts3D : it.route.pts3D;
-            const beams = it.hybrid ? it.hybrid.beamSegs3D : [];
-            for (let li = 0; li < lanes.length; li++) {
-              const laneOff = lanes[li];
-              const rgb = lanes.length === 2
-                ? (li === 0 ? pal.inboundRgb : pal.outboundRgb)
-                : it.colorRgb;
-              const al = it.alpha * 0.92 * dim;
-              for (let s = 0; s < fPts.length - 1; s++) {
-                const p0 = fPts[s];
-                const p1 = fPts[s + 1];
+        if (idx >= arcCap || !it.showArc) continue;
+        const fiberOn = this.routeMode === 'fiber' && it.route && it.route.pts3D && it.route.pts3D.length >= 2;
+        const lanes = it.state === 'bidirectional' ? (fiberOn ? [-0.0024, 0.0024] : [-0.009, 0.009]) : [0];
+        const halfW = it.width * 0.72;
+        if (fiberOn) {
+          const offPt = (p, tan, off) => {
+            if (!off) return p;
+            const lv = GM.cross(p, tan), ll = Math.hypot(lv[0], lv[1], lv[2]);
+            return ll > 1e-6 ? [p[0] + (lv[0] / ll) * off, p[1] + (lv[1] / ll) * off, p[2] + (lv[2] / ll) * off] : p;
+          };
+          const fPts = it.hybrid ? it.hybrid.fiberPts3D : it.route.pts3D;
+          const beams = it.hybrid ? it.hybrid.beamSegs3D : [];
+          for (let li = 0; li < lanes.length; li++) {
+            const laneOff = lanes[li], rgb = lanes.length === 2 ? (li === 0 ? pal.inboundRgb : pal.outboundRgb) : it.colorRgb, al = it.alpha * 0.92 * dim;
+            for (const [arr, w, col, a] of [[fPts.slice(0, -1).map((p, s) => [p, fPts[s + 1]]), halfW, rgb, al], [beams, Math.max(1.1, halfW * 0.85), pal.satBeamRgb, Math.min(1, al * 1.1)]]) {
+              for (const [p0, p1] of arr) {
                 const tan = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                const a = offsetSurfacePt(p0, tan, laneOff);
-                const b = offsetSurfacePt(p1, tan, laneOff);
-                this._pushRibbonSegment(arcFloats, a, b, halfW, rgb, al);
-              }
-              for (let bi = 0; bi < beams.length; bi++) {
-                const p0 = beams[bi][0];
-                const p1 = beams[bi][1];
-                const tan = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                const a = offsetSurfacePt(p0, tan, laneOff);
-                const b = offsetSurfacePt(p1, tan, laneOff);
-                this._pushRibbonSegment(arcFloats, a, b, Math.max(1.1, halfW * 0.85), pal.satBeamRgb, Math.min(1, al * 1.1));
-              }
-              if (this.layers.pulses && !this.reducedMotion && it.pulseDir !== 0) {
-                anyActivePulses = true;
-                const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
-                const numPulses = it.strength > 0.6 ? 2 : 1;
-                for (let k = 0; k < numPulses; k++) {
-                  const ph = (nowSec * it.pulseSpeed + it.phaseOffset + k / numPulses) % 1;
-                  const t = dir > 0 ? ph : 1 - ph;
-                  const pt = it.hybrid
-                    ? this.fiberRouter.samplePolyline3D(it.hybrid.fullPts3D, it.hybrid.cumLen, it.hybrid.totalLen, t, laneOff, false)
-                    : this.fiberRouter.samplePointAtFraction(it.route, t, laneOff);
-                  nodeFloats.push(
-                    pt[0], pt[1], pt[2],
-                    4.8 + it.strength * 2.6,
-                    rgb[0], rgb[1], rgb[2], 0.96 * dim,
-                    0.0
-                  );
-                }
+                this._pushRibbonSegment(arcFloats, offPt(p0, tan, laneOff), offPt(p1, tan, laneOff), w, col, a);
               }
             }
-            if ((this.selectedKey === it.key || this.hoverKey === it.key) && it.route.junctionVecs) {
-              for (const jv of it.route.junctionVecs) {
-                nodeFloats.push(
-                  jv[0] * 1.006, jv[1] * 1.006, jv[2] * 1.006,
-                  6.5,
-                  pal.haveRgb[0], pal.haveRgb[1], pal.haveRgb[2], 0.92,
-                  1.0
-                );
-              }
+            emitPulses(it, li, lanes, rgb, dim, (t) => it.hybrid
+              ? this.fiberRouter.samplePolyline3D(it.hybrid.fullPts3D, it.hybrid.cumLen, it.hybrid.totalLen, t, laneOff, false)
+              : this.fiberRouter.samplePointAtFraction(it.route, t, laneOff));
+          }
+          if ((this.selectedKey === it.key || this.hoverKey === it.key) && it.route.junctionVecs) {
+            for (const jv of it.route.junctionVecs) pushN(jv, 1.006, 6.5, pal.haveRgb, 0.92, 1.0);
+          }
+        } else {
+          const h = GM.arcHeight(homeVec, pVec);
+          for (let li = 0; li < lanes.length; li++) {
+            const laneOff = lanes[li], rgb = lanes.length === 2 ? (li === 0 ? pal.inboundRgb : pal.outboundRgb) : it.colorRgb;
+            for (let s = 0; s < segs; s++) {
+              const t0 = s / segs, t1 = (s + 1) / segs;
+              const env = 0.42 + 0.58 * Math.sin(Math.PI * ((t0 + t1) * 0.5));
+              this._pushRibbonSegment(arcFloats, GM.slerpArcPoint(homeVec, pVec, t0, h, laneOff), GM.slerpArcPoint(homeVec, pVec, t1, h, laneOff), halfW, rgb, it.alpha * env * dim);
             }
-          } else {
-            const h = GlobeMath.arcHeight(homeVec, pVec);
-            const lanes = it.state === 'bidirectional' ? [-0.009, 0.009] : [0];
-            const halfW = it.width * 0.72;
-            for (let li = 0; li < lanes.length; li++) {
-              const laneOff = lanes[li];
-              const rgb = lanes.length === 2
-                ? (li === 0 ? pal.inboundRgb : pal.outboundRgb)
-                : it.colorRgb;
-              for (let s = 0; s < segs; s++) {
-                const t0 = s / segs;
-                const t1 = (s + 1) / segs;
-                const a = GlobeMath.slerpArcPoint(homeVec, pVec, t0, h, laneOff);
-                const b = GlobeMath.slerpArcPoint(homeVec, pVec, t1, h, laneOff);
-                const env = 0.42 + 0.58 * Math.sin(Math.PI * ((t0 + t1) * 0.5));
-                const al = it.alpha * env * dim;
-                this._pushRibbonSegment(arcFloats, a, b, halfW, rgb, al);
-              }
-
-              if (this.layers.pulses && !this.reducedMotion && it.pulseDir !== 0) {
-                anyActivePulses = true;
-                const dir = lanes.length === 2 ? (li === 0 ? -1 : 1) : it.pulseDir;
-                const numPulses = it.strength > 0.6 ? 2 : 1;
-                for (let k = 0; k < numPulses; k++) {
-                  const ph = (nowSec * it.pulseSpeed + it.phaseOffset + k / numPulses) % 1;
-                  const t = dir > 0 ? ph : 1 - ph;
-                  const pt = GlobeMath.slerpArcPoint(homeVec, pVec, t, h, laneOff);
-                  nodeFloats.push(
-                    pt[0], pt[1], pt[2],
-                    4.8 + it.strength * 2.6,
-                    rgb[0], rgb[1], rgb[2], 0.96 * dim,
-                    0.0
-                  );
-                }
-              }
-            }
+            emitPulses(it, li, lanes, rgb, dim, (t) => GM.slerpArcPoint(homeVec, pVec, t, h, laneOff));
           }
         }
       }
 
-      // Starlink LEO satellites in space (r = 1.105, DPR-scaled solar-wing icons)
       if (scene.showSatellites && scene.starlinkSats) {
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const ambSize = 10.5 * dpr;
-        const actSize = 15.5 * dpr;
-        const ringSize = 22.0 * dpr;
-        for (const sat of scene.starlinkSats) {
-          const isActive = scene.activeSatIds && scene.activeSatIds.has(sat.id);
-          if (isActive) {
-            nodeFloats.push(
-              sat.vec[0], sat.vec[1], sat.vec[2],
-              actSize,
-              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 1.0,
-              3.0
-            );
-            nodeFloats.push(
-              sat.vec[0], sat.vec[1], sat.vec[2],
-              ringSize,
-              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.88,
-              1.0
-            );
-          } else {
-            nodeFloats.push(
-              sat.vec[0], sat.vec[1], sat.vec[2],
-              ambSize,
-              pal.satDotRgb[0], pal.satDotRgb[1], pal.satDotRgb[2], 0.92,
-              3.0
-            );
-          }
-        }
-        if (scene.activeSats) {
-          for (const sat of scene.activeSats) {
-            if (!sat.synth) continue;
-            nodeFloats.push(
-              sat.vec[0], sat.vec[1], sat.vec[2],
-              actSize,
-              pal.satActiveRgb[0], pal.satActiveRgb[1], pal.satActiveRgb[2], 1.0,
-              3.0
-            );
-            nodeFloats.push(
-              sat.vec[0], sat.vec[1], sat.vec[2],
-              ringSize,
-              pal.satBeamRgb[0], pal.satBeamRgb[1], pal.satBeamRgb[2], 0.88,
-              1.0
-            );
-          }
-        }
+        const dpr = getDpr(), amb = 10.5 * dpr, act = 15.5 * dpr, ring = 22 * dpr;
+        const drawSat = (sat, on) => {
+          if (on) { pushN(sat.vec, 1, act, pal.satActiveRgb, 1, 3); pushN(sat.vec, 1, ring, pal.satBeamRgb, 0.88, 1); }
+          else pushN(sat.vec, 1, amb, pal.satDotRgb, 0.92, 3);
+        };
+        for (const s of scene.starlinkSats) drawSat(s, scene.activeSatIds?.has(s.id));
+        for (const s of (scene.activeSats || [])) if (s.synth) drawSat(s, true);
       }
 
       if (this.layers.ripples) {
-        const alive = [];
-        for (const r of this.ripples) {
-          const age = now - r.startMs;
-          if (age < r.durationMs) {
-            alive.push(r);
-            const prog = age / r.durationMs;
-            nodeFloats.push(
-              r.vec[0] * 1.008, r.vec[1] * 1.008, r.vec[2] * 1.008,
-              8 + prog * 28,
-              r.colorRgb[0], r.colorRgb[1], r.colorRgb[2], (1 - prog) * 0.85,
-              1.0
-            );
-          }
-        }
-        this.ripples = alive;
+        this.ripples = this.ripples.filter((r) => {
+          const prog = (now - r.startMs) / r.durationMs;
+          if (prog >= 1) return false;
+          pushN(r.vec, 1.008, 8 + prog * 28, r.colorRgb, (1 - prog) * 0.85, 1.0);
+          return true;
+        });
       }
 
       this._hasActivePulses = anyActivePulses;
@@ -4201,56 +2728,33 @@
     }
 
     _drawPillLabel(ctx, text, x, y, bgFill, borderCol, textCol) {
-      const padX = 7;
-      const boxH = 19;
-      const tw = this._measureTextWidth(ctx, ctx.font, text);
-      const boxW = tw + padX * 2;
-      const bx = x + 10;
-      const by = y - boxH * 0.5;
-      const r = 5;
-
+      const boxW = this._measureTextWidth(ctx, ctx.font, text) + 14, bx = x + 10, by = y - 9.5;
       ctx.beginPath();
-      ctx.moveTo(bx + r, by);
-      ctx.lineTo(bx + boxW - r, by);
-      ctx.quadraticCurveTo(bx + boxW, by, bx + boxW, by + r);
-      ctx.lineTo(bx + boxW, by + boxH - r);
-      ctx.quadraticCurveTo(bx + boxW, by + boxH, bx + boxW - r, by + boxH);
-      ctx.lineTo(bx + r, by + boxH);
-      ctx.quadraticCurveTo(bx, by + boxH, bx, by + boxH - r);
-      ctx.lineTo(bx, by + r);
-      ctx.quadraticCurveTo(bx, by, bx + r, by);
-      ctx.closePath();
-
+      if (ctx.roundRect) ctx.roundRect(bx, by, boxW, 19, 5);
+      else ctx.rect(bx, by, boxW, 19);
       ctx.fillStyle = bgFill;
       ctx.fill();
-      if (borderCol) {
-        ctx.strokeStyle = borderCol;
-        ctx.lineWidth = 1;
-        ctx.stroke();
-      }
+      if (borderCol) { ctx.strokeStyle = borderCol; ctx.lineWidth = 1; ctx.stroke(); }
       ctx.fillStyle = textCol;
-      ctx.fillText(text, bx + padX, y + 0.5);
+      ctx.fillText(text, bx + 7, y + 0.5);
     }
 
     _renderOverlayLabels(scene, items) {
-      const overlay = document.getElementById('globe-label-canvas');
+      const overlay = $id('globe-label-canvas');
       if (!overlay) return;
       const ctx = overlay.getContext('2d');
       if (!ctx) return;
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const dpr = getDpr();
       const w = overlay.width / dpr;
       const h = overlay.height / dpr;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
       const pal = scene.palette;
-      const use2D = this.proj === '2d' || this.use2DFallback || !this.glRenderer;
-      const project = (lat, lon) => {
-        if (use2D) {
-          return this.c2dRenderer?.project2D(lat, lon, w, h) || null;
-        }
-        return this.glRenderer?.projectScreen(GlobeMath.latLonToVec(lat, lon), scene) || null;
-      };
+      const use2D = this._is2d();
+      const project = (lat, lon) => use2D
+        ? (this.c2dRenderer?.project2D(lat, lon, w, h) || null)
+        : (this.glRenderer?.projectScreen(GM.latLonToVec(lat, lon), scene) || null);
 
       // Reserve priority bounding boxes for Home & active peers before drawing geographic labels
       const reserved = [];
@@ -4274,76 +2778,50 @@
       if (this.layers.geoLabels) {
         const haloCol = pal.light ? 'rgba(241,245,249,0.85)' : 'rgba(6,10,18,0.85)';
         const zoomScale = use2D
-          ? GlobeMath.clamp(w / 1200, 0.85, 1.35)
-          : GlobeMath.clamp(Math.pow(3.2 / Math.max(1.42, this.dist), 0.78), 0.68, 1.88);
-        const geoPlaced = reserved.map((r) => ({
-          x: r.x,
-          y: r.y,
-          hw: (r.w || 110) * 0.5,
-          hh: (r.h || 24) * 0.5,
-        }));
-        const collides = (x, y, hw, hh) =>
-          geoPlaced.some((q) => Math.abs(q.x - x) < (q.hw + hw) && Math.abs(q.y - y) < (q.hh + hh));
-
+          ? GM.clamp(w / 1200, 0.85, 1.35)
+          : GM.clamp(Math.pow(3.2 / Math.max(1.42, this.dist), 0.78), 0.68, 1.88);
+        const geoPlaced = reserved.map((r) => ({ x: r.x, y: r.y, hw: (r.w || 110) * 0.5, hh: (r.h || 24) * 0.5 }));
+        const placeGeo = (txt, lat, lon, px, hwPad, hhScale, minY) => {
+          const p = project(lat, lon);
+          if (!p || p.y < minY || p.y > h - 68 || (!use2D && p.z < 0.22)) return;
+          const hw = this._measureTextWidth(ctx, ctx.font, txt) * 0.5 + px * hwPad, hh = px * hhScale;
+          if (geoPlaced.some((q) => Math.abs(q.x - p.x) < q.hw + hw && Math.abs(q.y - p.y) < q.hh + hh)) return;
+          geoPlaced.push({ x: p.x, y: p.y, hw, hh });
+          ctx.strokeText(txt, p.x, p.y);
+          ctx.fillText(txt, p.x, p.y);
+        };
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
+        ctx.strokeStyle = haloCol;
 
-        // Continents (visible at overview zoom, smoothly fading as you zoom in)
-        const contAlpha = use2D ? 0.52 : GlobeMath.clamp((this.dist - 2.45) / 0.65, 0, 1) * 0.54;
+        const contAlpha = use2D ? 0.52 : GM.clamp((this.dist - 2.45) / 0.65, 0, 1) * 0.54;
         if (contAlpha > 0.04) {
-          const contPx = GlobeMath.clamp(11.0 * zoomScale, 8.5, 16.0);
-          ctx.font = `700 ${contPx.toFixed(1)}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
+          const contPx = GM.clamp(11.0 * zoomScale, 8.5, 16.0);
+          ctx.font = `700 ${contPx.toFixed(1)}px ${SANS}`;
           ctx.lineWidth = Math.max(2.2, contPx * 0.25);
-          ctx.strokeStyle = haloCol;
-          ctx.fillStyle = pal.light
-            ? `rgba(51,65,85,${contAlpha.toFixed(2)})`
-            : `rgba(148,163,184,${contAlpha.toFixed(2)})`;
-          for (const [cname, lat, lon] of GEO_CONTINENTS) {
-            const p = project(lat, lon);
-            if (!p || p.y < 95 || p.y > h - 68) continue;
-            if (!use2D && p.z < 0.22) continue;
-            const hw = this._measureTextWidth(ctx, ctx.font, cname) * 0.5 + contPx * 0.6;
-            const hh = contPx * 0.85;
-            if (collides(p.x, p.y, hw, hh)) continue;
-            geoPlaced.push({ x: p.x, y: p.y, hw, hh });
-            ctx.strokeText(cname, p.x, p.y);
-            ctx.fillText(cname, p.x, p.y);
-          }
+          ctx.fillStyle = `rgba(${pal.light ? '51,65,85' : '148,163,184'},${contAlpha.toFixed(2)})`;
+          for (const [cname, lat, lon] of _geoContinentsCache) placeGeo(cname, lat, lon, contPx, 0.6, 0.85, 95);
         }
 
-        // Countries (zoom-tiered LOD with zoom-scaled font sizing)
         const maxTier = use2D ? 2 : (this.dist > 3.1 ? 1 : this.dist > 2.25 ? 2 : 3);
-        ctx.strokeStyle = haloCol;
         ctx.fillStyle = pal.light ? 'rgba(30,41,59,0.74)' : 'rgba(203,213,225,0.72)';
-        let lastTier = 0;
-        let fontPx = 10.5;
-        for (const [name, _iso, lat, lon, tier] of GEO_COUNTRIES) {
+        let lastTier = 0, fontPx = 10.5;
+        for (const [name, _iso, lat, lon, tier] of _geoCountriesCache) {
           if (tier > maxTier) continue;
           if (tier !== lastTier) {
             lastTier = tier;
-            const basePx = tier === 1 ? 11.5 : tier === 2 ? 10.0 : 9.0;
-            const weight = tier === 1 ? 600 : 500;
-            fontPx = GlobeMath.clamp(basePx * zoomScale, 7.5, 22.0);
-            ctx.font = `${weight} ${fontPx.toFixed(1)}px ui-sans-serif, system-ui, -apple-system, sans-serif`;
-            ctx.lineWidth = Math.max(2.0, fontPx * 0.24);
+            fontPx = GM.clamp((tier === 1 ? 11.5 : tier === 2 ? 10 : 9) * zoomScale, 7.5, 22);
+            ctx.font = `${tier === 1 ? 600 : 500} ${fontPx.toFixed(1)}px ${SANS}`;
+            ctx.lineWidth = Math.max(2, fontPx * 0.24);
           }
-          const p = project(lat, lon);
-          if (!p || p.y < 95 || p.y > h - 68) continue;
-          if (!use2D && p.z < 0.22) continue;
-          const tw = this._measureTextWidth(ctx, ctx.font, name);
-          const hw = tw * 0.5 + fontPx * 0.55;
-          const hh = fontPx * 0.82;
-          if (collides(p.x, p.y, hw, hh)) continue;
-          geoPlaced.push({ x: p.x, y: p.y, hw, hh });
-          ctx.strokeText(name, p.x, p.y);
-          ctx.fillText(name, p.x, p.y);
+          placeGeo(name, lat, lon, fontPx, 0.55, 0.82, 95);
         }
         ctx.textAlign = 'left';
       }
 
       // 2. Home & Active Peer Pill Badges
       if (!this.layers.labels) return;
-      ctx.font = '600 11px ui-sans-serif, system-ui, -apple-system, sans-serif';
+      ctx.font = `600 11px ${SANS}`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
 
@@ -4380,10 +2858,9 @@
       let best = null;
       let bestD = 20;
       for (const it of this.renderedItems) {
-        const pt =
-          this.proj === '2d' || this.use2DFallback || !this.glRenderer
-            ? this.c2dRenderer?.project2D(it.lat, it.lon, rect.width, rect.height)
-            : this.glRenderer?.projectScreen(GlobeMath.latLonToVec(it.lat, it.lon), scene);
+        const pt = this._is2d()
+          ? this.c2dRenderer?.project2D(it.lat, it.lon, rect.width, rect.height)
+          : this.glRenderer?.projectScreen(GM.latLonToVec(it.lat, it.lon), scene);
         if (!pt) continue;
         const d = Math.hypot(pt.x - cssX, pt.y - cssY);
         if (d < bestD) {
@@ -4395,24 +2872,15 @@
     }
 
     _handleHover(cssX, cssY, clientX, clientY) {
-      const tip = document.getElementById('globe-tooltip');
-      if (this.dropPinMode) {
-        if (tip) tip.classList.add('hidden');
-        return;
-      }
+      const tip = $id('globe-tooltip');
+      if (this.dropPinMode) return $tog('globe-tooltip', 'hidden', true);
       const hit = this._pickAt(cssX, cssY);
       const nextHover = hit ? hit.key : null;
-      if (nextHover !== this.hoverKey) {
-        this.hoverKey = nextHover;
-        this._markDirty();
-      }
-      const stage = document.getElementById('globe-stage');
+      if (nextHover !== this.hoverKey) { this.hoverKey = nextHover; this._markDirty(); }
+      const stage = $id('globe-stage');
       if (stage) stage.style.cursor = hit ? 'pointer' : 'grab';
       if (!tip) return;
-      if (!hit) {
-        tip.classList.add('hidden');
-        return;
-      }
+      if (!hit) return tip.classList.add('hidden');
       const area = this.privacyMask ? (hit.peer?.country_code || 'Masked Region') : hit.area_label;
       const lines = [area];
       if (hit.isCluster) {
@@ -4445,21 +2913,16 @@
 
     _handleClick(cssX, cssY) {
       if (this.dropPinMode) {
-        const coords =
-          this.proj === '2d' || this.use2DFallback || !this.glRenderer
-            ? this.c2dRenderer?.unproject2D(cssX, cssY)
-            : this.glRenderer?.unprojectScreen(cssX, cssY, { quat: this.quat, dist: this.dist });
-        if (coords) {
-          this.saveHome(coords.lat, coords.lon, this.home.label || 'Local Node');
-        }
+        const coords = this._is2d()
+          ? this.c2dRenderer?.unproject2D(cssX, cssY)
+          : this.glRenderer?.unprojectScreen(cssX, cssY, { quat: this.quat, dist: this.dist });
+        if (coords) this._pickHome(coords.lat, coords.lon, 'Home');
+        else this._toast('Pick a point inside the map.', 'warn');
         return;
       }
       const hit = this._pickAt(cssX, cssY);
       this.selectItem(hit ? hit.key : null);
-      if (hit) {
-        const announced = this.privacyMask ? (hit.peer?.country_code || 'Masked Region') : hit.area_label;
-        this._announce(`Selected ${announced}`);
-      }
+      if (hit) this._announce(`Selected ${this.privacyMask ? (hit.peer?.country_code || 'Masked Region') : hit.area_label}`);
     }
 
     selectItem(key) {
@@ -4475,122 +2938,68 @@
     }
 
     _renderInspector(fromLiveSync = false) {
-      const box = document.getElementById('globe-inspector');
+      const box = $id('globe-inspector');
       if (!box) return;
-      if (!this.selectedKey) {
-        box.classList.add('hidden');
-        return;
-      }
+      if (!this.selectedKey) return $tog('globe-inspector', 'hidden', true);
       let it = this.renderedItems.find((x) => x.key === this.selectedKey);
       if (!it && this.livePeers.has(this.selectedKey)) {
         const p = this.livePeers.get(this.selectedKey);
-        it = {
-          key: this.selectedKey,
-          lat: p.lat,
-          lon: p.lon,
-          area_label: p.area_label || p.country_code || 'Peer',
-          dl_bps: p.dl_bps || 0,
-          ul_bps: p.ul_bps || 0,
-          isCluster: false,
-          isHistory: false,
-          peer: p,
-        };
+        it = { key: this.selectedKey, lat: p.lat, lon: p.lon, area_label: p.area_label || p.country_code || 'Peer', dl_bps: p.dl_bps || 0, ul_bps: p.ul_bps || 0, peer: p };
       }
-      if (!it) {
-        if (!fromLiveSync) box.classList.add('hidden');
-        return;
-      }
+      if (!it) { if (!fromLiveSync) box.classList.add('hidden'); return; }
       const prevScrollTop = box.scrollTop;
       this.settingsOpen = false;
-      const pop = document.getElementById('globe-settings-popover');
-      if (pop) pop.classList.add('hidden');
-
+      $tog('globe-settings-popover', 'hidden', true);
       box.classList.remove('hidden');
-      const title = document.getElementById('globe-insp-title');
-      const sub = document.getElementById('globe-insp-sub');
-      const body = document.getElementById('globe-insp-body');
-      if (title) title.textContent = this.privacyMask ? (it.peer?.country_code || 'Masked Region') : it.area_label;
-      if (sub) {
-        sub.textContent = it.isCluster
-          ? `${it.count} colocated peers · Zero-IP privacy active`
-          : it.isHistory
-          ? `Historical Flow Bucket · ${this.privacyMask ? 'Masked' : (it.peer?.geo_key || '')}`
-          : `${this.privacyMask ? 'Masked Torrent' : (it.peer?.torrent_name || '')} · ${backendNiceName(it.peer?.backend)}`;
-      }
+      $txt('globe-insp-title', this.privacyMask ? (it.peer?.country_code || 'Masked Region') : it.area_label);
+      $txt('globe-insp-sub', it.isCluster ? `${it.count} colocated peers · Zero-IP privacy active`
+        : it.isHistory ? `Historical Flow Bucket · ${this.privacyMask ? 'Masked' : (it.peer?.geo_key || '')}`
+        : `${this.privacyMask ? 'Masked Torrent' : (it.peer?.torrent_name || '')} · ${backendNiceName(it.peer?.backend)}`);
+      const body = $id('globe-insp-body');
       if (!body) return;
       body.replaceChildren();
-
-      const addRow = (k, v) => {
-        const row = document.createElement('div');
-        row.className = 'row small';
-        const kl = document.createElement('span');
-        kl.className = 'muted';
-        kl.textContent = k;
-        const vr = document.createElement('strong');
-        vr.className = 'mono';
-        vr.textContent = v;
-        row.append(kl, vr);
-        body.appendChild(row);
-      };
+      const addRow = (k, v) => { const r = $el('div', 'row small'); r.append($el('span', 'muted', k), $el('strong', 'mono', v)); body.appendChild(r); };
 
       if (it.isCluster) {
         addRow('Aggregate Download', fmtRate(it.dl_bps));
         addRow('Aggregate Upload', fmtRate(it.ul_bps));
-        const list = document.createElement('div');
-        list.className = 'view-stack';
-        list.style.gap = '6px';
-        list.style.marginTop = '8px';
+        const list = $el('div', 'view-stack');
+        list.style.cssText = 'gap:6px;margin-top:8px';
         for (const p of it.peers.slice(0, 12)) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'btn sm';
-          btn.style.justifyContent = 'space-between';
           const netVal = p.network_label ? (this.privacyMask ? 'Masked ASN' : p.network_label) : '';
-          const net = netVal ? ` · ${netVal}` : '';
-          btn.textContent = `${p.client || backendNiceName(p.backend)}${net} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`;
-          btn.onclick = () => {
-            this.flyToLatLon(it.lat, it.lon, 1.85);
-            this.selectItem(`${p.torrent_hash}:${p.peer_token}`);
-          };
+          const btn = $el('button', 'btn sm', `${p.client || backendNiceName(p.backend)}${netVal ? ' · ' + netVal : ''} · ↓${fmtRate(p.dl_bps)} ↑${fmtRate(p.ul_bps)}`);
+          btn.type = 'button';
+          btn.style.justifyContent = 'space-between';
+          btn.onclick = () => { this.flyToLatLon(it.lat, it.lon, 1.85); this.selectItem(`${p.torrent_hash}:${p.peer_token}`); };
           list.appendChild(btn);
         }
         body.appendChild(list);
       } else if (it.isHistory) {
-        addRow('Data Received (In)', fmtBytes(it.downloaded_bytes));
-        addRow('Data Fed (Out)', fmtBytes(it.uploaded_bytes));
-        addRow('Swarm HAVE Pulses', String(it.peer?.have_rx_count || 0));
+        for (const [k, v] of [['Data Received (In)', fmtBytes(it.downloaded_bytes)], ['Data Fed (Out)', fmtBytes(it.uploaded_bytes)], ['Swarm HAVE Pulses', String(it.peer?.have_rx_count || 0)]]) addRow(k, v);
       } else if (it.peer) {
         const p = it.peer;
-        addRow('Privacy Mode', 'Zero-IP (No raw IP stored)');
-        addRow('Backend', backendNiceName(p.backend));
-        if (p.network_label) addRow('Network / ASN', this.privacyMask ? 'Masked ASN' : p.network_label);
-        addRow('Client', p.client || 'Unknown');
-        addRow('Progress', Math.round((p.progress || 0) * 100) + '%');
-        addRow('Download Rate', fmtRate(p.dl_bps));
-        addRow('Upload Rate', fmtRate(p.ul_bps));
-        addRow('Session Down / Up', `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.uploaded_bytes)}`);
-        addRow('RTT / Flags', `${p.rtt_ms != null ? p.rtt_ms + ' ms' : '-'} · ${p.flags || '-'}`);
-        addRow('HAVE Ripples', String(p.have_rx_count || 0));
+        for (const [k, v] of [
+          ['Privacy Mode', 'Zero-IP (No raw IP stored)'],
+          ['Backend', backendNiceName(p.backend)],
+          ...(p.network_label ? [['Network / ASN', this.privacyMask ? 'Masked ASN' : p.network_label]] : []),
+          ['Client', p.client || 'Unknown'],
+          ['Progress', Math.round((p.progress || 0) * 100) + '%'],
+          ['Download Rate', fmtRate(p.dl_bps)],
+          ['Upload Rate', fmtRate(p.ul_bps)],
+          ['Session Down / Up', `${fmtBytes(p.downloaded_bytes)} / ${fmtBytes(p.uploaded_bytes)}`],
+          ['RTT / Flags', `${p.rtt_ms != null ? p.rtt_ms + ' ms' : '-'} · ${p.flags || '-'}`],
+          ['HAVE Ripples', String(p.have_rx_count || 0)],
+        ]) addRow(k, v);
       }
 
       if (this.routeMode === 'fiber' && this.fiberRouter && this.fiberRouter.ready) {
         this.fiberRouter.setHome(this.home.lat, this.home.lon);
         const route = it.route || this.fiberRouter.routeTo(it.lat, it.lon, `${it.lat.toFixed(2)},${it.lon.toFixed(2)}`);
         if (route) {
-          addRow(
-            'Est. Fiber Path',
-            `${route.totalKm.toLocaleString()} km (${route.subseaKm.toLocaleString()} km subsea · ${route.overlandKm.toLocaleString()} km overland)`
-          );
-          const cables = route.cables || [];
-          const cableTxt = cables.length
-            ? cables.slice(0, 4).join(' → ') + (cables.length > 4 ? ` (+${cables.length - 4})` : '')
-            : 'Overland Backbone';
-          addRow('Subsea Cables', cableTxt);
-          const landings = route.landings || [];
-          if (landings.length > 0) {
-            const landTxt = landings.slice(0, 4).join(' → ') + (landings.length > 4 ? ` (+${landings.length - 4})` : '');
-            addRow('Cable Landings', landTxt);
-          }
+          const capList = (arr, empty) => arr.length ? arr.slice(0, 4).join(' → ') + (arr.length > 4 ? ` (+${arr.length - 4})` : '') : empty;
+          addRow('Est. Fiber Path', `${route.totalKm.toLocaleString()} km (${route.subseaKm.toLocaleString()} km subsea · ${route.overlandKm.toLocaleString()} km overland)`);
+          addRow('Subsea Cables', capList(route.cables || [], 'Overland Backbone'));
+          if ((route.landings || []).length > 0) addRow('Cable Landings', capList(route.landings, ''));
           if (this.layers.satellites && (it.isStarlink || (it.peer && StarlinkShell.isStarlinkNetwork(it.peer.network_label)) || this.layers.homeStarlink)) {
             addRow('Satellite Hop', 'Starlink LEO (53° shell · AS14593)');
           }
@@ -4600,15 +3009,12 @@
 
       if (!it.isCluster && !it.isHistory && it.peer) {
         const p = it.peer;
-        const actions = document.createElement('div');
-        actions.className = 'flex';
+        const actions = $el('div', 'flex');
         actions.style.gap = '8px';
         actions.style.marginTop = '10px';
-        const banBtn = document.createElement('button');
-        banBtn.type = 'button';
-        banBtn.className = 'btn sm danger';
         const isArmed = this._armedBanToken === p.peer_token;
-        banBtn.textContent = isArmed ? 'Click again to ban' : 'Ban Peer (Token)';
+        const banBtn = $el('button', 'btn sm danger', isArmed ? 'Click again to ban' : 'Ban Peer (Token)');
+        banBtn.type = 'button';
         banBtn.setAttribute('aria-pressed', isArmed ? 'true' : 'false');
         banBtn.onclick = () => {
           if (this._armedBanToken === p.peer_token) {
@@ -4633,10 +3039,8 @@
             }, 4000);
           }
         };
-        const filtBtn = document.createElement('button');
+        const filtBtn = $el('button', 'btn sm', 'Isolate Torrent');
         filtBtn.type = 'button';
-        filtBtn.className = 'btn sm';
-        filtBtn.textContent = 'Isolate Torrent';
         filtBtn.onclick = () => this.setFilterHash(p.torrent_hash);
         actions.append(banBtn, filtBtn);
         body.appendChild(actions);
@@ -4645,46 +3049,35 @@
     }
 
     _renderLeaderboard() {
-      const card = document.getElementById('globe-leaderboard');
-      const stage = document.getElementById('globe-stage');
+      const card = $id('globe-leaderboard');
+      const stage = $id('globe-stage');
       if (!card) return;
-      if (this.mode !== 'cumulative' || !this.cumulative || (this.cumulative.flows || []).length === 0) {
-        card.classList.add('hidden');
-        if (stage) stage.classList.remove('has-leaderboard');
-        return;
+      if (this.mode !== 'cumulative' || !this.cumulative?.flows?.length) {
+        $tog('globe-leaderboard', 'hidden', true);
+        return $tog('globe-stage', 'has-leaderboard', false);
       }
-      card.classList.remove('hidden');
-      if (stage) stage.classList.add('has-leaderboard');
-      const srcEl = document.getElementById('globe-top-sources');
-      const dstEl = document.getElementById('globe-top-dests');
-      const mkList = (rows, isSrc) => {
-        const nodes = [];
-        for (const r of (rows || []).slice(0, 5)) {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'globe-rank-row';
-          const lbl = document.createElement('span');
-          lbl.className = 'trunc';
-          lbl.textContent = this.privacyMask ? (r.country_code || 'Region') : r.area_label;
-          const val = document.createElement('span');
-          val.className = 'mono small';
-          val.style.color = isSrc ? 'var(--info-fg)' : 'var(--warn-fg)';
-          val.textContent = fmtBytes(isSrc ? r.bytes_in : r.bytes_out);
-          btn.append(lbl, val);
-          btn.onclick = () => {
-            this.flyToLatLon(r.lat, r.lon, 2.05);
-            this.selectItem(`${this.hashFilter || 'all'}:${r.geo_key}`);
-          };
-          nodes.push(btn);
-        }
-        return nodes;
-      };
+      $tog('globe-leaderboard', 'hidden', false);
+      $tog('globe-stage', 'has-leaderboard', true);
+      const srcEl = $id('globe-top-sources');
+      const dstEl = $id('globe-top-dests');
+      const mkList = (rows, isSrc) => (rows || []).slice(0, 5).map((r) => {
+        const btn = $el('button', 'globe-rank-row');
+        btn.type = 'button';
+        const val = $el('span', 'mono small', fmtBytes(isSrc ? r.bytes_in : r.bytes_out));
+        val.style.color = isSrc ? 'var(--info-fg)' : 'var(--warn-fg)';
+        btn.append($el('span', 'trunc', this.privacyMask ? (r.country_code || 'Region') : r.area_label), val);
+        btn.onclick = () => {
+          this.flyToLatLon(r.lat, r.lon, 2.05);
+          this.selectItem(`${this.hashFilter || 'all'}:${r.geo_key}`);
+        };
+        return btn;
+      });
       if (srcEl) srcEl.replaceChildren(...mkList(this.cumulative.top_sources, true));
       if (dstEl) dstEl.replaceChildren(...mkList(this.cumulative.top_destinations, false));
     }
 
     _drawSparkline() {
-      const cvs = document.getElementById('globe-sparkline');
+      const cvs = $id('globe-sparkline');
       if (!cvs) return;
       const ctx = cvs.getContext('2d');
       if (!ctx) return;
@@ -4712,42 +3105,25 @@
 
     _renderTable() {
       if (!this.tableOpen) return;
-      const tb = document.getElementById('globe-peer-tbody');
+      const tb = $id('globe-peer-tbody');
       if (!tb) return;
       const wrap = tb.closest('.table-wrap');
       const prevScrollTop = wrap ? wrap.scrollTop : 0;
       const rows = this.renderedItems.slice(0, 120).map((it) => {
-        const tr = document.createElement('tr');
-        if (this.selectedKey === it.key) tr.className = 'active-row';
+        const tr = $el('tr', this.selectedKey === it.key ? 'active-row' : '');
         tr.style.cursor = 'pointer';
         tr.onclick = () => {
           this.flyToLatLon(it.lat, it.lon, 2.05);
           this.selectItem(it.key);
         };
-        const c1 = document.createElement('td');
-        c1.textContent = this.privacyMask ? (it.peer?.country_code || 'Masked') : it.area_label;
-        const c2 = document.createElement('td');
-        c2.className = 'small';
-        c2.textContent = it.isCluster
-          ? `${it.count} peers`
-          : `${it.peer?.client || 'Peer'} (${backendNiceName(it.peer?.backend)})`;
-        const c3 = document.createElement('td');
-        c3.className = 'small muted';
-        c3.textContent = it.isCluster
-          ? 'Cluster'
-          : (it.peer?.network_label ? (this.privacyMask ? 'Masked ASN' : it.peer.network_label) : '-');
-        const c4 = document.createElement('td');
-        c4.className = 'mono small';
-        c4.textContent = it.isHistory ? fmtBytes(it.downloaded_bytes) : fmtRate(it.dl_bps);
-        const c5 = document.createElement('td');
-        c5.className = 'mono small';
-        c5.textContent = it.isHistory ? fmtBytes(it.uploaded_bytes) : fmtRate(it.ul_bps);
-        const c6 = document.createElement('td');
-        c6.className = 'mono small';
-        c6.textContent = it.isHistory
-          ? '-'
-          : `${it.state}${it.peer?.rtt_ms != null ? ' · ' + it.peer.rtt_ms + 'ms' : ''}`;
-        tr.append(c1, c2, c3, c4, c5, c6);
+        tr.append(
+          $el('td', '', this.privacyMask ? (it.peer?.country_code || 'Masked') : it.area_label),
+          $el('td', 'small', it.isCluster ? `${it.count} peers` : `${it.peer?.client || 'Peer'} (${backendNiceName(it.peer?.backend)})`),
+          $el('td', 'small muted', it.isCluster ? 'Cluster' : (it.peer?.network_label ? (this.privacyMask ? 'Masked ASN' : it.peer.network_label) : '-')),
+          $el('td', 'mono small', it.isHistory ? fmtBytes(it.downloaded_bytes) : fmtRate(it.dl_bps)),
+          $el('td', 'mono small', it.isHistory ? fmtBytes(it.uploaded_bytes) : fmtRate(it.ul_bps)),
+          $el('td', 'mono small', it.isHistory ? '-' : `${it.state}${it.peer?.rtt_ms != null ? ' · ' + it.peer.rtt_ms + 'ms' : ''}`),
+        );
         return tr;
       });
       tb.replaceChildren(...rows);
@@ -4757,169 +3133,101 @@
     _syncBackendPills() {
       const totalAll = this.backends.reduce((acc, b) => acc + (b.mapped_peers || 0), 0);
       const anyReachable = this.backends.some((b) => b.reachable);
-      const seg = document.getElementById('globe-backend-seg');
-      if (seg && this.backends.length > 0) {
-        const existingKeys = new Set(
-          Array.from(seg.querySelectorAll('[data-gbackend]')).map((el) =>
-            (el.dataset.gbackend || '').toLowerCase()
-          )
-        );
-        const qbitInstances = this.backends.filter(
-          (b) => b.backend === 'qbittorrent' && b.instance_id && b.instance_id.trim() !== ''
-        );
+      const seg = $id('globe-backend-seg');
+      if (seg && this.backends.length) {
+        const existingKeys = new Set(Array.from(seg.querySelectorAll('[data-gbackend]'), (el) => (el.dataset.gbackend || '').toLowerCase()));
+        const qbitInstances = this.backends.filter((b) => b.backend === 'qbittorrent' && b.instance_id?.trim());
         if (qbitInstances.length > 1) {
           for (const inst of qbitInstances) {
             const key = inst.instance_id.trim().toLowerCase();
-            if (!existingKeys.has(key)) {
-              const btn = document.createElement('button');
-              btn.type = 'button';
-              btn.className = 'seg-btn';
-              btn.dataset.gbackend = key;
-              btn.dataset.gdyn = '1';
-              btn.setAttribute('role', 'tab');
-              btn.setAttribute('aria-selected', 'false');
-              const dot = document.createElement('span');
-              dot.className = 'globe-dot idle';
-              const lbl = document.createElement('span');
-              lbl.textContent = inst.label || inst.instance_id;
-              const cnt = document.createElement('span');
-              cnt.className = 'globe-pill-count';
-              cnt.dataset.gcount = key;
-              cnt.textContent = '0';
-              btn.append(dot, lbl, cnt);
-              seg.appendChild(btn);
-              existingKeys.add(key);
-            }
+            if (existingKeys.has(key)) continue;
+            const btn = $el('button', 'seg-btn');
+            btn.type = 'button';
+            btn.dataset.gbackend = key; btn.dataset.gdyn = '1';
+            btn.setAttribute('role', 'tab'); btn.setAttribute('aria-selected', 'false');
+            const cnt = $el('span', 'globe-pill-count', '0'); cnt.dataset.gcount = key;
+            btn.append($el('span', 'globe-dot idle'), $el('span', '', inst.label || inst.instance_id), cnt);
+            seg.appendChild(btn);
+            existingKeys.add(key);
           }
         }
       }
       document.querySelectorAll('[data-gbackend]').forEach((btn) => {
-        const key = (btn.dataset.gbackend || '').toLowerCase();
-        const isActive = key === this.backendFilter;
+        const key = (btn.dataset.gbackend || '').toLowerCase(), isActive = key === this.backendFilter;
         btn.classList.toggle('active', isActive);
-        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
-
-        const dot = btn.querySelector('.globe-dot');
-        const cntEl = btn.querySelector('[data-gcount]');
+        btn.setAttribute('aria-selected', String(isActive));
+        const dot = btn.querySelector('.globe-dot'), cntEl = btn.querySelector('[data-gcount]');
         if (key === 'all') {
           if (dot) dot.className = 'globe-dot ' + (totalAll > 0 ? 'ok' : anyReachable ? 'idle' : 'bad');
           if (cntEl) cntEl.textContent = String(totalAll);
         } else {
-          const matched = this.backends.filter(
-            (b) =>
-              (b.instance_id && b.instance_id.toLowerCase() === key) ||
-              (b.backend && b.backend.toLowerCase() === key)
-          );
-          const mapped = matched.reduce((acc, b) => acc + (b.mapped_peers || 0), 0);
-          const reachable = matched.some((b) => b.reachable);
-          if (dot) {
-            if (matched.length === 0) dot.className = 'globe-dot idle';
-            else if (!reachable) dot.className = 'globe-dot bad';
-            else if (mapped > 0) dot.className = 'globe-dot ok';
-            else dot.className = 'globe-dot idle';
-          }
+          const matched = this.backends.filter((b) => b.instance_id?.toLowerCase() === key || b.backend?.toLowerCase() === key);
+          const mapped = matched.reduce((acc, b) => acc + (b.mapped_peers || 0), 0), reachable = matched.some((b) => b.reachable);
+          if (dot) dot.className = 'globe-dot ' + (!matched.length ? 'idle' : !reachable ? 'bad' : mapped > 0 ? 'ok' : 'idle');
           if (cntEl) cntEl.textContent = String(mapped);
         }
       });
     }
 
     _renderCallouts() {
-      const atlasBanner = document.getElementById('globe-atlas-banner');
-      if (atlasBanner) {
-        const showAtlas = Boolean(this.atlas && !this.atlas.city_loaded && !this.atlasBannerDismissed && this.mode === 'live');
-        atlasBanner.classList.toggle('hidden', !showAtlas);
-      }
-
-      const setupDot = document.getElementById('globe-setup-dot');
-      if (setupDot) {
-        const needsSetup = Boolean(this.atlas && !this.atlas.city_loaded);
-        setupDot.classList.toggle('hidden', !needsSetup);
-      }
-
-      const emptyCard = document.getElementById('globe-empty-banner');
+      const noCity = Boolean(this.atlas && !this.atlas.city_loaded);
+      $tog('globe-pin-prompt', 'hidden', !this.dropPinMode);
+      $tog('globe-stage', 'pinning', this.dropPinMode);
+      $tog('globe-setup-dot', 'hidden', !noCity);
+      const emptyCard = $id('globe-empty-banner');
       if (!emptyCard) return;
-      const titleEl = document.getElementById('globe-empty-title');
-      const descEl = document.getElementById('globe-empty-desc');
-      const actEl = document.getElementById('globe-empty-actions');
 
-      let showEmpty = false;
-      let title = '';
-      let desc = '';
-      const actions = [];
+      let showEmpty = false, title = '', desc = '';
+      const actions = [], addAct = (label, fn, primary = true) => actions.push({ label, fn, primary });
 
       if (this.mode === 'live') {
-        const visibleCount = this.renderedItems.length;
-        if (visibleCount === 0 && (this.backends.length > 0 || this.stats.total_peers === 0)) {
+        if (this.renderedItems.length === 0 && (this.backends.length > 0 || !this.stats.total_peers)) {
           showEmpty = true;
-          const activeEntry = this.backends.find(
-            (b) =>
-              (b.instance_id && b.instance_id.toLowerCase() === this.backendFilter) ||
-              (b.backend && b.backend.toLowerCase() === this.backendFilter)
+          const activeEntry = this.backends.find((b) =>
+            (b.instance_id && b.instance_id.toLowerCase() === this.backendFilter) ||
+            (b.backend && b.backend.toLowerCase() === this.backendFilter)
           );
-          const activeName =
-            this.backendFilter === 'all'
-              ? 'All clients'
-              : activeEntry?.label || backendNiceName(this.backendFilter);
-          if (this.dirFilter !== 'all' && (this.stats.mapped_peers || 0) > 0) {
-            title = `No peers match "${this.dirFilter.replace('_', ' ')}" filter`;
-            desc = `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`;
-            actions.push({ label: 'Show All Directions', fn: () => this.setDirFilter('all'), primary: true });
+          const activeName = this.backendFilter === 'all' ? 'All clients' : activeEntry?.label || backendNiceName(this.backendFilter);
+          const hidden = (this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0);
+          const backendKey = (b) => ((b.instance_id && b.instance_id.trim()) || b.backend || '').toLowerCase();
+          const otherWithPeers = this.backends.find((b) => backendKey(b) !== this.backendFilter && (b.mapped_peers || 0) > 0);
+          if ($id('globe-stage')?.dataset.bt === 'false' && !this.backends.length) {
+            [title, desc] = ['No live client', 'Connect a torrent client in Settings to see peers.'];
+          } else if (this.dirFilter !== 'all' && (this.stats.mapped_peers || 0) > 0) {
+            [title, desc] = [`No peers match "${this.dirFilter.replace('_', ' ')}" filter`, `${this.stats.mapped_peers} mapped peers are connected under ${activeName}.`];
+            addAct('Show All Directions', () => this.setDirFilter('all'));
+          } else if (this.backendFilter !== 'all' && otherWithPeers) {
+            [title, desc] = [`${activeName} has 0 connected peers right now`, `${otherWithPeers.label} has ${otherWithPeers.mapped_peers} active peers on ${otherWithPeers.active_torrents} torrent(s).`];
+            addAct(`Switch to ${otherWithPeers.label} (${otherWithPeers.mapped_peers})`, () => this.setBackendFilter(backendKey(otherWithPeers)));
+            addAct('Show All Clients', () => this.setBackendFilter('all'), false);
+          } else if (hidden > 0) {
+            [title, desc] = [`${hidden} peer(s) hidden or unmapped`, 'Private/LAN IPs are excluded by Zero-IP privacy, or lacked GeoIP location.'];
+            if (noCity) addAct('Globe setup', () => this.toggleSettings());
           } else {
-            const backendKey = (b) =>
-              ((b.instance_id && b.instance_id.trim()) || b.backend || '').toLowerCase();
-            const otherWithPeers = this.backends.find(
-              (b) => backendKey(b) !== this.backendFilter && (b.mapped_peers || 0) > 0
-            );
-            if (this.backendFilter !== 'all' && otherWithPeers) {
-              title = `${activeName} has 0 connected peers right now`;
-              desc = `${otherWithPeers.label} currently has ${otherWithPeers.mapped_peers} active peers on ${otherWithPeers.active_torrents} torrent(s).`;
-              actions.push({
-                label: `Switch to ${otherWithPeers.label} (${otherWithPeers.mapped_peers})`,
-                fn: () => this.setBackendFilter(backendKey(otherWithPeers)),
-                primary: true,
-              });
-              actions.push({ label: 'Show All Clients', fn: () => this.setBackendFilter('all'), primary: false });
-            } else if ((this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0) > 0) {
-              const hidden = (this.stats.private_peers || 0) + (this.stats.unmapped_peers || 0);
-              title = `${hidden} peer(s) hidden or unmapped`;
-              desc = 'Private/LAN IPs are excluded by Zero-IP privacy, or peers lacked GeoIP location.';
-              if (this.atlas && !this.atlas.city_loaded) {
-                actions.push({ label: 'Install City Atlas', fn: () => this.downloadFreeAtlas(), primary: true });
-              }
-            } else {
-              title = `${activeName}: waiting for peer connections`;
-              desc = 'Transfers are idle right now. As soon as a torrent exchanges pieces or handshakes with remote peers, arcs and nodes will appear automatically.';
-            }
+            [title, desc] = this.backends.some(b => b.reachable)
+              ? ['Waiting for peers', 'Connections appear as transfers start.']
+              : ['No live client', 'Check the connection in Pipeline. You can still explore the map.'];
           }
         }
-      } else if (this.mode === 'timelapse') {
-        const buckets = this.timelapse?.buckets || [];
-        if (buckets.length === 0) {
-          showEmpty = true;
-          title = `No Time-Lapse samples in ${this.historyRange}`;
-          desc = 'Flow deltas flush to SQLite every 60 seconds while transfers exchange traffic.';
-          actions.push({ label: 'Back to Live View', fn: () => this.setMode('live'), primary: true });
-        }
-      } else if (this.mode === 'cumulative') {
-        const flows = this.cumulative?.flows || [];
-        if (flows.length === 0) {
-          showEmpty = true;
-          title = `No historical flows in ${this.historyRange}`;
-          desc = 'Historical city totals accumulate automatically while torrents transfer data.';
-          actions.push({ label: 'Back to Live View', fn: () => this.setMode('live'), primary: true });
-        }
+      } else if (this.mode === 'timelapse' && !(this.timelapse?.buckets || []).length) {
+        showEmpty = true;
+        [title, desc] = [`No Time-Lapse samples in ${this.historyRange}`, 'Flow deltas flush to SQLite every 60s during transfer traffic.'];
+        addAct('Back to Live View', () => this.setMode('live'));
+      } else if (this.mode === 'cumulative' && !(this.cumulative?.flows || []).length) {
+        showEmpty = true;
+        [title, desc] = [`No historical flows in ${this.historyRange}`, 'Historical city totals accumulate during transfer traffic.'];
+        addAct('Back to Live View', () => this.setMode('live'));
       }
 
-      emptyCard.classList.toggle('hidden', !showEmpty);
+      emptyCard.classList.toggle('hidden', !showEmpty || this.dropPinMode || this.settingsOpen);
       if (showEmpty) {
-        if (titleEl) titleEl.textContent = title;
-        if (descEl) descEl.textContent = desc;
+        $txt('globe-empty-title', title);
+        $txt('globe-empty-desc', desc);
+        const actEl = $id('globe-empty-actions');
         if (actEl) {
           actEl.replaceChildren(...actions.map((a) => {
-            const b = document.createElement('button');
+            const b = $el('button', a.primary ? 'btn sm primary' : 'btn sm', a.label);
             b.type = 'button';
-            b.className = a.primary ? 'btn sm primary' : 'btn sm';
-            b.textContent = a.label;
             b.onclick = a.fn;
             return b;
           }));
@@ -4928,31 +3236,15 @@
     }
 
     _syncStatsOnly() {
-      const s = this.replayIdx >= 0 && this.replayRing[this.replayIdx]
-        ? this.replayRing[this.replayIdx].stats
-        : this.stats;
-      const elMapped = document.getElementById('globe-stat-mapped');
-      const elDl = document.getElementById('globe-stat-dl');
-      const elUl = document.getElementById('globe-stat-ul');
-      const elPriv = document.getElementById('globe-stat-private');
-      if (elMapped) {
-        const mp = s.mapped_peers ?? 0;
-        const at = s.active_torrents ?? 0;
-        elMapped.textContent = `${mp} peer${mp === 1 ? '' : 's'} · ${at} torrent${at === 1 ? '' : 's'}`;
-      }
-      if (elDl) elDl.textContent = '↓ ' + fmtRate(s.total_dl_bps || 0);
-      if (elUl) elUl.textContent = '↑ ' + fmtRate(s.total_ul_bps || 0);
-      if (elPriv) {
-        const hid = (s.private_peers || 0) + (s.unmapped_peers || 0);
-        elPriv.textContent = `Local/Unmapped: ${hid}`;
-        elPriv.classList.toggle('hidden', hid === 0);
-      }
-      const badge = document.getElementById('nav-badge-globe');
-      if (badge) {
-        const n = s.mapped_peers || 0;
-        badge.textContent = String(n);
-        badge.classList.toggle('hidden', n === 0);
-      }
+      const s = this.replayIdx >= 0 && this.replayRing[this.replayIdx] ? this.replayRing[this.replayIdx].stats : this.stats;
+      const mp = s.mapped_peers ?? 0, at = s.active_torrents ?? 0, hid = (s.private_peers || 0) + (s.unmapped_peers || 0);
+      $txt('globe-stat-mapped', `${mp} peer${mp === 1 ? '' : 's'} · ${at} torrent${at === 1 ? '' : 's'}`);
+      $txt('globe-stat-dl', '↓ ' + fmtRate(s.total_dl_bps || 0));
+      $txt('globe-stat-ul', '↑ ' + fmtRate(s.total_ul_bps || 0));
+      $txt('globe-stat-private', `Local/Unmapped: ${hid}`);
+      $tog('globe-stat-private', 'hidden', hid === 0);
+      $txt('nav-badge-globe', String(mp));
+      $tog('nav-badge-globe', 'hidden', mp === 0);
     }
 
     _syncControls() {
@@ -4960,73 +3252,43 @@
       this._syncBackendPills();
       this._syncOrbitBtn();
       this._renderCallouts();
-      const tblDrawer = document.getElementById('globe-table-drawer');
-      if (tblDrawer) tblDrawer.classList.toggle('hidden', !this.tableOpen);
-      const tblBtn = document.getElementById('globe-table-btn');
-      if (tblBtn) tblBtn.classList.toggle('active', this.tableOpen);
-      const setPop = document.getElementById('globe-settings-popover');
-      if (setPop) setPop.classList.toggle('hidden', !this.settingsOpen);
-      const rSlider = document.getElementById('globe-replay-slider');
+      $tog('globe-table-drawer', 'hidden', !this.tableOpen);
+      $tog('globe-table-btn', 'active', this.tableOpen);
+      $tog('globe-settings-popover', 'hidden', !this.settingsOpen);
+      const rSlider = $id('globe-replay-slider');
       if (rSlider) {
         rSlider.max = String(Math.max(0, this.replayRing.length - 1));
         rSlider.value = this.replayIdx >= 0 ? String(this.replayIdx) : rSlider.max;
       }
+      $tog('globe-stage', 'table-open', this.tableOpen);
+      $tog('globe-stage', 'has-leaderboard', !$id('globe-leaderboard')?.classList.contains('hidden'));
 
-      const stageEl = document.getElementById('globe-stage');
-      if (stageEl) {
-        stageEl.classList.toggle('table-open', Boolean(this.tableOpen));
-        const lbEl = document.getElementById('globe-leaderboard');
-        stageEl.classList.toggle('has-leaderboard', Boolean(lbEl && !lbEl.classList.contains('hidden')));
+      for (const [sel, key, val, aria] of [['[data-gmode]','gmode',this.mode,1],['[data-gdir]','gdir',this.dirFilter,0],['[data-groute]','groute',this.routeMode,0],['[data-grange]','grange',this.historyRange,0],['[data-glens]','glens',this.cumLens,0]]) {
+        document.querySelectorAll(sel).forEach((b) => {
+          const act = b.dataset[key] === val;
+          b.classList.toggle('active', act);
+          if (aria) b.setAttribute('aria-selected', act ? 'true' : 'false');
+        });
       }
-
-      document.querySelectorAll('[data-gmode]').forEach((b) => {
-        const act = b.dataset.gmode === this.mode;
-        b.classList.toggle('active', act);
-        b.setAttribute('aria-selected', act ? 'true' : 'false');
-      });
-      document.querySelectorAll('[data-gdir]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.gdir === this.dirFilter);
-      });
-      document.querySelectorAll('[data-groute]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.groute === this.routeMode);
-      });
       document.querySelectorAll('[data-glayer]').forEach((cb) => {
         if (cb.dataset.glayer in this.layers) cb.checked = Boolean(this.layers[cb.dataset.glayer]);
       });
-      document.querySelectorAll('[data-grange]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.grange === this.historyRange);
-      });
-      document.querySelectorAll('[data-glens]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.glens === this.cumLens);
-      });
 
-      const projBtn = document.getElementById('globe-proj-btn');
-      if (projBtn) {
-        projBtn.textContent = this.proj === '3d' ? '2D Map' : '3D Globe';
-        projBtn.classList.toggle('active', this.proj === '2d');
-      }
-      const privBtn = document.getElementById('globe-priv-btn');
-      if (privBtn) {
-        privBtn.classList.toggle('active', this.privacyMask);
-        privBtn.textContent = this.privacyMask ? 'Masked' : 'Zero-IP';
-      }
-      const dropBtn = document.getElementById('globe-droppin-btn');
-      if (dropBtn) dropBtn.classList.toggle('active', this.dropPinMode);
-
-      const liveBar = document.getElementById('globe-live-bar');
-      const tlBar = document.getElementById('globe-tl-bar');
-      const cumBar = document.getElementById('globe-cum-bar');
-      if (liveBar) liveBar.classList.toggle('hidden', this.mode !== 'live');
-      if (tlBar) tlBar.classList.toggle('hidden', this.mode !== 'timelapse');
-      if (cumBar) cumBar.classList.toggle('hidden', this.mode !== 'cumulative');
-
-      const livePauseBtn = document.getElementById('globe-live-pause-btn');
-      if (livePauseBtn) livePauseBtn.textContent = this.livePaused ? 'Resume' : 'Pause';
-      const liveStamp = document.getElementById('globe-replay-label');
+      $txt('globe-proj-btn', this.proj === '3d' ? '2D Map' : '3D Globe');
+      $tog('globe-proj-btn', 'active', this.proj === '2d');
+      $txt('globe-priv-btn', this.privacyMask ? 'Masked' : 'Zero-IP');
+      $tog('globe-priv-btn', 'active', this.privacyMask);
+      $id('globe-settings-btn')?.setAttribute('aria-expanded', String(this.settingsOpen));
+      $tog('globe-location', 'hidden', this.privacyMask);
+      $tog('globe-privacy-note', 'hidden', !this.privacyMask);
+      $tog('globe-live-bar', 'hidden', this.mode !== 'live');
+      $tog('globe-tl-bar', 'hidden', this.mode !== 'timelapse');
+      $tog('globe-cum-bar', 'hidden', this.mode !== 'cumulative');
+      $txt('globe-live-pause-btn', this.livePaused ? 'Resume' : 'Pause');
+      const liveStamp = $id('globe-replay-label');
       if (liveStamp) {
         if (this.replayIdx >= 0 && this.replayRing[this.replayIdx]) {
-          const ago = Math.round((Date.now() - this.replayRing[this.replayIdx].ts) / 1000);
-          liveStamp.textContent = `-${ago}s`;
+          liveStamp.textContent = `-${Math.round((Date.now() - this.replayRing[this.replayIdx].ts) / 1000)}s`;
           liveStamp.classList.add('is-paused');
         } else {
           liveStamp.textContent = this.livePaused ? 'PAUSED' : 'LIVE';
@@ -5035,30 +3297,18 @@
       }
 
       if (this.mode === 'timelapse' && this.timelapse?.buckets) {
-        const buckets = this.timelapse.buckets;
-        const sl = document.getElementById('globe-tl-slider');
-        if (sl) {
-          sl.max = String(Math.max(0, buckets.length - 1));
-          sl.value = String(this.tlIndex);
-        }
-        const b = buckets[this.tlIndex];
-        const tsEl = document.getElementById('globe-tl-ts');
-        if (tsEl) tsEl.textContent = b ? `${b.bucket_ts} · ↓${fmtBytes(b.total_in)} ↑${fmtBytes(b.total_out)}` : 'No history yet (samples flush every 60s)';
-        const playBtn = document.getElementById('globe-tl-play-btn');
-        if (playBtn) playBtn.textContent = this.tlPlaying ? 'Pause' : 'Play';
-        const spdBtn = document.getElementById('globe-tl-speed-btn');
-        if (spdBtn) spdBtn.textContent = `${this.tlSpeed}x`;
+        const buckets = this.timelapse.buckets, sl = $id('globe-tl-slider'), b = buckets[this.tlIndex];
+        if (sl) { sl.max = String(Math.max(0, buckets.length - 1)); sl.value = String(this.tlIndex); }
+        $txt('globe-tl-ts', b ? `${b.bucket_ts} · ↓${fmtBytes(b.total_in)} ↑${fmtBytes(b.total_out)}` : 'No history yet (samples flush every 60s)');
+        $txt('globe-tl-play-btn', this.tlPlaying ? 'Pause' : 'Play');
+        $txt('globe-tl-speed-btn', `${this.tlSpeed}x`);
         this._drawSparkline();
       }
-
       if (this.mode === 'cumulative' && this.cumulative) {
-        const cumEl = document.getElementById('globe-cum-summary');
-        if (cumEl) {
-          cumEl.textContent = `Sources ↓ ${fmtBytes(this.cumulative.total_bytes_in)} · Fed ↑ ${fmtBytes(this.cumulative.total_bytes_out)}`;
-        }
+        $txt('globe-cum-summary', `Sources ↓ ${fmtBytes(this.cumulative.total_bytes_in)} · Fed ↑ ${fmtBytes(this.cumulative.total_bytes_out)}`);
       }
 
-      const sel = document.getElementById('globe-torrent-select');
+      const sel = $id('globe-torrent-select');
       if (sel) {
         const cur = this.hashFilter;
         const wantOpts = [['', `All Active Torrents (${this.torrents.length})`]];
@@ -5073,73 +3323,42 @@
           sel.options.length !== wantOpts.length ||
           wantOpts.some((w, i) => sel.options[i]?.value !== w[0] || sel.options[i]?.textContent !== w[1]);
         if (needsRebuild) {
-          sel.replaceChildren();
-          for (const [val, txt] of wantOpts) {
-            const o = document.createElement('option');
+          sel.replaceChildren(...wantOpts.map(([val, txt]) => {
+            const o = $el('option', '', txt);
             o.value = val;
-            o.textContent = txt;
-            sel.appendChild(o);
-          }
+            return o;
+          }));
         }
         sel.value = cur;
       }
 
-      const atlasLoaded = Boolean(this.atlas && this.atlas.city_loaded);
-      const atlasWrap = document.getElementById('globe-atlas-install-wrap');
-      if (atlasWrap) atlasWrap.classList.toggle('hidden', atlasLoaded);
-      const atlasSt = document.getElementById('globe-atlas-status');
-      if (atlasSt && this.atlas) {
-        atlasSt.textContent = atlasLoaded
-          ? `City Active · ${this.atlas.attribution}`
-          : 'Country centroid fallback — install free offline atlas for city precision.';
-      }
-      const asnLoaded = Boolean(this.atlas && this.atlas.asn_loaded);
-      const asnWrap = document.getElementById('globe-asn-install-wrap');
-      if (asnWrap) asnWrap.classList.toggle('hidden', asnLoaded);
-      const asnSt = document.getElementById('globe-asn-status');
-      if (asnSt && this.atlas) {
-        asnSt.textContent = asnLoaded
-          ? 'ASN/ISP Active · DB-IP Lite ASN'
-          : 'ASN/ISP labels optional — install offline DB-IP ASN Lite (~4 MB).';
-      }
-      const totalMapped = this.backends.length
-        ? this.backends.reduce((acc, b) => acc + (b.mapped_peers || 0), 0)
-        : (this.stats.mapped_peers || 0);
-      const navBadge = document.getElementById('nav-badge-globe');
-      if (navBadge) {
-        navBadge.textContent = String(totalMapped);
-        navBadge.classList.toggle('hidden', totalMapped <= 0);
-      }
-      const navDot = document.getElementById('nav-globe-dot');
-      if (navDot) navDot.classList.toggle('live', totalMapped > 0);
-      const homeSearchIn = document.getElementById('globe-home-search');
-      const homeLabelIn = document.getElementById('globe-home-label');
-      const homeLatIn = document.getElementById('globe-home-lat');
-      const homeLonIn = document.getElementById('globe-home-lon');
-      for (const el of [homeSearchIn, homeLabelIn, homeLatIn, homeLonIn]) {
+      const atlasLoaded = Boolean(this.atlas?.city_loaded), asnLoaded = Boolean(this.atlas?.asn_loaded);
+      $tog('globe-atlas-install-wrap', 'hidden', atlasLoaded);
+      if (this.atlas) $txt('globe-atlas-status', atlasLoaded ? `City Active · ${this.atlas.attribution}` : 'Country estimates only. Add city data for more precise pins.');
+      $tog('globe-asn-install-wrap', 'hidden', asnLoaded);
+      if (this.atlas) $txt('globe-asn-status', asnLoaded ? 'ASN/ISP Active · DB-IP Lite ASN' : 'Add ASN data to show network and ISP names.');
+      const totalMapped = this.backends.length ? this.backends.reduce((acc, b) => acc + (b.mapped_peers || 0), 0) : (this.stats.mapped_peers || 0);
+      $txt('nav-badge-globe', String(totalMapped));
+      $tog('nav-badge-globe', 'hidden', totalMapped <= 0);
+      $tog('nav-globe-dot', 'live', totalMapped > 0);
+      for (const [id, val, ph] of [
+        ['globe-home-search'],
+        ['globe-home-label', this.privacyMask ? 'Home (Masked)' : (this.home.label || 'Local Node')],
+        ['globe-home-lat', this.privacyMask ? '' : String(this.home.lat ?? 40.71), this.privacyMask ? 'Masked' : 'Lat'],
+        ['globe-home-lon', this.privacyMask ? '' : String(this.home.lon ?? -74.01), this.privacyMask ? 'Masked' : 'Lon'],
+      ]) {
+        const el = $id(id);
         if (!el) continue;
         el.style.filter = this.privacyMask ? 'blur(6px)' : '';
+        if (val !== undefined && !this.homeDraft && document.activeElement !== el) el.value = val;
+        if (ph) el.placeholder = ph;
       }
-      if (homeLabelIn && document.activeElement !== homeLabelIn) {
-        homeLabelIn.value = this.privacyMask ? 'Home (Masked)' : (this.home.label || 'Local Node');
-      }
-      if (homeLatIn && document.activeElement !== homeLatIn) {
-        homeLatIn.value = this.privacyMask ? '' : String(this.home.lat ?? 40.71);
-        homeLatIn.placeholder = this.privacyMask ? 'Masked' : 'Lat';
-      }
-      if (homeLonIn && document.activeElement !== homeLonIn) {
-        homeLonIn.value = this.privacyMask ? '' : String(this.home.lon ?? -74.01);
-        homeLonIn.placeholder = this.privacyMask ? 'Masked' : 'Lon';
-      }
-
-      const presetsEl = document.getElementById('globe-home-presets');
-      if (presetsEl && presetsEl.childElementCount === 0) {
-        for (const p of HOME_PRESETS) {
-          const b = document.createElement('button');
+      const presetsEl = $id('globe-home-presets');
+      if (presetsEl && !presetsEl.childElementCount) {
+        for (const p of _homePresetsCache) {
+          const b = $el('button', 'chip', p.label);
           b.type = 'button';
-          b.className = 'chip';
-          b.textContent = p.label;
-          b.onclick = () => this.saveHome(p.lat, p.lon, p.label);
+          b.onclick = () => this._pickHome(p.lat, p.lon, p.label);
           presetsEl.appendChild(b);
         }
       }

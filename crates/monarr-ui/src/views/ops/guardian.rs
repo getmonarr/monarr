@@ -5,7 +5,7 @@ use crate::api::{
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Value};
-use crate::state::{AppState, DangerConfirmReq};
+use crate::state::{AppState, DangerConfirmReq, ModuleStatus, Route, SettingsTab};
 use leptos::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -15,42 +15,6 @@ use wasm_bindgen::JsValue;
 // ---------------------------------------------------------------------------
 // Minimal non-generic leaf helpers for attributes not covered by shared kits
 // ---------------------------------------------------------------------------
-
-fn tab_btn_kids(
-    selected: Box<dyn Fn() -> bool + Send + Sync>,
-    on_click: Box<dyn Fn()>,
-    kids: Vec<AnyView>,
-) -> AnyView {
-    let sel = Arc::new(selected);
-    let s1 = sel.clone();
-    view! {
-        <button
-            class=move || if sel() { "seg-btn active if-c g-6" } else { "seg-btn if-c g-6" }
-            type="button"
-            role="tab"
-            aria-selected=move || if s1() { "true" } else { "false" }
-            on:click=move |_| on_click()
-        >{kids}</button>
-    }
-    .into_any()
-}
-
-fn btn_expanded_kids(
-    cls: &'static str,
-    expanded: Box<dyn Fn() -> bool + Send + Sync>,
-    on_click: Box<dyn Fn()>,
-    kids: Vec<AnyView>,
-) -> AnyView {
-    view! {
-        <button
-            class=cls
-            type="button"
-            aria-expanded=move || if expanded() { "true" } else { "false" }
-            on:click=move |_| on_click()
-        >{kids}</button>
-    }
-    .into_any()
-}
 
 fn tr_cls_dyn(cls: Box<dyn Fn() -> &'static str + Send + Sync>, cells: Vec<AnyView>) -> AnyView {
     view! { <tr class=cls>{cells}</tr> }.into_any()
@@ -76,6 +40,107 @@ struct AuditTabState {
 pub fn guardian_workspace() -> AnyView {
     let app = expect_context::<AppState>();
 
+    let active = Memo::new(move |_| app.module_active("guardian"));
+    d::dyn_v(move || {
+        if active.get() {
+            return active_guardian(app);
+        }
+        let (title, message) = if app.modules.get().is_empty() {
+            (
+                "Checking Guardian status",
+                "Waiting for the module report. Protection has not been verified.",
+            )
+        } else {
+            match app.module_status("guardian") {
+                ModuleStatus::Disabled => ("Guardian is disabled", "Enable Guardian in module settings to audit seeding obligations and shared files."),
+                ModuleStatus::NotCompiled => ("Guardian is unavailable", "This installation does not report a compiled Guardian module."),
+                _ => ("Guardian is offline", "Check the module and its dependencies before reviewing transfers."),
+            }
+        };
+        d::el(
+            "page-wrap guardian-page",
+            vec![
+                d::el(
+                    "workspace-heading",
+                    vec![d::h2_cls(
+                        "workspace-title",
+                        vec![d::text("Seeding protection")],
+                    )],
+                ),
+                d::section(
+                    "card guard-off",
+                    vec![
+                        d::icon(IconKind::Shield, 28),
+                        d::el(
+                            "stack",
+                            vec![
+                                d::h3_t("card-title", title.into()),
+                                d::p_t("workspace-description", message.into()),
+                                d::el(
+                                    "flex wrap",
+                                    vec![
+                                        d::btn("btn primary", "Open module settings", move || {
+                                            app.navigate(Route::Settings(SettingsTab::Setup))
+                                        }),
+                                        d::btn("btn", "Refresh", move || app.trigger_refresh()),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                d::el(
+                    "guard-guide",
+                    vec![
+                        d::el(
+                            "",
+                            vec![
+                                d::strong_t("1 · Audit".into()),
+                                d::p_t(
+                                    "workspace-description",
+                                    "Check seeding rules and shared files.".into(),
+                                ),
+                            ],
+                        ),
+                        d::el(
+                            "",
+                            vec![
+                                d::strong_t("2 · Preview".into()),
+                                d::p_t(
+                                    "workspace-description",
+                                    "See what each removal policy would change.".into(),
+                                ),
+                            ],
+                        ),
+                        d::el(
+                            "",
+                            vec![
+                                d::strong_t("3 · Approve".into()),
+                                d::p_t(
+                                    "workspace-description",
+                                    "Review the selected transfers before confirming.".into(),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+        )
+    })
+}
+
+fn complete_audit(audit: &Value) -> bool {
+    !s_field(audit, &["generated_at"]).is_empty()
+        && audit.get("hydration_degraded").and_then(Value::as_bool) == Some(false)
+        && audit
+            .get("entries")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                audit.get("total_transfers").and_then(Value::as_u64) == Some(rows.len() as u64)
+            })
+}
+
+fn active_guardian(app: AppState) -> AnyView {
     let sub = d::sig_str("audit"); // audit | rules | orphans | btn
     let audit = d::sig_null();
     let history = d::sig_vals();
@@ -106,7 +171,7 @@ pub fn guardian_workspace() -> AnyView {
     let btn_xseed_hashes = d::sig_str("");
     let btn_xseed_out = d::sig_null();
 
-    Effect::new(move |_| {
+    crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let _ = refreshing.try_set(true);
         let remaining = Arc::new(AtomicU8::new(5));
@@ -133,7 +198,16 @@ pub fn guardian_workspace() -> AnyView {
                         let _ = selected_prunes.try_update(|sel| {
                             sel.retain(|h| valid_hashes.contains(&h.to_ascii_lowercase()));
                         });
+                        if !complete_audit(&v) {
+                            let _ = dry_run_result.try_set(None);
+                            let _ = inode_scanned.try_set(false);
+                        }
                         let _ = audit.try_set(v);
+                    } else {
+                        let _ = audit.try_set(Value::Null);
+                        let _ = dry_run_result.try_set(None);
+                        let _ = inode_scanned.try_set(false);
+                        let _ = selected_prunes.try_set(BTreeSet::new());
                     }
                     done_one(&rem);
                 }),
@@ -196,7 +270,7 @@ pub fn guardian_workspace() -> AnyView {
                 }),
             );
         }
-    });
+    }));
 
     let tabs = d::dyn_v_boxed(Box::new(move || {
         let a = audit.get();
@@ -225,7 +299,7 @@ pub fn guardian_workspace() -> AnyView {
         let btns: Vec<AnyView> = [
             (
                 "audit",
-                "Audit & Prune",
+                "Transfer audit",
                 eligible_cnt,
                 if eligible_cnt > 0 {
                     "badge warn mono"
@@ -233,10 +307,10 @@ pub fn guardian_workspace() -> AnyView {
                     "badge mono"
                 },
             ),
-            ("rules", "Share Limits & Rules", rules_cnt, "badge mono"),
+            ("rules", "Seeding rules", rules_cnt, "badge mono"),
             (
                 "orphans",
-                "Orphans & RecycleBin",
+                "Orphans & recycle bin",
                 orphan_cnt,
                 if orphan_cnt > 0 {
                     "badge warn mono"
@@ -246,7 +320,7 @@ pub fn guardian_workspace() -> AnyView {
             ),
             (
                 "btn",
-                "BTN Sync & Intel",
+                "BTN account",
                 btn_hnr as usize,
                 if btn_hnr > 0 {
                     "badge danger mono"
@@ -261,7 +335,7 @@ pub fn guardian_workspace() -> AnyView {
             if count > 0 {
                 kids.push(d::span_t(badge_cls, count.to_string()));
             }
-            tab_btn_kids(
+            super::tab_btn_kids(
                 Box::new(move || sub.get() == key),
                 Box::new(move || sub.set(key.to_string())),
                 kids,
@@ -274,21 +348,14 @@ pub fn guardian_workspace() -> AnyView {
     let last_audited = d::dyn_v_boxed(Box::new(move || {
         let a = audit.get();
         let gen_raw = s_field(&a, &["generated_at"]);
-        let disp = if gen_raw.is_empty() {
-            "Pending".to_string()
-        } else {
-            let short = short_iso_time(gen_raw);
-            if short.is_empty() {
-                "Pending".to_string()
-            } else {
-                short
-            }
-        };
+        if gen_raw.is_empty() {
+            return d::empty();
+        }
         let (_, _, tip) = format_local_time_parts(gen_raw);
         d::span_t_title(
-            "field-hint mono",
+            "field-hint num",
             tip,
-            crate::api::fmt_pre("Last audited: ", &(disp)),
+            crate::api::fmt_pre("Last audit ", &short_iso_time(gen_raw)),
         )
     }));
 
@@ -344,20 +411,33 @@ pub fn guardian_workspace() -> AnyView {
     }));
 
     d::el(
-        "page-wrap",
+        "page-wrap guardian-page",
         vec![
             d::el(
-                "ops-header-bar",
+                "workspace-heading",
                 vec![
-                    d::el_role(
-                        "segmented",
-                        "tablist",
-                        "Guardian sections".to_string(),
-                        false,
-                        vec![tabs],
+                    d::el(
+                        "flex wrap",
+                        vec![
+                            d::h2_cls("workspace-title", vec![d::text("Seeding protection")]),
+                            d::dyn_v(move || {
+                                let status = app.module_status("guardian");
+                                d::status_badge(status.badge_tone(), status.label().into())
+                            }),
+                        ],
                     ),
                     d::el("ops-action-bar", vec![last_audited, refresh_btn]),
                 ],
+            ),
+            d::el(
+                "ops-header-bar",
+                vec![d::el_role(
+                    "segmented",
+                    "tablist",
+                    "Guardian sections".to_string(),
+                    false,
+                    vec![tabs],
+                )],
             ),
             body,
         ],
@@ -368,171 +448,201 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
     let AuditTabState {
         audit,
         history,
-        search,
-        cls_filter,
-        show_all_ledger,
         delete_policy,
         selected_prunes,
         dry_run_result,
         scanning,
         inode_scanned,
         dry_running,
+        ..
     } = st;
 
-    // 3-Step Safety Workflow Strip
-    let step1 = d::el_cls_dyn(
-        move || {
-            if inode_scanned.get() {
-                "ops-step done"
-            } else {
-                "ops-step"
+    let has_transfers = Memo::new(move |_| {
+        audit.with(|a| complete_audit(a) && i_field(a, &["total_transfers"]) > 0)
+    });
+    let summary = d::dyn_v(move || {
+        audit.with(|a| {
+            if has_transfers.get() {
+                return audit_summary(a);
             }
-        },
-        vec![
-            d::div_t("ops-step-num", "1".to_string()),
-            d::el(
-                "ops-step-body",
+            let (cls, title, message) = if a.is_null() {
+                (
+                    "guard-summary",
+                    "No audit available",
+                    "Refresh to request a transfer audit. Protection is unknown.",
+                )
+            } else if !complete_audit(a) {
+                (
+                    "guard-summary uncertain",
+                    "Audit incomplete",
+                    "Transfer data is missing. Refresh the audit before reviewing removals.",
+                )
+            } else {
+                (
+                    "guard-summary",
+                    "No transfers to audit",
+                    "No transfers were visible to Guardian. No protection assessment was made.",
+                )
+            };
+            d::section(
+                cls,
                 vec![
-                    d::strong_cls("ops-step-title", "Scan Disk Inodes".to_string()),
-                    d::span_t(
-                        "",
-                        "Verifies hardlink counts (nlink > 1) so shared library & cross-seed files stay protected."
-                            .to_string(),
-                    ),
+                    d::icon(IconKind::Shield, 24),
                     d::el(
-                        "mt-4",
-                        vec![d::btn_busy_lbl(
-                            "btn sm",
-                            "Scan Disk Inodes",
-                            "Scanning...",
-                            Box::new(move || scanning.get()),
-                            Box::new(move || {
-                                spawn_req_cb(
-                                    app,
-                                    "POST",
-                                    "/api/v1/storage/scan".to_string(),
-                                    Some(json!({})),
-                                    Some(scanning),
-                                    "Inode scan failed",
-                                    Box::new(move |_| {
-                                        let _ = inode_scanned.try_set(true);
-                                        app.toast("ok", "Disk inode scan complete");
-                                        app.trigger_refresh();
-                                    }),
-                                );
-                            }),
-                        )],
+                        "mw-0 f-1",
+                        vec![
+                            d::h3_t("card-title", title.into()),
+                            d::p_t("workspace-description", message.into()),
+                        ],
                     ),
                 ],
-            ),
-        ],
-    );
+            )
+        })
+    });
 
-    let step2 = d::el_cls_dyn(
+    // The toolbar preview is informational. Approval still requires a new
+    // receipt scoped to the exact selection and removal policy.
+    let tools = d::show_if(
+        move || has_transfers.get(),
         move || {
-            if dry_run_result.get().is_some() {
-                "ops-step done"
-            } else if inode_scanned.get() {
-                "ops-step active"
-            } else {
-                "ops-step"
-            }
-        },
-        vec![
-            d::div_t("ops-step-num", "2".to_string()),
-            d::el(
-                "ops-step-body",
-                vec![
-                    d::strong_cls("ops-step-title", "Preview Prune (Dry-Run)".to_string()),
-                    d::span_t(
-                        "",
-                        "Safely simulates removals using your chosen delete policy without deleting anything."
-                            .to_string(),
-                    ),
-                    d::el(
-                        "mt-4",
-                        vec![d::btn_busy_lbl(
-                            "btn sm primary",
-                            "Preview Prune (Dry-Run)",
-                            "Simulating...",
-                            Box::new(move || dry_running.get()),
-                            Box::new(move || {
-                                let pol = delete_policy.get_untracked();
-                                spawn_req_cb(
-                                    app,
-                                    "POST",
-                                    "/api/v1/guardian/prune".to_string(),
-                                    Some(json!({ "dry_run": true, "delete_policy": pol })),
-                                    Some(dry_running),
-                                    "Dry-run prune failed",
-                                    Box::new(move |v| {
-                                        let cnt = arr_field(&v, &["pruned", "items"]).len();
-                                        let _ = dry_run_result.try_set(Some(v));
-                                        app.toast(
-                                            "ok",
-                                            crate::api::fmt_wrap("Dry-run complete: ", &(cnt), " transfer(s) eligible"),
-                                        );
-                                        app.trigger_refresh();
-                                    }),
-                                );
-                            }),
-                        )],
-                    ),
+            let scan = d::btn_dyn(
+                || "btn",
+                move || scanning.get() || dry_running.get(),
+                move || {
+                    if scanning.get() {
+                        "Scanning…"
+                    } else if inode_scanned.get() {
+                        "Scan again"
+                    } else {
+                        "Scan disk links"
+                    }
+                    .into()
+                },
+                move || {
+                    inode_scanned.set(false);
+                    dry_run_result.set(None);
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        "/api/v1/storage/scan".to_string(),
+                        Some(json!({})),
+                        Some(scanning),
+                        "Inode scan failed",
+                        Box::new(move |_| {
+                            let _ = inode_scanned.try_set(true);
+                            app.toast("ok", "Disk link scan complete");
+                            app.trigger_refresh();
+                        }),
+                    );
+                },
+            );
+            let policy = d::select_static(
+                "guard-policy",
+                "Removal policy",
+                delete_policy,
+                &[
+                    ("safe_hardlink", "Remove unshared files"),
+                    ("torrent_only", "Keep all files"),
                 ],
-            ),
-        ],
-    );
-
-    let step3 = d::el_cls_dyn(
-        move || {
-            let has_sel = !selected_prunes.get().is_empty();
-            let has_props = !collect_proposals(&audit.get()).is_empty();
-            if has_sel {
-                "ops-step warn"
-            } else if has_props {
-                "ops-step active"
-            } else {
-                "ops-step"
-            }
-        },
-        vec![
-            d::div_t("ops-step-num", "3".to_string()),
-            d::el(
-                "ops-step-body",
-                vec![
-                    d::strong_cls("ops-step-title", "Review & Approve Selected".to_string()),
-                    d::span_t(
-                        "",
-                        "Select eligible rows below and confirm in the 2-phase approval modal. Nothing is auto-deleted."
-                            .to_string(),
-                    ),
-                    d::el(
-                        "field-hint mt-4",
-                        vec![d::dyn_v_boxed(Box::new(move || {
-                            let sel_cnt = selected_prunes.get().len();
-                            let prop_cnt = collect_proposals(&audit.get()).len();
-                            if sel_cnt > 0 {
-                                crate::api::sbuf!(sel_cnt, " of ", prop_cnt, " eligible transfer(s) selected for approval")
-                            } else if prop_cnt > 0 {
-                                crate::api::fmt_suf(&(prop_cnt), " eligible transfer(s) awaiting manual selection")
-                            } else {
-                                "0 eligible proposals pending".to_string()
+            );
+            let preview = d::btn_dyn(
+                || "btn primary",
+                move || scanning.get() || dry_running.get() || !has_transfers.get(),
+                move || {
+                    if dry_running.get() {
+                        "Previewing…"
+                    } else {
+                        "Preview changes"
+                    }
+                    .into()
+                },
+                move || {
+                    dry_run_result.set(None);
+                    let pol = delete_policy.get_untracked();
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        "/api/v1/guardian/prune".to_string(),
+                        Some(json!({ "dry_run": true, "delete_policy": pol })),
+                        Some(dry_running),
+                        "Dry-run prune failed",
+                        Box::new(move |v| {
+                            if !has_transfers.try_get_untracked().unwrap_or(false)
+                                || delete_policy.get_untracked() != pol
+                            {
+                                return;
                             }
-                            .into_any()
-                        }))],
+                            if !b_field(&v, &["dry_run"]) {
+                                app.toast("warn", "Guardian did not return a preview.");
+                                return;
+                            }
+                            let policy = s_field(&v, &["policy_used"]);
+                            if policy != pol {
+                                if policy != "torrent_only" || pol != "safe_hardlink" {
+                                    app.toast("warn", "The preview policy could not be verified.");
+                                    return;
+                                }
+                                // The server can enforce a stricter default than requested.
+                                delete_policy.set(policy.to_string());
+                                app.toast("info", "Guardian requires keeping all files. The preview uses that policy.");
+                            }
+                            let _ = dry_run_result.try_set(Some(v));
+                            app.trigger_refresh();
+                        }),
+                    );
+                },
+            );
+            d::el(
+                "guard-tools",
+                vec![
+                    d::el(
+                        "guard-mode",
+                        vec![
+                            d::dyn_v(move || {
+                                audit.with(|a| {
+                                    let automation = match a
+                                        .get("auto_prune_enabled")
+                                        .and_then(Value::as_bool)
+                                    {
+                                        Some(true) => "Automatic pruning enabled",
+                                        Some(false) => "Automatic pruning off",
+                                        None => "Automatic pruning status unknown",
+                                    };
+                                    let mode =
+                                        match a.get("dry_run_default").and_then(Value::as_bool) {
+                                            Some(true) => "Preview by default",
+                                            Some(false) => "Live mode by default",
+                                            None => "Default policy unknown",
+                                        };
+                                    d::strong_t(crate::api::sbuf!(automation, " · ", mode))
+                                })
+                            }),
+                            d::span_dyn(
+                                "field-hint",
+                                Box::new(move || {
+                                    if inode_scanned.get() {
+                                        "Disk links scanned. Previews leave files untouched.".into()
+                                    } else {
+                                        "Scan for shared files first. Previews leave files untouched.".into()
+                                    }
+                                }),
+                            ),
+                        ],
                     ),
+                    d::el("guard-actions", vec![scan, policy, preview]),
                 ],
-            ),
-        ],
+            )
+        },
     );
-
-    let workflow_strip = d::el("ops-workflow-strip", vec![step1, step2, step3]);
 
     // Dismissible Dry-Run Preview Callout
     let dry_run_callout = d::dyn_v_boxed(Box::new(move || {
         let Some(res) = dry_run_result.get() else {
             return d::empty();
         };
+        if !has_transfers.get() || s_field(&res, &["policy_used"]) != delete_policy.get() {
+            return d::empty();
+        }
         let evaluated = i_field(&res, &["evaluated"]).max(0);
         let pruned_hashes = arr_field(&res, &["pruned"]).to_vec();
         let skipped_list = arr_field(&res, &["skipped"]).to_vec();
@@ -546,7 +656,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         let tone_cls = if would_count > 0 {
             "ops-callout warn"
         } else {
-            "ops-callout ok"
+            "ops-callout"
         };
 
         let selectable_hashes: Vec<String> = if !items.is_empty() {
@@ -568,7 +678,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             let to_select = selectable_hashes;
             action_btns.push(d::btn(
                 "btn xs primary",
-                "Select Eligible in Proposals",
+                "Select previewed transfers",
                 Box::new(move || {
                     let n = to_select.len();
                     selected_prunes.update(|s| {
@@ -576,14 +686,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                             s.insert(h.clone());
                         }
                     });
-                    app.toast(
-                        "ok",
-                        crate::api::fmt_wrap(
-                            "Selected ",
-                            &(n),
-                            " eligible transfer(s) in Proposals",
-                        ),
-                    );
+                    app.toast("ok", crate::api::fmt_wrap("Selected ", &(n), " for review"));
                 }),
             ));
         }
@@ -602,42 +705,28 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     "flex wrap",
                     vec![
                         d::strong_t(if would_count > 0 {
-                            crate::api::fmt_wrap(
-                                "Dry-Run Preview: ",
-                                &(would_count),
-                                " transfer(s) would be pruned",
-                            )
+                            crate::api::fmt_wrap("Proposed removals (", &would_count, ")")
                         } else {
-                            "Dry-Run Preview: All audited transfers are protected".to_string()
+                            "Preview found no removal candidates".to_string()
                         }),
+                        d::span_t("badge", crate::api::fmt_suf(&evaluated, " evaluated")),
                         d::span_t(
-                            "badge info mono",
-                            crate::api::fmt_pre("Evaluated: ", &(evaluated)),
+                            "badge",
+                            crate::api::fmt_suf(&skipped_list.len(), " skipped"),
                         ),
-                        d::span_t(
-                            if would_count > 0 {
-                                "badge warn mono"
-                            } else {
-                                "badge ok mono"
-                            },
-                            crate::api::fmt_pre("Would Prune: ", &(would_count)),
-                        ),
-                        d::span_t(
-                            "badge mono",
-                            crate::api::fmt_pre("Skipped: ", &(skipped_list.len())),
-                        ),
-                        d::span_t("badge", crate::api::fmt_pre("Policy: ", &(policy_used))),
+                        d::span_t("badge", policy_used.into()),
                     ],
                 ),
                 d::el("ops-action-bar", action_btns),
             ],
         );
 
-        let items_view = if items.is_empty() {
+        let items_view = if would_count == 0 {
+            d::empty()
+        } else if items.is_empty() {
             d::div_t(
                 "field-hint",
-                "No transfers met prune criteria under active HnR, bonus-point, tag, and hardlink safety rules."
-                    .to_string(),
+                "No transfer details returned. Check the audit before proceeding.".to_string(),
             )
         } else {
             let rows: Vec<AnyView> = items
@@ -648,8 +737,11 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     let trk = s_field(&it, &["tracker_domain", "tracker"]).to_string();
                     let act_raw = s_field(&it, &["action"]);
                     let (act_tone, act_icon, act_lbl) = humanize_history_action(act_raw);
-                    let (is_shared, links_lbl) = format_disk_links(&it);
-                    let pol_lbl = humanize_delete_policy(s_field(&it, &["policy_used"]));
+                    let links = shared_files_cell(&it);
+                    let pol_lbl = match s_field(&it, &["policy_used"]) {
+                        "" => policy_used,
+                        policy => humanize_delete_policy(policy),
+                    };
                     let expl = {
                         let ex = s_field(&it, &["explanation"]);
                         if ex.is_empty() {
@@ -669,10 +761,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                             },
                         ),
                         d::td_v("", d::badge_icon(act_tone, act_lbl, act_icon)),
-                        d::td_v(
-                            "mono",
-                            d::span_t(if is_shared { "badge accent" } else { "badge" }, links_lbl),
-                        ),
+                        links,
                         d::td_t("", pol_lbl.to_string()),
                         d::td_t("field-hint sensitive-text", expl),
                     ])
@@ -683,11 +772,11 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     "Release",
                     "Tracker",
                     "Action",
-                    "Disk Links",
+                    "Shared files",
                     "Policy",
                     "Explanation",
                 ],
-                "scroll-sm",
+                "scroll-sm guard-preview",
                 rows,
             )
         };
@@ -701,37 +790,15 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
         )
     }));
 
-    // 4-Card KPI Strip + Proposals + Ledger + Activity Log
-    let main_body = d::dyn_v_boxed(Box::new(move || {
-        let a = audit.get();
-        let entries = arr_field(&a, &["entries", "items", "transfers"]).to_vec();
-        let proposals = collect_proposals(&a);
-
-        let total_transfers = {
-            let t = i_field(&a, &["total_transfers"]).max(0) as usize;
-            if t > 0 {
-                t
-            } else {
-                entries.len()
-            }
-        };
-        let hnr_cnt = i_field(&a, &["protected_hnr_count"]).max(0);
-        let bonus_cnt = i_field(&a, &["protected_bonus_count"]).max(0);
-        let tag_cnt = i_field(&a, &["protected_tag_count"]).max(0);
-        let hl_cnt = i_field(&a, &["protected_hardlink_count"]).max(0);
-        let prot_total = hnr_cnt + bonus_cnt + tag_cnt + hl_cnt;
-
-        let elig_cnt = i_field(&a, &["eligible_prune_count"]).max(0) as usize;
-        let unreg_cnt = i_field(&a, &["unregistered_count"]).max(0) as usize;
-        let kpi_eligible = if elig_cnt + unreg_cnt > 0 {
-            elig_cnt + unreg_cnt
-        } else {
-            proposals.len()
-        };
-        let pending_reannounce = i_field(&a, &["pending_reannounce_count"]).max(0);
-        let active_dl = i_field(&a, &["active_downloading_count"]).max(0);
-        let orphan_files_cnt = arr_field(&a, &["orphan_files"]).len();
-
+    let proposals_card = d::dyn_v(move || {
+        if !has_transfers.get() {
+            return d::empty();
+        }
+        let proposals = audit.with(collect_proposals);
+        if proposals.is_empty() {
+            return d::empty();
+        }
+        let hl_cnt = audit.with(|a| i_field(a, &["protected_hardlink_count"]).max(0));
         let proposal_hashes: Vec<String> = proposals
             .iter()
             .map(|p| s_field(p, &["info_hash", "hash"]).to_string())
@@ -739,190 +806,60 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
             .collect();
         let all_hashes_for_chk = proposal_hashes.clone();
         let all_hashes_for_toggle = proposal_hashes.clone();
-        let all_hashes_for_prune = proposal_hashes;
-        let proposals_for_sel = StoredValue::new(proposals.clone());
-        let proposals_for_all = StoredValue::new(proposals.clone());
+        let review_proposals = StoredValue::new(proposals.clone());
         let prop_count = proposals.len();
 
-        let q = search.get().trim().to_ascii_lowercase();
-        let chip = cls_filter.get();
-        let matching_entries: Vec<Value> = entries
-            .into_iter()
-            .filter(|e| {
-                let cls_key = normalize_cls_key(s_field(e, &["classification", "status"]));
-                let chip_ok = match chip.as_str() {
-                    "eligible" => matches!(cls_key, "eligible_for_prune" | "unregistered"),
-                    "hnr" => cls_key == "protected_hnr",
-                    "bonus" => cls_key == "protected_bonus",
-                    "tag" => cls_key == "protected_tag",
-                    "hardlink" => cls_key == "protected_hardlink",
-                    "active" => matches!(cls_key, "active_downloading" | "pending_reannounce"),
-                    _ => true,
-                };
-                if !chip_ok {
-                    return false;
+        let mut prop_actions = vec![d::btn_dyn(
+            || "btn primary",
+            move || {
+                selected_prunes.get().is_empty()
+                    || scanning.get()
+                    || dry_running.get()
+                    || !has_transfers.get()
+            },
+            move || crate::api::fmt_wrap("Review selection (", &(selected_prunes.get().len()), ")"),
+            move || {
+                let hashes: Vec<String> = selected_prunes.get_untracked().into_iter().collect();
+                if hashes.is_empty() {
+                    return;
                 }
-                if q.is_empty() {
-                    return true;
+                let pol = delete_policy.get_untracked();
+                let cnt = hashes.len();
+                let props = review_proposals.get_value();
+                open_prune_confirm(
+                    app,
+                    hashes,
+                    pol,
+                    &props,
+                    hl_cnt,
+                    crate::api::fmt_wrap("Approve ", &(cnt), " Prune Proposal(s)"),
+                );
+            },
+        )];
+
+        prop_actions.push(d::btn_dyn(
+            || "btn",
+            move || scanning.get() || dry_running.get() || !has_transfers.get(),
+            move || crate::api::fmt_wrap("Review all (", &(prop_count), ")"),
+            move || {
+                if proposal_hashes.is_empty() {
+                    return;
                 }
-                let (_, _, badge_lbl) =
-                    classification_badge(s_field(e, &["classification", "status"]));
-                crate::api::sbuf!(
-                    s_field(e, &["name", "release"]),
-                    " ",
-                    s_field(e, &["tracker_domain", "tracker"]),
-                    " ",
-                    s_field(e, &["classification", "status"]),
-                    " ",
-                    badge_lbl,
-                    " ",
-                    s_field(e, &["reason", "recommended_action", "action"])
-                )
-                .to_ascii_lowercase()
-                .contains(&q)
-            })
-            .collect();
+                let pol = delete_policy.get_untracked();
+                let cnt = proposal_hashes.len();
+                let props = review_proposals.get_value();
+                open_prune_confirm(
+                    app,
+                    proposal_hashes.clone(),
+                    pol,
+                    &props,
+                    hl_cnt,
+                    crate::api::fmt_wrap("Prune All Eligible (", &(cnt), ")"),
+                );
+            },
+        ));
 
-        let matching_len = matching_entries.len();
-        let limit_rows = if show_all_ledger.get() {
-            matching_len
-        } else {
-            200
-        };
-        let displayed_entries: Vec<Value> = matching_entries.into_iter().take(limit_rows).collect();
-        let displayed_len = displayed_entries.len();
-
-        let mut name_by_hash: HashMap<String, String> = HashMap::new();
-        for e in arr_field(&a, &["entries", "items", "transfers"]) {
-            let ih = s_field(e, &["info_hash", "hash"])
-                .trim()
-                .to_ascii_lowercase();
-            let nm = s_field(e, &["name", "release"]).trim();
-            if !ih.is_empty() && !nm.is_empty() {
-                name_by_hash.insert(ih, nm.to_string());
-            }
-        }
-
-        let kpis = d::el(
-            "kpi-grid",
-            vec![
-                d::kpi_card(
-                    "Audited Transfers",
-                    total_transfers.to_string(),
-                    crate::api::sbuf!(
-                        active_dl,
-                        " downloading · ",
-                        pending_reannounce,
-                        " pending reannounce"
-                    ),
-                ),
-                d::kpi_tone(
-                    "Protected",
-                    prot_total.to_string(),
-                    crate::api::sbuf!(
-                        hnr_cnt,
-                        " HnR · ",
-                        bonus_cnt,
-                        " Bonus · ",
-                        tag_cnt,
-                        " Tag · ",
-                        hl_cnt,
-                        " Hardlink"
-                    ),
-                    "ok",
-                ),
-                d::kpi_tone(
-                    "Eligible to Prune",
-                    kpi_eligible.to_string(),
-                    crate::api::sbuf!(elig_cnt, " limit met · ", unreg_cnt, " unregistered"),
-                    if kpi_eligible > 0 { "warn" } else { "" },
-                ),
-                d::kpi_tone(
-                    "Orphan Files",
-                    orphan_files_cnt.to_string(),
-                    if orphan_files_cnt > 0 {
-                        "Unlinked files in download roots".to_string()
-                    } else {
-                        "Download roots clean".to_string()
-                    },
-                    if orphan_files_cnt > 0 { "warn" } else { "" },
-                ),
-            ],
-        );
-
-        // Pending Prune Proposals Card
-        let mut prop_actions = vec![
-            d::select_static(
-                "input-sm maxw-full mw-0",
-                "Delete policy",
-                delete_policy,
-                &[
-                    (
-                        "safe_hardlink",
-                        "Safe Hardlink — delete unshared files, keep library links",
-                    ),
-                    (
-                        "torrent_only",
-                        "Torrent Entry Only — keep all files on disk",
-                    ),
-                ],
-            ),
-            d::btn_dyn(
-                || "btn sm primary",
-                move || selected_prunes.get().is_empty(),
-                move || {
-                    crate::api::fmt_wrap("Approve Selected (", &(selected_prunes.get().len()), ")")
-                },
-                move || {
-                    let hashes: Vec<String> = selected_prunes.get_untracked().into_iter().collect();
-                    if hashes.is_empty() {
-                        return;
-                    }
-                    let pol = delete_policy.get_untracked();
-                    let cnt = hashes.len();
-                    let props = proposals_for_sel.get_value();
-                    open_prune_confirm(
-                        app,
-                        hashes,
-                        pol,
-                        &props,
-                        hl_cnt,
-                        crate::api::fmt_wrap("Approve ", &(cnt), " Prune Proposal(s)"),
-                    );
-                },
-            ),
-        ];
-
-        if prop_count > 0 {
-            let hashes = all_hashes_for_prune;
-            prop_actions.push(d::btn_s(
-                "btn sm danger",
-                crate::api::fmt_wrap("Prune All Eligible (", &(prop_count), ")"),
-                move || {
-                    if hashes.is_empty() {
-                        return;
-                    }
-                    let pol = delete_policy.get_untracked();
-                    let cnt = hashes.len();
-                    let props = proposals_for_all.get_value();
-                    open_prune_confirm(
-                        app,
-                        hashes.clone(),
-                        pol,
-                        &props,
-                        hl_cnt,
-                        crate::api::fmt_wrap("Prune All Eligible (", &(cnt), ")"),
-                    );
-                },
-            ));
-        }
-
-        let prop_body = if proposals.is_empty() {
-            d::empty_state(
-                "No transfers eligible for pruning",
-                "All audited transfers are protected by HnR, bonus-point, tag, or hardlink rules.",
-            )
-        } else {
+        let prop_body = {
             let select_all_chk = d::checkbox_aria(
                 "Select all eligible proposals".to_string(),
                 Box::new(move || {
@@ -946,20 +883,6 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     });
                 }),
             );
-            let ths = vec![
-                d::th_cell("w-40", "", select_all_chk),
-                d::th_cell("", "", "Release".into_any()),
-                d::th_cell("", "", "Tracker".into_any()),
-                d::th_cell("", "", "Status".into_any()),
-                d::th_cell("", "", "Seed Time".into_any()),
-                d::th_cell("", "", "Ratio".into_any()),
-                d::th_cell(
-                    "",
-                    "Inode link count (nlink). >1 shared links remain protected under Safe Hardlink.",
-                    "Disk Links".into_any(),
-                ),
-                d::th_cell("", "", "Reason".into_any()),
-            ];
             let rows: Vec<AnyView> = proposals
                 .into_iter()
                 .map(|p| {
@@ -967,17 +890,9 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     let h_chk = h.clone();
                     let h_row = h.clone();
                     let rel = s_field(&p, &["name", "release"]).to_string();
-                    let trk = s_field(&p, &["tracker_domain", "tracker"]).to_string();
-                    let (cls_tone, cls_icon, cls_lbl) =
-                        classification_badge(s_field(&p, &["classification", "status"]));
-                    let seed_lbl = format_seed_hours(f_field(&p, &["seed_time_hours"]));
-                    let ratio_lbl = fmt_fixed2(f_field(&p, &["ratio"]));
-                    let (is_shared, links_lbl) = format_disk_links(&p);
-                    let reason = s_field(&p, &["reason", "explanation"]).to_string();
-
                     let row_chk = d::checkbox_aria(
                         crate::api::fmt_pre("Select ", &(if rel.is_empty() { &h } else { &rel })),
-                        Box::new(move || selected_prunes.get().contains(&h)),
+                        Box::new(move || selected_prunes.with(|s| s.contains(&h))),
                         Box::new(move |on| {
                             selected_prunes.update(|s| {
                                 if on {
@@ -989,45 +904,25 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                         }),
                     );
 
+                    let mut cells = audit_cells(&p);
+                    cells.insert(0, d::td_v("guard-pick", row_chk));
                     tr_cls_dyn(
                         Box::new(move || {
-                            if selected_prunes.get().contains(&h_row) {
+                            if selected_prunes.with(|s| s.contains(&h_row)) {
                                 "row-selected"
                             } else {
                                 ""
                             }
                         }),
-                        vec![
-                            d::td_v("", row_chk),
-                            d::td_v("", d::sensitive(rel)),
-                            d::td_t(
-                                "sensitive-text",
-                                if trk.is_empty() {
-                                    "—".to_string()
-                                } else {
-                                    trk
-                                },
-                            ),
-                            d::td_v("", d::badge_icon(cls_tone, cls_lbl, cls_icon)),
-                            d::td_t("mono", seed_lbl),
-                            d::td_t("mono sensitive-text", ratio_lbl),
-                            d::td_v(
-                                "mono",
-                                d::span_t(
-                                    if is_shared { "badge accent" } else { "badge" },
-                                    links_lbl,
-                                ),
-                            ),
-                            d::td_t("field-hint", reason),
-                        ],
+                        cells,
                     )
                 })
                 .collect();
-            d::table_custom(ths, "scroll-md", rows)
+            audit_table(Some(select_all_chk), rows)
         };
 
-        let proposals_card = d::el(
-            "card",
+        d::section(
+            "card guard-candidates",
             vec![
                 d::el(
                     "card-head",
@@ -1037,15 +932,11 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                             vec![
                                 d::div_t(
                                     "card-title",
-                                    crate::api::fmt_wrap(
-                                        "Pending Prune Proposals (",
-                                        &(prop_count),
-                                        ")",
-                                    ),
+                                    crate::api::fmt_wrap("Review candidates (", &(prop_count), ")"),
                                 ),
                                 d::div_t(
                                     "card-sub",
-                                    "Monarr never auto-deletes without explicit approval"
+                                    "Select transfers to review. Removal requires a fresh preview and your approval."
                                         .to_string(),
                                 ),
                             ],
@@ -1055,161 +946,28 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                 ),
                 prop_body,
             ],
-        );
+        )
+    });
 
-        // HnR Guardian & Inode Safety Ledger Table
-        let mut ledger_head_kids = vec![d::el(
-            "",
-            vec![
-                d::div_t(
-                    "card-title",
-                    "HnR Guardian & Inode Safety Ledger".to_string(),
-                ),
-                d::div_t(
-                    "card-sub",
-                    crate::api::sbuf!(
-                        "Showing ",
-                        displayed_len,
-                        " of ",
-                        matching_len,
-                        " matching transfers"
-                    ),
-                ),
-            ],
-        )];
-        if matching_len > 200 {
-            ledger_head_kids.push(d::btn_dyn(
-                || "btn xs",
-                || false,
-                move || {
-                    if show_all_ledger.get() {
-                        "Show Top 200"
-                    } else {
-                        "Show All"
-                    }
-                    .to_string()
-                },
-                move || show_all_ledger.update(|v| *v = !*v),
-            ));
-        }
+    let ledger = d::show_if(move || has_transfers.get(), move || audit_ledger(st));
 
-        let chip_btns: Vec<AnyView> = [
-            ("all", "All"),
-            ("eligible", "Eligible / Unregistered"),
-            ("hnr", "HnR Protected"),
-            ("bonus", "Bonus Permaseed"),
-            ("tag", "Protected Tag"),
-            ("hardlink", "Hardlink Protected"),
-            ("active", "Active"),
-        ]
-        .into_iter()
-        .map(|(key, lbl)| {
-            d::chip_btn_dyn(
-                Box::new(move || cls_filter.get() == key),
-                Box::new(move || lbl.to_string()),
-                Box::new(move || cls_filter.set(key.to_string())),
-            )
-        })
-        .collect();
+    let history_card = d::dyn_v(move || {
+        let mut name_by_hash = HashMap::new();
+        audit.with(|a| {
+            for e in arr_field(a, &["entries", "items", "transfers"]) {
+                let ih = s_field(e, &["info_hash", "hash"])
+                    .trim()
+                    .to_ascii_lowercase();
+                let nm = s_field(e, &["name", "release"]).trim();
+                if !ih.is_empty() && !nm.is_empty() {
+                    name_by_hash.insert(ih, nm.to_string());
+                }
+            }
+        });
 
-        let filter_bar = d::el(
-            "ops-filter-bar",
-            vec![
-                d::el_role(
-                    "chip-bar",
-                    "group",
-                    "Filter transfers by classification".to_string(),
-                    false,
-                    chip_btns,
-                ),
-                d::input_aria(
-                    "search",
-                    "input-sm",
-                    "Filter release, tracker, or reason...",
-                    "Filter transfers",
-                    search,
-                    None,
-                ),
-            ],
-        );
-
-        let ledger_body = if displayed_entries.is_empty() {
-            d::empty_state(
-                "No matching transfers",
-                "Adjust the classification chip or search filter above.",
-            )
-        } else {
-            let ths = vec![
-                d::th_cell("", "", "Release".into_any()),
-                d::th_cell("", "", "Tracker".into_any()),
-                d::th_cell("", "", "Classification".into_any()),
-                d::th_cell("", "", "Seed Time".into_any()),
-                d::th_cell("", "", "Ratio".into_any()),
-                d::th_cell(
-                    "",
-                    "Inode link count (nlink). Transfers with >1 shared links remain protected under Safe Hardlink so library files stay intact.",
-                    "Disk Links".into_any(),
-                ),
-                d::th_cell("", "", "Action / Reason".into_any()),
-            ];
-            let rows: Vec<AnyView> = displayed_entries
-                .into_iter()
-                .map(|e| {
-                    let rel = s_field(&e, &["name", "release"]).to_string();
-                    let trk = s_field(&e, &["tracker_domain", "tracker"]).to_string();
-                    let (tone, icon, cls_lbl) =
-                        classification_badge(s_field(&e, &["classification", "status"]));
-                    let seed_lbl = format_seed_hours(f_field(&e, &["seed_time_hours"]));
-                    let ratio_lbl = fmt_fixed2(f_field(&e, &["ratio"]));
-                    let (is_shared, links_lbl) = format_disk_links(&e);
-                    let rec_act =
-                        humanize_recommended_action(s_field(&e, &["recommended_action", "action"]));
-                    let reason = s_field(&e, &["reason"]).to_string();
-
-                    let mut act_kids = Vec::new();
-                    if !rec_act.is_empty() && rec_act != "—" {
-                        act_kids.push(d::span_t("fw-600 fs-xs fg-1", rec_act));
-                    }
-                    if !reason.is_empty() {
-                        act_kids.push(d::span_t("field-hint", reason));
-                    }
-
-                    d::tr_cells(vec![
-                        d::td_v("", d::sensitive(rel)),
-                        d::td_t(
-                            "sensitive-text",
-                            if trk.is_empty() {
-                                "—".to_string()
-                            } else {
-                                trk
-                            },
-                        ),
-                        d::td_v("", d::badge_icon(tone, cls_lbl, icon)),
-                        d::td_t("mono", seed_lbl),
-                        d::td_t("mono sensitive-text", ratio_lbl),
-                        d::td_v(
-                            "mono",
-                            d::span_t(if is_shared { "badge accent" } else { "badge" }, links_lbl),
-                        ),
-                        d::td_v("", d::el("stack g-2", act_kids)),
-                    ])
-                })
-                .collect();
-            d::table_custom(ths, "scroll-lg", rows)
-        };
-
-        let ledger_card = d::el(
-            "card",
-            vec![
-                d::el("card-head", ledger_head_kids),
-                filter_bar,
-                ledger_body,
-            ],
-        );
-
-        // Pruning & Audit Activity Log
-        let history_card = d::el(
-            "card",
+        // Recent audit activity
+        d::el(
+            "card guard-history",
             vec![
                 d::card_head(
                     "Pruning & Audit Activity Log",
@@ -1264,15 +1022,321 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                     d::table_wrap(&["Time", "Action", "Release", "Reason"], "scroll-sm", trs)
                 })),
             ],
-        );
-
-        d::el(
-            "stack",
-            vec![kpis, proposals_card, ledger_card, history_card],
         )
-    }));
+    });
 
-    d::el("stack", vec![workflow_strip, dry_run_callout, main_body])
+    d::el(
+        "stack guard-audit",
+        vec![
+            d::el("card guard-overview", vec![summary, tools]),
+            dry_run_callout,
+            proposals_card,
+            ledger,
+            d::details_box(
+                "work-disclosure",
+                "",
+                d::text("Audit history"),
+                vec![history_card],
+            ),
+        ],
+    )
+}
+
+fn audit_summary(a: &Value) -> AnyView {
+    let total = i_field(a, &["total_transfers"]);
+    let count = |key| i_field(a, &[key]).max(0);
+    let protected = count("protected_hnr_count")
+        + count("protected_bonus_count")
+        + count("protected_tag_count")
+        + count("protected_hardlink_count");
+    let eligible = count("eligible_prune_count");
+    let unregistered = count("unregistered_count");
+    let candidates = if eligible + unregistered == 0 {
+        collect_proposals(a).len() as i64
+    } else {
+        eligible + unregistered
+    };
+    let orphans = arr_field(a, &["orphan_files"]).len() as i64;
+    let metric = |icon, class, label, number, detail| {
+        d::el(
+            "guard-metric",
+            vec![
+                d::span_kids(class, vec![d::icon(icon, 20)]),
+                d::kpi_card(label, fmt_grouped_int(number), detail),
+            ],
+        )
+    };
+    d::section(
+        "guard-breakdown",
+        vec![
+            metric(
+                IconKind::Pipeline,
+                "guard-symbol",
+                "Audited transfers",
+                total,
+                crate::api::sbuf!(
+                    count("active_downloading_count"),
+                    " downloading · ",
+                    count("pending_reannounce_count"),
+                    " awaiting reannounce"
+                ),
+            ),
+            metric(
+                IconKind::Shield,
+                "guard-symbol protected",
+                "Protected",
+                protected,
+                crate::api::sbuf!(
+                    count("protected_hnr_count"),
+                    " HnR · ",
+                    count("protected_bonus_count"),
+                    " bonus · ",
+                    count("protected_tag_count"),
+                    " tag · ",
+                    count("protected_hardlink_count"),
+                    " hardlink"
+                ),
+            ),
+            metric(
+                IconKind::Eye,
+                if candidates > 0 {
+                    "guard-symbol attention"
+                } else {
+                    "guard-symbol"
+                },
+                "Eligible for review",
+                candidates,
+                crate::api::sbuf!(eligible, " limit met · ", unregistered, " unregistered"),
+            ),
+            metric(
+                IconKind::Library,
+                if orphans > 0 {
+                    "guard-symbol attention"
+                } else {
+                    "guard-symbol"
+                },
+                "Orphan files",
+                orphans,
+                "Unlinked files in download folders".into(),
+            ),
+        ],
+    )
+}
+
+fn audit_ledger(st: AuditTabState) -> AnyView {
+    let AuditTabState {
+        audit,
+        search,
+        cls_filter,
+        show_all_ledger,
+        ..
+    } = st;
+    let filters = [
+        ("all", "All"),
+        ("eligible", "Eligible & unregistered"),
+        ("hnr", "HnR"),
+        ("bonus", "Bonus"),
+        ("tag", "Tag"),
+        ("hardlink", "Hardlink"),
+        ("active", "Active"),
+    ]
+    .into_iter()
+    .map(|(key, label)| {
+        view! {
+            <button type="button" class="chip"
+                aria-pressed=move || if cls_filter.get() == key { "true" } else { "false" }
+                on:click=move |_| cls_filter.set(key.into())>
+                {label}
+            </button>
+        }
+        .into_any()
+    })
+    .collect();
+
+    // Keep search, selection, and the history disclosure mounted as the
+    // result set changes. Only render rows inside the current display limit.
+    let results = d::dyn_v(move || {
+        let query = search.get().trim().to_ascii_lowercase();
+        let filter = cls_filter.get();
+        let all = show_all_ledger.get();
+        let mut rows = Vec::new();
+        let mut matches = 0usize;
+        audit.with(|a| {
+            for entry in arr_field(a, &["entries"]) {
+                if matches_audit_filter(entry, &filter, &query) {
+                    matches += 1;
+                    if all || matches <= 200 {
+                        rows.push(d::tr_cells(audit_cells(entry)));
+                    }
+                }
+            }
+        });
+        let count = if rows.len() < matches {
+            crate::api::sbuf!(
+                "Showing ",
+                rows.len(),
+                " of ",
+                fmt_grouped_int(matches as i64)
+            )
+        } else if matches == 1 {
+            "1 transfer".into()
+        } else {
+            crate::api::fmt_suf(&fmt_grouped_int(matches as i64), " transfers")
+        };
+        let mut meta = vec![d::el_role(
+            "guard-count",
+            "status",
+            String::new(),
+            false,
+            vec![d::text_s(count)],
+        )];
+        if matches > 200 {
+            meta.push(d::btn(
+                "btn xs ghost",
+                if all { "Show first 200" } else { "Show all" },
+                move || show_all_ledger.update(|v| *v = !*v),
+            ));
+        }
+        if !query.is_empty() || filter != "all" {
+            meta.push(d::btn("btn xs ghost", "Clear filters", move || {
+                search.set(String::new());
+                cls_filter.set("all".into());
+            }));
+        }
+        let table = if rows.is_empty() {
+            d::empty_state(
+                "No matching transfers",
+                "Try a different classification or search term.",
+            )
+        } else {
+            audit_table(None, rows)
+        };
+        vec![d::el("guard-results", meta), table].into_any()
+    });
+
+    d::section(
+        "card guard-ledger",
+        vec![
+            d::h3_t("card-title", "Transfer decisions".into()),
+            d::el(
+                "ops-filter-bar",
+                vec![
+                    d::el_role(
+                        "chip-bar",
+                        "group",
+                        "Filter transfers by classification".into(),
+                        false,
+                        filters,
+                    ),
+                    d::el(
+                        "guard-search",
+                        vec![
+                            d::icon(IconKind::Search, 16),
+                            d::input_aria(
+                                "search",
+                                "",
+                                "Release, tracker or reason",
+                                "Filter transfers",
+                                search,
+                                None,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            results,
+        ],
+    )
+}
+
+fn matches_audit_filter(entry: &Value, filter: &str, query: &str) -> bool {
+    if filter == "all" && query.is_empty() {
+        return true;
+    }
+    let raw = s_field(entry, &["classification", "status"]);
+    let cls = normalize_cls_key(raw);
+    let included = match filter {
+        "eligible" => matches!(cls, "eligible_for_prune" | "unregistered"),
+        "hnr" => cls == "protected_hnr",
+        "bonus" => cls == "protected_bonus",
+        "tag" => cls == "protected_tag",
+        "hardlink" => cls == "protected_hardlink",
+        "active" => matches!(cls, "active_downloading" | "pending_reannounce"),
+        _ => true,
+    };
+    included
+        && (query.is_empty()
+            || crate::api::sbuf!(
+                s_field(entry, &["name", "release"]),
+                " ",
+                s_field(entry, &["tracker_domain", "tracker"]),
+                " ",
+                raw,
+                " ",
+                classification_badge(raw).2,
+                " ",
+                s_field(entry, &["reason", "explanation"]),
+                " ",
+                s_field(entry, &["recommended_action", "action"])
+            )
+            .to_ascii_lowercase()
+            .contains(query))
+}
+
+fn audit_table(select_all: Option<AnyView>, rows: Vec<AnyView>) -> AnyView {
+    let mut headers = vec![
+        d::th_cell("guard-release", "", d::text("Release")),
+        d::th_cell("guard-tracker", "", d::text("Tracker")),
+        d::th_cell("guard-class", "", d::text("Classification")),
+        d::th_cell("guard-seed", "", d::text("Seed time")),
+        d::th_cell("guard-ratio", "", d::text("Ratio")),
+        d::th_cell(
+            "guard-files",
+            "Files with more than one hardlink. Removing unshared files preserves these files.",
+            d::text("Shared files"),
+        ),
+        d::th_cell("guard-decision", "", d::text("Action and reason")),
+    ];
+    let class = if let Some(checkbox) = select_all {
+        headers.insert(0, d::th_cell("guard-pick", "", checkbox));
+        "guard-table scroll-md"
+    } else {
+        "guard-table scroll-lg"
+    };
+    d::table_custom(headers, class, rows)
+}
+
+fn audit_cells(entry: &Value) -> Vec<AnyView> {
+    let release = s_field(entry, &["name", "release"]);
+    let tracker = s_field(entry, &["tracker_domain", "tracker"]);
+    let (tone, icon, label) = classification_badge(s_field(entry, &["classification", "status"]));
+    let action = humanize_recommended_action(s_field(entry, &["recommended_action", "action"]));
+    let reason = s_field(entry, &["reason", "explanation"]);
+    let mut decision = Vec::new();
+    if action != "—" {
+        decision.push(d::strong_t(action));
+    }
+    if !reason.is_empty() {
+        decision.push(d::span_t("field-hint sensitive-text", reason.into()));
+    }
+    vec![
+        d::td_t("guard-release sensitive-text", release.into()),
+        d::td_t(
+            "guard-tracker sensitive-text",
+            if tracker.is_empty() { "—" } else { tracker }.into(),
+        ),
+        d::td_v("guard-class", d::badge_icon(tone, label, icon)),
+        d::td_t(
+            "guard-seed num",
+            format_seed_hours(f_field(entry, &["seed_time_hours"])),
+        ),
+        d::td_v(
+            "guard-ratio num",
+            d::sensitive(fmt_fixed2(f_field(entry, &["ratio"]))),
+        ),
+        shared_files_cell(entry),
+        d::td_ex("guard-decision", String::new(), decision),
+    ]
 }
 
 fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
@@ -1371,8 +1435,8 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                             );
                         }),
                     ),
-                    btn_expanded_kids(
-                        "btn sm primary",
+                    super::btn_expanded_kids(
+                        Box::new(|| "btn sm primary"),
                         Box::new(move || add_open.get()),
                         Box::new(move || add_open.update(|v| *v = !*v)),
                         vec![
@@ -2288,7 +2352,6 @@ fn orphans_tab(
     orphan_scan_report: RwSignal<Option<Value>>,
     orphan_dry_purge_out: RwSignal<Option<Value>>,
 ) -> AnyView {
-    let staging_id = RwSignal::new(Option::<String>::None);
     let restoring_id = RwSignal::new(Option::<String>::None);
     let purging_dry = d::sig_bool(false);
     let show_history = d::sig_bool(false);
@@ -2302,7 +2365,7 @@ fn orphans_tab(
                     d::div_t("card-title", "Orphans & .RecycleBin Staging".to_string()),
                     d::div_t(
                         "card-sub",
-                        "Unlinked files (nlink ≤ 1) in download roots are staged safely to .RecycleBin before TTL expiry purge"
+                        "Review unlinked files before moving them to .RecycleBin. Permanent deletion is disabled."
                             .to_string(),
                     ),
                 ],
@@ -2345,7 +2408,7 @@ fn orphans_tab(
                     ),
                     d::btn_busy_lbl(
                         "btn sm",
-                        "Preview Expired Purge",
+                        "Check Expired Files",
                         "Checking...",
                         Box::new(move || purging_dry.get()),
                         Box::new(move || {
@@ -2355,40 +2418,11 @@ fn orphans_tab(
                                 "/api/v1/guardian/orphans/purge".to_string(),
                                 Some(json!({ "dry_run": true })),
                                 Some(purging_dry),
-                                "Dry-run purge failed",
+                                "Could not check expired files",
                                 Box::new(move |v| {
-                                    let cnt = arr_field(&v, &["purged"]).len();
                                     let _ = orphan_dry_purge_out.try_set(Some(v));
-                                    app.toast(
-                                        "ok",
-                                        crate::api::fmt_wrap("Dry-run purge: ", &(cnt), " expired file(s) ready"),
-                                    );
                                 }),
                             );
-                        }),
-                    ),
-                    d::btn(
-                        "btn sm danger",
-                        "Purge .RecycleBin",
-                        Box::new(move || {
-                            let items =
-                                arr_field(&orphans_val.get_untracked(), &["items", "orphans"])
-                                    .to_vec();
-                            let staged_cnt = items
-                                .iter()
-                                .filter(|o| s_field(o, &["state"]).eq_ignore_ascii_case("staged"))
-                                .count();
-                            app.danger_confirm.set(Some(DangerConfirmReq {
-                                title: "Purge Expired .RecycleBin Files".to_string(),
-                                subtitle: crate::api::fmt_suf(&(staged_cnt), " file(s) currently staged in .RecycleBin"),
-                                blast_summary: "Permanently deletes staged .RecycleBin orphan files whose retention TTL has expired. Each file is re-checked for nlink <= 1 before unlinking.".to_string(),
-                                confirm_label: "Purge .RecycleBin".to_string(),
-                                ack_label: None,
-                                endpoint: "/api/v1/guardian/orphans/purge".to_string(),
-                                method: "POST".to_string(),
-                                payload: json!({ "dry_run": false }),
-                                on_done_msg: "Expired .RecycleBin files purged".to_string(),
-                            }));
                         }),
                     ),
                 ],
@@ -2461,38 +2495,18 @@ fn orphans_tab(
         let Some(rep) = orphan_dry_purge_out.get() else {
             return d::empty();
         };
-        let purged = arr_field(&rep, &["purged"]).to_vec();
-        let skipped = arr_field(&rep, &["skipped"]).len();
-        let mut inner = vec![d::el(
-            "flex wrap",
-            vec![
-                d::strong_t("Expired .RecycleBin Purge Preview (Dry-Run):".to_string()),
-                d::span_t(
-                    "badge mono",
-                    crate::api::fmt_pre("Would purge: ", &(purged.len())),
-                ),
-                d::span_t("badge mono", crate::api::fmt_pre("Skipped: ", &(skipped))),
-            ],
-        )];
-        if !purged.is_empty() {
-            inner.push(d::div_t(
-                "field-hint mono sensitive-text",
-                purged
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .take(5)
-                    .collect::<Vec<_>>()
-                    .join(" · "),
-            ));
-        }
+        let expired = arr_field(&rep, &["skipped"]).len();
         d::el(
-            if purged.is_empty() {
-                "ops-callout ok"
-            } else {
-                "ops-callout warn"
-            },
+            "ops-callout info",
             vec![
-                d::el("stack f-260 g-4", inner),
+                d::span_t(
+                    "f-260",
+                    crate::api::fmt_wrap(
+                        "Expired files kept for recovery (this check found ",
+                        &expired,
+                        ").",
+                    ),
+                ),
                 d::btn_icon("btn xs ghost", IconKind::Close, 13, "Dismiss", move || {
                     orphan_dry_purge_out.set(None);
                 }),
@@ -2539,8 +2553,6 @@ fn orphans_tab(
                 .into_iter()
                 .map(|o| {
                     let id = s_field(&o, &["id"]).to_string();
-                    let id_act = id.clone();
-                    let id_cmp = id;
                     let path = s_field(&o, &["original_path", "path"]).to_string();
                     let sz = fmt_bytes(i_field(&o, &["size_bytes", "size"]).max(0) as u64);
                     let nlink = i_field(&o, &["nlink_at_scan", "nlink"]).max(1);
@@ -2560,72 +2572,21 @@ fn orphans_tab(
                         d::td_v("", time_cell(seen)),
                         d::td_v(
                             "",
-                            d::btn_busy_lbl(
+                            d::btn(
                                 "btn xs warning",
-                                "Stage to .RecycleBin",
-                                "Staging...",
+                                "Review staging",
                                 Box::new(move || {
-                                    staging_id.get().as_deref() == Some(id_cmp.as_str())
-                                }),
-                                Box::new(move || {
-                                    let oid = id_act.clone();
-                                    staging_id.set(Some(oid.clone()));
-                                    spawn_req_res(
-                                        "POST",
-                                        "/api/v1/guardian/orphans/stage".to_string(),
-                                        Some(json!({ "ids": [oid], "dry_run": false })),
-                                        Box::new(move |res| {
-                                            let _ = staging_id.try_set(None);
-                                            match res {
-                                                Ok(v) => {
-                                                    let staged_n = arr_field(&v, &["staged"]).len();
-                                                    let skipped_n =
-                                                        arr_field(&v, &["skipped"]).len();
-                                                    if b_field(&v, &["dry_run"]) {
-                                                        app.toast(
-                                                            "warn",
-                                                            crate::api::sbuf!(
-                                                                "Dry-run policy active: ",
-                                                                staged_n,
-                                                                " would stage, ",
-                                                                skipped_n,
-                                                                " skipped"
-                                                            ),
-                                                        );
-                                                    } else if staged_n > 0 {
-                                                        app.toast(
-                                                            "ok",
-                                                            crate::api::fmt_wrap(
-                                                                "Staged ",
-                                                                &(staged_n),
-                                                                " file(s) to .RecycleBin",
-                                                            ),
-                                                        );
-                                                        app.trigger_refresh();
-                                                    } else {
-                                                        let first_skip =
-                                                            arr_field(&v, &["skipped"])
-                                                                .first()
-                                                                .and_then(Value::as_str)
-                                                                .unwrap_or(
-                                                                    "file protected or skipped",
-                                                                );
-                                                        app.toast(
-                                                            "warn",
-                                                            crate::api::fmt_pre(
-                                                                "Skipped: ",
-                                                                &(first_skip),
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                                Err(e) => app.toast(
-                                                    "danger",
-                                                    crate::api::fmt_pre("Stage failed: ", &(e)),
-                                                ),
-                                            }
-                                        }),
-                                    );
+                                    app.danger_confirm.set(Some(DangerConfirmReq {
+                                        title: "Move this file to .RecycleBin?".into(),
+                                        subtitle: crate::api::fmt_pre("Orphan ID ", &id),
+                                        blast_summary: "Guardian will check this file again before moving it. You can restore it from .RecycleBin.".into(),
+                                        confirm_label: "Stage file".into(),
+                                        ack_label: None,
+                                        endpoint: "/api/v1/guardian/orphans/stage".into(),
+                                        method: "POST".into(),
+                                        payload: json!({ "ids": [id.clone()], "dry_run": false }),
+                                        on_done_msg: "File staged in .RecycleBin".into(),
+                                    }));
                                 }),
                             ),
                         ),
@@ -2671,7 +2632,7 @@ fn orphans_tab(
         let staged_body = if staged.is_empty() {
             d::empty_state(
                 "No files staged in .RecycleBin",
-                "Staged orphans wait here until their retention TTL expires or you restore them.",
+                "Staged files remain available for restoration after their retention period.",
             )
         } else {
             let rows: Vec<AnyView> = staged
@@ -2747,7 +2708,7 @@ fn orphans_tab(
                     "Staged Path",
                     "Size",
                     "Staged",
-                    "Purge After",
+                    "Retention Ends",
                     "Action",
                 ],
                 "scroll-md",
@@ -3546,7 +3507,7 @@ fn open_prune_confirm(
         blast_summary: crate::api::sbuf!(
             "Scope: ",
             cnt,
-            " approved transfer(s) with zero HnR obligations. Effective policy: ",
+            " selected transfer(s). Effective policy: ",
             policy_desc,
             ".",
             hl_warn
@@ -3618,15 +3579,13 @@ fn humanize_delete_policy(raw: &str) -> &'static str {
 fn humanize_recommended_action(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" => "—".to_string(),
-        "keep_seeding" => "Keep Seeding".to_string(),
-        "keep_tag" => "Protected by Tag".to_string(),
-        "keep_bonus" => "Bonus Permaseed".to_string(),
-        "remove_torrent_only_or_keep" => "Keep Shared Hardlinks".to_string(),
-        "wait_tracker_outage" => "Wait (Tracker Outage)".to_string(),
-        "wait_reannounce" => "Wait (Grace Window)".to_string(),
-        "remove_unregistered" => "Ready to Prune (Unregistered)".to_string(),
-        "prune" => "Ready to Prune".to_string(),
-        "keep" => "Keep (In Progress)".to_string(),
+        "keep_seeding" | "keep_tag" => "Keep seeding".to_string(),
+        "keep_bonus" => "Seed for bonus points".to_string(),
+        "remove_torrent_only_or_keep" => "Keep shared files".to_string(),
+        "wait_tracker_outage" => "Wait for tracker recovery".to_string(),
+        "wait_reannounce" => "Wait for reannounce".to_string(),
+        "remove_unregistered" | "prune" => "Review for removal".to_string(),
+        "keep" => "Keep in progress".to_string(),
         other => humanize_token(other),
     }
 }
@@ -3685,16 +3644,33 @@ fn format_seed_hours(hours: f64) -> String {
     }
 }
 
-fn format_disk_links(v: &Value) -> (bool, String) {
-    let shared = i_field(v, &["shared_hardlinks"]).max(0);
-    let nlink = i_field(v, &["nlink", "links"]).max(0);
-    if shared > 0 {
-        (true, crate::api::fmt_suf(&(shared), " (shared)"))
-    } else if nlink > 1 {
-        (true, crate::api::fmt_suf(&(nlink), " (shared)"))
-    } else {
-        (false, "1 (unshared)".to_string())
+fn shared_files_cell(entry: &Value) -> AnyView {
+    // Guardian counts files with shared hardlinks, not links to a single file.
+    let missing = i_field(entry, &["missing_files"]);
+    let nlink = i_field(entry, &["nlink", "links"]);
+    let shared = entry.get("shared_hardlinks").and_then(Value::as_u64);
+    let label = match shared {
+        Some(0) if nlink > 1 => "Shared".into(),
+        Some(n) => fmt_grouped_int(n as i64),
+        None if nlink > 1 => "Shared".into(),
+        None if nlink == 1 => "Unshared".into(),
+        _ => "Unknown".into(),
+    };
+    let mut kids = vec![d::span_t(
+        if shared.unwrap_or(0) > 0 || nlink > 1 {
+            "guard-shared"
+        } else {
+            "num"
+        },
+        label,
+    )];
+    if missing > 0 {
+        kids.push(d::span_t(
+            "guard-missing",
+            crate::api::fmt_suf(&missing, " missing"),
+        ));
     }
+    d::td_ex("guard-files", String::new(), kids)
 }
 
 fn short_hash_label(hash: &str) -> String {

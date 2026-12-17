@@ -40,6 +40,17 @@ pub trait CrossSeedIndexerSource: Send + Sync {
         max_bytes: usize,
     ) -> Result<Vec<u8>>;
 
+    async fn download_torrent_bytes_with_intent(
+        &self,
+        indexer_id: Option<&str>,
+        download_url: &str,
+        max_bytes: usize,
+        _intent: IndexerSearchIntent,
+    ) -> Result<Vec<u8>> {
+        self.download_torrent_bytes(indexer_id, download_url, max_bytes)
+            .await
+    }
+
     async fn recent_rss_items(
         &self,
         indexer_id: Option<&str>,
@@ -127,7 +138,15 @@ pub struct CrossSeedSearchRequest {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CrossSeedSearchReport {
+    pub run_id: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub targets_selected: usize,
+    pub targets_skipped: usize,
+    pub waiting_until: Option<DateTime<Utc>>,
+    pub cancelled: bool,
     pub dry_run: bool,
     pub targets_discovered: usize,
     pub targets_searched: usize,
@@ -149,6 +168,75 @@ pub struct CrossSeedRssSweepReport {
     pub matched_count: usize,
     pub injected_count: usize,
     pub errors: Vec<String>,
+}
+
+/// Never serialize private tracker URLs or torrent bytes. The server retains only
+/// a bounded, short-lived copy for an explicit one-candidate confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewedCandidate {
+    pub id: String,
+    pub name: String,
+    pub tracker: String,
+    pub partial: bool,
+    pub expires_at: DateTime<Utc>,
+}
+
+pub(crate) struct Preview {
+    summary: ReviewedCandidate,
+    bytes: Vec<u8>,
+    config: serde_json::Value,
+    indexer: String,
+    source_tracker: Option<String>,
+}
+
+impl CrossSeedEngine {
+    async fn remember_preview(&self, bytes:Vec<u8>, report:&crate::CrossSeedMatchReport, cfg:&CrossSeedConfig, indexer:&str, target:&CrossSeedSearchStateRow) {
+        const MEMORY_CAP: usize = 8 * 1024 * 1024;
+        let Ok(config)=serde_json::to_value(cfg) else {return};
+        if bytes.len()>MEMORY_CAP {return;}
+        let mut previews=self.previews.lock().await;
+        while previews.len()>=32 || previews.iter().map(|p|p.bytes.len()).sum::<usize>()+bytes.len()>MEMORY_CAP {
+            previews.pop_front();
+        }
+        previews.push_back(Preview{
+            summary:ReviewedCandidate{
+                id:store::next_record_id(),
+                name:report.candidate_name.clone(),
+                tracker:report.tracker_domain.clone(),
+                partial:report.partial_match,
+                expires_at:Utc::now()+ChronoDuration::hours(1),
+            },
+            bytes, config, indexer:indexer.into(), source_tracker:target.source_tracker.clone()
+        });
+    }
+
+    pub(crate) async fn reviewed_candidates(&self)->Vec<ReviewedCandidate> {
+        let mut previews=self.previews.lock().await;
+        previews.retain(|p|p.summary.expires_at>Utc::now());
+        previews.iter().map(|p|p.summary.clone()).collect()
+    }
+
+    pub async fn apply_reviewed_candidate(&self,id:&str)->Result<crate::CrossSeedMatchReport>{
+        let _guard=self.batch_lock.try_lock().map_err(|_|MonarrError::Policy("A cross-seed operation is already running".into()))?;
+        let cfg=self.config_snapshot().await;
+        if cfg.dry_run {return Err(MonarrError::Policy("Preview-only policy is active".into()));}
+        let preview={
+            let mut previews=self.previews.lock().await;
+            let pos=previews.iter().position(|p|p.summary.id==id && p.summary.expires_at>Utc::now())
+                .ok_or_else(||MonarrError::NotFound("Preview expired, evicted or already used".into()))?;
+            previews.remove(pos).ok_or_else(||MonarrError::NotFound("Preview is no longer available".into()))?
+        };
+        let source=self.indexer_source().await.ok_or_else(||MonarrError::Config("Indexer source unavailable".into()))?;
+        let domains=source.indexer_domains().await;
+        if serde_json::to_value(&cfg).ok().as_ref()!=Some(&preview.config)
+            || !filter_indexer_ids_for_target(&cfg,preview.source_tracker.as_deref(),&domains).contains(&preview.indexer) {
+            return Err(MonarrError::Policy("Search policy changed or source unavailable. Preview again.".into()));
+        }
+        // Full verification, duplicate, ownership, write and client safeguards run again.
+        let result=self.try_match_and_inject_with_source(&preview.bytes,false,TriggerSource::Search).await?;
+        if !result.injected {return Err(MonarrError::Policy(result.reason));}
+        Ok(result)
+    }
 }
 
 fn strip_media_extension(raw: &str) -> &str {
@@ -447,11 +535,12 @@ async fn resolve_specific_targets(
                 .limit
                 .unwrap_or(cfg.max_searches_per_cycle)
                 .clamp(1, 250);
-            let due = store::list_due_crossseed_search_targets(
+            let due = store::list_due_targets(
                 &engine.db,
                 exclude_older_cutoff,
                 recent_search_cutoff,
                 limit,
+                cfg.dry_run || req.dry_run.unwrap_or(false),
             )
             .await?;
             Ok((discovered, due))
@@ -529,50 +618,64 @@ pub async fn run_proactive_search(
     req: CrossSeedSearchRequest,
     cancel: CancellationToken,
 ) -> Result<CrossSeedSearchReport> {
+    let _guard=engine.batch_lock.try_lock().map_err(|_| MonarrError::Policy("A cross-seed operation is already running".into()))?;
     let cfg = engine.config_snapshot().await;
-    let dry_run = req.dry_run.unwrap_or(cfg.dry_run);
+    let mut report = CrossSeedSearchReport {
+        dry_run: cfg.dry_run || req.dry_run.unwrap_or(false),
+        run_id: store::next_record_id(),
+        started_at: Some(Utc::now()),
+        ..Default::default()
+    };
+    engine.status.write().await.latest_batch=Some(report.clone());
+    let result=run_batch(engine,&req,&cfg,&mut report,&cancel).await;
+    report.waiting_until=None;
+    report.finished_at=Some(Utc::now());
+    report.cancelled=cancel.is_cancelled();
+    if let Err(e)=&result {report.errors.push(redact_embedded_urls(&e.to_string()));}
+    engine.record_search_cycle(&report).await;
+    result.map(|_|report)
+}
+
+async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&CrossSeedConfig,report:&mut CrossSeedSearchReport,cancel:&CancellationToken)->Result<()> {
+    let dry_run = report.dry_run;
     let Some(indexer_source) = engine.indexer_source().await else {
         return Err(MonarrError::Config(
             "CrossSeedIndexerSource is not configured on CrossSeedEngine".into(),
         ));
     };
 
-    let (targets_discovered, targets) = resolve_specific_targets(engine, &cfg, &req).await?;
+    let (targets_discovered, targets) = resolve_specific_targets(engine, cfg, req).await?;
     let domains = indexer_source.indexer_domains().await;
     let cadence_secs = cfg
         .search_cadence_secs
         .max(MIN_PRODUCTION_SEARCH_CADENCE_SECS);
 
-    let mut report = CrossSeedSearchReport {
-        dry_run,
-        targets_discovered,
-        ..Default::default()
-    };
+    report.targets_discovered=targets_discovered;
+    report.targets_selected=targets.len();
+    engine.status.write().await.latest_batch=Some(report.clone());
 
     for (idx, target) in targets.iter().enumerate() {
         if cancel.is_cancelled() {
             break;
         }
         if idx > 0 && !req.skip_cadence_sleep {
+            report.waiting_until=Some(Utc::now()+ChronoDuration::seconds(cadence_secs as i64));
+            engine.status.write().await.latest_batch=Some(report.clone());
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(cadence_secs)) => {}
             }
         }
 
+        report.waiting_until=None;
+        engine.status.write().await.latest_batch=Some(report.clone());
         report.targets_searched += 1;
         let allowed_indexers =
             filter_indexer_ids_for_target(&cfg, target.source_tracker.as_deref(), &domains);
         if (!cfg.indexer_ids.is_empty() || !domains.is_empty()) && allowed_indexers.is_empty() {
-            let _ = store::mark_crossseed_search_result(
-                &engine.db,
-                &target.subject_key,
-                "no_match",
-                0,
-                true,
-                Some("all indexers excluded by exclude_same_tracker / indexer_ids filter"),
-            )
-            .await;
+            report.targets_skipped+=1;
+            if dry_run {store::mark_preview(&engine.db,&target.subject_key,"excluded",false).await?;}
+            else {store::mark_crossseed_search_result(&engine.db,&target.subject_key,"excluded",0,false,None).await?;}
             continue;
         }
 
@@ -587,15 +690,9 @@ pub async fn run_proactive_search(
             target.subject_kind == "data_dir" || parse_release(&target.display_name).is_season_pack;
         let queries = build_crossseed_queries(&target.display_name, &ext_ids, is_pack);
         if queries.is_empty() {
-            let _ = store::mark_crossseed_search_result(
-                &engine.db,
-                &target.subject_key,
-                "no_match",
-                0,
-                true,
-                Some("could not synthesize search query"),
-            )
-            .await;
+            report.targets_skipped+=1;
+            if dry_run {store::mark_preview(&engine.db,&target.subject_key,"excluded",false).await?;}
+            else {store::mark_crossseed_search_result(&engine.db,&target.subject_key,"excluded",0,false,None).await?;}
             continue;
         }
 
@@ -627,7 +724,19 @@ pub async fn run_proactive_search(
                 break;
             }
 
-            for cand in fanout.results {
+            for error in fanout.errors.values() {
+                let msg=redact_embedded_urls(error);
+                target_err=Some(msg.clone());
+                report.errors.push(msg);
+            }
+            let mut results = fanout.results;
+            results.sort_by_key(|c| {
+                c.info_hash
+                    .as_deref()
+                    .map_or(1u8, |h| if h.trim().len() == 64 { 2 } else { 0 })
+            });
+
+            for cand in results {
                 if !seen_cand_urls.insert(cand.download_url.clone()) {
                     continue;
                 }
@@ -652,10 +761,11 @@ pub async fn run_proactive_search(
                 }
 
                 let bytes = match indexer_source
-                    .download_torrent_bytes(
+                    .download_torrent_bytes_with_intent(
                         Some(&cand.indexer_id),
                         &cand.download_url,
                         DEFAULT_MAX_TORRENT_BYTES,
+                        IndexerSearchIntent::CrossSeed,
                     )
                     .await
                 {
@@ -663,6 +773,7 @@ pub async fn run_proactive_search(
                     Err(e) => {
                         let msg = redact_embedded_urls(&e.to_string());
                         warn!(title = %cand.title, error = %msg, "cross-seed search torrent download failed");
+                        target_err = Some(msg.clone());
                         report.errors.push(msg);
                         continue;
                     }
@@ -676,6 +787,9 @@ pub async fn run_proactive_search(
                         if match_rep.piece_verified || match_rep.injected {
                             target_matched += 1;
                             report.matched_count += 1;
+                            if dry_run && match_rep.piece_verified {
+                                engine.remember_preview(bytes,&match_rep,cfg,&cand.indexer_id,target).await;
+                            }
                             if match_rep.injected {
                                 report.injected_count += 1;
                             }
@@ -683,6 +797,7 @@ pub async fn run_proactive_search(
                     }
                     Err(e) => {
                         let msg = redact_embedded_urls(&e.to_string());
+                        target_err=Some(msg.clone());
                         report.errors.push(msg);
                     }
                 }
@@ -698,24 +813,18 @@ pub async fn run_proactive_search(
         } else if target_matched > 0 {
             ("matched", true)
         } else if target_err.is_some() {
-            ("error", true)
+            ("error", false)
         } else {
             ("no_match", true)
         };
 
-        let _ = store::mark_crossseed_search_result(
-            &engine.db,
-            &target.subject_key,
-            status,
-            target_matched,
-            advance,
-            target_err.as_deref(),
-        )
-        .await;
+        if dry_run {
+            store::mark_preview(&engine.db,&target.subject_key,status,advance).await?;
+        } else {
+            store::mark_crossseed_search_result(&engine.db,&target.subject_key,status,target_matched,advance,target_err.as_deref()).await?;
+        }
     }
-
-    engine.record_search_cycle(&report).await;
-    Ok(report)
+    Ok(())
 }
 
 /// Passive RSS matcher reading cached items from `CrossSeedIndexerSource::recent_rss_items`
@@ -727,7 +836,7 @@ pub async fn run_rss_sweep(
     dry_run_override: Option<bool>,
 ) -> Result<CrossSeedRssSweepReport> {
     let cfg = engine.config_snapshot().await;
-    let dry_run = dry_run_override.unwrap_or(cfg.dry_run);
+    let dry_run = cfg.dry_run || dry_run_override.unwrap_or(false);
     let Some(indexer_source) = engine.indexer_source().await else {
         return Ok(CrossSeedRssSweepReport {
             dry_run,
@@ -801,10 +910,11 @@ pub async fn run_rss_sweep(
 
         report.fetched_count += 1;
         let bytes = match indexer_source
-            .download_torrent_bytes(
+            .download_torrent_bytes_with_intent(
                 Some(&cand.indexer_id),
                 &cand.download_url,
                 DEFAULT_MAX_TORRENT_BYTES,
+                IndexerSearchIntent::CrossSeed,
             )
             .await
         {

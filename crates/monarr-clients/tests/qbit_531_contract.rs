@@ -55,6 +55,10 @@ struct MockState {
     peers_body: Arc<Mutex<String>>,
     info_calls: Arc<Mutex<Vec<String>>>,
     inline_files_and_trackers: bool,
+    login_gate: Option<(
+        tokio::sync::watch::Sender<usize>,
+        tokio::sync::watch::Receiver<bool>,
+    )>,
 }
 
 impl MockState {
@@ -132,6 +136,7 @@ impl MockState {
             )),
             info_calls: Arc::new(Mutex::new(Vec::new())),
             inline_files_and_trackers: true,
+            login_gate: None,
         }
     }
 
@@ -161,7 +166,16 @@ async fn spawn_mock(st: MockState) -> (String, tokio::task::JoinHandle<()>) {
             "/api/v2/auth/login",
             post(|State(s): State<MockState>, headers: HeaderMap| async move {
                 s.record_headers("/api/v2/auth/login", &headers);
-                s.login_calls.fetch_add(1, Ordering::SeqCst);
+                let count = s.login_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some((ref arrived_tx, ref release_rx)) = s.login_gate {
+                    let _ = arrived_tx.send(count);
+                    let mut rx = release_rx.clone();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        rx.wait_for(|&released| released),
+                    )
+                    .await;
+                }
                 let code = *s.login_status.lock().unwrap();
                 if code == StatusCode::OK {
                     (
@@ -1579,4 +1593,470 @@ async fn v540_x_api_key_fallback_and_v514_v524_v467_http_contracts() {
     assert_eq!(out.updated[0].pieces_num, Some(10));
     assert_eq!(out.updated[0].total_wasted, Some(128));
     s467.abort();
+}
+
+#[tokio::test]
+async fn cold_concurrent_inventory_reads_coalesce_single_login_without_mutation_or_stale_fallback()
+{
+    let hash_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let hash_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    let (arrived_tx, mut arrived_rx) = tokio::sync::watch::channel(0usize);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+    let mut st = MockState::new("v5.3.1", "2.16.2");
+    st.login_gate = Some((arrived_tx, release_rx));
+    *st.maindata_body.lock().unwrap() = json!({
+        "rid": 1,
+        "full_update": true,
+        "torrents": {
+            hash_a: {
+                "name": "Alpha.Movie.2026",
+                "state": "uploading",
+                "progress": 1.0,
+                "save_path": "/downloads",
+                "size": 2048
+            },
+            hash_b: {
+                "name": "Beta.Show.S01",
+                "state": "downloading",
+                "progress": 0.5,
+                "save_path": "/downloads",
+                "size": 4096
+            }
+        },
+        "server_state": {
+            "session_state": false
+        }
+    })
+    .to_string();
+
+    let (url, srv) = spawn_mock(st.clone()).await;
+    let qb = Arc::new(
+        QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("cold-race".into()),
+            url,
+            username: "admin".into(),
+            password: SecretString::new("secret"),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    let qb1 = Arc::clone(&qb);
+    let qb2 = Arc::clone(&qb);
+    let qb3 = Arc::clone(&qb);
+    let qb4 = Arc::clone(&qb);
+
+    let t1 = tokio::spawn(async move { qb1.list_transfers().await });
+    let t2 = tokio::spawn(async move { qb2.list_transfers().await });
+    let t3 = tokio::spawn(async move { qb3.get_transfer(hash_a).await });
+    let t4 = tokio::spawn(async move { qb4.get_transfer(hash_b).await });
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        arrived_rx.wait_for(|&n| n >= 1),
+    )
+    .await
+    .expect("first login should arrive within bounded timeout")
+    .expect("login arrival watch channel should remain open");
+
+    // Allow concurrent cold callers to reach the login path if unserialized.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let _ = release_tx.send(true);
+
+    let (r1, r2, r3, r4) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(t1, t2, t3, t4)
+    })
+    .await
+    .expect("concurrent cold inventory reads should complete within bounded timeout");
+
+    let list1 = r1.unwrap().expect("first list_transfers should succeed");
+    let list2 = r2.unwrap().expect("second list_transfers should succeed");
+    let got_a = r3
+        .unwrap()
+        .expect("get_transfer(hash_a) should succeed")
+        .expect("hash_a should be present in cold inventory");
+    let got_b = r4
+        .unwrap()
+        .expect("get_transfer(hash_b) should succeed")
+        .expect("hash_b should be present in cold inventory");
+
+    for list in [&list1, &list2] {
+        assert_eq!(list.len(), 2, "complete inventory must be returned");
+        assert!(
+            list.iter()
+                .any(|t| t.info_hash == hash_a && t.name == "Alpha.Movie.2026"),
+            "missing hash_a in inventory"
+        );
+        assert!(
+            list.iter()
+                .any(|t| t.info_hash == hash_b && t.name == "Beta.Show.S01"),
+            "missing hash_b in inventory"
+        );
+    }
+    assert_eq!(got_a.info_hash, hash_a);
+    assert_eq!(got_a.name, "Alpha.Movie.2026");
+    assert_eq!(got_b.info_hash, hash_b);
+    assert_eq!(got_b.name, "Beta.Show.S01");
+
+    assert_eq!(
+        st.login_calls.load(Ordering::SeqCst),
+        1,
+        "concurrent cold inventory reads must perform exactly one login"
+    );
+    assert!(
+        st.recorded_forms.lock().unwrap().is_empty(),
+        "cold inventory reads must never mutate"
+    );
+    assert!(
+        st.recorded_multipart.lock().unwrap().is_empty(),
+        "cold inventory reads must never submit transfers"
+    );
+    assert!(
+        st.recorded_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, bearer, _, cookie)| {
+                p == "/api/v2/sync/maindata"
+                    && bearer.is_none()
+                    && cookie
+                        .as_deref()
+                        .is_some_and(|c| c.contains("SID=test-cookie-sid"))
+            }),
+        "sync/maindata must use cookie session without Bearer"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn qbit_handoff_contract_holds_unsafe_inputs_and_unwritable_target() {
+    use monarr_core::{TransferBackendKind, TransferMigrationRequest};
+    use monarr_metainfo::bencode::BencodeValue;
+    use sha1::Sha1;
+    use std::collections::BTreeMap;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let payload = b"qbit-531-handoff-contract-payload";
+    let file_name = "contract.bin";
+    std::fs::write(root.join(file_name), payload).unwrap();
+
+    let piece_hash = Sha1::digest(payload).to_vec();
+    let mut info = BTreeMap::new();
+    info.insert(b"length".to_vec(), BencodeValue::Int(payload.len() as i64));
+    info.insert(
+        b"name".to_vec(),
+        BencodeValue::Bytes(file_name.as_bytes().to_vec()),
+    );
+    info.insert(b"piece length".to_vec(), BencodeValue::Int(16_384));
+    info.insert(b"pieces".to_vec(), BencodeValue::Bytes(piece_hash));
+    let info_bytes = BencodeValue::Dict(info.clone()).encode();
+    let v1_hash = hex::encode(Sha1::digest(&info_bytes));
+    let mut torrent_root = BTreeMap::new();
+    torrent_root.insert(b"info".to_vec(), BencodeValue::Dict(info));
+    let raw_v1 = BencodeValue::Dict(torrent_root).encode();
+
+    let hybrid_hash = "1111111111111111111111111111111111111111".to_string();
+    let hybrid_v2 = "2222222222222222222222222222222222222222222222222222222222222222".to_string();
+    let pure_v2_trunc = "3333333333333333333333333333333333333333".to_string();
+    let pure_v2_full = format!("{pure_v2_trunc}444444444444444444444444");
+    let magnet_hash = "5555555555555555555555555555555555555555".to_string();
+    let incomplete_hash = "6666666666666666666666666666666666666666".to_string();
+
+    let save_path_str = root.to_string_lossy().to_string();
+    let origin_writes = Arc::new(AtomicUsize::new(0));
+    let dest_writes = Arc::new(AtomicUsize::new(0));
+    let origin_is_private = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let origin_rows = json!([
+        {
+            "hash": v1_hash,
+            "name": file_name,
+            "state": "uploading",
+            "save_path": save_path_str,
+            "size": payload.len(),
+            "progress": 1.0,
+            "amount_left": 0,
+            "has_metadata": true,
+            "infohash_v2": "",
+            "added_on": 1700000000i64,
+            "tags": "",
+            "category": "",
+            "ratio_limit": -2.0,
+            "seeding_time_limit": -2,
+            "inactive_seeding_time_limit": -2
+        },
+        {
+            "hash": hybrid_hash,
+            "name": "Hybrid.Release",
+            "state": "uploading",
+            "save_path": save_path_str,
+            "size": payload.len(),
+            "progress": 1.0,
+            "amount_left": 0,
+            "has_metadata": true,
+            "infohash_v2": hybrid_v2,
+            "added_on": 1700000000i64
+        },
+        {
+            "hash": pure_v2_trunc,
+            "name": "PureV2.Release",
+            "state": "uploading",
+            "save_path": save_path_str,
+            "size": payload.len(),
+            "progress": 1.0,
+            "amount_left": 0,
+            "has_metadata": true,
+            "infohash_v2": pure_v2_full,
+            "added_on": 1700000000i64
+        },
+        {
+            "hash": magnet_hash,
+            "name": "Magnet.Only",
+            "state": "metaDL",
+            "save_path": save_path_str,
+            "size": 0,
+            "progress": 0.0,
+            "has_metadata": false,
+            "infohash_v2": "",
+            "added_on": 1700000000i64
+        },
+        {
+            "hash": incomplete_hash,
+            "name": "Incomplete.Release",
+            "state": "downloading",
+            "save_path": save_path_str,
+            "size": payload.len(),
+            "progress": 0.5,
+            "amount_left": 16,
+            "has_metadata": true,
+            "infohash_v2": "",
+            "added_on": 1700000000i64
+        }
+    ]);
+
+    let origin_writes_c = Arc::clone(&origin_writes);
+    let origin_private_c = Arc::clone(&origin_is_private);
+    let origin_export_c = raw_v1.clone();
+    let payload_len = payload.len();
+    let origin_app = Router::new()
+        .route(
+            "/api/v2/auth/login",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [("set-cookie", "SID=origin-sid; HttpOnly; Path=/")],
+                    "Ok.",
+                )
+            }),
+        )
+        .route("/api/v2/app/version", get(|| async { "v5.3.1" }))
+        .route("/api/v2/app/webapiVersion", get(|| async { "2.16.2" }))
+        .route(
+            "/api/v2/torrents/info",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let rows = origin_rows.clone();
+                async move {
+                    if let Some(wanted) = q.get("hashes") {
+                        let filtered: Vec<_> = rows
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|r| r["hash"].as_str() == Some(wanted.as_str()))
+                            .cloned()
+                            .collect();
+                        return (StatusCode::OK, json!(filtered).to_string());
+                    }
+                    (StatusCode::OK, rows.to_string())
+                }
+            }),
+        )
+        .route(
+            "/api/v2/torrents/files",
+            get(move || async move {
+                (
+                    StatusCode::OK,
+                    json!([{"index": 0, "name": file_name, "size": payload_len, "progress": 1.0, "priority": 1}]).to_string(),
+                )
+            }),
+        )
+        .route(
+            "/api/v2/torrents/properties",
+            get(move || {
+                let is_priv = origin_private_c.load(Ordering::SeqCst);
+                async move {
+                    (
+                        StatusCode::OK,
+                        json!({"is_private": is_priv, "infohash_v2": ""}).to_string(),
+                    )
+                }
+            }),
+        )
+        .route("/api/v2/torrents/trackers", get(|| async { "[]" }))
+        .route("/api/v2/torrents/webseeds", get(|| async { "[]" }))
+        .route(
+            "/api/v2/torrents/export",
+            get(move || {
+                let bytes = origin_export_c.clone();
+                async move { (StatusCode::OK, bytes) }
+            }),
+        )
+        .route(
+            "/api/v2/torrents/stop",
+            post({
+                let w = Arc::clone(&origin_writes_c);
+                move || {
+                    w.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }
+            }),
+        )
+        .route(
+            "/api/v2/torrents/pause",
+            post({
+                let w = Arc::clone(&origin_writes_c);
+                move || {
+                    w.fetch_add(1, Ordering::SeqCst);
+                    async { StatusCode::OK }
+                }
+            }),
+        );
+
+    let dest_writes_c = Arc::clone(&dest_writes);
+    let dest_app = Router::new()
+        .route(
+            "/api/v2/auth/login",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    [("set-cookie", "SID=dest-sid; HttpOnly; Path=/")],
+                    "Ok.",
+                )
+            }),
+        )
+        .route("/api/v2/app/version", get(|| async { "v5.3.1" }))
+        .route("/api/v2/app/webapiVersion", get(|| async { "2.16.2" }))
+        .route("/api/v2/torrents/info", get(|| async { "[]" }))
+        .route(
+            "/api/v2/torrents/add",
+            post(move || {
+                dest_writes_c.fetch_add(1, Ordering::SeqCst);
+                async { (StatusCode::OK, "Ok.") }
+            }),
+        );
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin_url = format!("http://{}", l1.local_addr().unwrap());
+    let h1 = tokio::spawn(async move {
+        let _ = axum::serve(l1, origin_app).await;
+    });
+
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_url = format!("http://{}", l2.local_addr().unwrap());
+    let h2 = tokio::spawn(async move {
+        let _ = axum::serve(l2, dest_app).await;
+    });
+
+    let origin = Arc::new(
+        QbittorrentBackend::new(QbittorrentConfig {
+            id: Some("origin".into()),
+            url: origin_url,
+            read_only: false,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let dest_cfg = QbittorrentConfig {
+        id: Some("destination".into()),
+        url: dest_url,
+        read_only: true,
+        allowed_write_categories: vec![],
+        ..Default::default()
+    };
+    let dest = Arc::new(QbittorrentBackend::new(dest_cfg.clone()).unwrap());
+
+    let router = TransferRouter::new(Default::default());
+    router.register_qbit_backend(origin.clone()).await;
+    router.register_qbit_backend(dest.clone()).await;
+    let db = monarr_db::Database::open_in_memory().unwrap();
+
+    let make_req = |h: &str| TransferMigrationRequest {
+        source_backend: TransferBackendKind::Qbittorrent,
+        target_backend: TransferBackendKind::Qbittorrent,
+        source_instance_id: Some("origin".into()),
+        target_instance_id: Some("destination".into()),
+        tracker_filter: None,
+        info_hashes: vec![h.to_string()],
+        dry_run: false,
+        remove_source: false,
+        skip_hash_check: false,
+        start_paused: true,
+        flip_tracker_route: false,
+        settle_ms: 0,
+    };
+
+    // 1. Unwritable destination prevents pausing origin for an otherwise valid v1 torrent.
+    let unwritable = router
+        .migrate_transfers_durable(&db, &make_req(&v1_hash))
+        .await
+        .unwrap();
+    assert_eq!((unwritable.failed, unwritable.migrated), (1, 0));
+    assert_eq!(
+        unwritable.items[0].detail,
+        "read-only endpoint cannot accept handoff commands"
+    );
+
+    // 2. Private flag discovered via /api/v2/torrents/properties is explicitly classified.
+    origin_is_private.store(true, Ordering::SeqCst);
+    let priv_rep = router
+        .migrate_transfers_durable(&db, &make_req(&v1_hash))
+        .await
+        .unwrap();
+    assert_eq!((priv_rep.failed, priv_rep.migrated), (1, 0));
+    assert!(
+        priv_rep.items[0].detail.contains("private tracker"),
+        "{:?}",
+        priv_rep.items[0].detail
+    );
+    origin_is_private.store(false, Ordering::SeqCst);
+
+    // 3. Hybrid, pure v2, magnet-only, and incomplete inputs are separately classified and held.
+    for (hash, expected) in [
+        (&hybrid_hash, "hybrid"),
+        (&pure_v2_trunc, "pure v2"),
+        (&magnet_hash, "magnet-only"),
+        (&incomplete_hash, "incomplete"),
+    ] {
+        let rep = router
+            .migrate_transfers_durable(&db, &make_req(hash))
+            .await
+            .unwrap();
+        assert_eq!((rep.failed, rep.migrated), (1, 0), "{expected}: {rep:?}");
+        assert!(
+            rep.items[0].detail.contains(expected),
+            "expected {expected:?} in {:?}",
+            rep.items[0].detail
+        );
+    }
+
+    assert_eq!(origin_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(dest_writes.load(Ordering::SeqCst), 0);
+
+    // 4. Endpoint config drift changes the bound route identity digest.
+    let route_before = dest.handoff_route(None).unwrap();
+    assert!(!route_before.1);
+    let mut updated = dest_cfg;
+    updated.url = "http://127.0.0.1:9".into();
+    dest.update_config(updated);
+    let route_after = dest.handoff_route(None).unwrap();
+    assert_ne!(route_before.0, route_after.0);
+
+    h1.abort();
+    h2.abort();
 }

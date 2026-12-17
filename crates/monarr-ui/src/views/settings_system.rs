@@ -1,5 +1,5 @@
 use crate::api::{
-    api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, f_field, fmt_bytes,
+    api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, f_field,
     fmt_fixed1, i_field, s_field, short_iso_time, url_encode, window,
 };
 use crate::components::dom::{self as d, IconKind};
@@ -200,7 +200,7 @@ fn cfg_url_field(
     )
 }
 
-fn render_health_kpis(tel: &Value) -> AnyView {
+fn render_health_kpis(tel: &Value, readiness:&Value) -> AnyView {
     let loaded = !tel.is_null();
     let uptime = if loaded {
         fmt_uptime(i_field(tel, &["uptime_secs"]))
@@ -214,15 +214,14 @@ fn render_health_kpis(tel: &Value) -> AnyView {
         crate::api::fmt_pre("Since ", &(started))
     };
 
-    let rss_opt = tel.get("process_rss_bytes").and_then(Value::as_u64);
-    let rss_val = match rss_opt {
-        Some(b) => crate::api::fmt_suf(&(fmt_fixed1(b as f64 / (1024.0 * 1024.0))), " MiB"),
-        None if loaded => "Unavailable".to_string(),
-        None => "—".to_string(),
+    let sample=readiness.pointer("/memory/rss_bytes").and_then(Value::as_u64);
+    let rss_opt = sample.or_else(||tel.get("process_rss_bytes").and_then(Value::as_u64));
+    let rss_val=match rss_opt {
+        Some(b)=>super::readiness::resident(b),
+        None if loaded=>"Unavailable".into(),
+        None=>"—".into(),
     };
-    let rss_detail = rss_opt
-        .map(fmt_bytes)
-        .unwrap_or_else(|| "Process resident memory".to_string());
+    let rss_detail=if sample.is_some() {"Latest readiness reading"}else{"Process resident memory"}.to_string();
 
     let http = tel.get("http").unwrap_or(&Value::Null);
     let total_req = i_field(http, &["total_requests"]);
@@ -463,7 +462,7 @@ fn render_mcp_card(
                 vec![
                     d::text("Never embed live tokens in shared configs — replace "),
                     d::span_t("mono", "<YOUR_MCP_TOKEN>".to_string()),
-                    d::text(" with your configured MCP or Web bearer token."),
+                    d::text(" with your MCP/Web bearer token. Static route/token or weakening edits require restart."),
                 ],
             ),
         ],
@@ -615,7 +614,7 @@ fn render_config_editor_card(
 
     let head = d::card_head(
         "Live Runtime Configuration",
-        "Structured policy-checked settings persisted via PATCH /api/v1/config",
+        "Structured PATCH /api/v1/config (rolls back on error; web stop & static route/token edits need restart)",
         vec![
             d::show_if_boxed(
                 Box::new(move || form.dirty.get()),
@@ -1109,7 +1108,7 @@ fn render_errors_panel(
                                 badges.push(d::span_t("badge mono", kind));
                             }
                             if !route.is_empty() {
-                                badges.push(d::span_t("badge mono", route));
+                                badges.push(d::span_t("badge mono error-route", route));
                             }
                             badges.push(d::span_t("badge mono", crate::api::fmt_suf(&(cnt), "x")));
                             if !stage.is_empty() && stage != "none" {
@@ -1218,7 +1217,7 @@ pub fn system_workspace() -> AnyView {
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
-        spawn_local(async move {
+        leptos::task::spawn_local_scoped_with_cancellation(async move {
             if let Ok(v) = api_get("/api/v1/config").await {
                 if !form.dirty.get_untracked() {
                     form.hydrate(&v);
@@ -1245,10 +1244,13 @@ pub fn system_workspace() -> AnyView {
         });
     });
 
+    let readiness = d::sig_null();
     d::el(
         "page-wrap",
         vec![
-            d::dyn_v_boxed(Box::new(move || render_health_kpis(&tel.get()))),
+            d::dyn_v_boxed(Box::new(move || render_health_kpis(&tel.get(),&readiness.get()))),
+            super::readiness::panel(app,true,readiness),
+            super::overview::event_viewer(app),
             render_mcp_card(app, cfg, mcp_tab, mcp_audit, audit_unavail),
             render_config_editor_card(app, cfg, form, cfg_saving, cfg_error),
             d::el(

@@ -50,20 +50,24 @@ impl PtpAdapter {
         let (api_user, api_key) = self.credentials()?;
         let base = self.base_url();
         let url = format!("{base}/torrents.php?action=advanced&json=noredirect&page=1");
-        let resp = self
-            .http
-            .get(&url)
-            .header("ApiUser", api_user)
-            .header("ApiKey", api_key)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Indexer {
+        let resp = crate::gate::send_req_gated(
+            self.http
+                .get(&url)
+                .header("ApiUser", api_user)
+                .header("ApiKey", api_key),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: scrub_secrets(
-                    &format!("PTP authkey refresh failed: {e}"),
+                    &format!("PTP authkey refresh failed: {msg}"),
                     &[api_user, api_key],
                 ),
-            })?;
+            },
+        })?;
         if !resp.status().is_success() {
             return Err(MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
@@ -466,20 +470,24 @@ impl IndexerClient for PtpAdapter {
     async fn search(&self, query: &SearchQuery) -> Result<Vec<ReleaseCandidate>> {
         let (api_user, api_key) = self.credentials()?;
         let url = self.build_search_url(query)?;
-        let resp = self
-            .http
-            .get(&url)
-            .header("ApiUser", api_user)
-            .header("ApiKey", api_key)
-            .send()
-            .await
-            .map_err(|e| MonarrError::Indexer {
+        let resp = crate::gate::send_req_gated(
+            self.http
+                .get(&url)
+                .header("ApiUser", api_user)
+                .header("ApiKey", api_key),
+            self.cfg.proxy_url.as_deref(),
+        )
+        .await
+        .map_err(|e| match e {
+            crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+            crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
                 indexer: self.cfg.id.clone(),
                 message: scrub_secrets(
-                    &format!("PTP request failed ({}): {e}", redact_embedded_urls(&url)),
+                    &format!("PTP request failed ({}): {msg}", redact_embedded_urls(&url)),
                     &[api_user, api_key],
                 ),
-            })?;
+            },
+        })?;
 
         let status = resp.status();
         let body = crate::read_bounded_text(resp, crate::MAX_INDEXER_RESPONSE_BYTES)

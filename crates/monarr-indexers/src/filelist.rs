@@ -322,14 +322,14 @@ impl IndexerClient for FileListAdapter {
         let url = self.build_search_url(username, passkey, query)?;
         let secrets = [username, passkey];
 
-        let resp = self
-            .http
-            .get(&url)
-            .send()
+        let resp = crate::gate::send_req_gated(self.http.get(&url), self.cfg.proxy_url.as_deref())
             .await
-            .map_err(|e| MonarrError::Indexer {
-                indexer: self.cfg.id.clone(),
-                message: scrub_secrets(&format!("FileList request failed: {e}"), &secrets),
+            .map_err(|e| match e {
+                crate::gate::GateSendError::Rejected(_) => e.into_monarr_error(&self.cfg.id),
+                crate::gate::GateSendError::Transport(msg) => MonarrError::Indexer {
+                    indexer: self.cfg.id.clone(),
+                    message: scrub_secrets(&format!("FileList request failed: {msg}"), &secrets),
+                },
             })?;
 
         if !resp.status().is_success() {
