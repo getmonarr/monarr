@@ -612,8 +612,16 @@ impl Database {
         if files.is_empty() {
             return Ok(Vec::new());
         }
-        let batch = self
-            .with_conn(move |conn| {
+        const METADATA_LOOKUP_CHUNK_SIZE: usize = 1_000;
+        let mut batch = Vec::with_capacity(files.len());
+        let mut files_iter = files.into_iter();
+        while files_iter.len() > 0 {
+            let chunk: Vec<MediaFileEntry> = files_iter
+                .by_ref()
+                .take(METADATA_LOOKUP_CHUNK_SIZE)
+                .collect();
+            let has_more = files_iter.len() > 0;
+            let lookup_op = move |conn: &mut Connection| {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT f.id,r.sha256,r.stat_token,f.superseded,f.dev,f.ino,f.size_bytes
@@ -621,8 +629,8 @@ impl Database {
                          WHERE f.path=?1",
                     )
                     .map_err(db_error)?;
-                let mut batch = Vec::with_capacity(files.len());
-                for file in files {
+                let mut chunk_batch = Vec::with_capacity(chunk.len());
+                for file in chunk {
                     let previous = stmt
                         .query_row(params![file.path.to_string_lossy()], |row| {
                             let digest: Option<Vec<u8>> = row.get(1)?;
@@ -646,11 +654,20 @@ impl Database {
                     if discovery && previous.as_ref().is_some_and(|(_, skip, _)| *skip) {
                         continue;
                     }
-                    batch.push((file, previous));
+                    chunk_batch.push((file, previous));
                 }
-                Ok(batch)
-            })
-            .await?;
+                Ok(chunk_batch)
+            };
+            let mut chunk_batch = if discovery {
+                self.with_conn_background(lookup_op).await?
+            } else {
+                self.with_conn(lookup_op).await?
+            };
+            batch.append(&mut chunk_batch);
+            if has_more {
+                tokio::task::yield_now().await;
+            }
+        }
         if batch.is_empty() {
             return Ok(Vec::new());
         }

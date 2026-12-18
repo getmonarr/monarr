@@ -77,6 +77,26 @@ fn matches_slot(
         && slot.dev == Some(media.dev)
 }
 
+fn current_inode_display(path: &Path, media: &MediaFileEntry) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        path.is_absolute()
+            && path.canonicalize().is_ok_and(|real| real == path)
+            && path.symlink_metadata().is_ok_and(|m| {
+                m.is_file()
+                    && m.len() == media.size_bytes
+                    && m.dev() == media.dev
+                    && m.ino() == media.ino
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, media);
+        false
+    }
+}
+
 fn current_inode(path: &Path, media: &MediaFileEntry) -> bool {
     #[cfg(unix)]
     {
@@ -259,10 +279,15 @@ fn physical_paths(files: &Manifest) -> Vec<&Path> {
         .collect()
 }
 
-fn current_files(files: Manifest) -> Manifest {
+fn current_files(files: Manifest, display_only: bool) -> Manifest {
+    let check = if display_only {
+        current_inode_display
+    } else {
+        current_inode
+    };
     files
         .into_iter()
-        .filter(|(_, path, m)| current_inode(path, m) && current_inode(&m.path, m))
+        .filter(|(_, path, m)| check(path, m) && check(&m.path, m))
         .collect()
 }
 
@@ -404,7 +429,7 @@ pub(super) async fn annotate_batch(
             .into_iter()
             .map(|(idx, intact, files)| {
                 let count = files.len();
-                let files = current_files(files);
+                let files = current_files(files, true);
                 (idx, intact && files.len() == count, files)
             })
             .collect::<Vec<_>>()
@@ -505,7 +530,7 @@ async fn evaluate(
         .ensure_public_paths(&physical_paths(&candidates))
         .await?;
     let count = candidates.len();
-    let files = tokio::task::spawn_blocking(move || current_files(candidates))
+    let files = tokio::task::spawn_blocking(move || current_files(candidates, display_only))
         .await
         .map_err(|_| held())?;
     intact &= files.len() == count;
@@ -959,7 +984,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn monarr_verified_qbit_rejects_copies_replacements_and_symlinks() {
-        use std::os::unix::fs::{symlink, MetadataExt};
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let dir_path = dir.path().canonicalize().unwrap();
         let (_, _, _, mut media) = fixture();
@@ -970,11 +995,37 @@ mod tests {
         (media.dev, media.ino) = (metadata.dev(), metadata.ino());
         std::fs::hard_link(&media.path, &src).unwrap();
         assert!(current_inode(&src, &media));
+        assert!(current_inode_display(&src, &media));
+
+        // Display-only checks rely strictly on lstat + canonicalize (zero File::open), whereas
+        // mutating tag-write checks require an openable file descriptor.
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(current_inode_display(&src, &media));
+        if std::fs::File::open(&src).is_err() {
+            assert!(!current_inode(&src, &media));
+        }
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(current_inode(&src, &media));
+
         std::fs::remove_file(&src).unwrap();
         std::fs::copy(&media.path, &src).unwrap();
         assert!(!current_inode(&src, &media));
+        assert!(!current_inode_display(&src, &media));
         std::fs::remove_file(&src).unwrap();
         symlink(&media.path, &src).unwrap();
         assert!(!current_inode(&src, &media));
+        assert!(!current_inode_display(&src, &media));
+
+        // Symlinked parent directory alias must also be rejected by both checks.
+        let real_sub = dir_path.join("real_sub");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let real_dl = real_sub.join("movie.mkv");
+        std::fs::hard_link(&media.path, &real_dl).unwrap();
+        let sym_sub = dir_path.join("sym_sub");
+        symlink(&real_sub, &sym_sub).unwrap();
+        let via_sym_parent = sym_sub.join("movie.mkv");
+        assert!(current_inode_display(&real_dl, &media));
+        assert!(!current_inode_display(&via_sym_parent, &media));
+        assert!(!current_inode(&via_sym_parent, &media));
     }
 }

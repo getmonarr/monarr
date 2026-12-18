@@ -13,16 +13,15 @@ use monarr_core::{
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 use tracing::warn;
-use walkdir::{DirEntry, WalkDir};
 
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
@@ -156,11 +155,8 @@ struct UsenetRecoveryJob {
     has_manifest: bool,
 }
 
-fn should_skip_entry(entry: &DirEntry) -> bool {
-    if entry.depth() == 0 {
-        return false;
-    }
-    let Some(name) = entry.file_name().to_str() else {
+fn should_skip_component_name(os_name: &OsStr) -> bool {
+    let Some(name) = os_name.to_str() else {
         return false;
     };
     if monarr_core::types::is_restricted_catalog_component(name) {
@@ -180,6 +176,34 @@ fn should_skip_entry(entry: &DirEntry) -> bool {
             | ".ds_store"
             | "@eadir"
     )
+}
+
+const SCAN_WORKERS_MIN: usize = 4;
+const SCAN_WORKERS_MAX: usize = 6;
+const SCAN_FILE_CHUNK_SPLIT: usize = 128;
+const SCAN_FILE_CHUNK_SIZE: usize = 256;
+
+fn scan_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(SCAN_WORKERS_MIN, SCAN_WORKERS_MAX))
+        .unwrap_or(SCAN_WORKERS_MIN)
+}
+
+enum ScanWorkItem {
+    Dir {
+        root_idx: usize,
+        path: PathBuf,
+    },
+    FileChunk {
+        root_idx: usize,
+        entries: Vec<fs::DirEntry>,
+    },
+}
+
+struct ScanWorkQueue {
+    tasks: VecDeque<ScanWorkItem>,
+    active_workers: usize,
+    aborted: bool,
 }
 
 fn restricted_scan_error() -> MonarrError {
@@ -2634,70 +2658,294 @@ impl StorageEngine {
             });
         }
 
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InodeRecord>>(4);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InodeRecord>>(12);
         let skipped_entries = Arc::new(AtomicUsize::new(0));
         let skipped_clone = Arc::clone(&skipped_entries);
         let walk_roots = existing_roots.clone();
 
         let walk_handle = tokio::task::spawn_blocking(move || {
-            let mut batch = Vec::with_capacity(BATCH_SIZE);
-            'roots: for root in walk_roots {
-                for entry_res in WalkDir::new(&root)
-                    .follow_links(false)
-                    .into_iter()
-                    .filter_entry(|e| !should_skip_entry(e))
-                {
-                    let entry = match entry_res {
-                        Ok(e) => e,
-                        Err(err) => {
-                            if !err.path().is_some_and(|p| {
-                                let rel = p.strip_prefix(&root).unwrap_or(p);
-                                monarr_core::types::is_restricted_catalog_relative_path(rel)
-                            }) {
-                                skipped_clone.fetch_add(1, Ordering::Relaxed);
-                            }
-                            continue;
-                        }
-                    };
-                    if !entry.file_type().is_file() {
+            let count_skip = |p: &Path, root: &Path| {
+                let rel = p.strip_prefix(root).unwrap_or(p);
+                if !monarr_core::types::is_restricted_catalog_relative_path(rel) {
+                    skipped_clone.fetch_add(1, Ordering::Relaxed);
+                }
+            };
+            let build_record = |p: PathBuf, meta: &fs::Metadata| -> Option<InodeRecord> {
+                if !meta.file_type().is_file() {
+                    return None;
+                }
+                let id = Self::identity_from_metadata(meta);
+                if id.ino != 0 && restricted_inodes.contains(&(id.dev, id.ino)) {
+                    return None;
+                }
+                let partial_hash = if compute_fingerprints {
+                    Self::partial_fingerprint(&p).ok()
+                } else {
+                    None
+                };
+                Some(InodeRecord {
+                    path: p,
+                    dev: id.dev,
+                    ino: id.ino,
+                    nlink: id.nlink,
+                    size_bytes: id.size_bytes,
+                    partial_hash,
+                    modified_at: id.modified_at,
+                    source_transfer_hash: None,
+                })
+            };
+
+            let mut initial_tasks = VecDeque::with_capacity(walk_roots.len());
+            let mut root_files = Vec::new();
+            for (root_idx, root) in walk_roots.iter().enumerate() {
+                // Never follow symlinks at root or during walk (follow_links = false).
+                let meta = match fs::symlink_metadata(root) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        count_skip(root, root);
                         continue;
                     }
-                    let p = entry.path();
-                    let id = match Self::inspect_file(p) {
-                        Ok(id) => id,
-                        Err(_) => {
-                            skipped_clone.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                    };
-                    if id.ino != 0 && restricted_inodes.contains(&(id.dev, id.ino)) {
-                        continue;
-                    }
-                    let partial_hash = if compute_fingerprints {
-                        Self::partial_fingerprint(p).ok()
-                    } else {
-                        None
-                    };
-                    batch.push(InodeRecord {
-                        path: p.to_path_buf(),
-                        dev: id.dev,
-                        ino: id.ino,
-                        nlink: id.nlink,
-                        size_bytes: id.size_bytes,
-                        partial_hash,
-                        modified_at: id.modified_at,
-                        source_transfer_hash: None,
+                };
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    initial_tasks.push_back(ScanWorkItem::Dir {
+                        root_idx,
+                        path: root.clone(),
                     });
-                    if batch.len() >= BATCH_SIZE
-                        && tx.blocking_send(std::mem::take(&mut batch)).is_err()
-                    {
-                        break 'roots;
+                } else if ft.is_file() {
+                    if let Some(rec) = build_record(root.clone(), &meta) {
+                        root_files.push(rec);
                     }
                 }
             }
-            if !batch.is_empty() {
-                let _ = tx.blocking_send(batch);
+
+            if !root_files.is_empty() && tx.blocking_send(root_files).is_err() {
+                return;
             }
+            if initial_tasks.is_empty() {
+                return;
+            }
+
+            let worker_count = scan_worker_count();
+            let shared = (
+                Mutex::new(ScanWorkQueue {
+                    tasks: initial_tasks,
+                    active_workers: 0,
+                    aborted: false,
+                }),
+                Condvar::new(),
+            );
+            let roots_ref = &walk_roots;
+            let tx_ref = &tx;
+            let shared_ref = &shared;
+            let count_skip_ref = &count_skip;
+            let build_record_ref = &build_record;
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(move || {
+                        let (lock, cvar) = shared_ref;
+                        let mut batch = Vec::with_capacity(BATCH_SIZE);
+                        let mut current: Option<ScanWorkItem> = None;
+                        let mut has_active_slot = false;
+                        let mut local_aborted = false;
+
+                        let mut push_record = |rec: InodeRecord| -> bool {
+                            batch.push(rec);
+                            if batch.len() >= BATCH_SIZE {
+                                let full =
+                                    std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                                if tx_ref.blocking_send(full).is_err() {
+                                    return false;
+                                }
+                            }
+                            true
+                        };
+
+                        loop {
+                            let task = if let Some(next) = current.take() {
+                                next
+                            } else {
+                                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                loop {
+                                    if guard.aborted {
+                                        if has_active_slot {
+                                            guard.active_workers -= 1;
+                                        }
+                                        return;
+                                    }
+                                    // Idle workers steal coarse subtrees from the front of the deque.
+                                    if let Some(stolen) = guard.tasks.pop_front() {
+                                        if !has_active_slot {
+                                            guard.active_workers += 1;
+                                            has_active_slot = true;
+                                        }
+                                        break stolen;
+                                    }
+                                    if has_active_slot {
+                                        guard.active_workers -= 1;
+                                        has_active_slot = false;
+                                    }
+                                    if guard.active_workers == 0 {
+                                        cvar.notify_all();
+                                        if !batch.is_empty() {
+                                            let _ =
+                                                tx_ref.blocking_send(std::mem::take(&mut batch));
+                                        }
+                                        return;
+                                    }
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                }
+                            };
+
+                            let mut spawned = Vec::new();
+                            match task {
+                                ScanWorkItem::Dir { root_idx, path } => {
+                                    let root = &roots_ref[root_idx];
+                                    match fs::read_dir(&path) {
+                                        Ok(rd) => {
+                                            let mut sub_dirs = Vec::new();
+                                            let mut reg_files = Vec::new();
+                                            for entry_res in rd {
+                                                let entry = match entry_res {
+                                                    Ok(e) => e,
+                                                    Err(_) => {
+                                                        count_skip_ref(&path, root);
+                                                        continue;
+                                                    }
+                                                };
+                                                let name = entry.file_name();
+                                                if should_skip_component_name(&name) {
+                                                    continue;
+                                                }
+                                                // DirEntry::file_type() does not follow symlinks and
+                                                // uses dirent.d_type on Unix without an extra syscall.
+                                                let ft = match entry.file_type() {
+                                                    Ok(ft) => ft,
+                                                    Err(_) => {
+                                                        count_skip_ref(&entry.path(), root);
+                                                        continue;
+                                                    }
+                                                };
+                                                if ft.is_symlink() {
+                                                    continue;
+                                                }
+                                                if ft.is_dir() {
+                                                    sub_dirs.push(entry.path());
+                                                } else if ft.is_file() {
+                                                    reg_files.push(entry);
+                                                }
+                                            }
+                                            // Deterministic ascending order within each directory keeps
+                                            // worker batches clustered by path prefix for SQLite range scans.
+                                            sub_dirs.sort_unstable();
+                                            reg_files.sort_unstable_by_key(|e| e.file_name());
+
+                                            while reg_files.len()
+                                                > SCAN_FILE_CHUNK_SPLIT + SCAN_FILE_CHUNK_SIZE
+                                            {
+                                                let split_at =
+                                                    reg_files.len() - SCAN_FILE_CHUNK_SIZE;
+                                                let chunk = reg_files.split_off(split_at);
+                                                spawned.push(ScanWorkItem::FileChunk {
+                                                    root_idx,
+                                                    entries: chunk,
+                                                });
+                                            }
+
+                                            for entry in reg_files {
+                                                let entry_path = entry.path();
+                                                // DirEntry::metadata() uses lstat (no symlink traversal).
+                                                let meta = match entry.metadata() {
+                                                    Ok(m) => m,
+                                                    Err(_) => {
+                                                        count_skip_ref(&entry_path, root);
+                                                        continue;
+                                                    }
+                                                };
+                                                if let Some(rec) =
+                                                    build_record_ref(entry_path, &meta)
+                                                {
+                                                    if !push_record(rec) {
+                                                        local_aborted = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+
+                                            if !local_aborted {
+                                                // Push in reverse so LIFO pop_back visits directories in ascending order.
+                                                for sub in sub_dirs.into_iter().rev() {
+                                                    spawned.push(ScanWorkItem::Dir {
+                                                        root_idx,
+                                                        path: sub,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        Err(_) => {
+                                            count_skip_ref(&path, root);
+                                        }
+                                    }
+                                }
+                                ScanWorkItem::FileChunk { root_idx, entries } => {
+                                    let root = &roots_ref[root_idx];
+                                    for entry in entries {
+                                        let entry_path = entry.path();
+                                        let meta = match entry.metadata() {
+                                            Ok(m) => m,
+                                            Err(_) => {
+                                                count_skip_ref(&entry_path, root);
+                                                continue;
+                                            }
+                                        };
+                                        if let Some(rec) = build_record_ref(entry_path, &meta) {
+                                            if !push_record(rec) {
+                                                local_aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if local_aborted || guard.aborted {
+                                guard.aborted = true;
+                                if has_active_slot {
+                                    guard.active_workers -= 1;
+                                }
+                                cvar.notify_all();
+                                return;
+                            }
+                            if !spawned.is_empty() {
+                                guard.tasks.extend(spawned);
+                            }
+                            // Active worker pops from back (DFS locality); idle workers steal from front.
+                            if let Some(next) = guard.tasks.pop_back() {
+                                if !guard.tasks.is_empty() {
+                                    cvar.notify_all();
+                                }
+                                current = Some(next);
+                            } else {
+                                guard.active_workers -= 1;
+                                has_active_slot = false;
+                                if guard.active_workers == 0 {
+                                    cvar.notify_all();
+                                    drop(guard);
+                                    if !batch.is_empty() {
+                                        let _ = tx_ref.blocking_send(std::mem::take(&mut batch));
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
         });
 
         let mut files_indexed = 0usize;
@@ -4736,5 +4984,146 @@ mod tests {
             .unwrap();
         assert!(outcome.copied);
         assert_eq!(fs::read(&dest).unwrap(), payload);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scan_roots_parallel_workers_preserve_state_rescan_zero_writes_mutations_and_reject_symlinks(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+
+        let lib_root = dir.path().join("library");
+        let flat_dl_root = dir.path().join("downloads_flat");
+        let outside_dir = dir.path().join("outside_secret");
+        fs::create_dir_all(&lib_root).unwrap();
+        fs::create_dir_all(&flat_dl_root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_target = outside_dir.join("outside.mkv");
+        fs::write(&outside_target, b"outside-bytes").unwrap();
+
+        // Populate nested library tree (600 files across 12 subtrees) + flat downloads dir (600 files)
+        // so both ScanWorkItem::Dir work-stealing and ScanWorkItem::FileChunk splitting execute across
+        // all 4-6 worker threads and multiple 1,000-row batches.
+        let mut expected_paths = Vec::with_capacity(1200);
+        for s in 0..12usize {
+            let show_dir = lib_root.join(format!("Show_{s:02}/Season_01"));
+            fs::create_dir_all(&show_dir).unwrap();
+            for ep in 0..50usize {
+                let p = show_dir.join(format!("ep_{ep:03}.mkv"));
+                fs::write(&p, format!("show-{s}-ep-{ep}").as_bytes()).unwrap();
+                expected_paths.push(p);
+            }
+        }
+        for idx in 0..600usize {
+            let p = flat_dl_root.join(format!("release_{idx:04}.mkv"));
+            fs::write(&p, format!("flat-{idx}").as_bytes()).unwrap();
+            expected_paths.push(p);
+        }
+        expected_paths.sort();
+
+        // Add trash/hidden files and both file & directory symlinks that must never be followed or indexed.
+        let trash = lib_root.join(".RecycleBin");
+        fs::create_dir_all(&trash).unwrap();
+        fs::write(trash.join("trashed.mkv"), b"trash").unwrap();
+        fs::write(lib_root.join(".DS_Store"), b"ds").unwrap();
+        symlink(&outside_dir, lib_root.join("symlink_dir")).unwrap();
+        symlink(&outside_target, flat_dl_root.join("symlink_file.mkv")).unwrap();
+        symlink(
+            outside_dir.join("dangling.mkv"),
+            flat_dl_root.join("dangling_symlink.mkv"),
+        )
+        .unwrap();
+
+        let rep1 = storage
+            .scan_roots(&[lib_root.clone(), flat_dl_root.clone()], false)
+            .await
+            .unwrap();
+        assert_eq!(rep1.files_indexed, 1200);
+        assert_eq!(rep1.skipped_entries, 0);
+        assert_eq!(db.count_inodes().await.unwrap(), 1200);
+
+        let snapshot_rows = |db: &Database| {
+            let db = db.clone();
+            async move {
+                db.with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT path, dev, ino, nlink, size_bytes, modified_at
+                             FROM inode_index ORDER BY path ASC",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, i64>(2)?,
+                                r.get::<_, i64>(3)?,
+                                r.get::<_, i64>(4)?,
+                                r.get::<_, String>(5)?,
+                            ))
+                        })
+                        .map_err(|e| MonarrError::Database(e.to_string()))?
+                        .collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    Ok((rows, conn.total_changes()))
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let (rows1, changes_before_rescan) = snapshot_rows(&db).await;
+        assert_eq!(rows1.len(), 1200);
+        let indexed_paths: Vec<PathBuf> = rows1.iter().map(|r| PathBuf::from(&r.0)).collect();
+        assert_eq!(indexed_paths, expected_paths);
+
+        // Unchanged re-scan across parallel workers must perform 0 SQLite row writes.
+        let rep2 = storage
+            .scan_roots(&[lib_root.clone(), flat_dl_root.clone()], false)
+            .await
+            .unwrap();
+        assert_eq!(rep2.files_indexed, 1200);
+        assert_eq!(rep2.skipped_entries, 0);
+        let (rows2, changes_after_rescan) = snapshot_rows(&db).await;
+        assert_eq!(rows1, rows2);
+        assert_eq!(
+            changes_after_rescan, changes_before_rescan,
+            "unchanged parallel re-scan must produce 0 spurious SQLite writes"
+        );
+
+        // Mutate one file's size/mtime in place and replace another file with a new inode.
+        let mutated_size_path = expected_paths[10].clone();
+        fs::write(&mutated_size_path, b"updated-larger-payload-bytes-12345").unwrap();
+        let replaced_ino_path = expected_paths[900].clone();
+        let old_ino = StorageEngine::inspect_file(&replaced_ino_path).unwrap().ino;
+        let replacement_tmp = dir.path().join("replacement_new_ino.mkv");
+        fs::write(&replacement_tmp, b"fresh-inode-bytes").unwrap();
+        fs::remove_file(&replaced_ino_path).unwrap();
+        fs::rename(&replacement_tmp, &replaced_ino_path).unwrap();
+        let new_ino = StorageEngine::inspect_file(&replaced_ino_path).unwrap().ino;
+        assert_ne!(old_ino, new_ino);
+
+        let rep3 = storage
+            .scan_roots(&[lib_root, flat_dl_root], false)
+            .await
+            .unwrap();
+        assert_eq!(rep3.files_indexed, 1200);
+        let (rows3, changes_after_mut) = snapshot_rows(&db).await;
+        assert_eq!(rows3.len(), 1200);
+        // Exact SQLite change count: 2 mutated inode_index rows + 1 AFTER UPDATE trigger setting
+        // temp._monarr_inode_stats_state dirty=1 + 1 inode_stats() reset setting dirty=0 = 4.
+        assert_eq!(
+            changes_after_mut - changes_after_rescan,
+            4,
+            "expected 2 inode_index row updates + 2 temp stats dirty-flag transitions (0 spurious file writes)"
+        );
+        assert_eq!(rows3[10].4, 34);
+        assert_eq!(rows3[900].2, new_ino as i64);
     }
 }

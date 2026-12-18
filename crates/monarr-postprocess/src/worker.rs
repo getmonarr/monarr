@@ -1302,7 +1302,7 @@ pub async fn claim_next_postprocess_job(
                  WHERE module_id IN ({in_list}) AND status IN ('queued', 'retry_wait')
                    AND dry_run = 0 AND next_run_at <= ?1
              ) THEN (
-                 SELECT cand.id FROM postprocess_jobs cand INDEXED BY idx_postprocess_jobs_claim_due_v2
+                 SELECT cand.id FROM postprocess_jobs cand INDEXED BY idx_postprocess_jobs_claim_due_active
                  WHERE cand.status IN ('queued', 'retry_wait')
                    AND cand.dry_run = 0
                    AND cand.next_run_at <= ?1
@@ -4982,6 +4982,113 @@ mod tests {
         }
         cancel.cancel();
         let _ = handle.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn claim_next_postprocess_job_uses_active_partial_index_without_temp_btree() -> Result<()>
+    {
+        let db = Database::open_in_memory()?;
+        let now = Utc::now();
+        let past_s = fmt_utc(now - ChronoDuration::minutes(5));
+        let now_s = fmt_utc(now);
+
+        db.with_conn(move |conn| {
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO postprocess_jobs
+                         (id, module_id, job_kind, status, priority, attempts, max_attempts,
+                          next_run_at, inode_lock_checked, dry_run, detail_json, result_json,
+                          created_at, updated_at)
+                         VALUES (?1, 'subtitles', 'subtitle_fetch', ?2, ?3, 0, 5, ?4, 1, 0, '{}', '{}', ?5, ?6)",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for i in 0..5_000usize {
+                    ins.execute(params![
+                        format!("hist-{i:05}"),
+                        "succeeded",
+                        100i64,
+                        &past_s,
+                        format!("2026-01-01T00:00:{:02}Z", i % 60),
+                        &now_s,
+                    ])
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+                ins.execute(params![
+                    "due-low",
+                    "queued",
+                    40i64,
+                    &past_s,
+                    "2026-01-02T00:00:00Z",
+                    &now_s,
+                ])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                ins.execute(params![
+                    "due-high",
+                    "retry_wait",
+                    80i64,
+                    &past_s,
+                    "2026-01-02T00:00:05Z",
+                    &now_s,
+                ])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+            let mut eqp = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     UPDATE postprocess_jobs
+                     SET status = 'running'
+                     WHERE id = CASE WHEN EXISTS (
+                         SELECT 1 FROM postprocess_jobs INDEXED BY idx_postprocess_jobs_ready_module
+                         WHERE module_id IN (?4) AND status IN ('queued', 'retry_wait')
+                           AND dry_run = 0 AND next_run_at <= ?1
+                     ) THEN (
+                         SELECT cand.id FROM postprocess_jobs cand INDEXED BY idx_postprocess_jobs_claim_due_active
+                         WHERE cand.status IN ('queued', 'retry_wait')
+                           AND cand.dry_run = 0
+                           AND cand.next_run_at <= ?1
+                           AND cand.module_id IN (?4)
+                         ORDER BY cand.priority DESC, cand.created_at ASC
+                         LIMIT 1
+                     ) END",
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let plan = eqp
+                .query_map(
+                    params![now_s, "owner", now_s, "subtitles"],
+                    |r| r.get::<_, String>(3),
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .join(" | ");
+            assert!(
+                plan.contains("idx_postprocess_jobs_ready_module")
+                    && plan.contains("idx_postprocess_jobs_claim_due_active")
+                    && !plan.contains("TEMP B-TREE"),
+                "unexpected claim plan: {plan}"
+            );
+            Ok(())
+        })
+        .await?;
+
+        let first = claim_next_postprocess_job(&db, &["subtitles"], "boot-test", 60, now)
+            .await?
+            .expect("expected due-high");
+        assert_eq!(first.id, "due-high");
+        let second = claim_next_postprocess_job(&db, &["subtitles"], "boot-test", 60, now)
+            .await?
+            .expect("expected due-low");
+        assert_eq!(second.id, "due-low");
+        let third = claim_next_postprocess_job(&db, &["subtitles"], "boot-test", 60, now).await?;
+        assert!(third.is_none());
         Ok(())
     }
 }

@@ -772,66 +772,97 @@ pub mod db {
     pub async fn load_item_mediainfo_map(
         db: &Database,
     ) -> Result<HashMap<String, MediaInfoDetailsRecord>> {
-        db.with_conn(|conn| {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT mf.catalog_item_id, mf.id, mf.quality_label,
-                            mfd.edition, mfd.mediainfo_json, mfd.mediainfo_fingerprint
-                     FROM media_files mf
-                     LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
-                     WHERE COALESCE(mf.superseded, 0) = 0
-                     ORDER BY mf.score DESC, mf.size_bytes DESC",
-                )
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |r| {
-                    let mi_raw: Option<String> = r.get(4)?;
+        type RawMediaInfoTuple = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        db.with_conn_map(
+            |conn| {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT mf.catalog_item_id, mf.id, mf.quality_label,
+                                mfd.edition, mfd.mediainfo_json, mfd.mediainfo_fingerprint
+                         FROM media_files mf
+                         LEFT JOIN media_file_details mfd ON mfd.media_file_id = mf.id
+                         WHERE mf.superseded = 0
+                         ORDER BY mf.score DESC, mf.size_bytes DESC",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut raw: Vec<RawMediaInfoTuple> = Vec::new();
+                for r in rows {
+                    raw.push(r.map_err(|e| MonarrError::Database(e.to_string()))?);
+                }
+                Ok(raw)
+            },
+            |raw| {
+                let mut map: HashMap<String, MediaInfoDetailsRecord> = HashMap::new();
+                for (
+                    catalog_item_id,
+                    media_file_id,
+                    quality_label,
+                    edition,
+                    mi_raw,
+                    mediainfo_fingerprint,
+                ) in raw
+                {
                     let mediainfo = mi_raw
                         .as_deref()
                         .and_then(|s| serde_json::from_str::<MediaInfoSummary>(s).ok());
-                    Ok(MediaInfoDetailsRecord {
-                        catalog_item_id: r.get(0)?,
-                        media_file_id: r.get(1)?,
-                        quality_label: r.get(2)?,
-                        edition: r.get(3)?,
+                    let rec = MediaInfoDetailsRecord {
+                        catalog_item_id,
+                        media_file_id,
+                        quality_label,
+                        edition,
                         mediainfo,
-                        mediainfo_fingerprint: r.get(5)?,
-                    })
-                })
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-
-            let mut map: HashMap<String, MediaInfoDetailsRecord> = HashMap::new();
-            for r in rows {
-                let rec = r.map_err(|e| MonarrError::Database(e.to_string()))?;
-                let replace = match map.get(&rec.catalog_item_id) {
-                    None => true,
-                    Some(existing) => {
-                        let new_h = rec
-                            .mediainfo
-                            .as_ref()
-                            .and_then(|m| m.video_height)
-                            .unwrap_or(0);
-                        let old_h = existing
-                            .mediainfo
-                            .as_ref()
-                            .and_then(|m| m.video_height)
-                            .unwrap_or(0);
-                        (rec.mediainfo.is_some() && existing.mediainfo.is_none()) || new_h > old_h
+                        mediainfo_fingerprint,
+                    };
+                    let replace = match map.get(&rec.catalog_item_id) {
+                        None => true,
+                        Some(existing) => {
+                            let new_h = rec
+                                .mediainfo
+                                .as_ref()
+                                .and_then(|m| m.video_height)
+                                .unwrap_or(0);
+                            let old_h = existing
+                                .mediainfo
+                                .as_ref()
+                                .and_then(|m| m.video_height)
+                                .unwrap_or(0);
+                            (rec.mediainfo.is_some() && existing.mediainfo.is_none())
+                                || new_h > old_h
+                        }
+                    };
+                    if replace {
+                        map.insert(rec.catalog_item_id.clone(), rec);
                     }
-                };
-                if replace {
-                    map.insert(rec.catalog_item_id.clone(), rec);
                 }
-            }
-            Ok(map)
-        })
+                Ok(map)
+            },
+        )
         .await
     }
 
     pub async fn load_catalog_tags_map(db: &Database) -> Result<HashMap<String, Vec<String>>> {
         db.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT ct.catalog_item_id, t.label
                      FROM catalog_tags ct
                      JOIN tags t ON t.id = ct.tag_id",

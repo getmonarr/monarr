@@ -23,6 +23,8 @@ use monarr_db::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Canonical `0019` SQLite row for `quality_profiles`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -403,6 +405,7 @@ fn exec_upsert_custom_format(conn: &Connection, r: &CanonicalCustomFormatRow) ->
         ],
     )
     .map_err(|e| MonarrError::Database(e.to_string()))?;
+    invalidate_custom_formats_cache_conn(conn);
     Ok(())
 }
 
@@ -458,7 +461,7 @@ fn query_profile_rows<T>(
          FROM quality_profiles ORDER BY kind ASC, name ASC"
     };
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let mut out = Vec::new();
     if let Some(k) = kind {
@@ -892,15 +895,263 @@ pub async fn delete_quality_profile_tx(
     .await
 }
 
+const MAX_CF_CACHE_CONNECTIONS: usize = 64;
+static NEXT_CF_CACHE_CONN_ID: AtomicU64 = AtomicU64::new(1);
+static CF_CACHE_TOUCH_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+type KindCustomFormatEntry = (Arc<Vec<CanonicalCustomFormatRow>>, Arc<Vec<CustomFormat>>);
+
+#[derive(Clone)]
+struct CachedCustomFormatsSnapshot {
+    gen: i64,
+    data_version: i64,
+    all_rows: Arc<Vec<CanonicalCustomFormatRow>>,
+    by_raw_kind: HashMap<String, KindCustomFormatEntry>,
+    last_touch: u64,
+}
+
+static CF_SNAPSHOT_CACHE: OnceLock<RwLock<HashMap<u64, CachedCustomFormatsSnapshot>>> =
+    OnceLock::new();
+
+fn cf_snapshot_cache() -> &'static RwLock<HashMap<u64, CachedCustomFormatsSnapshot>> {
+    CF_SNAPSHOT_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn invalidate_custom_formats_cache_conn(conn: &Connection) {
+    if let Ok(mut stmt) =
+        conn.prepare_cached("SELECT conn_id FROM temp._monarr_cf_cache_state LIMIT 1")
+    {
+        if let Ok(raw_id) = stmt.query_row([], |r| r.get::<_, i64>(0)) {
+            if let Ok(conn_id) = u64::try_from(raw_id) {
+                let mut guard = cf_snapshot_cache()
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.remove(&conn_id);
+            }
+        }
+    }
+}
+
+fn probe_cf_cache_state(conn: &Connection) -> Option<(u64, i64, i64)> {
+    let (conn_id, gen): (i64, i64) = match conn
+        .prepare_cached("SELECT conn_id, gen FROM temp._monarr_cf_cache_state LIMIT 1")
+        .and_then(|mut s| s.query_row([], |r| Ok((r.get(0)?, r.get(1)?))))
+    {
+        Ok(pair) => pair,
+        Err(_) => {
+            if !conn.is_autocommit()
+                || conn
+                    .is_readonly(monarr_db::rusqlite::DatabaseName::Main)
+                    .unwrap_or(true)
+            {
+                return None;
+            }
+            let assigned = NEXT_CF_CACHE_CONN_ID.fetch_add(1, Ordering::Relaxed) as i64;
+            conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _monarr_cf_cache_state (
+                     conn_id INTEGER NOT NULL,
+                     gen INTEGER NOT NULL
+                 );
+                 CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_cf_cache_ins
+                 AFTER INSERT ON custom_formats
+                 BEGIN
+                     UPDATE _monarr_cf_cache_state SET gen = gen + 1;
+                 END;
+                 CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_cf_cache_upd
+                 AFTER UPDATE ON custom_formats
+                 BEGIN
+                     UPDATE _monarr_cf_cache_state SET gen = gen + 1;
+                 END;
+                 CREATE TEMP TRIGGER IF NOT EXISTS _monarr_trg_cf_cache_del
+                 AFTER DELETE ON custom_formats
+                 BEGIN
+                     UPDATE _monarr_cf_cache_state SET gen = gen + 1;
+                 END;",
+            )
+            .ok()?;
+            let existing: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT conn_id, gen FROM temp._monarr_cf_cache_state LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()?;
+            match existing {
+                Some(pair) => pair,
+                None => {
+                    conn.execute(
+                        "INSERT INTO temp._monarr_cf_cache_state (conn_id, gen) VALUES (?1, 1)",
+                        params![assigned],
+                    )
+                    .ok()?;
+                    (assigned, 1)
+                }
+            }
+        }
+    };
+    let data_version: i64 = conn
+        .prepare_cached("PRAGMA data_version;")
+        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+        .ok()?;
+    u64::try_from(conn_id)
+        .ok()
+        .map(|id| (id, gen, data_version))
+}
+
+fn load_custom_formats_snapshot_uncached(
+    conn: &Connection,
+    gen: i64,
+    data_version: i64,
+) -> Result<CachedCustomFormatsSnapshot> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT id, name, kind, include_when_renaming, specs_json, updated_at, trash_id, default_score, managed_by, trash_scores_json
+             FROM custom_formats ORDER BY kind ASC, name ASC",
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |row| {
+            let raw_kind: String = row.get(2)?;
+            let parsed = map_custom_format_row(row)?;
+            Ok((raw_kind, parsed))
+        })
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+
+    let mut all = Vec::new();
+    let mut grouped_rows: HashMap<String, Vec<CanonicalCustomFormatRow>> = HashMap::new();
+    let mut grouped_models: HashMap<String, Vec<CustomFormat>> = HashMap::new();
+    for r in rows {
+        let (raw_kind, parsed) = r.map_err(|e| MonarrError::Database(e.to_string()))?;
+        let model = parsed.to_custom_format();
+        grouped_rows
+            .entry(raw_kind.clone())
+            .or_default()
+            .push(parsed.clone());
+        grouped_models.entry(raw_kind).or_default().push(model);
+        all.push(parsed);
+    }
+
+    let mut by_raw_kind = HashMap::with_capacity(grouped_rows.len());
+    for (k, k_rows) in grouped_rows {
+        let k_models = grouped_models.remove(&k).unwrap_or_default();
+        by_raw_kind.insert(k, (Arc::new(k_rows), Arc::new(k_models)));
+    }
+
+    Ok(CachedCustomFormatsSnapshot {
+        gen,
+        data_version,
+        all_rows: Arc::new(all),
+        by_raw_kind,
+        last_touch: CF_CACHE_TOUCH_CLOCK.fetch_add(1, Ordering::Relaxed),
+    })
+}
+
+fn empty_cf_rows_arc() -> Arc<Vec<CanonicalCustomFormatRow>> {
+    static EMPTY: OnceLock<Arc<Vec<CanonicalCustomFormatRow>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+fn empty_cf_models_arc() -> Arc<Vec<CustomFormat>> {
+    static EMPTY: OnceLock<Arc<Vec<CustomFormat>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+fn get_or_load_cf_snapshot(conn: &Connection) -> Result<Option<CachedCustomFormatsSnapshot>> {
+    let Some((conn_id, gen, data_version)) = probe_cf_cache_state(conn) else {
+        return Ok(None);
+    };
+    {
+        let guard = cf_snapshot_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.get(&conn_id) {
+            if hit.gen == gen && hit.data_version == data_version {
+                return Ok(Some(hit.clone()));
+            }
+        }
+    }
+    if !conn.is_autocommit() {
+        return Ok(None);
+    }
+    let snapshot = load_custom_formats_snapshot_uncached(conn, gen, data_version)?;
+    let mut guard = cf_snapshot_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_CF_CACHE_CONNECTIONS && !guard.contains_key(&conn_id) {
+        if let Some(oldest_id) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.last_touch)
+            .map(|(k, _)| *k)
+        {
+            guard.remove(&oldest_id);
+        }
+    }
+    guard.insert(conn_id, snapshot.clone());
+    Ok(Some(snapshot))
+}
+
+pub async fn list_canonical_custom_formats_arc(
+    db: &Database,
+    kind: Option<MediaKind>,
+) -> Result<Arc<Vec<CanonicalCustomFormatRow>>> {
+    db.with_conn(move |conn| query_custom_formats_arc_conn(conn, kind))
+        .await
+}
+
 pub async fn list_canonical_custom_formats(
     db: &Database,
     kind: Option<MediaKind>,
 ) -> Result<Vec<CanonicalCustomFormatRow>> {
-    db.with_conn(move |conn| query_custom_formats_conn(conn, kind))
-        .await
+    let rows = list_canonical_custom_formats_arc(db, kind).await?;
+    Ok((*rows).clone())
 }
 
-fn query_custom_formats_conn(
+pub(crate) fn query_custom_formats_conn(
+    conn: &Connection,
+    kind: Option<MediaKind>,
+) -> Result<Vec<CanonicalCustomFormatRow>> {
+    let rows = query_custom_formats_arc_conn(conn, kind)?;
+    Ok((*rows).clone())
+}
+
+fn query_custom_formats_arc_conn(
+    conn: &Connection,
+    kind: Option<MediaKind>,
+) -> Result<Arc<Vec<CanonicalCustomFormatRow>>> {
+    if let Some(snapshot) = get_or_load_cf_snapshot(conn)? {
+        return Ok(match kind {
+            Some(k) => snapshot
+                .by_raw_kind
+                .get(k.as_str())
+                .map(|(rows, _)| Arc::clone(rows))
+                .unwrap_or_else(empty_cf_rows_arc),
+            None => snapshot.all_rows,
+        });
+    }
+    query_custom_formats_uncached_conn(conn, kind).map(Arc::new)
+}
+
+fn query_custom_formats_models_arc_conn(
+    conn: &Connection,
+    kind: MediaKind,
+) -> Result<Arc<Vec<CustomFormat>>> {
+    if let Some(snapshot) = get_or_load_cf_snapshot(conn)? {
+        return Ok(snapshot
+            .by_raw_kind
+            .get(kind.as_str())
+            .map(|(_, models)| Arc::clone(models))
+            .unwrap_or_else(empty_cf_models_arc));
+    }
+    let rows = query_custom_formats_uncached_conn(conn, Some(kind))?;
+    Ok(Arc::new(
+        rows.into_iter()
+            .map(|r| r.to_custom_format())
+            .collect::<Vec<_>>(),
+    ))
+}
+
+fn query_custom_formats_uncached_conn(
     conn: &Connection,
     kind: Option<MediaKind>,
 ) -> Result<Vec<CanonicalCustomFormatRow>> {
@@ -912,7 +1163,7 @@ fn query_custom_formats_conn(
          FROM custom_formats ORDER BY kind ASC, name ASC"
     };
     let mut stmt = conn
-        .prepare(sql)
+        .prepare_cached(sql)
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let mut out = Vec::new();
     if let Some(k) = kind {
@@ -993,6 +1244,7 @@ pub async fn delete_custom_format_tx(db: &Database, id: &str) -> Result<CustomFo
 
         tx.commit()
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        invalidate_custom_formats_cache_conn(conn);
 
         Ok(CustomFormatDeleteResult {
             deleted_id: row.id,
@@ -1457,6 +1709,7 @@ fn apply_policy_sync_conn(
 
     tx.commit()
         .map_err(|e| MonarrError::Database(e.to_string()))?;
+    invalidate_custom_formats_cache_conn(conn);
     Ok(stats)
 }
 
@@ -1613,6 +1866,7 @@ pub async fn repair_canonical_scoring_rows(db: &Database) -> Result<ScoringRepai
 
         tx.commit()
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        invalidate_custom_formats_cache_conn(conn);
         Ok(report)
     })
     .await
@@ -1620,7 +1874,7 @@ pub async fn repair_canonical_scoring_rows(db: &Database) -> Result<ScoringRepai
 
 struct CanonicalScoringPolicy {
     profile: ArrQualityProfile,
-    custom_formats: Vec<CustomFormat>,
+    custom_formats: Arc<Vec<CustomFormat>>,
     delay_profile: DelayProfile,
     release_profiles: Vec<ReleaseProfile>,
 }
@@ -1716,7 +1970,7 @@ fn load_canonical_scoring_policy_for_tags_conn(
     };
 
     let mut qd_stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT quality_id, title, min_size, max_size, preferred_size
              FROM quality_definitions WHERE kind = ?1 ORDER BY quality_id ASC",
         )
@@ -1752,25 +2006,12 @@ fn load_canonical_scoring_policy_for_tags_conn(
         profile.apply_quality_definitions(&defs);
     }
 
-    let mut cf_stmt = conn
-        .prepare(
-            "SELECT id, name, kind, include_when_renaming, specs_json, updated_at, trash_id, default_score, managed_by, trash_scores_json
-             FROM custom_formats WHERE kind = ?1 ORDER BY name ASC",
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let cf_rows = cf_stmt
-        .query_map(params![kind.as_str()], map_custom_format_row)
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-    let mut custom_formats = Vec::new();
-    for c in cf_rows {
-        custom_formats.push(
-            c.map_err(|e| MonarrError::Database(e.to_string()))?
-                .to_custom_format(),
-        );
-    }
+    let custom_formats = query_custom_formats_models_arc_conn(conn, kind)?;
 
     let mut dp_stmt = conn
-        .prepare("SELECT profile_json FROM delay_profiles WHERE kind = ?1 ORDER BY order_index ASC")
+        .prepare_cached(
+            "SELECT profile_json FROM delay_profiles WHERE kind = ?1 ORDER BY order_index ASC",
+        )
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let dp_rows = dp_stmt
         .query_map(params![kind.as_str()], |r| r.get::<_, String>(0))
@@ -1792,7 +2033,7 @@ fn load_canonical_scoring_policy_for_tags_conn(
     let delay_profile = DelayProfile::best_for_tags(&all_delay_profiles, item_tags).clone();
 
     let mut rp_stmt = conn
-        .prepare("SELECT profile_json FROM release_profiles WHERE kind = ?1 AND enabled = 1")
+        .prepare_cached("SELECT profile_json FROM release_profiles WHERE kind = ?1 AND enabled = 1")
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let rp_rows = rp_stmt
         .query_map(params![kind.as_str()], |r| r.get::<_, String>(0))
@@ -4890,5 +5131,88 @@ mod tests {
             .unwrap();
         assert_eq!(pin_count, 0);
         assert_eq!(hist_count, 0);
+    }
+
+    #[test]
+    fn custom_formats_arc_cache_reuses_snapshot_and_invalidates_on_upsert_delete_raw_sql_and_rollback(
+    ) {
+        let conn = Connection::open_in_memory().unwrap();
+        let conn_other = Connection::open_in_memory().unwrap();
+        let schema = "CREATE TABLE custom_formats (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            include_when_renaming INTEGER NOT NULL DEFAULT 0,
+            specs_json TEXT NOT NULL DEFAULT '[]',
+            trash_id TEXT,
+            default_score INTEGER,
+            managed_by TEXT NOT NULL DEFAULT 'user',
+            trash_scores_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL
+        );";
+        conn.execute_batch(schema).unwrap();
+        conn_other.execute_batch(schema).unwrap();
+        let now = Utc::now();
+
+        let cf1 = CanonicalCustomFormatRow {
+            id: "cf:movie:remux".into(),
+            name: "Remux Tier".into(),
+            kind: MediaKind::Movie,
+            include_when_renaming: false,
+            specifications: Vec::new(),
+            trash_id: Some("tid-remux".into()),
+            default_score: Some(1500),
+            managed_by: "trash".into(),
+            trash_scores: BTreeMap::from([("default".into(), 1500)]),
+            updated_at: now,
+        };
+        exec_upsert_custom_format(&conn, &cf1).unwrap();
+
+        let snap_a = query_custom_formats_arc_conn(&conn, Some(MediaKind::Movie)).unwrap();
+        let snap_b = query_custom_formats_arc_conn(&conn, Some(MediaKind::Movie)).unwrap();
+        let models_a = query_custom_formats_models_arc_conn(&conn, MediaKind::Movie).unwrap();
+        let models_b = query_custom_formats_models_arc_conn(&conn, MediaKind::Movie).unwrap();
+        assert_eq!(snap_a.len(), 1);
+        assert!(
+            Arc::ptr_eq(&snap_a, &snap_b) && Arc::ptr_eq(&models_a, &models_b),
+            "repeated custom_formats read should share cached Arc allocation"
+        );
+
+        // Independent DB connection must stay isolated from `conn`'s cached Arc.
+        let other_rows =
+            query_custom_formats_arc_conn(&conn_other, Some(MediaKind::Movie)).unwrap();
+        assert!(other_rows.is_empty());
+
+        // Rolled-back transaction mutating custom_formats must not poison the committed cache.
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            tx.execute(
+                "INSERT INTO custom_formats (id, name, kind, include_when_renaming, specs_json, updated_at, managed_by, trash_scores_json)
+                 VALUES ('cf:rolled-back', 'Ghost', 'movie', 0, '[]', '2026-12-18T00:00:00Z', 'user', '{}')",
+                [],
+            )
+            .unwrap();
+            let in_tx = query_custom_formats_arc_conn(&tx, Some(MediaKind::Movie)).unwrap();
+            assert_eq!(in_tx.len(), 2);
+        }
+        let after_rollback = query_custom_formats_arc_conn(&conn, Some(MediaKind::Movie)).unwrap();
+        assert_eq!(after_rollback.len(), 1);
+        assert!(Arc::ptr_eq(&snap_a, &after_rollback));
+
+        // Direct raw SQL mutation (simulating external policy_revisions/recyclarr reset) must invalidate via temp trigger.
+        conn.execute(
+            "UPDATE custom_formats SET name = 'Remux Tier Updated' WHERE id = 'cf:movie:remux'",
+            [],
+        )
+        .unwrap();
+        let after_raw_upd = query_custom_formats_arc_conn(&conn, Some(MediaKind::Movie)).unwrap();
+        assert!(!Arc::ptr_eq(&snap_a, &after_raw_upd));
+        assert_eq!(after_raw_upd[0].name, "Remux Tier Updated");
+
+        // Deletion invalidates immediately.
+        conn.execute("DELETE FROM custom_formats WHERE id = 'cf:movie:remux'", [])
+            .unwrap();
+        let after_del = query_custom_formats_conn(&conn, Some(MediaKind::Movie)).unwrap();
+        assert!(after_del.is_empty());
     }
 }

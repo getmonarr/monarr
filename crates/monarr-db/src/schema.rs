@@ -83,6 +83,7 @@ const MIGRATION_0069: &str = include_str!("../migrations/0069_w08_policy_atomic.
 const MIGRATION_0070: &str = include_str!("../migrations/0070_queue_read_indexes.sql");
 const MIGRATION_0072: &str = include_str!("../migrations/0072_crossseed_preview.sql");
 const MIGRATION_0071: &str = include_str!("../migrations/0071_queue_lookup_indexes.sql");
+const MIGRATION_0073: &str = include_str!("../migrations/0073_actor_speedup_indexes.sql");
 
 fn validate_sqlite_table_ident(table: &str) -> Result<()> {
     if table.is_empty()
@@ -347,17 +348,17 @@ impl Database {
                     })?;
             }
 
-            // Limit the long-lived writer's page cache to a 2 MiB target.
-            // SQLite interprets a negative cache_size in KiB, independent of page size.
+            // Size the long-lived writer's page cache to 32 MiB (-32768 KiB) and defer
+            // inline WAL autocheckpoints to 16 MiB (4096 pages, bounded by a 32 MiB journal cap).
             conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = FULL;
                  PRAGMA foreign_keys = ON;
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA cache_size = -2048;
+                 PRAGMA cache_size = -32768;
                  PRAGMA mmap_size = 0;
-                 PRAGMA wal_autocheckpoint = 256;
-                 PRAGMA journal_size_limit = 8388608;",
+                 PRAGMA wal_autocheckpoint = 4096;
+                 PRAGMA journal_size_limit = 33554432;",
             )
             .map_err(|e| MonarrError::Database(format!("pragma setup failed: {e}")))?;
 
@@ -1315,6 +1316,9 @@ impl Database {
         if max_version >= 72 {
             apply_sql_migration_tx(conn, 72, "migration 0072", MIGRATION_0072)?;
         }
+        if max_version >= 73 {
+            apply_sql_migration_tx(conn, 73, "migration 0073", MIGRATION_0073)?;
+        }
         Ok(())
     }
 }
@@ -1896,7 +1900,7 @@ mod tests {
             let max_v: i64 = conn
                 .query_row("SELECT max(version) FROM schema_migrations", [], |r| r.get(0))
                 .map_err(db_err)?;
-            assert_eq!(max_v, 72);
+            assert_eq!(max_v, 73);
             assert!(migration_applied(conn, 69)?);
 
             let pins_exists: i64 = conn
@@ -1929,5 +1933,109 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn writer_pragmas_preserve_exclusive_full_and_apply_32m_cache_16m_wal_caps() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("pragma-speedup.db");
+        let shm_path = dir.path().join("pragma-speedup.db-shm");
+        let db = Database::open(&db_path).unwrap();
+
+        db.with_conn(|conn| {
+            let locking_mode: String = conn
+                .query_row("PRAGMA locking_mode;", [], |r| r.get(0))
+                .map_err(db_err)?;
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                .map_err(db_err)?;
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+                .map_err(db_err)?;
+            let wal_auto: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+                .map_err(db_err)?;
+            let journal_limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+                .map_err(db_err)?;
+            assert_eq!(locking_mode.to_ascii_lowercase(), "exclusive");
+            assert_eq!(synchronous, 2);
+            assert_eq!(cache_size, -32768);
+            assert_eq!(wal_auto, 4096);
+            assert_eq!(journal_limit, 33_554_432);
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!shm_path.exists());
+    }
+
+    #[test]
+    fn populated_upgrade_0072_to_0073_is_idempotent_and_engages_partial_covering_indexes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        Database::run_migrations_up_to(&mut conn, 72).unwrap();
+        conn.execute_batch(
+            "INSERT INTO postprocess_jobs
+                 (id, module_id, job_kind, status, priority, dry_run, next_run_at, created_at, updated_at)
+             VALUES ('done-1', 'subtitles', 'subtitle_sync', 'succeeded', 99, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+                    ('due-1', 'subtitles', 'subtitle_sync', 'queued', 50, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z');",
+        )
+        .unwrap();
+
+        for _ in 0..2 {
+            Database::run_migrations_up_to(&mut conn, 73).unwrap();
+            assert!(migration_applied(&conn, 73).unwrap());
+        }
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+
+        let claim_plan = explain(
+            "SELECT id FROM postprocess_jobs INDEXED BY idx_postprocess_jobs_claim_due_active
+             WHERE status IN ('queued', 'retry_wait') AND dry_run = 0
+               AND next_run_at <= '2026-12-18T00:00:00Z' AND module_id IN ('subtitles')
+             ORDER BY priority DESC, created_at ASC LIMIT 1",
+        );
+        assert!(
+            claim_plan.contains("idx_postprocess_jobs_claim_due_active")
+                && !claim_plan.contains("TEMP B-TREE"),
+            "unexpected claim plan: {claim_plan}"
+        );
+
+        let yt_plan = explain(
+            "SELECT COUNT(*) FROM youtube_videos WHERE channel_id = 'UC1' AND status = 'downloaded'",
+        );
+        assert!(
+            yt_plan.contains("idx_youtube_videos_channel_status")
+                && yt_plan.contains("COVERING INDEX"),
+            "unexpected youtube count plan: {yt_plan}"
+        );
+
+        let rss_plan = explain(
+            "SELECT COUNT(*) FROM rss_feed_items WHERE feed_id = 'feed-1' AND status IN ('queued', 'downloading')",
+        );
+        assert!(
+            rss_plan.contains("idx_rss_feed_items_feed_status")
+                && rss_plan.contains("COVERING INDEX"),
+            "unexpected rss count plan: {rss_plan}"
+        );
+
+        let block_plan = explain(
+            "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE lower(info_hash) = 'abcd' AND blocklisted = 1)
+                 OR EXISTS(SELECT 1 FROM grab_history WHERE lower(info_hash) = 'abcd' AND outcome = 'blocklisted')
+                 OR EXISTS(SELECT 1 FROM release_blocklist WHERE active = 1 AND lower(info_hash) = 'abcd')",
+        );
+        assert!(
+            block_plan.contains("idx_transfer_bindings_lower_hash_blocklisted")
+                && block_plan.contains("idx_grab_history_lower_hash_blocklisted")
+                && block_plan.contains("idx_release_blocklist_lower_hash_active"),
+            "unexpected blocklist plan: {block_plan}"
+        );
     }
 }

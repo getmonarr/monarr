@@ -2238,18 +2238,35 @@ async fn exclusive_locking_mode_synchronous_full_and_indexes_present() {
         "idx_catalog_artwork_pinned",
         "idx_guardian_orphan_state_first_seen",
         "idx_guardian_orphan_updated",
+        "idx_postprocess_jobs_claim_due_active",
+        "idx_youtube_videos_channel_status",
+        "idx_rss_feed_items_feed_status",
+        "idx_transfer_bindings_lower_hash_blocklisted",
+        "idx_grab_history_lower_hash_blocklisted",
+        "idx_release_blocklist_lower_hash_active",
+        "idx_media_files_active_score_size",
     ] {
         assert!(index_names.contains(expected), "missing index {expected}");
     }
 
-    let wal_auto: i64 = db
+    let (wal_auto, cache_size, journal_limit): (i64, i64, i64) = db
         .with_conn(|conn| {
-            conn.query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
-                .map_err(|e| MonarrError::Database(e.to_string()))
+            let wal: i64 = conn
+                .query_row("PRAGMA wal_autocheckpoint;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let cache: i64 = conn
+                .query_row("PRAGMA cache_size;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let jlim: i64 = conn
+                .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok((wal, cache, jlim))
         })
         .await
         .unwrap();
-    assert_eq!(wal_auto, 256);
+    assert_eq!(wal_auto, 4096);
+    assert_eq!(cache_size, -32768);
+    assert_eq!(journal_limit, 33_554_432);
 
     // Perform concurrent DB reads/writes and ensure -shm never materializes.
     let now = Utc::now();
@@ -5219,12 +5236,13 @@ async fn migration_0045_to_0060_real_offline_upgrade_preserves_tv_auth_and_trans
             assert!(migration_applied(conn, 70)?);
             assert!(migration_applied(conn, 71)?);
             assert!(migration_applied(conn, 72)?);
+            assert!(migration_applied(conn, 73)?);
             let max_ver: i64 = conn
                 .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                     r.get(0)
                 })
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            assert_eq!(max_ver, 72);
+            assert_eq!(max_ver, 73);
 
             let mut stmt = conn
                 .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC")
@@ -5234,7 +5252,7 @@ async fn migration_0045_to_0060_real_offline_upgrade_preserves_tv_auth_and_trans
                 .map_err(|e| MonarrError::Database(e.to_string()))?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            assert_eq!(ledger.len(), 71);
+            assert_eq!(ledger.len(), 72);
 
             // Auth/session & resolution hold preserved.
             let (username, role): (String, String) = conn

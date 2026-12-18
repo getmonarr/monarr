@@ -1681,9 +1681,13 @@ impl Database {
         list_args.push(limit.into());
         list_args.push(offset.into());
         let list_sql = format!(
-            "SELECT {CHANNEL_SELECT_COLS} FROM youtube_channels c {where_sql}
-             ORDER BY c.download_enabled DESC, c.still_subscribed DESC, LOWER(c.title) ASC
-             LIMIT ? OFFSET ?"
+            "WITH page AS MATERIALIZED (
+                 SELECT *
+                 FROM youtube_channels c {where_sql}
+                 ORDER BY c.download_enabled DESC, c.still_subscribed DESC, LOWER(c.title) ASC
+                 LIMIT ? OFFSET ?
+             )
+             SELECT {CHANNEL_SELECT_COLS} FROM page c"
         );
         self.with_conn_map(
             move |conn| {
@@ -3342,9 +3346,13 @@ impl Database {
         list_args.push(limit.into());
         list_args.push(offset.into());
         let list_sql = format!(
-            "SELECT {RSS_FEED_SELECT_COLS} FROM rss_feeds f {where_sql}
-             ORDER BY f.enabled DESC, LOWER(f.title) ASC
-             LIMIT ? OFFSET ?"
+            "WITH page AS MATERIALIZED (
+                 SELECT *
+                 FROM rss_feeds f {where_sql}
+                 ORDER BY f.enabled DESC, LOWER(f.title) ASC
+                 LIMIT ? OFFSET ?
+             )
+             SELECT {RSS_FEED_SELECT_COLS} FROM page f"
         );
         self.with_conn_map(
             move |conn| {
@@ -5724,5 +5732,128 @@ mod tests {
         assert_eq!(video.file_path.as_deref(), Some("/tmp/yt-1.mkv"));
         assert_eq!(video.season_number, Some(2026));
         assert_eq!(video.episode_number, Some(1));
+    }
+
+    #[tokio::test]
+    async fn paginated_youtube_channels_and_rss_feeds_preserve_order_and_use_covering_status_indexes(
+    ) {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now().to_rfc3339();
+        db.with_conn(move |conn| {
+            for (cid, title, enabled, dl, q) in [
+                ("UC-alpha", "Alpha", 1i64, 2usize, 1usize),
+                ("UC-bravo", "bravo", 1i64, 0usize, 3usize),
+                ("UC-charlie", "Charlie", 0i64, 1usize, 0usize),
+            ] {
+                conn.execute(
+                    "INSERT INTO youtube_channels (channel_id, source, title, channel_url, download_enabled, still_subscribed, created_at, updated_at)
+                     VALUES (?1, 'manual', ?2, ?3, ?4, 1, ?5, ?5)",
+                    params![cid, title, format!("https://youtube.com/{cid}"), enabled, now],
+                )
+                .unwrap();
+                for i in 0..dl {
+                    conn.execute(
+                        "INSERT INTO youtube_videos (video_id, channel_id, title, webpage_url, status, created_at, updated_at)
+                         VALUES (?1, ?2, 'v', 'https://yt', 'downloaded', ?3, ?3)",
+                        params![format!("{cid}-dl-{i}"), cid, now],
+                    )
+                    .unwrap();
+                }
+                for i in 0..q {
+                    conn.execute(
+                        "INSERT INTO youtube_videos (video_id, channel_id, title, webpage_url, status, created_at, updated_at)
+                         VALUES (?1, ?2, 'v', 'https://yt', 'queued', ?3, ?3)",
+                        params![format!("{cid}-q-{i}"), cid, now],
+                    )
+                    .unwrap();
+                }
+            }
+            for (fid, title, enabled, dl, q) in [
+                ("feed-a", "Acast", 1i64, 4usize, 1usize),
+                ("feed-b", "bcast", 1i64, 1usize, 2usize),
+                ("feed-c", "Ccast", 0i64, 0usize, 1usize),
+            ] {
+                conn.execute(
+                    "INSERT INTO rss_feeds (id, title, feed_url, feed_kind, enabled, output_root, folder_template, filename_template, poll_interval_secs, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'podcast', ?4, '/data', '{feed}', '{title}', 3600, ?5, ?5)",
+                    params![fid, title, format!("https://example.com/{fid}.xml"), enabled, now],
+                )
+                .unwrap();
+                for i in 0..dl {
+                    conn.execute(
+                        "INSERT INTO rss_feed_items (id, feed_id, item_guid, title, media_url, status, created_at, updated_at)
+                         VALUES (?1, ?2, ?1, 'ep', 'https://example.com/a.mp3', 'downloaded', ?3, ?3)",
+                        params![format!("{fid}-dl-{i}"), fid, now],
+                    )
+                    .unwrap();
+                }
+                for i in 0..q {
+                    conn.execute(
+                        "INSERT INTO rss_feed_items (id, feed_id, item_guid, title, media_url, status, created_at, updated_at)
+                         VALUES (?1, ?2, ?1, 'ep', 'https://example.com/a.mp3', 'downloading', ?3, ?3)",
+                        params![format!("{fid}-q-{i}"), fid, now],
+                    )
+                    .unwrap();
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let (yt_p1, yt_total) = db
+            .list_youtube_channels(None, None, None, 2, 0)
+            .await
+            .unwrap();
+        assert_eq!(yt_total, 3);
+        assert_eq!(yt_p1.len(), 2);
+        assert_eq!(
+            (
+                yt_p1[0].channel_id.as_str(),
+                yt_p1[0].downloaded_count,
+                yt_p1[0].queued_count
+            ),
+            ("UC-alpha", 2, 1)
+        );
+        assert_eq!(
+            (
+                yt_p1[1].channel_id.as_str(),
+                yt_p1[1].downloaded_count,
+                yt_p1[1].queued_count
+            ),
+            ("UC-bravo", 0, 3)
+        );
+        let (yt_p2, _) = db
+            .list_youtube_channels(None, None, None, 2, 2)
+            .await
+            .unwrap();
+        assert_eq!(yt_p2.len(), 1);
+        assert_eq!(
+            (
+                yt_p2[0].channel_id.as_str(),
+                yt_p2[0].downloaded_count,
+                yt_p2[0].queued_count
+            ),
+            ("UC-charlie", 1, 0)
+        );
+
+        let (rss_p1, rss_total) = db.list_rss_feeds(None, 2, 0).await.unwrap();
+        assert_eq!(rss_total, 3);
+        assert_eq!(
+            (
+                rss_p1[0].id.as_str(),
+                rss_p1[0].downloaded_count,
+                rss_p1[0].queued_count
+            ),
+            ("feed-a", 4, 1)
+        );
+        assert_eq!(
+            (
+                rss_p1[1].id.as_str(),
+                rss_p1[1].downloaded_count,
+                rss_p1[1].queued_count
+            ),
+            ("feed-b", 1, 2)
+        );
     }
 }

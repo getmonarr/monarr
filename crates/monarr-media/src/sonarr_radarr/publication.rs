@@ -491,7 +491,7 @@ impl MediaManager {
         &self,
         key: String,
         item: CatalogItem,
-        mut intent: Publication,
+        intent: Publication,
         installed: Option<monarr_db::MediaRevision>,
     ) -> Result<()> {
         let revision = match installed {
@@ -522,24 +522,52 @@ impl MediaManager {
         } else {
             None
         };
+        let validated_reader_proof = if let Some(pages) = intent.reader_pages.as_ref() {
+            let proof = ReaderValidationProof {
+                source_sha256: revision.sha256().to_owned(),
+                pages: Some(pages.clone()),
+                comic_info: intent.reader_comic_info.clone(),
+            };
+            proof.validate()?;
+            if let Some((ref nodes, require_explicit)) = cbz_identity_ctx {
+                let ids = intent.node_ids.as_deref().ok_or_else(conflict)?;
+                crate::catalog_coverage::illustrated_pack::verify_illustrated_identity(
+                    &item,
+                    nodes,
+                    ids,
+                    &proof,
+                    require_explicit,
+                )?;
+            }
+            Some(proof)
+        } else {
+            None
+        };
+        let (mut intent, dest_inode_id, src_inode_id) = blocking(move || {
+            for output in intent.files() {
+                output.check_source()?;
+                output.installed()?;
+            }
+            let dest_id = StorageEngine::inspect_file(&intent.file.path)?;
+            let src_id = StorageEngine::inspect_file(&intent.video.source)?;
+            Ok((intent, dest_id, src_id))
+        })
+        .await?;
+        let before = intent.payload()?;
+        intent.committed = true;
+        let after = intent.payload()?;
         let claim = self.db.scoped_claim();
         self.db.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_error)?;
-            let before = intent.payload()?;
             intent.check_policy(&tx, &item, claim.as_ref())?;
-            intent.committed = true;
             let now = Utc::now().to_rfc3339();
             let changed = tx.execute(
                 "UPDATE kv_settings SET value_json=?2, updated_at=?3 WHERE key=?1 AND value_json=?4",
-                params![key,intent.payload()?,now,before]).map_err(db_error)?;
+                params![key,after,now,before]).map_err(db_error)?;
             if changed != 1 { return Err(conflict()); }
             let file = &intent.file;
-            for output in intent.files() {
-                output.check_source()?;
-                output.installed()?;
-            }
             if intent.rename {
                 let n = tx.execute(
                     "UPDATE media_files SET path=?2,dev=?3,ino=?4 WHERE id=?1 AND superseded=0",
@@ -564,24 +592,8 @@ impl MediaManager {
             // The descriptor-backed digest belongs only to this exact revision.
             revision.check_current(file)?;
             revision.record(&tx,&file.id)?;
-            if let Some(pages) = intent.reader_pages.as_ref() {
-                let proof = ReaderValidationProof {
-                    source_sha256: revision.sha256().to_owned(),
-                    pages: Some(pages.clone()),
-                    comic_info: intent.reader_comic_info.clone(),
-                };
-                proof.validate()?;
-                if let Some((ref nodes, require_explicit)) = cbz_identity_ctx {
-                    let ids = intent.node_ids.as_deref().ok_or_else(conflict)?;
-                    crate::catalog_coverage::illustrated_pack::verify_illustrated_identity(
-                        &item,
-                        nodes,
-                        ids,
-                        &proof,
-                        require_explicit,
-                    )?;
-                }
-                Database::record_reader_pages(&tx, &file.id, &proof)?;
+            if let Some(ref proof) = validated_reader_proof {
+                Database::record_reader_pages(&tx, &file.id, proof)?;
             }
             if !intent.rename { Database::reserve_import_effect(&tx,&file.id)?; }
             #[cfg(feature = "tv")]
@@ -593,15 +605,18 @@ impl MediaManager {
                 intent.binding.as_deref(),
                 intent.rename,
             )?;
-            for path in [&file.path, &intent.video.source] {
-                let id = StorageEngine::inspect_file(path)?;
-                tx.execute("INSERT INTO inode_index(path,dev,ino,nlink,size_bytes,source_transfer_hash,modified_at)
-                    VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET
-                    dev=excluded.dev,ino=excluded.ino,nlink=excluded.nlink,size_bytes=excluded.size_bytes,
-                    source_transfer_hash=excluded.source_transfer_hash,partial_hash=NULL,modified_at=excluded.modified_at",
+            let mut upsert_inode = tx.prepare_cached(
+                "INSERT INTO inode_index(path,dev,ino,nlink,size_bytes,source_transfer_hash,modified_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(path) DO UPDATE SET
+                 dev=excluded.dev,ino=excluded.ino,nlink=excluded.nlink,size_bytes=excluded.size_bytes,
+                 source_transfer_hash=excluded.source_transfer_hash,partial_hash=NULL,modified_at=excluded.modified_at",
+            ).map_err(db_error)?;
+            for (path, id) in [(&file.path, &dest_inode_id), (&intent.video.source, &src_inode_id)] {
+                upsert_inode.execute(
                     params![path.to_string_lossy(),id.dev as i64,id.ino as i64,id.nlink as i64,id.size_bytes as i64,
                     file.source_info_hash,id.modified_at.to_rfc3339()]).map_err(db_error)?;
             }
+            drop(upsert_inode);
             tx.commit().map_err(db_error)
         }).await
     }

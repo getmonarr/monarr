@@ -1613,125 +1613,195 @@ impl Database {
     /// Upsert a batch of `InodeRecord` entries in bounded SQLite WAL transactions, skipping
     /// redundant WAL writes when metadata is unchanged.
     ///
-    /// Records are sorted by `path` outside the connection mutex for linear PK B-tree access,
-    /// chunked cleanly, and checked read-only before opening a write transaction so unchanged
-    /// chunks perform zero WAL writes or fsyncs.
+    /// Records are sorted and deduplicated by `path` outside the connection actor for linear PK
+    /// B-tree access, processed in bounded 500-row background actor chunks with inter-chunk
+    /// yields, and diffed via a single ordered range cursor (`WHERE path >= ?1 AND path <= ?2
+    /// ORDER BY path ASC`) using borrowed `ValueRef` slices so unchanged rows perform zero
+    /// in-actor `String` allocations, zero WAL writes, and zero fsyncs.
     pub async fn upsert_inodes_batch(&self, records: &[InodeRecord]) -> Result<usize> {
-        const UPSERT_CHUNK: usize = 100;
+        const UPSERT_CHUNK: usize = 500;
+        const RANGE_RESEEK_GAP: usize = 64;
         if records.is_empty() {
             return Ok(0);
         }
-        let mut prepared: Vec<RawInodeTuple> = records
-            .iter()
-            .map(|rec| {
-                (
-                    rec.path.to_string_lossy().into_owned(),
-                    rec.dev as i64,
-                    rec.ino as i64,
-                    rec.nlink as i64,
-                    rec.size_bytes as i64,
-                    rec.partial_hash.clone(),
-                    rec.source_transfer_hash.clone(),
-                    rec.modified_at.to_rfc3339(),
-                )
-            })
-            .collect();
+        let input_len = records.len();
+        let mut prepared: Vec<RawInodeTuple> = Vec::with_capacity(input_len);
+        for rec in records {
+            prepared.push((
+                rec.path.to_string_lossy().into_owned(),
+                rec.dev as i64,
+                rec.ino as i64,
+                rec.nlink as i64,
+                rec.size_bytes as i64,
+                rec.partial_hash.clone(),
+                rec.source_transfer_hash.clone(),
+                rec.modified_at.to_rfc3339(),
+            ));
+        }
         // Stable sort preserves last-write-wins ordering if the caller supplies duplicate paths.
         prepared.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let mut total = 0usize;
-        for chunk in prepared.chunks(UPSERT_CHUNK) {
-            let batch: Vec<RawInodeTuple> = chunk.to_vec();
-            let count = self
-                .with_conn_background(move |conn| {
-                    let has_duplicates = batch.windows(2).any(|w| w[0].0 == w[1].0);
-                    let to_write: Vec<&RawInodeTuple> = if has_duplicates {
-                        batch.iter().collect()
-                    } else {
-                        struct ExistingInodeRow {
-                            dev: i64,
-                            ino: i64,
-                            nlink: i64,
-                            size_bytes: i64,
-                            partial_hash: Option<String>,
-                            source_transfer_hash: Option<String>,
-                            modified_at: String,
-                        }
-                        let mut sel = conn
-                            .prepare_cached(
-                                "SELECT dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
-                                 FROM inode_index WHERE path = ?1",
-                            )
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        let mut dirty = Vec::new();
-                        for rec in &batch {
-                            let existing = sel
-                                .query_row(params![rec.0], |r| {
-                                    Ok(ExistingInodeRow {
-                                        dev: r.get(0)?,
-                                        ino: r.get(1)?,
-                                        nlink: r.get(2)?,
-                                        size_bytes: r.get(3)?,
-                                        partial_hash: r.get(4)?,
-                                        source_transfer_hash: r.get(5)?,
-                                        modified_at: r.get(6)?,
-                                    })
-                                })
-                                .optional()
-                                .map_err(|e| MonarrError::Database(e.to_string()))?;
-                            let changed = match existing {
-                                None => true,
-                                Some(cur) => {
-                                    cur.dev != rec.1
-                                        || cur.ino != rec.2
-                                        || cur.nlink != rec.3
-                                        || cur.size_bytes != rec.4
-                                        || cur.modified_at != rec.7
-                                        || rec
-                                            .5
-                                            .as_ref()
-                                            .is_some_and(|new_ph| cur.partial_hash.as_ref() != Some(new_ph))
-                                        || rec.6.as_ref().is_some_and(|new_sh| {
-                                            cur.source_transfer_hash.as_ref() != Some(new_sh)
-                                        })
+        // Coalesce duplicate paths in-memory with SQLite's exact ON CONFLICT COALESCE semantics
+        // so every chunk has strictly ascending unique keys for O(chunk) range-cursor diffing.
+        let mut deduped: Vec<RawInodeTuple> = Vec::with_capacity(prepared.len());
+        for rec in prepared {
+            if let Some(prev) = deduped.last_mut() {
+                if prev.0 == rec.0 {
+                    let partial_hash = rec.5.or_else(|| prev.5.take());
+                    let source_hash = rec.6.or_else(|| prev.6.take());
+                    *prev = (
+                        rec.0,
+                        rec.1,
+                        rec.2,
+                        rec.3,
+                        rec.4,
+                        partial_hash,
+                        source_hash,
+                        rec.7,
+                    );
+                    continue;
+                }
+            }
+            deduped.push(rec);
+        }
+
+        let mut iter = deduped.into_iter();
+        let mut first_chunk = true;
+        loop {
+            let batch: Vec<RawInodeTuple> = iter.by_ref().take(UPSERT_CHUNK).collect();
+            if batch.is_empty() {
+                break;
+            }
+            if !first_chunk {
+                tokio::task::yield_now().await;
+            }
+            first_chunk = false;
+
+            self.with_conn_background(move |conn| {
+                let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
+                let ref_err =
+                    |e: rusqlite::types::FromSqlError| MonarrError::Database(e.to_string());
+                let mut dirty_indices: Vec<usize> = Vec::new();
+                {
+                    let mut sel = conn
+                        .prepare_cached(
+                            "SELECT path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
+                             FROM inode_index
+                             WHERE path >= ?1 AND path <= ?2
+                             ORDER BY path ASC",
+                        )
+                        .map_err(db_err)?;
+
+                    let end_path = batch[batch.len() - 1].0.as_str();
+                    let mut idx = 0usize;
+                    while idx < batch.len() {
+                        let start_path = batch[idx].0.as_str();
+                        let mut rows = sel.query(params![start_path, end_path]).map_err(db_err)?;
+                        let mut gap_skips = 0usize;
+                        let mut reseek = false;
+
+                        while let Some(row) = rows.next().map_err(db_err)? {
+                            let db_path = row.get_ref(0).map_err(db_err)?.as_str().map_err(ref_err)?;
+
+                            while idx < batch.len() && batch[idx].0.as_str() < db_path {
+                                dirty_indices.push(idx);
+                                idx += 1;
+                            }
+                            if idx >= batch.len() {
+                                break;
+                            }
+                            if db_path < batch[idx].0.as_str() {
+                                gap_skips += 1;
+                                if gap_skips >= RANGE_RESEEK_GAP {
+                                    reseek = true;
+                                    break;
                                 }
-                            };
+                                continue;
+                            }
+
+                            gap_skips = 0;
+                            let rec = &batch[idx];
+                            let db_dev: i64 = row.get(1).map_err(db_err)?;
+                            let db_ino: i64 = row.get(2).map_err(db_err)?;
+                            let db_nlink: i64 = row.get(3).map_err(db_err)?;
+                            let db_size: i64 = row.get(4).map_err(db_err)?;
+                            let db_ph = row
+                                .get_ref(5)
+                                .map_err(db_err)?
+                                .as_str_or_null()
+                                .map_err(ref_err)?;
+                            let db_sh = row
+                                .get_ref(6)
+                                .map_err(db_err)?
+                                .as_str_or_null()
+                                .map_err(ref_err)?;
+                            let db_mod =
+                                row.get_ref(7).map_err(db_err)?.as_str().map_err(ref_err)?;
+
+                            let changed = db_dev != rec.1
+                                || db_ino != rec.2
+                                || db_nlink != rec.3
+                                || db_size != rec.4
+                                || db_mod != rec.7.as_str()
+                                || rec.5.as_deref().is_some_and(|new_ph| db_ph != Some(new_ph))
+                                || rec.6.as_deref().is_some_and(|new_sh| db_sh != Some(new_sh));
                             if changed {
-                                dirty.push(rec);
+                                dirty_indices.push(idx);
+                            }
+                            idx += 1;
+                            if idx >= batch.len() {
+                                break;
                             }
                         }
-                        if dirty.is_empty() {
-                            return Ok(batch.len());
-                        }
-                        dirty
-                    };
 
-                    let tx = conn
-                        .unchecked_transaction()
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    {
-                        let mut stmt = tx
-                            .prepare_cached(
-                                "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                                 ON CONFLICT(path) DO UPDATE SET
-                                   dev = excluded.dev,
-                                   ino = excluded.ino,
-                                   nlink = excluded.nlink,
-                                   size_bytes = excluded.size_bytes,
-                                   partial_hash = COALESCE(excluded.partial_hash, inode_index.partial_hash),
-                                   source_transfer_hash = COALESCE(excluded.source_transfer_hash, inode_index.source_transfer_hash),
-                                   modified_at = excluded.modified_at
-                                 WHERE inode_index.dev != excluded.dev
-                                    OR inode_index.ino != excluded.ino
-                                    OR inode_index.nlink != excluded.nlink
-                                    OR inode_index.size_bytes != excluded.size_bytes
-                                    OR inode_index.modified_at != excluded.modified_at
-                                    OR (excluded.partial_hash IS NOT NULL AND inode_index.partial_hash IS NOT excluded.partial_hash)
-                                    OR (excluded.source_transfer_hash IS NOT NULL AND inode_index.source_transfer_hash IS NOT excluded.source_transfer_hash)",
-                            )
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        for (
+                        if !reseek {
+                            while idx < batch.len() {
+                                dirty_indices.push(idx);
+                                idx += 1;
+                            }
+                        }
+                    }
+                }
+
+                if dirty_indices.is_empty() {
+                    return Ok(());
+                }
+
+                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "INSERT INTO inode_index (path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                             ON CONFLICT(path) DO UPDATE SET
+                               dev = excluded.dev,
+                               ino = excluded.ino,
+                               nlink = excluded.nlink,
+                               size_bytes = excluded.size_bytes,
+                               partial_hash = COALESCE(excluded.partial_hash, inode_index.partial_hash),
+                               source_transfer_hash = COALESCE(excluded.source_transfer_hash, inode_index.source_transfer_hash),
+                               modified_at = excluded.modified_at
+                             WHERE inode_index.dev != excluded.dev
+                                OR inode_index.ino != excluded.ino
+                                OR inode_index.nlink != excluded.nlink
+                                OR inode_index.size_bytes != excluded.size_bytes
+                                OR inode_index.modified_at != excluded.modified_at
+                                OR (excluded.partial_hash IS NOT NULL AND inode_index.partial_hash IS NOT excluded.partial_hash)
+                                OR (excluded.source_transfer_hash IS NOT NULL AND inode_index.source_transfer_hash IS NOT excluded.source_transfer_hash)",
+                        )
+                        .map_err(db_err)?;
+                    for dirty_idx in dirty_indices {
+                        let (
+                            ref path_s,
+                            dev,
+                            ino,
+                            nlink,
+                            size_bytes,
+                            ref partial_hash,
+                            ref source_hash,
+                            ref mod_s,
+                        ) = batch[dirty_idx];
+                        stmt.execute(params![
                             path_s,
                             dev,
                             ino,
@@ -1740,29 +1810,16 @@ impl Database {
                             partial_hash,
                             source_hash,
                             mod_s,
-                        ) in to_write
-                        {
-                            stmt.execute(params![
-                                path_s,
-                                dev,
-                                ino,
-                                nlink,
-                                size_bytes,
-                                partial_hash,
-                                source_hash,
-                                mod_s,
-                            ])
-                            .map_err(|e| MonarrError::Database(e.to_string()))?;
-                        }
+                        ])
+                        .map_err(db_err)?;
                     }
-                    tx.commit()
-                        .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    Ok(batch.len())
-                })
-                .await?;
-            total += count;
+                }
+                tx.commit().map_err(db_err)?;
+                Ok(())
+            })
+            .await?;
         }
-        Ok(total)
+        Ok(input_len)
     }
 
     pub async fn find_inodes_by_size(&self, size_bytes: u64) -> Result<Vec<InodeRecord>> {
@@ -5554,6 +5611,172 @@ mod inode_stats_visibility_tests {
         assert_eq!(
             after_revoke.get("pub-only-disallowed").map(String::as_str),
             Some("/media/restricted-parent/nested")
+        );
+    }
+
+    #[tokio::test]
+    async fn upsert_inodes_batch_range_cursor_matches_point_upsert_skips_unchanged_and_updates_mutations(
+    ) {
+        let db_batch = Database::open_in_memory().unwrap();
+        let db_ref = Database::open_in_memory().unwrap();
+        let base_time = chrono::DateTime::parse_from_rfc3339("2026-12-18T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        // Build >1,300 unsorted records across multiple 500-row chunks, including duplicate paths
+        // with COALESCE partial_hash/source_transfer_hash semantics and non-ASCII UTF-8 paths.
+        let mut records = Vec::with_capacity(1310);
+        for i in (0..1300u64).rev() {
+            let prefix = match i % 3 {
+                0 => "/data/media/movies",
+                1 => "/data/media/tv/Épisodes",
+                _ => "/data/torrents/seeding",
+            };
+            records.push(InodeRecord {
+                path: PathBuf::from(format!("{prefix}/item_{i:04}.mkv")),
+                dev: 42,
+                ino: 10_000 + i,
+                nlink: if i % 5 == 0 { 2 } else { 1 },
+                size_bytes: 1_024 * (i + 1),
+                partial_hash: (i % 7 == 0).then(|| format!("ph-{i:04}")),
+                source_transfer_hash: (i % 11 == 0).then(|| format!("th-{i:04}")),
+                modified_at: base_time + chrono::Duration::seconds(i as i64),
+            });
+        }
+        // Duplicate path within the same call: first sets partial_hash + source_transfer_hash,
+        // second updates size/mtime with None hashes -> COALESCE must retain first hashes.
+        let dup_path = PathBuf::from("/data/media/movies/dup_coalesce.mkv");
+        records.push(InodeRecord {
+            path: dup_path.clone(),
+            dev: 42,
+            ino: 99_001,
+            nlink: 1,
+            size_bytes: 500,
+            partial_hash: Some("kept-ph".into()),
+            source_transfer_hash: Some("kept-sh".into()),
+            modified_at: base_time,
+        });
+        records.push(InodeRecord {
+            path: dup_path.clone(),
+            dev: 42,
+            ino: 99_001,
+            nlink: 2,
+            size_bytes: 900,
+            partial_hash: None,
+            source_transfer_hash: None,
+            modified_at: base_time + chrono::Duration::seconds(30),
+        });
+
+        let count = db_batch.upsert_inodes_batch(&records).await.unwrap();
+        assert_eq!(count, records.len());
+        for rec in &records {
+            db_ref.upsert_inode(rec).await.unwrap();
+        }
+
+        let dump_all = |db: &Database| {
+            let db = db.clone();
+            async move {
+                db.with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT path, dev, ino, nlink, size_bytes, partial_hash, source_transfer_hash, modified_at
+                             FROM inode_index ORDER BY path ASC",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = collect_rows(&mut stmt, [], map_raw_inode)?;
+                    Ok((rows, conn.total_changes()))
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        // Warm stats cache first (which resets temp._monarr_inode_stats_state dirty=0), then
+        // capture conn.total_changes() right before the unchanged re-scan.
+        let stats_before = db_batch.inode_stats().await.unwrap();
+        assert_eq!(stats_before.total_files, 1301);
+        let (batch_rows, changes_before_rescan) = dump_all(&db_batch).await;
+        let (ref_rows, _) = dump_all(&db_ref).await;
+        assert_eq!(batch_rows.len(), 1301);
+        assert_eq!(batch_rows, ref_rows);
+
+        // 1. Unchanged full re-scan (with None partial_hash on rows that already have hashes in DB)
+        //    must produce 0 SQLite writes.
+        let mut rescan_without_optional_hashes: Vec<InodeRecord> = records
+            .iter()
+            .take(1300)
+            .cloned()
+            .map(|mut r| {
+                r.partial_hash = None;
+                r.source_transfer_hash = None;
+                r
+            })
+            .collect();
+        rescan_without_optional_hashes.push(InodeRecord {
+            path: dup_path.clone(),
+            dev: 42,
+            ino: 99_001,
+            nlink: 2,
+            size_bytes: 900,
+            partial_hash: None,
+            source_transfer_hash: None,
+            modified_at: base_time + chrono::Duration::seconds(30),
+        });
+
+        let count_rescan = db_batch
+            .upsert_inodes_batch(&rescan_without_optional_hashes)
+            .await
+            .unwrap();
+        assert_eq!(count_rescan, 1301);
+        let (rows_after_rescan, changes_after_rescan) = dump_all(&db_batch).await;
+        assert_eq!(rows_after_rescan, batch_rows);
+        assert_eq!(
+            changes_after_rescan, changes_before_rescan,
+            "unchanged re-scan must execute 0 SQLite row updates"
+        );
+
+        // 2. Sparse wide-gap batch (spanning /data/media/a... to /data/torrents/z... over 1,301 rows
+        //    to exercise RANGE_RESEEK_GAP) with 1 mtime mutation, 1 ino mutation, and 1 new insert.
+        let mut mutated_mtime = rescan_without_optional_hashes[5].clone();
+        mutated_mtime.modified_at += chrono::Duration::seconds(120);
+
+        let mut mutated_ino = rescan_without_optional_hashes[1290].clone();
+        mutated_ino.ino += 500_000;
+        mutated_ino.nlink = 3;
+
+        let brand_new = InodeRecord {
+            path: PathBuf::from("/data/torrents/zz_tail_new.mkv"),
+            dev: 42,
+            ino: 888_888,
+            nlink: 1,
+            size_bytes: 4096,
+            partial_hash: Some("tail-ph".into()),
+            source_transfer_hash: None,
+            modified_at: base_time,
+        };
+        let unchanged_anchor = rescan_without_optional_hashes[0].clone();
+
+        let sparse_batch = vec![
+            brand_new.clone(),
+            mutated_ino.clone(),
+            unchanged_anchor,
+            mutated_mtime.clone(),
+        ];
+        db_batch.upsert_inodes_batch(&sparse_batch).await.unwrap();
+        for rec in &sparse_batch {
+            db_ref.upsert_inode(rec).await.unwrap();
+        }
+
+        let (batch_rows_final, changes_after_sparse) = dump_all(&db_batch).await;
+        let (ref_rows_final, _) = dump_all(&db_ref).await;
+        assert_eq!(batch_rows_final.len(), 1302);
+        assert_eq!(batch_rows_final, ref_rows_final);
+        // Note: SQLite's temp AFTER INSERT/UPDATE triggers on _monarr_inode_stats_state add at most 1
+        // temp-table update when transitioning dirty 0 -> 1, plus the 3 inode_index writes = 4 total_changes.
+        let delta = changes_after_sparse - changes_after_rescan;
+        assert!(
+            (3..=4).contains(&delta),
+            "expected only the 3 dirty rows (+ optional stats dirty flag) to write, got delta={delta}"
         );
     }
 }

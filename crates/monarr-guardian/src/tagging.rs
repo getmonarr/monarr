@@ -524,42 +524,60 @@ impl TransferAutomation {
                 .iter()
                 .any(|r| r.enabled && r.rule_kind.eq_ignore_ascii_case("no_hardlinks"));
         if needs_nohl_hydration || cfg.exhaustive_client_audit {
-            let mut bulk_hydrated: std::collections::HashSet<(String, String)> =
+            let mut bulk_hydrated_trackers: std::collections::HashSet<(String, String)> =
                 std::collections::HashSet::new();
-            if !needs_nohl_hydration {
-                for qb in self.transfers.qbit_backends().await {
-                    if qb
-                        .ensure_capabilities()
-                        .await
-                        .is_ok_and(|c| c.supports_include_trackers)
-                    {
-                        if let Ok(Ok(rows)) = tokio::time::timeout(
-                            std::time::Duration::from_secs(30),
-                            qb.list_transfers_hydrated(true, false),
-                        )
-                        .await
-                        {
-                            let inst_low = qb.instance_id().trim().to_ascii_lowercase();
-                            let by_hash: std::collections::HashMap<String, TransferInfo> = rows
-                                .into_iter()
-                                .map(|r| (r.info_hash.trim().to_ascii_lowercase(), r))
-                                .collect();
-                            for t in &mut transfers {
-                                if t.instance_id.trim().eq_ignore_ascii_case(&inst_low) {
-                                    let h_low = t.info_hash.trim().to_ascii_lowercase();
-                                    if let Some(inline) = by_hash.get(&h_low) {
-                                        t.tracker_status = inline.tracker_status.clone();
-                                        if t.tracker_domain.is_none() {
-                                            t.tracker_domain = inline.tracker_domain.clone();
-                                        }
-                                        t.has_tracker_error =
-                                            inline.has_tracker_error.or(t.has_tracker_error);
-                                        t.has_tracker_warning =
-                                            inline.has_tracker_warning.or(t.has_tracker_warning);
-                                        t.has_other_announce_error = inline
-                                            .has_other_announce_error
-                                            .or(t.has_other_announce_error);
-                                        bulk_hydrated.insert((inst_low.clone(), h_low));
+            let mut bulk_hydrated_files: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            for qb in self.transfers.qbit_backends().await {
+                let Ok(caps) = qb.ensure_capabilities().await else {
+                    continue;
+                };
+                let can_bulk = caps.supports_include_trackers
+                    || (needs_nohl_hydration && caps.supports_include_files);
+                if !can_bulk {
+                    continue;
+                }
+                if let Ok(Ok(rows)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    qb.list_transfers_hydrated(true, needs_nohl_hydration),
+                )
+                .await
+                {
+                    let inst_low = qb.instance_id().trim().to_ascii_lowercase();
+                    let by_hash: std::collections::HashMap<String, TransferInfo> = rows
+                        .into_iter()
+                        .map(|r| (r.info_hash.trim().to_ascii_lowercase(), r))
+                        .collect();
+                    for t in &mut transfers {
+                        if t.instance_id.trim().eq_ignore_ascii_case(&inst_low) {
+                            let h_low = t.info_hash.trim().to_ascii_lowercase();
+                            if let Some(inline) = by_hash.get(&h_low) {
+                                t.tracker_status = inline.tracker_status.clone();
+                                if t.tracker_domain.is_none() {
+                                    t.tracker_domain = inline.tracker_domain.clone();
+                                }
+                                t.has_tracker_error =
+                                    inline.has_tracker_error.or(t.has_tracker_error);
+                                t.has_tracker_warning =
+                                    inline.has_tracker_warning.or(t.has_tracker_warning);
+                                t.has_other_announce_error = inline
+                                    .has_other_announce_error
+                                    .or(t.has_other_announce_error);
+                                bulk_hydrated_trackers.insert((inst_low.clone(), h_low.clone()));
+                                if needs_nohl_hydration {
+                                    let unhydrated_dir_fallback = inline.files.len() == 1
+                                        && inline.content_path.as_ref()
+                                            == Some(&inline.files[0].path)
+                                        && std::fs::symlink_metadata(&inline.files[0].path)
+                                            .is_ok_and(|m| m.is_dir());
+                                    if unhydrated_dir_fallback {
+                                        t.files.clear();
+                                    } else if !inline.files.is_empty()
+                                        || t.total_bytes == 0
+                                        || t.has_metadata == Some(false)
+                                    {
+                                        t.files = inline.files.clone();
+                                        bulk_hydrated_files.insert((inst_low.clone(), h_low));
                                     }
                                 }
                             }
@@ -567,33 +585,33 @@ impl TransferAutomation {
                     }
                 }
             }
-            if needs_nohl_hydration || bulk_hydrated.len() < transfers.len() {
-                let mut indices = Vec::new();
-                for (i, t) in transfers.iter().enumerate() {
-                    let key = (
-                        t.instance_id.trim().to_ascii_lowercase(),
-                        t.info_hash.trim().to_ascii_lowercase(),
-                    );
-                    let sync_healthy = t.has_tracker_error == Some(false)
-                        && t.has_tracker_warning == Some(false)
-                        && t.has_other_announce_error == Some(false);
-                    if needs_nohl_hydration || (!bulk_hydrated.contains(&key) && !sync_healthy) {
-                        indices.push(i);
-                    }
+            let mut indices = Vec::new();
+            for (i, t) in transfers.iter().enumerate() {
+                let key = (
+                    t.instance_id.trim().to_ascii_lowercase(),
+                    t.info_hash.trim().to_ascii_lowercase(),
+                );
+                let sync_healthy = t.has_tracker_error == Some(false)
+                    && t.has_tracker_warning == Some(false)
+                    && t.has_other_announce_error == Some(false);
+                let missing_trackers = !bulk_hydrated_trackers.contains(&key) && !sync_healthy;
+                let missing_files = needs_nohl_hydration && !bulk_hydrated_files.contains(&key);
+                if missing_trackers || missing_files {
+                    indices.push(i);
                 }
-                if !indices.is_empty() {
-                    let mut subset: Vec<TransferInfo> =
-                        indices.iter().map(|&i| transfers[i].clone()).collect();
-                    if tokio::time::timeout(
-                        std::time::Duration::from_secs(30),
-                        self.transfers.hydrate_transfers(&mut subset),
-                    )
-                    .await
-                    .is_ok()
-                    {
-                        for (i, item) in indices.into_iter().zip(subset.into_iter()) {
-                            transfers[i] = item;
-                        }
+            }
+            if !indices.is_empty() {
+                let mut subset: Vec<TransferInfo> =
+                    indices.iter().map(|&i| transfers[i].clone()).collect();
+                if tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    self.transfers.hydrate_transfers(&mut subset),
+                )
+                .await
+                .is_ok()
+                {
+                    for (i, item) in indices.into_iter().zip(subset.into_iter()) {
+                        transfers[i] = item;
                     }
                 }
             }
@@ -2413,5 +2431,281 @@ mod tests {
             .cleanup_action
             .as_deref()
             .is_some_and(|s| s.contains("held_writer_fence"))));
+    }
+
+    #[tokio::test]
+    async fn run_pass_nohl_uses_single_bulk_hydrated_rpc_and_falls_back_when_include_files_unsupported(
+    ) {
+        use axum::{
+            extract::{Query, State},
+            http::Uri,
+            routing::{get, post},
+            Json, Router,
+        };
+        use monarr_clients::QbittorrentBackend;
+        use monarr_core::config::{ExternalClientsConfig, QbittorrentConfig};
+        use serde_json::{json, Value};
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct MockQbitState {
+            webapi_version: &'static str,
+            save_path: PathBuf,
+            hash_unlinked: String,
+            hash_linked: String,
+            bulk_hydrated_calls: Arc<AtomicUsize>,
+            per_hash_files_calls: Arc<AtomicUsize>,
+            per_hash_trackers_calls: Arc<AtomicUsize>,
+            add_tags_calls: Arc<AtomicUsize>,
+            remove_tags_calls: Arc<AtomicUsize>,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let save_dir = root.join("downloads");
+        let pack_unlinked = save_dir.join("PackUnlinked");
+        let pack_linked = save_dir.join("PackLinked");
+        let lib_dir = root.join("library");
+        std::fs::create_dir_all(&pack_unlinked).unwrap();
+        std::fs::create_dir_all(&pack_linked).unwrap();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+
+        let unlinked_mkv = pack_unlinked.join("ep1.mkv");
+        std::fs::write(&unlinked_mkv, b"unlinked-video").unwrap();
+        let linked_mkv = pack_linked.join("ep2.mkv");
+        let linked_lib = lib_dir.join("ep2.mkv");
+        std::fs::write(&linked_mkv, b"linked-video").unwrap();
+        std::fs::hard_link(&linked_mkv, &linked_lib).unwrap();
+
+        let hash_unlinked = "1".repeat(40);
+        let hash_linked = "2".repeat(40);
+
+        for (webapi_version, expect_per_hash_files) in [("2.11.8", 0usize), ("2.11.4", 2usize)] {
+            let state = MockQbitState {
+                webapi_version,
+                save_path: save_dir.clone(),
+                hash_unlinked: hash_unlinked.clone(),
+                hash_linked: hash_linked.clone(),
+                bulk_hydrated_calls: Arc::new(AtomicUsize::new(0)),
+                per_hash_files_calls: Arc::new(AtomicUsize::new(0)),
+                per_hash_trackers_calls: Arc::new(AtomicUsize::new(0)),
+                add_tags_calls: Arc::new(AtomicUsize::new(0)),
+                remove_tags_calls: Arc::new(AtomicUsize::new(0)),
+            };
+
+            let app = Router::new()
+                .route("/api/v2/auth/login", post(|| async { "Ok." }))
+                .route("/api/v2/app/version", get(|| async { "v5.2.3" }))
+                .route(
+                    "/api/v2/app/webapiVersion",
+                    get(|State(s): State<MockQbitState>| async move { s.webapi_version }),
+                )
+                .route("/api/v2/app/buildInfo", get(|| async { Json(json!({})) }))
+                .route(
+                    "/api/v2/torrents/info",
+                    get(|State(s): State<MockQbitState>, uri: Uri| async move {
+                        let q = uri.query().unwrap_or_default();
+                        let inc_t = q.contains("includeTrackers=true");
+                        let inc_f = q.contains("includeFiles=true");
+                        if inc_t {
+                            s.bulk_hydrated_calls.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let mut r1 = json!({
+                            "hash": s.hash_unlinked,
+                            "name": "PackUnlinked",
+                            "category": "tv",
+                            "tags": "",
+                            "save_path": s.save_path,
+                            "content_path": s.save_path.join("PackUnlinked"),
+                            "progress": 1.0,
+                            "amount_left": 0,
+                            "size": 14,
+                            "downloaded": 14,
+                            "uploaded": 28,
+                            "ratio": 2.0,
+                            "state": "uploading",
+                            "added_on": 1_700_000_000i64,
+                            "seeding_time": 86_400u64,
+                            "private": true,
+                            "tracker": ""
+                        });
+                        let mut r2 = json!({
+                            "hash": s.hash_linked,
+                            "name": "PackLinked",
+                            "category": "tv",
+                            "tags": "noHL",
+                            "save_path": s.save_path,
+                            "content_path": s.save_path.join("PackLinked"),
+                            "progress": 1.0,
+                            "amount_left": 0,
+                            "size": 12,
+                            "downloaded": 12,
+                            "uploaded": 24,
+                            "ratio": 2.0,
+                            "state": "uploading",
+                            "added_on": 1_700_000_000i64,
+                            "seeding_time": 86_400u64,
+                            "private": true,
+                            "tracker": ""
+                        });
+                        if inc_t {
+                            let tr = json!([{
+                                "url": "https://tracker.example/announce",
+                                "status": 2,
+                                "tier": 0,
+                                "msg": ""
+                            }]);
+                            r1["trackers"] = tr.clone();
+                            r2["trackers"] = tr;
+                        }
+                        if inc_f {
+                            r1["files"] = json!([{
+                                "name": "PackUnlinked/ep1.mkv",
+                                "index": 0,
+                                "size": 14,
+                                "progress": 1.0,
+                                "priority": 1
+                            }]);
+                            r2["files"] = json!([{
+                                "name": "PackLinked/ep2.mkv",
+                                "index": 0,
+                                "size": 12,
+                                "progress": 1.0,
+                                "priority": 1
+                            }]);
+                        }
+                        if let Some(h) = q.split('&').find_map(|kv| kv.strip_prefix("hashes=")) {
+                            let mut filtered: Vec<Value> = Vec::new();
+                            if h.eq_ignore_ascii_case(&s.hash_unlinked) {
+                                filtered.push(r1);
+                            } else if h.eq_ignore_ascii_case(&s.hash_linked) {
+                                filtered.push(r2);
+                            }
+                            return Json(Value::Array(filtered));
+                        }
+                        Json(json!([r1, r2]))
+                    }),
+                )
+                .route(
+                    "/api/v2/torrents/files",
+                    get(
+                        |State(s): State<MockQbitState>,
+                         Query(params): Query<HashMap<String, String>>| async move {
+                            s.per_hash_files_calls.fetch_add(1, Ordering::SeqCst);
+                            let hash = params.get("hash").cloned().unwrap_or_default();
+                            if hash.eq_ignore_ascii_case(&s.hash_unlinked) {
+                                Json(json!([{
+                                    "name": "PackUnlinked/ep1.mkv",
+                                    "index": 0,
+                                    "size": 14,
+                                    "progress": 1.0,
+                                    "priority": 1
+                                }]))
+                            } else {
+                                Json(json!([{
+                                    "name": "PackLinked/ep2.mkv",
+                                    "index": 0,
+                                    "size": 12,
+                                    "progress": 1.0,
+                                    "priority": 1
+                                }]))
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/api/v2/torrents/trackers",
+                    get(|State(s): State<MockQbitState>| async move {
+                        s.per_hash_trackers_calls.fetch_add(1, Ordering::SeqCst);
+                        Json(json!([{
+                            "url": "https://tracker.example/announce",
+                            "status": 2,
+                            "tier": 0,
+                            "msg": ""
+                        }]))
+                    }),
+                )
+                .route(
+                    "/api/v2/torrents/addTags",
+                    post(|State(s): State<MockQbitState>| async move {
+                        s.add_tags_calls.fetch_add(1, Ordering::SeqCst);
+                        "Ok."
+                    }),
+                )
+                .route(
+                    "/api/v2/torrents/removeTags",
+                    post(|State(s): State<MockQbitState>| async move {
+                        s.remove_tags_calls.fetch_add(1, Ordering::SeqCst);
+                        "Ok."
+                    }),
+                )
+                .with_state(state.clone());
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let router = TransferRouter::new(ExternalClientsConfig::default());
+            router
+                .register_qbit_backend(Arc::new(
+                    QbittorrentBackend::new(QbittorrentConfig {
+                        id: Some("main".into()),
+                        url,
+                        read_only: false,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                ))
+                .await;
+
+            let db = monarr_db::Database::open_in_memory().unwrap();
+            let auto = TransferAutomation::new(GuardianStore::new(db), router, EventBus::default());
+            let cfg = GuardianConfig {
+                dry_run: false,
+                lock_dry_run: false,
+                disable_qbt_default_share_limits: false,
+                tag_nohardlinks_enabled: true,
+                nohardlinks_tag: "noHL".into(),
+                nohardlinks_categories: vec!["tv".into()],
+                ..Default::default()
+            };
+            let mut_policy = MutationPolicy {
+                lock_runtime_mutations: false,
+                allow_tv_in_shadow: true,
+                allow_movies_in_shadow: true,
+            };
+
+            let report = auto
+                .run_pass(&cfg, &GuardianRuleSet::default(), &mut_policy, Some(false))
+                .await
+                .unwrap();
+
+            assert_eq!(report.evaluated, 2);
+            assert_eq!(report.tags_added, 1, "webapi={webapi_version}");
+            assert_eq!(report.tags_removed, 1, "webapi={webapi_version}");
+            assert_eq!(
+                state.bulk_hydrated_calls.load(Ordering::SeqCst),
+                1,
+                "expected 1 bulk hydrated call for webapi={webapi_version}"
+            );
+            assert_eq!(
+                state.per_hash_trackers_calls.load(Ordering::SeqCst),
+                0,
+                "expected 0 per-hash tracker RPCs for webapi={webapi_version}"
+            );
+            assert_eq!(
+                state.per_hash_files_calls.load(Ordering::SeqCst),
+                expect_per_hash_files,
+                "unexpected per-hash /torrents/files count for webapi={webapi_version}"
+            );
+            assert_eq!(state.add_tags_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(state.remove_tags_calls.load(Ordering::SeqCst), 1);
+
+            server.abort();
+        }
     }
 }

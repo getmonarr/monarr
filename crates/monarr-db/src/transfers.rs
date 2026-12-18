@@ -3894,8 +3894,8 @@ pub(crate) fn is_release_blocked_in_tx(
     let title = release_title.trim();
 
     if let Some(ref hash) = ih {
-        let hit: bool = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE lower(info_hash) = ?1 AND blocklisted = 1)
                      OR EXISTS(SELECT 1 FROM grab_history WHERE lower(info_hash) = ?1 AND outcome = 'blocklisted')
                      OR EXISTS(SELECT 1 FROM blocklist_entries WHERE lower(info_hash) = ?1)
@@ -3913,53 +3913,53 @@ pub(crate) fn is_release_blocked_in_tx(
                            )
                            AND (?4 IS NULL OR catalog_item_id IS NULL OR catalog_item_id = ?4)
                      )",
-                params![hash, driver, instance_id, catalog_item_id],
-                |r| r.get(0),
             )
+            .map_err(err)?;
+        let hit: bool = stmt
+            .query_row(params![hash, driver, instance_id, catalog_item_id], |r| {
+                r.get(0)
+            })
             .map_err(err)?;
         if hit {
             return Ok(true);
         }
     }
     if let Some(ck_val) = ck {
-        let hit: bool = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT EXISTS(
                      SELECT 1 FROM release_blocklist
                      WHERE active = 1 AND canonical_release_key = ?1
                  )",
-                params![ck_val],
-                |r| r.get(0),
             )
             .map_err(err)?;
+        let hit: bool = stmt.query_row(params![ck_val], |r| r.get(0)).map_err(err)?;
         if hit {
             return Ok(true);
         }
     }
     if let Some(lk_val) = lk {
-        let hit: bool = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT EXISTS(
                      SELECT 1 FROM release_blocklist
                      WHERE active = 1 AND source_locator_key = ?1
                  )",
-                params![lk_val],
-                |r| r.get(0),
             )
             .map_err(err)?;
+        let hit: bool = stmt.query_row(params![lk_val], |r| r.get(0)).map_err(err)?;
         if hit {
             return Ok(true);
         }
     }
     if !title.is_empty() {
-        let hit: bool = conn
-            .query_row(
+        let mut stmt = conn
+            .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM transfer_bindings WHERE release_title = ?1 AND blocklisted = 1)
                      OR EXISTS(SELECT 1 FROM blocklist_entries WHERE source_title = ?1)",
-                params![title],
-                |r| r.get(0),
             )
             .map_err(err)?;
+        let hit: bool = stmt.query_row(params![title], |r| r.get(0)).map_err(err)?;
         if hit {
             return Ok(true);
         }
