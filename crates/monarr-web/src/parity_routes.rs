@@ -1006,15 +1006,19 @@ fn validate_public_feed_url(raw: &str) -> std::result::Result<(), Response> {
             "invalid feed URL",
         ));
     }
-    let parsed = monarr_kernel::validate_http_url_with_policy(trimmed, IpScopePolicy::PublicOnly)
-        .map_err(|_| {
-        json_err_no_store(StatusCode::BAD_REQUEST, "disallowed or non-public feed URL")
-    })?;
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| json_err_no_store(StatusCode::BAD_REQUEST, "invalid feed URL"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(json_err_no_store(
             StatusCode::BAD_REQUEST,
             "feed URL must not contain embedded credentials",
         ));
+    }
+    if let Err(err) =
+        monarr_kernel::validate_http_url_with_policy(trimmed, IpScopePolicy::PublicOnly)
+    {
+        let err = MonarrError::Policy(format!("unsafe feed URL: {err}"));
+        return Err(with_no_store(monarr_err_response(&err)));
     }
     Ok(())
 }
@@ -8251,11 +8255,23 @@ mod tests {
         assert_eq!(st, StatusCode::BAD_REQUEST);
         assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
 
-        // 3. Feeds SSRF, credentials-in-URL, path traversal, and restricted kind fail closed.
-        for bad_payload in [
+        // 3. Feeds SSRF fails closed with 403 Policy; malformed URLs, credentials-in-URL, path traversal, and restricted kind fail with 400.
+        for ssrf_payload in [
             json!({ "url": "http://169.254.169.254/latest/meta-data/" }),
             json!({ "url": "http://127.0.0.1:8080/internal" }),
             json!({ "url": "file:///etc/passwd" }),
+        ] {
+            let (st, hdrs, err_body) =
+                send_req(&app, "POST", "/api/v1/feeds/rss", auth, Some(ssrf_payload)).await;
+            assert_eq!(st, StatusCode::FORBIDDEN);
+            assert_eq!(hdrs.get(header::CACHE_CONTROL).unwrap(), "no-store");
+            assert!(err_body
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("unsafe feed url"));
+        }
+        for bad_payload in [
+            json!({ "url": "not a valid url" }),
             json!({ "url": "https://user:pass@feeds.example.com/rss" }),
             json!({ "url": "https://feeds.example.com/rss", "output_root": "../escape" }),
             json!({ "url": "https://feeds.example.com/rss", "kind": "adult" }),
@@ -8299,7 +8315,7 @@ mod tests {
             Some(json!({ "xml": "<opml><body><outline xmlUrl=\"http://127.0.0.1/secret-rss\"/></body></opml>" })),
         )
         .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(st, StatusCode::FORBIDDEN);
         assert!(!err_body.to_string().contains("secret-rss"));
 
         // 5. YouTube presets & Kometa rules reject path traversal and restricted media kinds.

@@ -1370,7 +1370,11 @@ async fn prowlarr_usenet_claim_serializes_concurrent_grabs_and_releases_denied_a
                     let path = first.split_ascii_whitespace().nth(1).unwrap();
                     let reply = if path.starts_with("/indexer?") {
                         format!(
-                            r#"<rss><channel><item><title>Night.Ferry.S01E01.1080p.WEB-DL-GRP</title><guid>upstream-private-1</guid><link>{base}/file-1?apikey=document-private</link><size>1800000000</size></item><item><title>Night.Ferry.S01E02.1080p.WEB-DL-GRP</title><guid>upstream-private-2</guid><link>{base}/file-2?apikey=document-private</link><size>1800000000</size></item></channel></rss>"#
+                            r#"<rss><channel><item><title>Night.Ferry.S01E01.1080p.WEB-DL-GRP</title><guid>upstream-private-1</guid><link>{base}/file-1?apikey=document-private</link><size>1800000000</size></item></channel></rss>"#
+                        )
+                    } else if path.starts_with("/indexer-2?") {
+                        format!(
+                            r#"<rss><channel><item><title>Night.Ferry.S01E02.1080p.WEB-DL-GRP</title><guid>upstream-private-2</guid><link>{base}/file-2?apikey=document-private</link><size>1800000000</size></item></channel></rss>"#
                         )
                     } else if path == "/file-1?apikey=document-private" {
                         downloads_1.fetch_add(1, Ordering::SeqCst);
@@ -1406,6 +1410,15 @@ async fn prowlarr_usenet_claim_serializes_concurrent_grabs_and_releases_denied_a
         name: "Fixture".into(),
         kind: IndexerKind::Newznab,
         url: format!("{base}/indexer"),
+        categories: vec![5000],
+        burst: 16,
+        ..Default::default()
+    });
+    cfg.indexers.push(IndexerConfig {
+        id: "fixture-2".into(),
+        name: "Fixture 2".into(),
+        kind: IndexerKind::Newznab,
+        url: format!("{base}/indexer-2"),
         categories: vec![5000],
         burst: 16,
         ..Default::default()
@@ -1457,7 +1470,7 @@ async fn prowlarr_usenet_claim_serializes_concurrent_grabs_and_releases_denied_a
         .bearer_auth("test-web-admin")
         .query(&[
             ("query", "Night Ferry"),
-            ("indexerIds", "fixture"),
+            ("indexerIds", "fixture,fixture-2"),
             ("type", "tvsearch"),
         ])
         .send()

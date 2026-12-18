@@ -134,50 +134,43 @@
     order: 1;
   }
   .globe-topbar {
-    flex-wrap: nowrap;
-    justify-content: flex-start;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    padding: 4px 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+    padding: 6px;
     gap: 6px;
-  }
-  .globe-topbar::-webkit-scrollbar,
-  .globe-filter-bar::-webkit-scrollbar,
-  .globe-legend::-webkit-scrollbar,
-  #globe-range-bar::-webkit-scrollbar,
-  #globe-cum-bar > .flex::-webkit-scrollbar {
-    display: none;
   }
   .globe-topbar-left,
   .globe-topbar-center,
   .globe-topbar-right,
   .globe-actions,
   .globe-kpi-strip {
-    flex-wrap: nowrap;
-    flex-shrink: 0;
+    flex-wrap: wrap;
+    justify-content: center;
+    max-width: 100%;
+    min-width: 0;
+    flex-shrink: 1;
     gap: 4px;
   }
   .globe-seg {
-    flex-wrap: nowrap;
-    flex-shrink: 0;
-    max-width: none;
+    flex-wrap: wrap;
+    flex-shrink: 1;
+    max-width: 100%;
+    min-width: 0;
   }
   .globe-filter-bar {
     width: 100%;
     max-width: 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    padding: 4px 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    overflow: visible;
+    padding: 6px;
     gap: 6px;
   }
   .globe-select {
-    flex-shrink: 0;
-    max-width: 180px;
+    flex: 1 1 200px;
+    min-width: 0;
+    max-width: 100%;
   }
   .globe-callout-stack {
     width: 100%;
@@ -218,14 +211,14 @@
     bottom: auto;
     width: 100%;
     max-width: 100%;
+    min-width: 0;
     margin-top: auto;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    overflow-y: hidden;
-    -webkit-overflow-scrolling: touch;
-    scrollbar-width: none;
-    padding: 3px 8px;
-    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    overflow: visible;
+    padding: 6px 10px;
+    gap: 6px 10px;
     flex-shrink: 0;
     order: 3;
   }
@@ -239,10 +232,12 @@
     right: auto;
     bottom: auto;
     flex-direction: row;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     width: 100%;
     max-width: 100%;
+    min-width: 0;
     padding: 4px 6px;
     gap: 4px;
     flex-shrink: 0;
@@ -256,6 +251,7 @@
     transform: none;
     width: 100%;
     max-width: 100%;
+    min-width: 0;
     padding: 6px 8px;
     gap: 6px;
     flex-shrink: 0;
@@ -268,7 +264,7 @@
     flex: 1 1 280px;
     min-width: 0;
     width: 100%;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     gap: 6px !important;
   }
   #globe-live-bar > .globe-live-badge,
@@ -295,10 +291,9 @@
   #globe-range-bar,
   #globe-cum-bar > .flex {
     width: 100%;
-    flex-wrap: nowrap;
-    justify-content: flex-start !important;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex-wrap: wrap;
+    justify-content: center !important;
+    overflow: visible;
   }
   #globe-snap-home-btn {
     flex: 0 1 auto;

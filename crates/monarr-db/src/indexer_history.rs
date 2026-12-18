@@ -99,6 +99,27 @@ impl Database {
         elapsed_ms: Option<u32>,
         result_count: Option<usize>,
     ) -> Result<()> {
+        Self::record_indexer_event_at(
+            conn,
+            indexer_id,
+            event_type,
+            successful,
+            elapsed_ms,
+            result_count,
+            Utc::now(),
+        )
+    }
+
+    /// Deterministic timestamp variant used by simulated-clock diagnostics tests.
+    pub fn record_indexer_event_at(
+        conn: &Connection,
+        indexer_id: &str,
+        event_type: i64,
+        successful: bool,
+        elapsed_ms: Option<u32>,
+        result_count: Option<usize>,
+        at: chrono::DateTime<Utc>,
+    ) -> Result<()> {
         if !(2..=5).contains(&event_type) {
             return Err(MonarrError::Policy(
                 "invalid indexer observation type".into(),
@@ -114,7 +135,7 @@ impl Database {
             "INSERT INTO indexer_events(date,indexer_id,event_type,successful,elapsed_ms,result_count)
              VALUES(?1,?2,?3,?4,?5,?6)",
             params![
-                Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true),
+                at.to_rfc3339_opts(SecondsFormat::Nanos, true),
                 indexer_id,
                 event_type,
                 successful,

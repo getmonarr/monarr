@@ -5234,7 +5234,7 @@ async fn migration_0045_to_0060_real_offline_upgrade_preserves_tv_auth_and_trans
                 .map_err(|e| MonarrError::Database(e.to_string()))?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
-            assert_eq!(ledger.len(), 70);
+            assert_eq!(ledger.len(), 71);
 
             // Auth/session & resolution hold preserved.
             let (username, role): (String, String) = conn

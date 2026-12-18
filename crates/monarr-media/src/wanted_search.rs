@@ -924,7 +924,7 @@ impl MediaManager {
                 return Ok(None);
             }
             let meta = RadarrMovieMeta::from_catalog_item(&item);
-            if !RadarrDomain::can_search_missing(&meta, now) {
+            if !RadarrDomain::can_search_missing_item(&item, &meta, now) {
                 return Ok(None);
             }
         }

@@ -1813,7 +1813,7 @@ impl Database {
         reason: &str,
         mark_bindings: bool,
     ) -> Result<(bool, usize)> {
-        self.commit_catalog_failure(
+        self.commit_catalog_failure_inner(
             entry,
             info_hash,
             catalog_item_id,
@@ -1821,6 +1821,7 @@ impl Database {
             reason,
             mark_bindings,
             Vec::new(),
+            false,
         )
         .await
         .map(|(inserted, updated, _)| (inserted, updated))
@@ -1838,6 +1839,31 @@ impl Database {
         reason: &str,
         mark_bindings: bool,
         repair_targets: Vec<Option<String>>,
+    ) -> Result<(bool, usize, crate::TorrentRepairPlan)> {
+        self.commit_catalog_failure_inner(
+            entry,
+            info_hash,
+            catalog_item_id,
+            release_title,
+            reason,
+            mark_bindings,
+            repair_targets,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_catalog_failure_inner(
+        &self,
+        entry: Option<BlocklistEntryRow>,
+        info_hash: &str,
+        catalog_item_id: &str,
+        release_title: &str,
+        reason: &str,
+        mark_bindings: bool,
+        repair_targets: Vec<Option<String>>,
+        record_grab_history: bool,
     ) -> Result<(bool, usize, crate::TorrentRepairPlan)> {
         let ih = info_hash.trim().to_ascii_lowercase();
         if ih.is_empty() {
@@ -1885,14 +1911,16 @@ impl Database {
                     .map_err(err)?;
                 let scope_key = format!("{item_id}:{ih}");
                 let ck = format!("hash:{ih}");
-                tx.execute(
-                    "INSERT INTO grab_history(id,indexer_id,catalog_item_id,node_id,info_hash,release_title,score,outcome,reason,created_at)
-                     SELECT ?1,?2,?3,?4,?5,?6,0,'blocklisted',?7,?8
-                     WHERE NOT EXISTS(SELECT 1 FROM grab_history WHERE catalog_item_id=?3
-                       AND lower(info_hash)=?5 AND outcome='blocklisted')",
-                    params![Uuid::new_v4().to_string(), entry.as_ref().and_then(|e|e.indexer.as_deref()).unwrap_or_default(),
-                        item_id,entry.as_ref().and_then(|e|e.node_ids.first()),ih,title,reason_norm,now],
-                ).map_err(err)?;
+                if record_grab_history {
+                    tx.execute(
+                        "INSERT INTO grab_history(id,indexer_id,catalog_item_id,node_id,info_hash,release_title,score,outcome,reason,created_at)
+                         SELECT ?1,?2,?3,?4,?5,?6,0,'blocklisted',?7,?8
+                         WHERE NOT EXISTS(SELECT 1 FROM grab_history WHERE catalog_item_id=?3
+                           AND lower(info_hash)=?5 AND outcome='blocklisted')",
+                        params![Uuid::new_v4().to_string(), entry.as_ref().and_then(|e|e.indexer.as_deref()).unwrap_or_default(),
+                            item_id,entry.as_ref().and_then(|e|e.node_ids.first()),ih,title,reason_norm,now],
+                    ).map_err(err)?;
+                }
                 tx.execute(
                     "INSERT INTO release_blocklist(
                          id, scope_kind, scope_key, info_hash, canonical_release_key,

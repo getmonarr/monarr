@@ -9500,12 +9500,16 @@ pub mod presets {
             "--progress-template",
             "--cookies",
         ];
-        const ALLOWED_FLAGS: &[&str] = &[
+        const BOOLEAN_FLAGS: &[&str] = &[
             "--no-check-certificate",
             "--geo-bypass",
             "--force-ipv4",
             "--force-ipv6",
             "--ignore-errors",
+            "--embed-metadata",
+            "--add-metadata",
+        ];
+        const VALUE_FLAGS: &[&str] = &[
             "--retries",
             "--fragment-retries",
             "--sleep-interval",
@@ -9517,31 +9521,81 @@ pub mod presets {
             "--remux-video",
             "--recode-video",
             "--audio-quality",
-            "--embed-metadata",
-            "--add-metadata",
             "--sponsorblock-api",
         ];
-        for arg in args {
-            let trimmed = arg.trim();
-            if trimmed.is_empty()
-                || trimmed.contains('\0')
-                || trimmed.chars().any(|c| c.is_control())
+        fn check_token(raw: &str) -> Result<&str> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control)
             {
                 return Err(MonarrError::Policy("invalid extra yt-dlp argument".into()));
             }
-            if trimmed.starts_with('-') {
-                let flag_name = trimmed.split('=').next().unwrap_or(trimmed);
+            Ok(trimmed)
+        }
+        let validate_option_value = |flag: &str, val: &str| -> Result<()> {
+            if flag == "--sponsorblock-api" {
+                validate_http_url_with_policy(val, IpScopePolicy::PublicOnly).map_err(|e| {
+                    MonarrError::Policy(format!("disallowed --sponsorblock-api URL: {e}"))
+                })?;
+            }
+            Ok(())
+        };
+
+        let mut i = 0usize;
+        while i < args.len() {
+            let trimmed = check_token(&args[i])?;
+            if !trimmed.starts_with('-') {
+                return Err(MonarrError::Policy(
+                    "positional extra yt-dlp arguments are not allowed".into(),
+                ));
+            }
+            if let Some((flag_raw, val_raw)) = trimmed.split_once('=') {
+                let flag_name = flag_raw.trim();
                 if FORBIDDEN_PREFIXES.contains(&flag_name) {
                     return Err(MonarrError::Policy(format!(
                         "forbidden yt-dlp flag '{flag_name}'"
                     )));
                 }
-                if !ALLOWED_FLAGS.contains(&flag_name) {
+                if BOOLEAN_FLAGS.contains(&flag_name) {
+                    return Err(MonarrError::Policy(format!(
+                        "extra yt-dlp flag '{flag_name}' does not accept a value"
+                    )));
+                }
+                if !VALUE_FLAGS.contains(&flag_name) {
                     return Err(MonarrError::Policy(format!(
                         "extra yt-dlp flag '{flag_name}' is not in allowlist"
                     )));
                 }
+                let val = check_token(val_raw)?;
+                validate_option_value(flag_name, val)?;
+                i += 1;
+                continue;
             }
+            if FORBIDDEN_PREFIXES.contains(&trimmed) {
+                return Err(MonarrError::Policy(format!(
+                    "forbidden yt-dlp flag '{trimmed}'"
+                )));
+            }
+            if BOOLEAN_FLAGS.contains(&trimmed) {
+                i += 1;
+                continue;
+            }
+            if VALUE_FLAGS.contains(&trimmed) {
+                let next = args.get(i + 1).ok_or_else(|| {
+                    MonarrError::Policy(format!("extra yt-dlp flag '{trimmed}' requires a value"))
+                })?;
+                let val = check_token(next)?;
+                if val.starts_with('-') {
+                    return Err(MonarrError::Policy(format!(
+                        "extra yt-dlp flag '{trimmed}' requires a non-flag value"
+                    )));
+                }
+                validate_option_value(trimmed, val)?;
+                i += 2;
+                continue;
+            }
+            return Err(MonarrError::Policy(format!(
+                "extra yt-dlp flag '{trimmed}' is not in allowlist"
+            )));
         }
         Ok(())
     }
@@ -9758,7 +9812,7 @@ pub mod presets {
             }
         }
         for extra in &spec.extra_yt_dlp_args {
-            args.push(extra.clone());
+            args.push(extra.trim().to_string());
         }
 
         args.push("--".to_string());
@@ -11497,6 +11551,58 @@ mod tests {
             false,
         )
         .is_err());
+
+        for rejected in [
+            vec!["https://evil.example/payload".to_string()],
+            vec!["/etc/passwd".to_string()],
+            vec!["--ignore-errors".to_string(), "/etc/passwd".to_string()],
+            vec!["--ignore-errors=true".to_string()],
+            vec!["--limit-rate".to_string()],
+            vec!["--limit-rate".to_string(), "--exec=id".to_string()],
+            vec!["--sponsorblock-api=http://127.0.0.1:8080/".to_string()],
+            vec![
+                "--sponsorblock-api".to_string(),
+                "http://169.254.169.254/latest/meta-data/".to_string(),
+            ],
+            vec!["--sponsorblock-api=file:///etc/passwd".to_string()],
+        ] {
+            let mut rejected_spec = spec.clone();
+            rejected_spec.extra_yt_dlp_args = rejected.clone();
+            assert!(
+                presets::build_yt_dlp_args_from_spec(
+                    &cfg,
+                    &rejected_spec,
+                    "/tmp/%(id)s.%(ext)s",
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    None,
+                    false,
+                    false,
+                )
+                .is_err(),
+                "expected extra_yt_dlp_args to fail closed: {rejected:?}"
+            );
+        }
+
+        let mut ok_args_spec = spec.clone();
+        ok_args_spec.extra_yt_dlp_args = vec![
+            "--limit-rate".into(),
+            "2M".into(),
+            "--retries=3".into(),
+            "--ignore-errors".into(),
+            "--sponsorblock-api=https://sponsor.ajay.app".into(),
+        ];
+        let ok_args = presets::build_yt_dlp_args_from_spec(
+            &cfg,
+            &ok_args_spec,
+            "/tmp/%(id)s.%(ext)s",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            None,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(ok_args.contains(&"--retries=3".to_string()));
+        assert!(ok_args.contains(&"--sponsorblock-api=https://sponsor.ajay.app".to_string()));
 
         // YAML preset loader & ffmpeg remux args
         let yaml = r#"

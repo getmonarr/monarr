@@ -110,7 +110,7 @@ impl IndexerHub {
         let used = hourly_usage(ledger, now.timestamp());
         let freshness = match activity.as_ref().and_then(|a| a.at) {
             Some(at) if at > now => "unknown",
-            Some(at) if (now - at).num_seconds() <= FRESH_FOR_SECS => "recent",
+            Some(at) if (now - at).num_seconds() < FRESH_FOR_SECS => "recent",
             Some(_) => "stale",
             None => "unknown",
         };
@@ -170,6 +170,7 @@ impl IndexerHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::IndexerClock;
     use crate::{
         ControllableIndexerClock, Database, EventBus, IndexerConfig, IndexerKind, SecretString,
     };
@@ -217,10 +218,11 @@ mod tests {
         };
         let now = clock.advance_secs(1).timestamp();
         hub.db.set_kv(&key, &json!([now - 3600, now, now])).await?;
+        let now_ts = clock.now_utc();
         hub.db
-            .with_conn(|conn| {
-                Database::record_indexer_event(conn, "other", 2, true, None, None)?;
-                Database::record_indexer_event(conn, "one", 5, true, None, None)
+            .with_conn(move |conn| {
+                Database::record_indexer_event_at(conn, "other", 2, true, None, None, now_ts)?;
+                Database::record_indexer_event_at(conn, "one", 5, true, None, None, now_ts)
             })
             .await?;
         let before = changes(&hub.db).await?;
@@ -249,10 +251,11 @@ mod tests {
     #[tokio::test]
     async fn reset_and_successful_probe_do_not_establish_recovery() -> Result<()> {
         let (hub, clock) = fixture()?;
+        let t0 = clock.now_utc();
         hub.db
-            .with_conn(|conn| {
-                Database::record_indexer_event(conn, "one", 4, false, None, None)?;
-                Database::record_indexer_event(conn, "one", 5, true, None, None)
+            .with_conn(move |conn| {
+                Database::record_indexer_event_at(conn, "one", 4, false, None, None, t0)?;
+                Database::record_indexer_event_at(conn, "one", 5, true, None, None, t0)
             })
             .await?;
         hub.reset_circuit("one").await?;
@@ -262,8 +265,11 @@ mod tests {
         assert_eq!(report["evidence"]["authentication_origin"], "not_recorded");
         assert_eq!(report["circuit"]["open"], false);
         assert_eq!(report["recovery_verified"], false);
+        let t1 = clock.now_utc();
         hub.db
-            .with_conn(|conn| Database::record_indexer_event(conn, "one", 3, true, None, Some(0)))
+            .with_conn(move |conn| {
+                Database::record_indexer_event_at(conn, "one", 3, true, None, Some(0), t1)
+            })
             .await?;
         let rss = hub.diagnose_indexer("one").await?;
         assert_eq!(rss["finding"], "recent_success");

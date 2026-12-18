@@ -388,7 +388,10 @@ pub fn required_modules_for_tool(name: &str) -> (&'static [ModuleId], &'static [
     if name == "monarr_transfer_recovery" {
         return (&[], &[ModuleId::BtExternal, ModuleId::Guardian]);
     }
-    if matches!(name, "monarr_library_update" | "monarr_library_bulk_delete") {
+    if matches!(
+        name,
+        "monarr_library_update" | "monarr_library_bulk_delete" | "monarr_blocklist_list"
+    ) {
         return (
             &[],
             &[
@@ -421,7 +424,6 @@ pub fn required_modules_for_tool(name: &str) -> (&'static [ModuleId], &'static [
             | "monarr_diagnose_transfer"
             | "monarr_queue_hygiene"
             | "monarr_queue_list"
-            | "monarr_blocklist_list"
     ) {
         return (&[], &[ModuleId::BtExternal, ModuleId::Usenet]);
     }

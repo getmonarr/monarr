@@ -2202,6 +2202,47 @@ impl MonarrRuntime {
     }
 
     #[cfg(all(feature = "collections", feature = "plex"))]
+    async fn ensure_kometa_original_catalog_allowed(&self, cid: &str, item_id: &str) -> Result<()> {
+        let allowed = self
+            .db
+            .get_catalog_item(cid)
+            .await?
+            .is_some_and(|c| !c.kind.is_restricted() && c.kind != MediaKind::ChannelFeed);
+        if !allowed {
+            return Err(MonarrError::NotFound(format!(
+                "clean original poster not found for '{item_id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "collections", feature = "plex"))]
+    fn build_kometa_original_response(
+        item_id: &str,
+        rating_key: &str,
+        rel_path: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<Value> {
+        use base64::Engine;
+        let ct = monarr_storage::artwork::validate_image_magic(bytes).ok_or_else(|| {
+            MonarrError::NotFound(format!("clean original poster not found for '{item_id}'"))
+        })?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut resp = json!({
+            "item_id": item_id,
+            "rating_key": rating_key,
+            "content_type": ct,
+            "bytes": bytes.len(),
+            "image_base64": b64,
+            "jpeg_base64": b64,
+        });
+        if let Some(rel) = rel_path {
+            resp["rel_path"] = json!(rel);
+        }
+        Ok(resp)
+    }
+
+    #[cfg(all(feature = "collections", feature = "plex"))]
     pub(super) async fn cp_kometa_overlay_preview(
         &self,
         item_id: &str,
@@ -2211,15 +2252,107 @@ impl MonarrRuntime {
         use base64::Engine;
         use monarr_arr::postops::kometa::{db, overlays};
         let original = req.get("__fetch_original").and_then(Value::as_bool) == Some(true);
+        if original {
+            let matching_plex: Vec<_> = self
+                .db
+                .list_plex_items(None)
+                .await?
+                .into_iter()
+                .filter(|p| {
+                    p.catalog_item_id.as_deref() == Some(item_id) || p.rating_key == item_id
+                })
+                .collect();
+            for p in &matching_plex {
+                if let Some(cid) = p.catalog_item_id.as_deref() {
+                    self.ensure_kometa_original_catalog_allowed(cid, item_id)
+                        .await?;
+                }
+            }
+            if matching_plex.len() > 1 {
+                return Err(MonarrError::Policy(
+                    "Multiple Plex links. Resolve the duplicate before changing artwork.".into(),
+                ));
+            }
+            let pitem = matching_plex.into_iter().next();
+            if pitem.is_none() {
+                self.ensure_kometa_original_catalog_allowed(item_id, item_id)
+                    .await?;
+            }
+            let rating_key = pitem
+                .as_ref()
+                .map(|p| p.rating_key.as_str())
+                .unwrap_or(item_id);
+            let resolved_item_id = pitem
+                .as_ref()
+                .and_then(|p| p.catalog_item_id.as_deref())
+                .unwrap_or(item_id);
+            if let Some(st) = db::get_public_kometa_overlay_state(&self.db, rating_key).await? {
+                if let Some(cid) = st.catalog_item_id.as_deref() {
+                    self.ensure_kometa_original_catalog_allowed(cid, item_id)
+                        .await?;
+                }
+                if let Some(ref p) = pitem {
+                    if st.catalog_item_id != p.catalog_item_id
+                        || st.plex_section_key != p.section_key
+                    {
+                        return Err(MonarrError::Policy("Backup identity changed".into()));
+                    }
+                }
+                let bytes = self.kometa.compositor().verified_original(&st)?;
+                return Self::build_kometa_original_response(
+                    resolved_item_id,
+                    rating_key,
+                    None,
+                    &bytes,
+                );
+            }
+
+            let store = self.kometa.compositor().originals_store();
+            let mut candidates: Vec<String> = Vec::new();
+            for st in db::list_kometa_overlay_states(&self.db, Some(rating_key))
+                .await
+                .unwrap_or_default()
+            {
+                if let Some(cid) = st.catalog_item_id.as_deref() {
+                    self.ensure_kometa_original_catalog_allowed(cid, item_id)
+                        .await?;
+                }
+                if !st.original_rel_path.trim().is_empty() {
+                    candidates.push(st.original_rel_path);
+                }
+            }
+            let mut keys = vec![rating_key];
+            if item_id != rating_key {
+                keys.push(item_id);
+            }
+            for key in keys {
+                for ct in ["image/jpeg", "image/png", "image/webp"] {
+                    candidates.push(overlays::OverlayOriginalsStore::sanitized_rel_path(key, ct));
+                }
+            }
+            for rel_path in candidates {
+                if let Ok(bytes) = store.read(&rel_path) {
+                    if let Ok(resp) = Self::build_kometa_original_response(
+                        resolved_item_id,
+                        rating_key,
+                        Some(&rel_path),
+                        &bytes,
+                    ) {
+                        return Ok(resp);
+                    }
+                }
+            }
+            return Err(MonarrError::NotFound(format!(
+                "clean original poster not found for '{item_id}'"
+            )));
+        }
+
         let mut linked = self
             .db
             .list_plex_items(None)
             .await?
             .into_iter()
-            .filter(|p| {
-                p.catalog_item_id.as_deref() == Some(item_id)
-                    || (original && p.rating_key == item_id)
-            });
+            .filter(|p| p.catalog_item_id.as_deref() == Some(item_id));
         let pitem = linked
             .next()
             .ok_or_else(|| MonarrError::NotFound("No linked poster in Plex".into()))?;
@@ -2250,12 +2383,6 @@ impl MonarrRuntime {
         } else {
             None
         };
-        if original {
-            let bytes = clean.ok_or_else(|| MonarrError::NotFound("No verified backup".into()))?;
-            return Ok(json!({"item_id":cid,"rating_key":pitem.rating_key,
-                "content_type":monarr_storage::artwork::validate_image_magic(&bytes),
-                "image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}));
-        }
         let style = overlays::selected_style(req.get("style").unwrap_or(&req))?;
         let thumb = pitem
             .thumb_path
@@ -2313,9 +2440,81 @@ impl MonarrRuntime {
             self.ensure_mutations_allowed("kometa_overlay_apply")
                 .await?;
         }
-        let targets = req
-            .get("reviewed")
-            .and_then(Value::as_array)
+        let eff_plex = self.config.read().await.effective_plex_config();
+        let config_plex_ok = eff_plex
+            .url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+            && eff_plex
+                .token
+                .as_ref()
+                .is_some_and(|t| !t.expose_secret().trim().is_empty());
+        let plex_configured = config_plex_ok && self.plex.build_client().is_ok();
+        let reviewed_arr = req.get("reviewed").and_then(Value::as_array);
+        if reviewed_arr.is_none_or(Vec::is_empty) {
+            let target_item = req
+                .get("item_id")
+                .or_else(|| req.get("catalog_item_id"))
+                .and_then(Value::as_str);
+            let target_rk = req.get("rating_key").and_then(Value::as_str);
+            let plex_items = self.db.list_plex_items(None).await?;
+            let total_plex_items = plex_items.len();
+            let mut eligible_plex_items = 0usize;
+            if total_plex_items > 0 {
+                let cat_map: std::collections::HashMap<String, CatalogItem> = self
+                    .db
+                    .list_catalog_items(None)
+                    .await?
+                    .into_iter()
+                    .map(|i| (i.id.clone(), i))
+                    .collect();
+                for pitem in &plex_items {
+                    if let Some(rk) = target_rk {
+                        if pitem.rating_key != rk {
+                            continue;
+                        }
+                    }
+                    if let Some(cid_filter) = target_item {
+                        if pitem.catalog_item_id.as_deref() != Some(cid_filter)
+                            && pitem.rating_key != cid_filter
+                        {
+                            continue;
+                        }
+                    }
+                    let Some(cid) = pitem.catalog_item_id.as_deref() else {
+                        continue;
+                    };
+                    if let Some(cat_item) = cat_map.get(cid) {
+                        if !cat_item.kind.is_restricted() && cat_item.kind != MediaKind::ChannelFeed
+                        {
+                            eligible_plex_items += 1;
+                        }
+                    }
+                }
+            }
+            if !plex_configured || eligible_plex_items == 0 {
+                let reason = if !plex_configured {
+                    "Plex is not configured. Connect a Plex server in Settings → Media Servers before applying poster overlays."
+                } else if total_plex_items == 0 {
+                    "No Plex library items have been synced yet. Run a Plex library sync first so Monarr can match items to your catalog."
+                } else {
+                    "No synced Plex items matched eligible library catalog entries (or the requested item filter)."
+                };
+                return Ok(json!({
+                    "outcome": if dry_run { "preview" } else { "complete" },
+                    "dry_run": dry_run,
+                    "plex_configured": plex_configured,
+                    "eligible_plex_items": eligible_plex_items,
+                    "applied": 0,
+                    "skipped": 0,
+                    "count": 0,
+                    "reason": reason,
+                    "results": [],
+                    "failures": [],
+                }));
+            }
+        }
+        let targets = reviewed_arr
             .filter(|v| !v.is_empty() && v.len() <= 100)
             .ok_or_else(|| MonarrError::Policy("Select and preview 1 to 100 posters.".into()))?;
         if targets.len() > 1 && req.get("bulk").and_then(Value::as_bool) != Some(true) {

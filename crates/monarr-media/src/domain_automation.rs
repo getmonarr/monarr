@@ -1120,7 +1120,7 @@ pub async fn recompute_movie_status(
         "available"
     } else if !item.monitored {
         "unmonitored"
-    } else if RadarrDomain::can_search_missing(&meta, now) {
+    } else if RadarrDomain::is_movie_available_with_policy(&meta, now) {
         "wanted"
     } else {
         let mut probe = item.clone();
@@ -1682,7 +1682,7 @@ impl MediaManager {
         for item in &monitored {
             let meta = RadarrMovieMeta::from_catalog_item(item);
             let files = files_by_item.remove(&item.id).unwrap_or_default();
-            if files.is_empty() && !RadarrDomain::can_search_missing(&meta, now) {
+            if files.is_empty() && !RadarrDomain::can_search_missing_item(item, &meta, now) {
                 skipped.push(json!({
                     "catalog_item_id": item.id,
                     "title": item.title,
@@ -2040,7 +2040,7 @@ impl MediaManager {
             .await
             .unwrap_or_default();
         let meta = RadarrMovieMeta::from_catalog_item(&item);
-        if files.is_empty() && !RadarrDomain::can_search_missing(&meta, Utc::now()) {
+        if files.is_empty() && !RadarrDomain::can_search_missing_item(&item, &meta, Utc::now()) {
             return Ok(None);
         }
         if self
@@ -2321,7 +2321,7 @@ impl MediaManager {
 
         let meta = RadarrMovieMeta::from_catalog_item(&it);
         let (avail_state, _) = classify_movie_availability_state(&it, now);
-        let is_avail = RadarrDomain::can_search_missing(&meta, now);
+        let is_avail = RadarrDomain::is_movie_available_with_policy(&meta, now);
         let files = self
             .db
             .list_media_files(Some(it.id.clone()))
@@ -2831,7 +2831,7 @@ impl MediaManager {
                 let meta = RadarrMovieMeta::from_catalog_item(&item);
                 if prefs.search_on_add
                     && item.monitored
-                    && RadarrDomain::can_search_missing(&meta, now)
+                    && RadarrDomain::can_search_missing_item(&item, &meta, now)
                 {
                     if self
                         .radarr_compat_search_movie_with_intent(
@@ -4305,7 +4305,7 @@ impl MediaManager {
             .and_then(|s| s.to_str())
             .unwrap_or(&item.title)
             .to_string();
-        let is_avail = RadarrDomain::can_search_missing(&meta, Utc::now());
+        let is_avail = RadarrDomain::is_movie_available_with_policy(&meta, Utc::now());
         let status_s = item
             .metadata_json
             .get("movie_status")
@@ -6516,7 +6516,7 @@ impl MediaManager {
                     continue;
                 }
                 let meta = RadarrMovieMeta::from_catalog_item(&it);
-                if !RadarrDomain::can_search_missing(&meta, now) {
+                if !RadarrDomain::can_search_missing_item(&it, &meta, now) {
                     continue;
                 }
                 if items_with_files.contains(&it.id) {
@@ -7626,8 +7626,11 @@ impl MediaManager {
             Some("auto_retry_disabled".into())
         } else if !item.monitored {
             Some("movie_unmonitored".into())
-        } else if !RadarrDomain::can_search_missing(&RadarrMovieMeta::from_catalog_item(&item), now)
-        {
+        } else if !RadarrDomain::can_search_missing_item(
+            &item,
+            &RadarrMovieMeta::from_catalog_item(&item),
+            now,
+        ) {
             Some("movie_not_available".into())
         } else if !self.torrent_repair_enabled(&item) {
             Some("automation_disabled_or_out_of_scope".into())
@@ -7738,7 +7741,7 @@ impl MediaManager {
                 }
             }
             let meta = RadarrMovieMeta::from_catalog_item(&existing);
-            let available_now = RadarrDomain::can_search_missing(&meta, Utc::now());
+            let available_now = RadarrDomain::can_search_missing_item(&existing, &meta, Utc::now());
             let search_triggered = if req.search_now && available_now && upgraded_profile {
                 self.radarr_compat_search_movie_with_intent(&existing.id, search_intent)
                     .await
@@ -7809,7 +7812,7 @@ impl MediaManager {
             self.db.upsert_catalog_item(&item).await?;
         }
         let meta = RadarrMovieMeta::from_catalog_item(&item);
-        let available_now = RadarrDomain::can_search_missing(&meta, Utc::now());
+        let available_now = RadarrDomain::can_search_missing_item(&item, &meta, Utc::now());
         let search_triggered = if req.search_now && available_now {
             self.radarr_compat_search_movie_with_intent(&item.id, search_intent)
                 .await

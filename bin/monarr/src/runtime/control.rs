@@ -830,11 +830,29 @@ impl ControlPlane for MonarrRuntime {
                 "queue credentials or scope changed".into(),
             ));
         }
-        let response = self
-            .usenet
-            .native_queue()?
-            .queue_command(driver, command, authenticated)
-            .await?;
+        let is_nzb_listgroups = driver == monarr_core::config::UsenetQueueDriver::Nzbget
+            && matches!(
+                &command,
+                monarr_core::UsenetQueueCommand::List { history: false, .. }
+            );
+        let engine = self.usenet.native_queue()?;
+        let mut response = engine.queue_command(driver, command, authenticated).await?;
+        if is_nzb_listgroups {
+            if let Some(rows) = response.get_mut("result").and_then(Value::as_array_mut) {
+                if !rows.is_empty() {
+                    let snap = engine.live_schedule_snapshot(chrono::Utc::now()).await;
+                    let quota_exhausted =
+                        engine.status().await.daily_quota.is_some_and(|q| q.blocked);
+                    for row in rows {
+                        if let Some(obj) = row.as_object_mut() {
+                            obj.insert("PauseState".into(), json!(snap.pause_state));
+                            obj.insert("PauseSource".into(), json!(snap.pause_source));
+                            obj.insert("QuotaExhausted".into(), json!(quota_exhausted));
+                        }
+                    }
+                }
+            }
+        }
         if write {
             self.globe_inputs_cache.invalidate();
         }

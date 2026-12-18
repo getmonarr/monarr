@@ -9094,7 +9094,7 @@ mod tests {
                     .unwrap()
                     .push(announce_url.to_string());
                 Ok(ResolvedTorrentBytes {
-                    bytes: b"d8:announce19:http://tr/announcee".to_vec(),
+                    bytes: b"d8:announce18:http://tr/announce4:infod6:lengthi1e4:name4:test12:piece lengthi16384e6:pieces20:01234567890123456789ee".to_vec(),
                     indexer_id: Some("racer-staged".into()),
                     tracker_key: "ptp".into(),
                     filename: Some("test.torrent".into()),
@@ -9126,7 +9126,7 @@ mod tests {
                 self.added.lock().unwrap().push(req);
                 Ok(TransferInfo {
                     id: "tr-irc-1".into(),
-                    info_hash: "0011223344556677".into(),
+                    info_hash: "94c51e5da9869ad64559c7782376f5ef2ec528f4".into(),
                     name: "Staged.Movie.2026.1080p".into(),
                     backend: TransferBackendKind::Qbittorrent,
                     state: TransferState::Downloading,
@@ -9218,7 +9218,7 @@ mod tests {
             .grab_candidate(&cand, Some("movies".into()))
             .await
             .unwrap();
-        assert_eq!(info.info_hash, "0011223344556677");
+        assert_eq!(info.info_hash, "94c51e5da9869ad64559c7782376f5ef2ec528f4");
         assert_eq!(
             resolver.seen_urls.lock().unwrap().as_slice(),
             &["irc://staged/ann-1234567890abcdef123456"]

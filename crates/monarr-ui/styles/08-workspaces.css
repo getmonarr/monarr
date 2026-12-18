@@ -124,7 +124,7 @@
   .globe-topbar .globe-topbar-left {order:2;}
   .globe-topbar .globe-actions {order:-1;}
   .globe-stage .globe-topbar {display:flex; flex-wrap:wrap; justify-content:safe center;}
-  .globe-topbar .globe-topbar-left {max-width:100%; overflow-x:auto;}
+  .globe-topbar .globe-topbar-left {max-width:100%; flex-wrap:wrap; justify-content:center; overflow:visible;}
   .globe-stage .globe-act-btn, .globe-popover .btn {min-height:44px;min-width:44px;}
 }
 @media(max-width: 700px) {

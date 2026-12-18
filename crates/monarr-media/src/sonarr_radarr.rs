@@ -797,7 +797,7 @@ impl MediaManager {
             #[cfg(feature = "movies")]
             MediaKind::Movie if item.status != "available" => {
                 let meta = RadarrMovieMeta::from_catalog_item(item);
-                if !RadarrDomain::can_search_missing(&meta, now) {
+                if !RadarrDomain::can_search_missing_item(item, &meta, now) {
                     return Err(waiting(RadarrDomain::effective_release_date(&meta)));
                 }
             }
@@ -1828,11 +1828,14 @@ impl MediaManager {
                 if !m.monitored || m.status == "available" {
                     continue;
                 }
+                if m.metadata_json.get("source_app").and_then(Value::as_str) == Some("filesystem") {
+                    continue;
+                }
                 #[cfg(feature = "movies")]
                 let (gate_ok, release_date) = {
                     let meta = RadarrMovieMeta::from_catalog_item(&m);
                     (
-                        RadarrDomain::can_search_missing(&meta, now),
+                        RadarrDomain::can_search_missing_item(&m, &meta, now),
                         RadarrDomain::effective_release_date(&meta),
                     )
                 };
@@ -1917,7 +1920,7 @@ impl MediaManager {
                     continue;
                 }
                 let meta = RadarrMovieMeta::from_catalog_item(&m);
-                if RadarrDomain::can_search_missing(&meta, now) {
+                if RadarrDomain::can_search_missing_item(&m, &meta, now) {
                     continue;
                 }
                 let eff_release = RadarrDomain::effective_release_date(&meta);

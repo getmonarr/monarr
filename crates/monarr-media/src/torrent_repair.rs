@@ -145,7 +145,8 @@ impl MediaManager {
                 #[cfg(feature = "movies")]
                 MediaKind::Movie => {
                     if withdrawal.is_none()
-                        && !RadarrDomain::can_search_missing(
+                        && !RadarrDomain::can_search_missing_item(
+                            &item,
                             &RadarrMovieMeta::from_catalog_item(&item),
                             Utc::now(),
                         )

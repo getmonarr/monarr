@@ -1,5 +1,5 @@
 use crate::{sanitize_path_segment, ArrEcosystemRegistry};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use monarr_core::{
     ArrCatalogDomain, ArrModuleMeta, CatalogItem, CatalogNode, DomainScoreResult, ExternalIdRef,
     ExternalIdScheme, MediaInfoSummary, MediaKind, ModuleId, ReleaseCandidate, ReleaseGateStatus,
@@ -858,6 +858,27 @@ impl RadarrDomain {
     pub fn can_search_missing(meta: &RadarrMovieMeta, now: DateTime<Utc>) -> bool {
         Self::effective_release_date(meta).is_some_and(|date| date <= now)
             && Self::is_movie_available_with_policy(meta, now)
+    }
+
+    /// Prior-year catalog entries added via *arr compat without release-date metadata
+    /// (for example `Dune (2021)` with `tmdbId` only) are already released unless explicitly
+    /// marked `TBA`, `Announced`, or `Deleted`.
+    pub fn can_search_missing_item(
+        item: &CatalogItem,
+        meta: &RadarrMovieMeta,
+        now: DateTime<Utc>,
+    ) -> bool {
+        if Self::can_search_missing(meta, now) {
+            return true;
+        }
+        meta.in_cinemas.is_none()
+            && meta.digital_release.is_none()
+            && meta.physical_release.is_none()
+            && !matches!(
+                meta.status,
+                MovieStatusType::Tba | MovieStatusType::Announced | MovieStatusType::Deleted
+            )
+            && item.year.is_some_and(|y| i32::from(y) < now.year())
     }
 
     pub fn is_movie_available_with_policy(meta: &RadarrMovieMeta, now: DateTime<Utc>) -> bool {

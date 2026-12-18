@@ -45,6 +45,17 @@ a:hover {
   box-shadow: var(--focus-ring);
 }
 
+/* Route-change focus targets aid screen readers and Tab order without showing a ring. */
+:is(h1, h2, h3, h4, h5, h6, main, .workspace-title, .topbar-title)[tabindex="-1"]:is(:focus, :focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+:is([aria-modal], .app-rail, .popover-card, .topbar-tools)[tabindex="-1"]:is(:focus, :focus-visible) {
+  outline: none;
+  box-shadow: var(--shadow-lg);
+}
+
 .mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;

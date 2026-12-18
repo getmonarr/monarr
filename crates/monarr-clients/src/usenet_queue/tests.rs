@@ -987,8 +987,9 @@ async fn two_queues_same_remote_id_route_independently_without_bt() {
 async fn bind_catalog_owner(queue: &Queue, instance: &str, hash: &str) -> String {
     use monarr_core::{CatalogItem, MediaKind, TransferBinding, TransferBindingState};
     let now = Utc::now();
+    let item_id = format!("series-{hash}");
     let item = CatalogItem {
-        id: "series".into(),
+        id: item_id.clone(),
         kind: MediaKind::Tv,
         title: "Night Ferry".into(),
         year: None,
@@ -1006,7 +1007,7 @@ async fn bind_catalog_owner(queue: &Queue, instance: &str, hash: &str) -> String
     let binding = TransferBinding {
         id: owner.clone(),
         info_hash: hash.into(),
-        catalog_item_id: item.id,
+        catalog_item_id: item_id,
         node_ids: vec![],
         indexer_id: None,
         release_title: item.title,
@@ -2427,9 +2428,10 @@ async fn ordinary_confirmation_holds_rotated_category_route_or_binding_and_prese
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
                         }
                         _ => {
+                            let restored_item = format!("series-{h}");
                             conn.execute(
-                                "UPDATE transfer_bindings SET catalog_item_id='series' WHERE info_hash=?1",
-                                [&h],
+                                "UPDATE transfer_bindings SET catalog_item_id=?2 WHERE info_hash=?1",
+                                monarr_db::rusqlite::params![h, restored_item],
                             )
                             .map_err(|e| MonarrError::Database(e.to_string()))?;
                         }

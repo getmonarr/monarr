@@ -285,7 +285,7 @@ async fn seed_collection_sync_fixture(db: &Database) {
         plex_section_keys: vec!["1".to_string()],
         include_channel_feeds: false,
         builder_type: "smart_filter".to_string(),
-        builder_config_json: json!({}),
+        builder_config_json: json!({ "all_items": true }),
         presentation_json: json!({ "sync_mode": "sync" }),
         overlay_style_json: json!({}),
         schedule_cron: None,
@@ -582,7 +582,13 @@ async fn kometa_sync_stops_without_retry_when_claim_lost_after_wait() {
         ctx: &ctx,
     };
     let before_writes = snapshot_kometa_write_tables(&db).await;
-    let kometa = CollectionsEngine::new(CollectionsModuleConfig::default(), db.clone());
+    let kometa = CollectionsEngine::new(
+        CollectionsModuleConfig {
+            dry_run: false,
+            ..Default::default()
+        },
+        db.clone(),
+    );
     let err = kometa
         .handle_postprocess_job(&job.job_kind, &job.detail_json, false, Some(&wrapped))
         .await
