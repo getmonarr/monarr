@@ -168,7 +168,7 @@ pub(super) async fn extend(
         }
         let records = index.clone();
         let checked =
-            run_byte_verify_blocking(db.byte_verify_admission_arc(), false, move |cancelled| {
+            run_byte_verify_blocking(badge_admission(), false, move |cancelled| {
                 let mut checked = HashMap::new();
                 for (file, k) in rows {
                     if cancelled.load(Ordering::Acquire) {

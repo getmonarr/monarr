@@ -10414,10 +10414,27 @@ async fn precompressed_assets_and_security_headers_work() {
     }
 }
 
+fn completed_badge_transfer() -> TransferInfo {
+    let mut row = make_transfer(
+        &"a".repeat(40),
+        "Night Ferry",
+        Some("movies"),
+        &["monarr-12345678-1234-4123-8123-123456789abc"],
+        "seeding",
+        None,
+    );
+    row.instance_id = "demo".into();
+    row.amount_left = Some(0);
+    row
+}
+
 #[tokio::test]
 async fn cached_transfers_shares_single_fetch_across_json_and_typed() {
     struct CountingTransferControl {
         calls: AtomicU64,
+        checks: AtomicU64,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
     }
     #[async_trait]
     impl ControlPlane for CountingTransferControl {
@@ -10446,12 +10463,21 @@ async fn cached_transfers_shares_single_fetch_across_json_and_typed() {
         }
         async fn list_transfers(&self) -> Result<Vec<TransferInfo>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![])
+            Ok(vec![completed_badge_transfer()])
+        }
+        async fn annotate_transfer_rows(&self, rows: &mut [TransferInfo]) {
+            self.checks.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            rows[0].monarr_verified = Some(true);
         }
     }
 
     let ctrl = Arc::new(CountingTransferControl {
         calls: AtomicU64::new(0),
+        checks: AtomicU64::new(0),
+        started: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
     });
     let st = WebAppState {
         cfg: WebConfig::default(),
@@ -10460,17 +10486,102 @@ async fn cached_transfers_shares_single_fetch_across_json_and_typed() {
         events: EventBus::default(),
     };
     let cache = WebReadCache::new();
-    let typed = cache.get_transfers(&st).await.unwrap();
-    let raw = cache.get_transfers_full_json(&st).await.unwrap();
-    let again = cache.get_transfers_full_json(&st).await.unwrap();
-    assert!(Arc::ptr_eq(&raw, &again));
-    assert_eq!(typed.len(), 0);
-    assert!(raw.starts_with(b"{"));
+    // Neither list reader can depend on the badge check. Only these readers
+    // can release it, even with two simultaneous requests for verification.
+    let read_list = async {
+        ctrl.started.notified().await;
+        let typed = cache.get_transfers(&st).await.unwrap();
+        let raw = cache.get_transfers_full_json(&st).await.unwrap();
+        let again = cache.get_transfers_full_json(&st).await.unwrap();
+        assert!(Arc::ptr_eq(&raw, &again));
+        assert_eq!(typed.len(), 1);
+        assert_eq!(typed[0].monarr_verified, None);
+        let list: Value = serde_json::from_slice(&raw).unwrap();
+        let row = &list["transfers"][0];
+        assert!(row.get("monarr_verified").is_none());
+        assert!(row["badge_key"].as_str().is_some_and(|k| !k.is_empty()));
+        ctrl.release.notify_one();
+        row["badge_key"].clone()
+    };
+    let (first, second, key) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(
+            cache.get_transfer_badges_json(&st, None),
+            cache.get_transfer_badges_json(&st, None),
+            read_list
+        )
+    })
+    .await
+    .expect("the base list was blocked by badge verification");
+    let first = first.unwrap();
+    assert_eq!(first, second.unwrap());
+    let result: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(result["badges"][0]["badge_key"], key);
+    assert_eq!(result["badges"][0]["monarr_verified"], true);
+    assert_eq!(ctrl.checks.load(Ordering::SeqCst), 1);
     assert_eq!(
         ctrl.calls.load(Ordering::SeqCst),
         1,
         "typed list and pre-serialized JSON must share one ControlPlane fetch"
     );
+}
+
+#[tokio::test]
+async fn transfer_badge_key_tracks_ownership_and_generation_but_not_telemetry() {
+    let ctrl = Arc::new(TestControl::with_cfg(MonarrConfig::default()));
+    let st = WebAppState {
+        cfg: WebConfig::default(),
+        control: ctrl.clone(),
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let cache = WebReadCache::new();
+    let key = |row: TransferInfo| async {
+        *ctrl.transfers.write().await = vec![row];
+        cache.invalidate_transfers().await;
+        let raw = cache.get_transfers_full_json(&st).await.unwrap();
+        let list: Value = serde_json::from_slice(&raw).unwrap();
+        list["transfers"][0]["badge_key"].clone()
+    };
+    let mut row = completed_badge_transfer();
+    let original = key(row.clone()).await;
+    assert!(original.is_string());
+    row.upload_rate_bps = 500;
+    row.seed_time_secs += 8;
+    row.num_seeds = Some(20);
+    assert_eq!(key(row.clone()).await, original);
+    let event = MonarrEvent::TransferDelta {
+        instance_id: row.instance_id.clone(),
+        updated: vec![row.clone()],
+        removed: vec![],
+        server_state: None,
+        at: chrono::Utc::now(),
+    };
+    let wire = crate::ws::serialize_ws_event(&event).unwrap();
+    let delta: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(delta["updated"][0]["badge_key"], original);
+    assert!(delta["updated"][0].get("monarr_verified").is_none());
+
+    let mut changed = row.clone();
+    changed.category = Some("tv".into());
+    assert_ne!(key(changed).await, original);
+    let mut changed = row.clone();
+    changed.tags[0] = "monarr-87654321-1234-4123-8123-123456789abc".into();
+    assert_ne!(key(changed).await, original);
+    row.added_at += chrono::Duration::seconds(1);
+    assert_ne!(key(row.clone()).await, original);
+    row.tags = vec!["✓ Monarr Verified".into()];
+    let legacy = key(row.clone()).await;
+    assert!(legacy.as_str().is_some_and(|k| k.starts_with("lib-")));
+    let owned = cache.get_transfer_badges_json(&st, Some(crate::cache::BadgeScope::Owned)).await.unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&owned).unwrap()["badges"], json!([]));
+    let historical = cache.get_transfer_badges_json(&st, Some(crate::cache::BadgeScope::Library)).await.unwrap();
+    let projected = serde_json::from_slice::<Value>(&historical).unwrap();
+    assert_eq!(projected["badges"][0]["badge_key"], legacy);
+    assert_ne!(projected["badges"][0]["monarr_verified"], true);
+    row.tags.clear();
+    assert!(key(row.clone()).await.as_str().is_some_and(|k| k.starts_with("lib-")));
+    row.progress = 0.5;
+    assert!(key(row).await.is_null());
 }
 
 #[tokio::test]
@@ -15586,7 +15697,6 @@ async fn w2b_healthz_probes_control_plane_and_ws_idle_ping_reaps() {
                         permit,
                         Duration::from_millis(25),
                         Duration::from_millis(80),
-                        None,
                     )
                 })
             }

@@ -92,6 +92,22 @@ pub(crate) struct WsAuthParams {
 }
 
 pub(crate) fn serialize_ws_event(ev: &MonarrEvent) -> Option<String> {
+    // Publish rates and removals immediately, even while qBit is slow.
+    // Use the same identity as the list without a per-subscriber proof lookup.
+    if let MonarrEvent::TransferDelta { updated, .. } = ev {
+        let mut wire = None;
+        for (index, row) in updated.iter().enumerate() {
+            if let Some(key) = crate::cache::badge_key(row) {
+                if wire.is_none() {
+                    wire = Some(serde_json::to_value(ev).ok()?);
+                }
+                wire.as_mut()?["updated"][index]["badge_key"] = Value::String(key);
+            }
+        }
+        if let Some(value) = wire {
+            return serde_json::to_string(&value).ok();
+        }
+    }
     serde_json::to_string(ev).ok()
 }
 
@@ -166,7 +182,6 @@ async fn handle_ws(
         permit,
         WS_PING_INTERVAL,
         WS_IDLE_TIMEOUT,
-        Some(st.control),
     )
     .await;
 }
@@ -178,7 +193,6 @@ pub(crate) async fn handle_ws_with_keepalive(
     permit: tokio::sync::OwnedSemaphorePermit,
     ping_every: Duration,
     idle_timeout: Duration,
-    control: Option<Arc<dyn monarr_kernel::ControlPlane>>,
 ) {
     let _ws_guard = WsActiveGuard::new(Arc::clone(&tel), WsKind::Events, permit);
     let mut rx = events.subscribe();
@@ -197,10 +211,7 @@ pub(crate) async fn handle_ws_with_keepalive(
                 }
             }
             ev_res = rx.recv() => match ev_res {
-                Ok(mut ev) => {
-                    if let (Some(control), MonarrEvent::TransferDelta{updated,..})=(&control,&mut ev) {
-                        control.annotate_transfer_rows(updated).await;
-                    }
+                Ok(ev) => {
                     if let Some(txt) = serialize_ws_event(&ev) {
                         if !send_ws_with_timeout(&mut socket, Message::Text(txt.into())).await {
                             break;

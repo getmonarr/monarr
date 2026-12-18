@@ -23,16 +23,18 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     }));
   }
   const rates = [900000, 450000];
+  const jobTag = 'monarr-06c6a970-f7bf-42c4-843e-5b7589197fa0';
   const rows = () => ['Night Ferry', 'Glass Harbor'].map((name, i) => ({
     name, backend: 'qbittorrent', instance_id: 'demo', progress: i ? 0.12 : 0.62,
     info_hash: (i ? 'b' : 'a').repeat(40), client_state: 'downloading',
     state: 'downloading', download_rate_bps: rates[i], total_bytes: 2e9,
     num_seeds: i ? 2 : 10, num_complete: 36, num_leechs: i ? 4 : 1, num_incomplete: 8,
     availability: i ? 1.5 : 1.9, category: i ? 'series' : 'movies',
+    tags: i ? [] : [jobTag, 'btn-rpc'],
   })).concat({
     name: 'Winter Crossing', backend: 'qbittorrent', instance_id: 'demo', info_hash: 'c'.repeat(40),
     state: 'seeding', client_state: 'stalledUP', progress: 1, tracker_domain: 'tracker.example',
-    category: 'cross-seed', tags: ['Cross-Seed', 'keep', 'archive'], is_private: true,
+    category: 'cross-seed', tags: ['Cross-Seed', 'keep', 'archive', '✓ Monarr Verified'], is_private: true,
     total_bytes: 966000000, uploaded_bytes: 530000000, ratio: 0.55, seeding_time_secs: 32100000,
   });
   const batch = base + '/api/v1/transfers/batch';
@@ -79,6 +81,9 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     modules: [{ id: 'bt-external', compiled: true, enabled: true, state: 'running' }],
   }));
   await mock('transfers', () => ({ transfers: rows() }));
+  let badges = [];
+  await mock('transfers/badges?scope=owned', () => ({ badges }));
+  await mock('transfers/badges?scope=library', () => ({ badges: [] }));
   await mock('transfers?summary=true', () => ({
     total: rows().length, active: 2, download_rate_bps: 1350000, upload_rate_bps: 0,
   }));
@@ -98,10 +103,27 @@ runWithBrowserSession(async ({ page, base, errors }) => {
 
   await page.setViewportSize({ width: 1920, height: 960 });
   await page.evaluate(() => { document.documentElement.dataset.scale = '125'; });
+  await first.locator('td[data-col=name]').getByText('Pending', { exact: true }).waitFor();
+  const tags = first.locator('td[data-col=tags]');
+  const source = tags.getByText('btn-rpc', { exact: true });
+  await source.waitFor();
+  assert.ok(await source.evaluate(el => {
+    const cell = el.closest('td').getBoundingClientRect();
+    const tag = el.getBoundingClientRect();
+    return el.scrollWidth <= el.clientWidth + 1 && tag.left >= cell.left && tag.right <= cell.right;
+  }), 'The source tag must fit in the Tags cell at 125%');
+  assert.ok(!(await tags.innerText()).includes(jobTag), 'Keep the job ID out of the visible tags');
+  assert.ok((await tags.getAttribute('title'))?.includes(jobTag), 'Retain the full job ID on hover');
   const idle = queue.locator('tr.clickable', { hasText: 'Winter Crossing' });
   await idle.getByText('seeding (idle)', { exact: true }).waitFor();
-  assert.equal(await idle.getByText(/^cross-seed$/i).count(), 0);
-  for (const tag of ['keep', 'archive']) await idle.getByText(tag, { exact: true }).waitFor();
+  assert.equal(await idle.locator('td[data-col=category]').innerText(), 'cross-seed');
+  const multiple = idle.locator('td[data-col=tags]');
+  await multiple.getByText('Cross-Seed', { exact: true }).waitFor();
+  await multiple.getByText('+2', { exact: true }).waitFor();
+  assert.equal(await multiple.getAttribute('title'), 'Cross-Seed, keep, archive');
+  const idleName = idle.locator('td[data-col=name]');
+  await idleName.getByText('Tag only', { exact: true }).waitFor();
+  assert.equal(await idleName.locator('.monarr-verified').count(), 0);
   assert.ok(await idle.evaluate(row => {
     const cells = [...row.cells];
     const fields = row.querySelectorAll('.queue-state .trunc, td.queue-number, td.queue-progress');
@@ -113,6 +135,13 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   console.log('PASS scaled transfer columns and client labels');
 
   const sidebar = page.getByRole('complementary', { name: 'Transfer filters' });
+  assert.equal(await sidebar.getByText(jobTag).count(), 0);
+  const tagHandle = queue.locator('th[data-col=tags]').getByRole('separator');
+  for (let n = 0; n < 12; n++) await tagHandle.press('ArrowRight');
+  for (const tag of ['Cross-Seed', 'keep', 'archive']) {
+    await multiple.getByText(tag, { exact: true }).waitFor();
+  }
+  assert.ok(!(await multiple.getByText('+2', { exact: true }).isVisible()));
   await sidebar.getByRole('button', { name: /^keep / }).click();
   await page.getByText('1 of 3 shown').waitFor();
   await idle.waitFor();
@@ -121,6 +150,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await first.locator('.queue-name').click();
   const details = page.getByRole('region', { name: 'Transfer details' });
   await details.getByText('1.90', { exact: true }).waitFor();
+  await details.getByText(jobTag).waitFor();
   const target = 'transfers/' + rows()[0].info_hash;
   await mock(target, () => ({ info: rows()[0], peers: [{ client: 'Demo peer' }] }));
   await mock(target + '/diagnose', () => ({ cause: 'healthy' }));
@@ -171,6 +201,8 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await first.scrollIntoViewIfNeeded();
   await first.getByText('downloading', { exact: true }).waitFor();
+  await first.getByText('btn-rpc', { exact: true }).waitFor();
+  assert.ok(!(await first.innerText()).includes(jobTag));
   await first.getByText(/62(?:\.0)?%/).waitFor();
   await first.getByText('↓ 878.91 KiB/s', { exact: true }).waitFor();
   for (const name of ['Inspect', 'Pause', 'Globe']) {
@@ -197,6 +229,104 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     }
   }
   console.log('PASS tablet and desktop transfer row heights after resize');
+  // Only an explicit server result may replace the pending state with a shield.
+  const completed = { ...rows()[2], category: '', tags: [jobTag, 'ptp-native'] };
+  for (const [flags, label] of [
+    [{ monarr_verified: false, monarr_import_pending: true }, 'Import pending'],
+    [{ monarr_verified: true }, 'Verified'],
+    [{}, 'Unverified'],
+  ]) {
+    stream.send(JSON.stringify({ type: 'transfer_delta', instance_id: 'demo',
+      updated: [{ ...completed, ...flags }], removed: [] }));
+    await idleName.getByText(label, { exact: true }).waitFor();
+    assert.equal(await idleName.locator('.monarr-verified').count(), Number(label === 'Verified'));
+    assert.equal(await idle.locator('td[data-col=category]').innerText(), 'Uncategorized');
+  }
+  console.log('PASS completed downloads, verification changes and uncategorized rows');
+  // A full refresh supersedes the last (unverified) delta. A subsequent
+  // client health change should refresh the fleet without replaying that delta.
+  await mock('transfers', () => ({
+    transfers: [...rows().slice(0, 2), { ...completed, monarr_verified: true }],
+  }));
+  await page.getByTitle('Refresh current view', { exact: true }).click();
+  await idleName.getByText('Verified', { exact: true }).waitFor();
+  const fleetRefresh = page.waitForResponse(res => res.url() === base + '/api/v1/qbit/instances');
+  stream.send(JSON.stringify({ type: 'client_health_changed', instance_id: 'demo', state: 'fresh' }));
+  await fleetRefresh;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await idleName.locator('.monarr-verified').count(), 1);
+  console.log('PASS client health changes preserve newer transfer verification');
+
+  // Hold the scopes separately. The list and live rates must remain usable.
+  const holdBadges = async scope => {
+    let hold;
+    const held = new Promise(resolve => { hold = resolve; });
+    await page.route(base + '/api/v1/transfers/badges?scope=' + scope, route =>
+      route.request().method() === 'GET' ? hold(route) : route.fallback(), { times: 1 });
+    return { held };
+  };
+  const delayedBadges = async (row, extra = []) => {
+    await mock('transfers', () => ({ transfers: [...rows().slice(0, 2), row, ...extra] }));
+    const { held } = await holdBadges('owned');
+    await page.getByTitle('Refresh current view', { exact: true }).click();
+    await idleName.getByText('Verifying', { exact: true }).waitFor();
+    assert.equal(await idleName.locator('.monarr-verified').count(), 0);
+    return held;
+  };
+  const liveRate = async (row, speed) => {
+    stream.send(JSON.stringify({ type: 'transfer_delta', instance_id: 'demo',
+      updated: [{ ...row, upload_rate_bps: speed }], removed: [] }));
+    await idle.locator('td[data-col=up]').getByText(speed + ' B/s', { exact: true }).waitFor();
+  };
+  const eligible = { ...completed, badge_key: 'one', added_at: '2026-01-01T00:00:00Z' };
+  const historical = { ...rows()[2], info_hash: 'd'.repeat(40), name: 'Archive',
+    badge_key: 'lib-one', added_at: '2025-01-01T00:00:00Z' };
+  const archive = queue.locator('tr.clickable', { hasText: 'Archive' });
+  const libraryUrl = base + '/api/v1/transfers/badges?scope=library';
+  let libraryReads = 0;
+  page.on('request', req => { if (req.url() === libraryUrl) libraryReads++; });
+  const library = await holdBadges('library');
+  const initial = await delayedBadges(eligible, [historical]);
+  const slow = await library.held;
+  await liveRate(eligible, 256);
+  badges = [{ badge_key: 'one', monarr_verified: true }];
+  await initial.fulfill({ json: { badges } });
+  await idleName.getByText('Verified', { exact: true }).waitFor();
+  assert.equal(await idle.locator('td[data-col=up]').innerText(), '256 B/s');
+  await liveRate(eligible, 512);
+  assert.equal(await idleName.locator('.monarr-verified').count(), 1);
+  console.log('PASS transfer list and live rates load independently of badges');
+
+  await archive.getByText('Verifying', { exact: true }).waitFor();
+  await slow.fulfill({ json: { badges: [{ badge_key: 'lib-one', monarr_verified: true }] } });
+  await archive.locator('.monarr-verified').waitFor();
+  stream.send(JSON.stringify({ type: 'transfer_delta', instance_id: 'demo',
+    updated: [{ ...historical, upload_rate_bps: 640 }], removed: [] }));
+  await archive.locator('td[data-col=up]').getByText('640 B/s', { exact: true }).waitFor();
+  assert.equal(libraryReads, 1);
+  assert.equal(await archive.locator('.monarr-verified').count(), 1);
+  assert.equal(await idleName.locator('.monarr-verified').count(), 1);
+  // Explicit refresh bypasses the library cooldown. Its empty result can
+  // downgrade the old tag but cannot clear the owned proof.
+  await page.getByTitle('Refresh current view', { exact: true }).click();
+  await archive.getByText('Tag only', { exact: true }).waitFor();
+  assert.equal(libraryReads, 2);
+  assert.equal(await archive.locator('.monarr-verified').count(), 0);
+  assert.equal(await idleName.locator('.monarr-verified').count(), 1);
+  console.log('PASS library and owned badges resolve independently across live updates');
+
+  // The hash is unchanged, but the client removed and re-added this torrent.
+  badges = [];
+  const stale = await delayedBadges({ ...eligible, badge_key: 'two', added_at: '2026-01-02T00:00:00Z' });
+  await liveRate({ ...eligible, badge_key: 'three', added_at: '2026-01-03T00:00:00Z' }, 768);
+  const received = page.waitForEvent('requestfinished', req => req === stale.request());
+  await stale.fulfill({ json: { badges: [{ badge_key: 'two', monarr_verified: true }] } });
+  await received;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await idleName.locator('.monarr-verified').count(), 0);
+  assert.equal(await idle.locator('td[data-col=up]').innerText(), '768 B/s');
+  console.log('PASS late badges cannot overwrite a replacement transfer');
+
   await queue.focus();
   await page.keyboard.press('j');
   const focused = queue.locator('.row-focused', { hasText: 'Night Ferry' });

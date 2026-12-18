@@ -9,12 +9,12 @@ use crate::providers::{
     SubtitleBlacklistRow, SubtitleCandidate, SubtitleHistoryRow, SubtitleProvider,
     SubtitleSearchQuery, SubtitleTrackRow,
 };
-use crate::subtitle_module::{dedupe_wanted_slots, subtitle_file_revision};
+use crate::subtitle_module::{dedupe_wanted_slots, merge_sidecar_rows, subtitle_file_revision};
 use crate::subtitles::{
     canonical_sidecar_filename, clean_ocr_errors, decode_subtitle_bytes_to_utf8,
     discover_all_sidecars, file_mediainfo_fingerprint, normalize_lang_code, parse_sidecar_filename,
-    probe_embedded_tracks_cached, read_subtitle_bytes_bounded, retime_srt_fps,
-    shift_srt_timestamps, strip_sdh_hi_tags, validate_sidecar_target_path,
+    probe_embedded_tracks_cached, probe_embedded_tracks_for_search, read_subtitle_bytes_bounded,
+    retime_srt_fps, shift_srt_timestamps, strip_sdh_hi_tags, validate_sidecar_target_path,
     validate_subtitle_content, write_sidecar_checked, SidecarSubtitleFormat, MAX_SUBTITLE_BYTES,
 };
 use crate::sync_tracks::Selection;
@@ -2359,6 +2359,8 @@ pub struct SubtitlePostProcessHandler {
 }
 
 struct LoadedMediaContext {
+    // Bind a provider result to the same input through the eventual installation.
+    media_sha256: String,
     catalog_item_id: String,
     video_path: PathBuf,
     media_kind: MediaKind,
@@ -2554,8 +2556,11 @@ impl SubtitlePostProcessHandler {
         if !is_auto_id {
             return false;
         }
-        let is_manual_action = job
-            .detail_json
+        !Self::is_manual_action(job)
+    }
+
+    fn is_manual_action(job: &PostProcessJobRecord) -> bool {
+        job.detail_json
             .get("blacklist_track_id")
             .and_then(Value::as_str)
             .is_some()
@@ -2569,8 +2574,7 @@ impl SubtitlePostProcessHandler {
             || job.detail_json.get("source").and_then(Value::as_str) == Some("manual_upload")
             || job.detail_json.get("action").and_then(Value::as_str) == Some("manual_upload")
             || captions::is_caption_job(&job.detail_json)
-            || job.detail_json.get("candidate").is_some();
-        !is_manual_action
+            || job.detail_json.get("candidate").is_some()
     }
 
     fn is_auto_live_permitted(&self, job: &PostProcessJobRecord) -> bool {
@@ -2602,8 +2606,15 @@ impl SubtitlePostProcessHandler {
     }
 
     async fn verify_context(&self, id: &str, context: &LoadedMediaContext) -> bool {
-        matches!(self.db.verified_media_file(id).await, Ok(Some(file))
-            if file.path == context.video_path && file.catalog_item_id == context.catalog_item_id)
+        matches!(self.db.verified_media_file_revision(id).await, Ok(Some((file, revision)))
+            if file.path == context.video_path && file.catalog_item_id == context.catalog_item_id
+            && revision.sha256() == context.media_sha256)
+    }
+
+    async fn search_context_current(&self, id: &str, context: &LoadedMediaContext) -> bool {
+        matches!(self.db.subtitle_search_candidate(id).await, Ok(Some((file, sha)))
+            if file.path == context.video_path && file.catalog_item_id == context.catalog_item_id
+            && sha == context.media_sha256)
     }
 
     async fn verified_track_source(
@@ -2632,8 +2643,20 @@ impl SubtitlePostProcessHandler {
         Some(file.path)
     }
 
-    async fn load_media_context(&self, media_file_id: &str) -> Result<Option<LoadedMediaContext>> {
-        let Some(file) = self.db.verified_media_file(media_file_id).await? else {
+    async fn load_media_context(
+        &self,
+        media_file_id: &str,
+        search: bool,
+    ) -> Result<Option<LoadedMediaContext>> {
+        let input = if search {
+            self.db.subtitle_search_candidate(media_file_id).await?
+        } else {
+            self.db
+                .verified_media_file_revision(media_file_id)
+                .await?
+                .map(|(file, revision)| (file, revision.sha256()))
+        };
+        let Some((file, media_sha256)) = input else {
             return Ok(None);
         };
         let id = media_file_id.to_string();
@@ -2885,6 +2908,7 @@ impl SubtitlePostProcessHandler {
                 let year = year_i.and_then(|y| u16::try_from(y).ok());
 
                 Ok(Some(LoadedMediaContext {
+                    media_sha256,
                     catalog_item_id,
                     video_path,
                     media_kind: kind,
@@ -4243,7 +4267,10 @@ impl SubtitlePostProcessHandler {
             };
         };
 
-        let ctx_data = match self.load_media_context(media_file_id).await {
+        let ctx_data = match self
+            .load_media_context(media_file_id, self.is_subtitle_search(job))
+            .await
+        {
             Ok(Some(v)) => v,
             Ok(None) => {
                 return JobOutcome::PermanentFail {
@@ -4380,7 +4407,7 @@ impl SubtitlePostProcessHandler {
         if !ctx.is_claim_active().await {
             return Self::claim_lost_outcome();
         }
-        if !self.verify_context(media_file_id, &ctx_data).await {
+        if !self.search_context_current(media_file_id, &ctx_data).await {
             return JobOutcome::Blocked {
                 reason: "media revision changed before subtitle recovery".into(),
             };
@@ -4411,7 +4438,7 @@ impl SubtitlePostProcessHandler {
         if !ctx.is_claim_active().await {
             return Self::claim_lost_outcome();
         }
-        if !self.verify_context(media_file_id, &ctx_data).await {
+        if !self.search_context_current(media_file_id, &ctx_data).await {
             return JobOutcome::Blocked {
                 reason: "media revision changed during subtitle recovery".into(),
             };
@@ -4445,14 +4472,14 @@ impl SubtitlePostProcessHandler {
             )
         } else {
             let tracks =
-                probe_embedded_tracks_cached(&self.db, media_file_id, &ctx_data.video_path)
+                probe_embedded_tracks_for_search(&self.db, media_file_id, &ctx_data.video_path)
                     .await
                     .map(|probe| probe.tracks)
                     .unwrap_or_default();
             (&[][..], tracks)
         };
 
-        // Reconcile disk sidecars into subtitle_tracks after recovery.
+        // Account for local subtitles without mutating track ownership during a search.
         let path_for_scan = ctx_data.video_path.clone();
         let disk_sidecars =
             tokio::task::spawn_blocking(move || discover_all_sidecars(&path_for_scan))
@@ -4465,56 +4492,21 @@ impl SubtitlePostProcessHandler {
         if !ctx.is_claim_active().await {
             return Self::claim_lost_outcome();
         }
-        if !self.verify_context(media_file_id, &ctx_data).await {
+        if !self.search_context_current(media_file_id, &ctx_data).await {
             return JobOutcome::Blocked {
                 reason: "media revision changed during sidecar scan".into(),
             };
         }
-        for sc in &disk_sidecars {
-            let path_s = sc.path.to_string_lossy().to_string();
-            let lang = sc.language.clone().unwrap_or_else(|| "und".to_string());
-            let id = format!(
-                "{media_file_id}:{}",
-                sc.path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("sub")
-            );
-            let sz = std::fs::metadata(&sc.path)
-                .map(|m| m.len() as i64)
-                .unwrap_or(0);
-            let _ = upsert_subtitle_track(
-                &self.db,
-                &SubtitleTrackRow {
-                    id,
-                    media_file_id: media_file_id.clone(),
-                    catalog_item_id: ctx_data.catalog_item_id.clone(),
-                    path: path_s,
-                    language: lang,
-                    format: sc.format.as_str().to_string(),
-                    forced: sc.forced,
-                    hearing_impaired: sc.hearing_impaired,
-                    provider: Some("disk".into()),
-                    provider_sub_id: None,
-                    release_name: None,
-                    score: None,
-                    hash_matched: false,
-                    synced: false,
-                    sync_engine: "none".into(),
-                    sync_offset_ms: None,
-                    sync_error: None,
-                    size_bytes: sz,
-                    sha256: None,
-                    created_at: now,
-                    updated_at: now,
-                },
-            )
-            .await;
-        }
-
-        let sidecars = list_subtitle_tracks_for_file(&self.db, media_file_id)
+        let stored = list_subtitle_tracks_for_file(&self.db, media_file_id)
             .await
             .unwrap_or_default();
+        let sidecars = merge_sidecar_rows(
+            media_file_id,
+            &ctx_data.catalog_item_id,
+            &disk_sidecars,
+            &stored,
+            now,
+        );
         let is_movie = matches!(ctx_data.media_kind, MediaKind::Movie);
         let mut wanted = dedupe_wanted_slots(evaluate_profile_for_file(
             &profile,
@@ -4593,6 +4585,11 @@ impl SubtitlePostProcessHandler {
                 }))
                 .await;
 
+            if !self.search_context_current(media_file_id, &ctx_data).await {
+                return JobOutcome::Blocked {
+                    reason: "media revision changed before subtitle search".into(),
+                };
+            }
             let q = SubtitleSearchQuery {
                 media_file_id: media_file_id.clone(),
                 catalog_item_id: ctx_data.catalog_item_id.clone(),
@@ -6208,8 +6205,23 @@ impl PostProcessJobHandler for SubtitlePostProcessHandler {
         2
     }
 
+    fn is_subtitle_search(&self, job: &PostProcessJobRecord) -> bool {
+        matches!(
+            job.parsed_kind(),
+            PostProcessJobKind::SubtitleFetch | PostProcessJobKind::SubtitleUpgradeSweep
+        ) && !Self::is_manual_action(job)
+            && job.detail_json.get("recipe").is_none()
+            && job.detail_json.get("_recipe_state").is_none()
+            && matches!(job.stage_provenance(), Ok(None))
+    }
+
     fn timeout_for(&self, job: &PostProcessJobRecord) -> Duration {
-        if job.detail_json["action"] == "transcribe_audio" {
+        if self.is_subtitle_search(job) {
+            // A successful download or an interrupted install can now require a
+            // full movie verification inside execute(). Provider timeouts still
+            // apply independently and the worker renews the lease throughout.
+            self.default_timeout() + Duration::from_secs(4 * 60 * 60)
+        } else if job.detail_json["action"] == "transcribe_audio" {
             // The two worker slots can share one Whisper slot. Include time
             // spent waiting behind the other transcript plus publication.
             Duration::from_secs(2 * (900 + 14_400) + 600)
@@ -6810,7 +6822,7 @@ echo changed > "$2""#,
         );
 
         let ctx_loaded = handler
-            .load_media_context("mf-tv-1")
+            .load_media_context("mf-tv-1", false)
             .await
             .unwrap()
             .unwrap();
@@ -7170,6 +7182,13 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         )
         .await
         .unwrap();
+
+        // Cold restart: the import's watched digest is gone. Neither the
+        // first provider failure nor a successful empty retry may hash a video.
+        drop(db);
+        let db = Database::open(&dir.path().join("subs_cooldown.db")).unwrap();
+        crate::subtitle_module::deny_individual_checks(&db);
+        assert!(db.verified_media_file("mf-mv-1").await.is_err());
 
         let hits = Arc::new(AtomicUsize::new(0));
         let fail_mode = Arc::new(AtomicBool::new(true));
@@ -9588,15 +9607,27 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         let handler =
             SubtitlePostProcessHandler::new(db, Vec::new(), sync_engine, admission, "ffmpeg");
 
-        let ctx_a = handler.load_media_context("mf-a").await.unwrap().unwrap();
+        let ctx_a = handler
+            .load_media_context("mf-a", false)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ctx_a.season, Some(3));
         assert_eq!(ctx_a.episode, Some(7));
 
-        let ctx_b = handler.load_media_context("mf-b").await.unwrap().unwrap();
+        let ctx_b = handler
+            .load_media_context("mf-b", false)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ctx_b.season, Some(1));
         assert_eq!(ctx_b.episode, Some(4));
 
-        let ctx_c = handler.load_media_context("mf-c").await.unwrap().unwrap();
+        let ctx_c = handler
+            .load_media_context("mf-c", false)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ctx_c.season, Some(2));
         assert_eq!(ctx_c.episode, Some(11));
     }
@@ -9762,7 +9793,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             SubtitlePostProcessHandler::new(db, Vec::new(), sync_engine, admission, "ffmpeg");
 
         let pack = handler
-            .load_media_context("mf-pack")
+            .load_media_context("mf-pack", false)
             .await
             .unwrap()
             .unwrap();
@@ -9770,7 +9801,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         assert_eq!(pack.episode, None);
 
         let conflict = handler
-            .load_media_context("mf-conflict")
+            .load_media_context("mf-conflict", false)
             .await
             .unwrap()
             .unwrap();
@@ -9778,7 +9809,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         assert_eq!(conflict.episode, None);
 
         let missing_detail = handler
-            .load_media_context("mf-missing-detail")
+            .load_media_context("mf-missing-detail", false)
             .await
             .unwrap()
             .unwrap();
@@ -9786,7 +9817,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         assert_eq!(missing_detail.episode, None);
 
         let legacy_ok = handler
-            .load_media_context("mf-legacy-ok")
+            .load_media_context("mf-legacy-ok", false)
             .await
             .unwrap()
             .unwrap();
@@ -9794,7 +9825,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         assert_eq!(legacy_ok.episode, Some(8));
 
         let legacy_pack = handler
-            .load_media_context("mf-legacy-pack")
+            .load_media_context("mf-legacy-pack", false)
             .await
             .unwrap()
             .unwrap();
@@ -9802,7 +9833,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         assert_eq!(legacy_pack.episode, None);
 
         let legacy_taken = handler
-            .load_media_context("mf-legacy-taken")
+            .load_media_context("mf-legacy-taken", false)
             .await
             .unwrap()
             .unwrap();
@@ -9810,7 +9841,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         assert_eq!(legacy_taken.episode, None);
 
         assert!(handler
-            .load_media_context("mf-nonexistent")
+            .load_media_context("mf-nonexistent", false)
             .await
             .unwrap()
             .is_none());
@@ -10005,6 +10036,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
         )
         .with_auto_live_check(Arc::new(move || auto_live_flag.load(Ordering::SeqCst)));
 
+        let install_admission = admission.clone();
         let worker = PostProcessWorker::new(
             db.clone(),
             PostProcessWorkerConfig::default(),
@@ -10166,10 +10198,26 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             .unwrap()
             .is_none());
 
-        // 5. Re-enabling auto_live allows a previously skipped auto fetch to run and publish.
+        // 5. A valid provider result still needs byte verification before installation.
+        crate::subtitle_module::deny_individual_checks(&db);
         gate_downloads.store(false, Ordering::SeqCst);
         auto_live.store(true, Ordering::SeqCst);
         auto_fetch.force_requeue = true;
+        worker.enqueue(&auto_fetch).await.unwrap();
+        assert!(worker.process_once(&cancel).await.unwrap());
+        let without_proof = get_postprocess_job(&db, "bazarr:fetch:mf-auto")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(without_proof.status, PostProcessJobStatus::Blocked);
+        assert!(without_proof
+            .last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("before sidecar write"));
+        assert!(!auto_sidecar.exists());
+
+        db.set_byte_verification_admission(Arc::new(install_admission));
         worker.enqueue(&auto_fetch).await.unwrap();
         assert!(worker.process_once(&cancel).await.unwrap());
         let done_active = get_postprocess_job(&db, "bazarr:fetch:mf-auto")

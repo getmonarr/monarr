@@ -163,10 +163,107 @@ pub(crate) struct CachedGlobeSnapshot {
     pub(crate) raw_json: Bytes,
 }
 
+// A display join key, never authorization. Telemetry updates keep it stable.
+// A different client, generation, owner, category, file or path invalidates it.
+pub(crate) fn badge_key(row: &TransferInfo) -> Option<String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use monarr_core::{contains_ownership_tag, TransferBackendKind, TransferState};
+    use sha2::{Digest, Sha256};
+
+    if row.backend != TransferBackendKind::Qbittorrent
+        || row.progress != 1.0
+        || row.total_bytes == 0
+        || row.amount_left.is_some_and(|n| n != 0)
+        || row.has_metadata == Some(false)
+        || !(matches!(
+            row.state,
+            TransferState::Seeding | TransferState::Completed | TransferState::Paused
+        ) || row.client_state.as_deref() == Some("queuedUP"))
+        || row
+            .client_state
+            .as_deref()
+            .is_some_and(|s| s.ends_with("DL"))
+    {
+        return None;
+    }
+    let mut tags = row.tags.iter().collect::<Vec<_>>();
+    tags.sort_unstable();
+    let identity = serde_json::to_vec(&(
+        &row.instance_id,
+        &row.id,
+        &row.info_hash,
+        &row.info_hash_v2,
+        row.added_at,
+        row.completed_at,
+        &row.category,
+        tags,
+        &row.save_path,
+        &row.content_path,
+        row.total_bytes,
+        &row.files,
+    ))
+    .ok()?;
+    let key = URL_SAFE_NO_PAD.encode(&Sha256::digest(identity)[..16]);
+    if row.tags.iter().any(|t| contains_ownership_tag(t)) {
+        Some(format!("own-{key}"))
+    } else {
+        Some(format!("lib-{key}"))
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct QueueRow<'a> {
+    #[serde(flatten)]
+    row: &'a TransferInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    badge_key: Option<String>,
+}
+
+impl<'a> From<&'a TransferInfo> for QueueRow<'a> {
+    fn from(row: &'a TransferInfo) -> Self {
+        Self {
+            row,
+            badge_key: badge_key(row),
+        }
+    }
+}
+
+#[derive(serde::Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum BadgeScope {
+    Owned,
+    Library,
+}
+
+type Marks = HashMap<String, Value>;
+
 pub(crate) struct CachedTransfers {
     pub(crate) items: Arc<Vec<TransferInfo>>,
+    badges: OnceCell<Arc<Marks>>,
     // Summary, metrics and paginated requests only need the typed snapshot.
     raw_json: OnceCell<Arc<Bytes>>,
+}
+
+async fn collect_badges(st: &WebAppState, candidates: &[(String, &TransferInfo)]) -> Marks {
+    let mut rows = candidates
+        .iter()
+        .map(|(_, r)| (*r).clone())
+        .collect::<Vec<_>>();
+    st.control.annotate_transfer_rows(&mut rows).await;
+    candidates
+        .iter()
+        .zip(rows)
+        .map(|((key, _), row)| {
+            (
+                key.clone(),
+                json!({
+                        "badge_key": key,
+                        "monarr_verified": row.monarr_verified,
+                        "monarr_import_pending": row.monarr_import_pending,
+                }),
+            )
+        })
+        .collect()
 }
 
 struct CachedGuardianAudit {
@@ -211,6 +308,7 @@ pub(crate) struct WebReadCache {
     status_json: SingleFlightCache<Bytes>,
     onboarding_status_json: SingleFlightCache<Bytes>,
     transfers_unified: SingleFlightCache<CachedTransfers>,
+    library_badges: SingleFlightCache<Marks>,
     library_all: SingleFlightCache<Vec<CatalogItem>>,
     library_full_json: SingleFlightCache<Bytes>,
     sonarr_series_all: SingleFlightCache<Bytes>,
@@ -236,6 +334,7 @@ impl WebReadCache {
             status_json: SingleFlightCache::new(Duration::from_secs(4)),
             onboarding_status_json: SingleFlightCache::new(Duration::from_secs(5)),
             transfers_unified: SingleFlightCache::new(Duration::from_secs(4)),
+            library_badges: SingleFlightCache::new(Duration::from_secs(4)),
             library_all: SingleFlightCache::new(Duration::from_secs(5)),
             library_full_json: SingleFlightCache::new(Duration::from_secs(5)),
             sonarr_series_all: SingleFlightCache::new(Duration::from_secs(8)),
@@ -326,10 +425,12 @@ impl WebReadCache {
     async fn get_transfers_cached(&self, st: &WebAppState) -> Result<Arc<CachedTransfers>> {
         self.transfers_unified
             .get_or_fetch(|| async {
-                let _permit = self.acquire_heavy().await?;
+                // The single-flight lock bounds the lightweight queue fetch.
+                // It must not queue behind a library scan or a badge lookup.
                 let list = st.control.list_transfers().await?;
                 Ok(CachedTransfers {
                     items: Arc::new(list),
+                    badges: OnceCell::new(),
                     raw_json: OnceCell::new(),
                 })
             })
@@ -344,16 +445,15 @@ impl WebReadCache {
     pub(crate) async fn get_transfers_full_json(&self, st: &WebAppState) -> Result<Arc<Bytes>> {
         #[derive(Serialize)]
         struct TransfersPayload<'a> {
-            transfers: &'a [TransferInfo],
+            transfers: Vec<QueueRow<'a>>,
             total: usize,
         }
         let cached = self.get_transfers_cached(st).await?;
         let raw = cached
             .raw_json
             .get_or_try_init(|| async {
-                let _permit = self.acquire_heavy().await?;
                 serde_json::to_vec(&TransfersPayload {
-                    transfers: cached.items.as_slice(),
+                    transfers: cached.items.iter().map(QueueRow::from).collect(),
                     total: cached.items.len(),
                 })
                 .map(|v| Arc::new(Bytes::from(v)))
@@ -361,6 +461,48 @@ impl WebReadCache {
             })
             .await?;
         Ok(Arc::clone(raw))
+    }
+
+    // File matching can outlive a list snapshot. Bound it across subscribers,
+    // independently of both the base list and the short-lived import statuses.
+    pub(crate) async fn get_transfer_badges_json(
+        &self,
+        st: &WebAppState,
+        scope: Option<BadgeScope>,
+    ) -> Result<Arc<Bytes>> {
+        let cached = self.get_transfers_cached(st).await?;
+        let mut owned = Vec::new();
+        let mut library = Vec::new();
+        for row in cached.items.iter() {
+            let Some(key) = badge_key(row) else { continue };
+            if key.starts_with("lib-") {
+                if scope != Some(BadgeScope::Owned) {
+                    library.push((key, row));
+                }
+            } else if scope != Some(BadgeScope::Library) {
+                owned.push((key, row));
+            }
+        }
+        let mut badges = Vec::with_capacity(owned.len() + library.len());
+        if !owned.is_empty() {
+            let marks = cached
+                .badges
+                .get_or_init(|| async { Arc::new(collect_badges(st, &owned).await) })
+                .await;
+            badges.extend(marks.values().cloned());
+        }
+        if !library.is_empty() {
+            let marks = self
+                .library_badges
+                .get_or_fetch(|| async { Ok(collect_badges(st, &library).await) })
+                .await?;
+            // Rejoin against this caller's visible rows; never return a removed
+            // torrent, superseded generation or restricted item from another list.
+            badges.extend(library.iter().filter_map(|(k, _)| marks.get(k).cloned()));
+        }
+        serde_json::to_vec(&json!({ "badges": badges }))
+            .map(|v| Arc::new(Bytes::from(v)))
+            .map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     pub(crate) async fn get_library_all(&self, st: &WebAppState) -> Result<Arc<Vec<CatalogItem>>> {
@@ -774,6 +916,7 @@ impl WebReadCache {
 
     pub(crate) async fn invalidate_transfers(&self) {
         self.transfers_unified.invalidate().await;
+        self.library_badges.invalidate().await;
         self.sonarr_queue.invalidate().await;
         self.radarr_queue.invalidate().await;
         self.activity_queue.invalidate().await;
@@ -1261,6 +1404,7 @@ mod tests {
             .get_or_fetch(|| async {
                 Ok(CachedTransfers {
                     items: Arc::new(Vec::new()),
+                    badges: OnceCell::new(),
                     raw_json: OnceCell::new_with(Some(Arc::new(Bytes::from_static(
                         b"transfers-v1",
                     )))),
@@ -1326,6 +1470,7 @@ mod tests {
             .get_or_fetch(|| async {
                 Ok(CachedTransfers {
                     items: Arc::new(Vec::new()),
+                    badges: OnceCell::new(),
                     raw_json: OnceCell::new_with(Some(Arc::new(Bytes::from_static(
                         b"transfers-v2",
                     )))),

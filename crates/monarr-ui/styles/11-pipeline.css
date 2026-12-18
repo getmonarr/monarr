@@ -225,6 +225,17 @@
 .queue-progress .flex > span { min-width:6ch; text-align:right; }
 .queue-number { text-align:right; }
 .vscroll-table .muted { color:var(--ink-3); }
+.queue-proof { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; flex:none; font-size:var(--text-xs); }
+.queue-proof:not(.monarr-verified), .queue-job, .queue-proof-detail { color:var(--ink-2); }
+.queue-proof.pending { color:var(--info-fg); }
+.queue-name .queue-proof, .queue-job { margin-left:auto; }
+.queue-job, .queue-more { font-size:var(--text-xs); cursor:help; border-bottom:1px dotted; }
+.queue-tags > .flex { container:tag-list / inline-size; }
+.queue-more { display:none; }
+@container tag-list (max-width:13rem) {
+  .queue-tags .trunc:not(:first-child) { display:none; }
+  .queue-more { display:inline; }
+}
 .queue-tags .trunc { background:var(--bg-elevated); padding:2px 5px; font-size:var(--text-xs); border-radius:3px; }
 @media (min-width:901px) {
   .queue-workspace:has(.queue-totals) { height:max(420px,calc(100dvh - 255px - var(--notice-space,0px))); }

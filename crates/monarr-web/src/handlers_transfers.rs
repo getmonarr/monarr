@@ -1,5 +1,6 @@
 //! Transfer, indexer, search URL cache, guardian, cross-seed, and racer REST handlers.
 
+use crate::cache::QueueRow;
 use crate::middleware::{
     bytes_json_response, check_auth, json_control_result, json_err, monarr_err_response,
     parse_optional_json_body, INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
@@ -396,6 +397,26 @@ pub(crate) async fn api_search(
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct BadgeParams {
+    scope: Option<crate::cache::BadgeScope>,
+}
+
+pub(crate) async fn api_transfer_badges(
+    Query(params): Query<BadgeParams>,
+    State(st): State<WebAppState>,
+    Extension(cache): Extension<Arc<WebReadCache>>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&st.cfg, &headers) {
+        return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    match cache.get_transfer_badges_json(&st, params.scope).await {
+        Ok(bytes) => bytes_json_response((*bytes).clone()),
+        Err(e) => monarr_err_response(&e),
+    }
+}
+
 pub(crate) async fn api_transfers_list(
     State(st): State<WebAppState>,
     Extension(cache): Extension<Arc<WebReadCache>>,
@@ -534,7 +555,7 @@ pub(crate) async fn api_transfers_list(
     let clamped_limit = p.limit.map(|lim| lim.clamp(1, 500));
     #[derive(Serialize)]
     struct TransfersSlicePayload<'a> {
-        transfers: Vec<&'a TransferInfo>,
+        transfers: Vec<QueueRow<'a>>,
         total: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         offset: Option<usize>,
@@ -550,7 +571,7 @@ pub(crate) async fn api_transfers_list(
             None => iter.collect(),
         };
         Json(TransfersSlicePayload {
-            transfers: paged,
+            transfers: paged.into_iter().map(QueueRow::from).collect(),
             total,
             offset: Some(offset),
             limit: clamped_limit,
@@ -558,7 +579,7 @@ pub(crate) async fn api_transfers_list(
         .into_response()
     } else {
         Json(TransfersSlicePayload {
-            transfers: matched,
+            transfers: matched.into_iter().map(QueueRow::from).collect(),
             total,
             offset: None,
             limit: None,

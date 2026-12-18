@@ -2,6 +2,101 @@
 use super::*;
 use std::cmp::{Ordering, Reverse};
 
+// These identify individual submissions, not groups of downloads. Preserve
+// ordinary user tags such as "monarr-kids" and the exact marker for search.
+fn job_tag(tag: &str) -> bool {
+    let Some(id) = tag.strip_prefix("monarr-") else {
+        return false;
+    };
+    if let Some(hex) = id.strip_prefix("handoff-") {
+        return hex.len() == 32 && hex.bytes().all(|c| c.is_ascii_hexdigit());
+    }
+    if let Some(seq) = id.strip_prefix("xseed-") {
+        return seq.split_once('-').is_some_and(|(time, n)| {
+            !time.is_empty()
+                && !n.is_empty()
+                && time.bytes().chain(n.bytes()).all(|c| c.is_ascii_digit())
+        });
+    }
+    let uuid = id.strip_prefix("manual-").unwrap_or(id);
+    uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Verification {
+    Loading,
+    Verified,
+    TagOnly,
+    DownloadPending,
+    ImportPending,
+    Unverified,
+    Unavailable,
+}
+
+impl Verification {
+    pub(super) fn from_value(row: &Value) -> Self {
+        if verification::flag(row) == Some(true) {
+            Self::Verified
+        } else if b_field(row, &["monarr_import_pending"]) {
+            Self::ImportPending
+        } else if verification::tagged(row) {
+            Self::TagOnly
+        } else if s_field(row, &["backend", "client"]) != "qbittorrent" {
+            Self::Unavailable
+        } else if norm_pct(f_field(row, &["progress"])) < 100.
+            && arr_field(row, &["tags"])
+                .iter()
+                .filter_map(Value::as_str)
+                .any(job_tag)
+            && matches!(
+                s_field(row, &["state"]),
+                "downloading" | "queued" | "fetching_metadata" | "checking"
+            )
+        {
+            Self::DownloadPending
+        } else {
+            Self::Unverified
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::Loading => "Checking the current verification status.",
+            Self::Verified => "Monarr Verified · All selected media files match their recorded checksums.",
+            Self::TagOnly => "The client has a prior verification tag. Monarr cannot confirm it for this transfer now.",
+            Self::DownloadPending => "Verification is pending until the download completes.",
+            Self::ImportPending => "Download complete. Library import and verification are still pending.",
+            Self::Unverified => "No current verification for this transfer. This does not indicate file damage.",
+            Self::Unavailable => "",
+        }
+    }
+
+    pub(super) fn badge(self) -> Option<AnyView> {
+        let (class, icon, label) = match self {
+            Self::Loading => ("queue-proof pending", IconKind::Clock, "Verifying"),
+            Self::Verified => (
+                "queue-proof monarr-verified",
+                IconKind::Verified,
+                "Verified",
+            ),
+            Self::TagOnly => ("queue-proof", IconKind::Info, "Tag only"),
+            Self::DownloadPending => ("queue-proof pending", IconKind::Clock, "Pending"),
+            Self::ImportPending => ("queue-proof pending", IconKind::Clock, "Import pending"),
+            Self::Unverified => ("queue-proof", IconKind::Help, "Unverified"),
+            Self::Unavailable => return None,
+        };
+        Some(d::span_kids_title(
+            class,
+            self.description().into(),
+            vec![sk::icon(icon, 15), d::span_t("", label.into())],
+        ))
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct TransferRow {
     pub(super) key: String,
@@ -15,7 +110,8 @@ pub(super) struct TransferRow {
     pub(super) instance_id: String,
     pub(super) category: String,
     pub(super) tags: Vec<String>,
-    pub(super) monarr_verified: Option<bool>,
+    pub(super) badge_key: String,
+    pub(super) verification: Verification,
     pub(super) is_private: bool,
     pub(super) pct: f64,
     pub(super) dl: u64,
@@ -65,7 +161,12 @@ impl TransferRow {
             backend: s_field(t, &["backend", "client"]).to_string(),
             instance_id: client.to_string(),
             category: s_field(t, &["category"]).to_string(),
-            monarr_verified: verification::flag(t),
+            badge_key: s_field(t, &["badge_key"]).to_string(),
+            verification: if s_field(t, &["badge_key"]).is_empty() {
+                Verification::from_value(t)
+            } else {
+                Verification::Loading
+            },
             tags: arr_field(t, &["tags"])
                 .iter()
                 .filter_map(Value::as_str)
@@ -121,11 +222,19 @@ impl TransferRow {
             .filter(|&n| n > 0)
     }
 
-    pub(super) fn visible_tags(&self) -> impl Iterator<Item = &str> {
+    fn tag_labels(&self) -> impl Iterator<Item = &str> {
         self.tags
             .iter()
             .map(String::as_str)
-            .filter(|tag| !tag.is_empty() && !verification::is_tag(tag))
+            .filter(|tag| !tag.trim().is_empty() && !verification::is_tag(tag))
+    }
+
+    pub(super) fn visible_tags(&self) -> impl Iterator<Item = &str> {
+        self.tag_labels().filter(|tag| !job_tag(tag))
+    }
+
+    pub(super) fn jobs(&self) -> impl Iterator<Item = &str> {
+        self.tag_labels().filter(|tag| job_tag(tag))
     }
 
     fn activity(&self) -> (u8, Reverse<u64>) {
@@ -232,6 +341,7 @@ pub(super) fn cell_text(r: &TransferRow, col: &str) -> String {
         "up" => fmt_speed(r.ul),
         "eta" => r.eta().map(fmt_duration).unwrap_or_default(),
         "ratio" => fmt_fixed2(r.ratio),
+        "category" if r.category.trim().is_empty() => "Uncategorized".into(),
         "category" => r.category.clone(),
         "tags" => r.visible_tags().collect::<Vec<_>>().join(", "),
         "tracker" => r.tracker.clone(),
@@ -267,6 +377,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_labels_remain_readable_without_losing_submission_ids() {
+        let job = "monarr-99999999-1234-4000-9000-111111111111";
+        let row = TransferRow::from_value(&json!({
+            "tags": [job, "ptp-native", "monarr-kids", "cross-seed"], "category": "cross-seed"
+        }));
+        assert_eq!(cell_text(&row, "category"), "cross-seed");
+        assert_eq!(
+            cell_text(&row, "tags"),
+            "ptp-native, monarr-kids, cross-seed"
+        );
+        assert_eq!(row.jobs().collect::<Vec<_>>(), [job]);
+        assert_eq!(row.tags[0], job);
+        assert!(job_tag(
+            "monarr-manual-99999999-1234-4000-9000-111111111111"
+        ));
+        assert!(job_tag("monarr-handoff-0123456789abcdef0123456789abcdef"));
+        assert!(job_tag("monarr-xseed-1720000000000000000-10"));
+        assert!(!job_tag("monarr-xseed-2026-special"));
+        assert!(!job_tag("monarr-99999999-1234-4000-9000-11111111111z"));
+        assert_eq!(
+            cell_text(&TransferRow::from_value(&json!({})), "category"),
+            "Uncategorized"
+        );
+    }
+
+    #[test]
+    fn completed_transfers_need_server_evidence_for_import_and_verification() {
+        let mut row = json!({
+            "backend": "qbittorrent", "state": "downloading", "progress": 0.8,
+            "tags": ["monarr-99999999-1234-4000-9000-111111111111"]
+        });
+        assert_eq!(
+            Verification::from_value(&row),
+            Verification::DownloadPending
+        );
+        row["state"] = json!("seeding");
+        row["progress"] = json!(1);
+        row["monarr_verified"] = json!(false);
+        assert_eq!(Verification::from_value(&row), Verification::Unverified);
+        row["monarr_import_pending"] = json!(true);
+        assert_eq!(Verification::from_value(&row), Verification::ImportPending);
+        row["monarr_import_pending"] = json!(false);
+        row["tags"] = json!(["✓ Monarr Verified"]);
+        assert_eq!(Verification::from_value(&row), Verification::TagOnly);
+        row["monarr_verified"] = json!(true);
+        assert_eq!(Verification::from_value(&row), Verification::Verified);
+    }
+
+    #[test]
     fn swarm_and_limits_distinguish_missing_zero_and_unlimited() {
         let r = TransferRow::from_value(&json!({
             "num_seeds": 0, "num_complete": 15, "num_leechs": -1, "num_incomplete": null,
@@ -283,7 +442,7 @@ mod tests {
             assert_eq!(cell_text(&r, key), "—");
         }
         assert_eq!(cell_text(&r, "tags"), "tv, archive");
-        assert_eq!(r.monarr_verified, None);
+        assert_eq!(r.verification, Verification::TagOnly);
     }
 
     #[test]

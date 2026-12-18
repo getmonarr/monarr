@@ -33,26 +33,41 @@ fn cell(row: &TransferRow, id: &'static str) -> AnyView {
                     vec![sk::icon(IconKind::Lock, 13)],
                 ));
             }
-            icons.extend(verification::item_badge(
-                row.monarr_verified,
-                row.tags.iter().any(|tag| verification::is_tag(tag)),
-            ));
             icons.push(d::span_t("trunc sensitive-text", text));
+            icons.extend(row.verification.badge());
             d::el("flex g-6", icons)
         }
         "tags" => {
             class = "queue-tags sensitive-text";
-            d::el(
-                "flex g-6",
-                row.visible_tags()
-                    .filter(|tag| show_badge(tag))
-                    .map(|tag| d::span_t("trunc", tag.into()))
-                    .collect(),
-            )
+            let mut labels = row
+                .visible_tags()
+                .map(|tag| d::span_t("trunc", tag.into()))
+                .collect::<Vec<_>>();
+            if labels.len() > 1 {
+                labels.push(d::span_t(
+                    "queue-more",
+                    crate::api::sbuf!("+", labels.len() - 1),
+                ));
+            }
+            let mut has_job = false;
+            for job in row.jobs() {
+                has_job = true;
+                if title == "—" {
+                    title.clear();
+                } else {
+                    title.push('\n');
+                }
+                title.push_str("Job ID · ");
+                title.push_str(job);
+            }
+            if has_job {
+                labels.push(d::span_t("queue-job", "ID".into()));
+            }
+            d::el("flex g-6", labels)
         }
-        "category" if !show_badge(&row.category) => {
+        "category" if row.category.trim().is_empty() => {
             class = "muted";
-            d::text("—")
+            d::span_t("", text)
         }
         "state" => {
             class = "queue-state";
@@ -209,6 +224,21 @@ impl Queue {
                         "queue-full-name sensitive-text",
                         row.name.clone(),
                     )];
+                    if !row.verification.description().is_empty() {
+                        fields.push(d::span_t(
+                            "queue-proof-detail",
+                            row.verification.description().into(),
+                        ));
+                    }
+                    for job in row.jobs() {
+                        fields.push(d::el(
+                            "queue-stat",
+                            vec![
+                                d::span_t("", "Job ID".into()),
+                                d::span_t("sensitive-text mono", job.into()),
+                            ],
+                        ));
+                    }
                     for id in [
                         "size",
                         "downloaded",

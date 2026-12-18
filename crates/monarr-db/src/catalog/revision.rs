@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 mod audit;
 mod recent;
+mod transfer_badges;
 pub(crate) use recent::Recent;
 
 #[derive(Clone)]
@@ -111,6 +112,15 @@ impl Drop for CallerCancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
+}
+
+// Badge checks are bounded stat/identity comparisons. They must not wait
+// behind full movie hashes or grant admission to any byte-reading mode.
+fn badge_admission() -> Arc<dyn monarr_core::ByteVerificationAdmission> {
+    static GATE: std::sync::OnceLock<Arc<dyn monarr_core::ByteVerificationAdmission>> =
+        std::sync::OnceLock::new();
+    GATE.get_or_init(|| Arc::new(crate::actor::StandaloneByteVerifyGate::default()))
+        .clone()
 }
 
 async fn run_byte_verify_blocking<F, T>(
@@ -308,7 +318,7 @@ enum Check<'a> {
     Verified(&'a Revision),
     // Passive discovery and metadata listings only. Never primes Recent.
     Inventory(&'a Revision),
-    // Display only. Drift hides the badge without reading or updating a file.
+    // Metadata only. Drift hides the candidate without reading or updating a file.
     Badge(&'a Revision),
 }
 
@@ -782,6 +792,20 @@ impl Database {
         self.media_pages(ids, PageMode::Bulk).await
     }
 
+    /// Identify a subtitle search target by its current owner and exact persisted
+    /// stat token without hashing the video. The stored digest is a job identifier
+    /// only. Verify the media bytes independently before installing a sidecar.
+    pub async fn subtitle_search_candidate(
+        &self,
+        id: &str,
+    ) -> Result<Option<(MediaFileEntry, String)>> {
+        Ok(self
+            .check_media_page(vec![id.to_owned()], PageMode::Badge)
+            .await?
+            .pop()
+            .map(|(file, baseline, _)| (file, baseline.sha256())))
+    }
+
     /// For passive listings and prefiltering only. This can reuse a persisted
     /// identity stamp after restart. Reverify before authorizing work or I/O.
     pub async fn indexed_media_files(
@@ -882,8 +906,13 @@ impl Database {
         let recent = self.actor.recent_revisions.clone();
         let keep_handle = matches!(mode, PageMode::Open | PageMode::Playback);
         let interactive = keep_handle || matches!(mode, PageMode::Single);
+        let gate = if matches!(mode, PageMode::Badge) {
+            badge_admission()
+        } else {
+            self.byte_verify_admission_arc()
+        };
         let checked = run_byte_verify_blocking(
-            self.byte_verify_admission_arc(),
+            gate,
             interactive,
             move |cancelled| {
                 let mut checked = Vec::with_capacity(rows.len());
@@ -1034,9 +1063,15 @@ mod tests {
         for file in &files {
             assert_eq!(test_hooks::measure(&file.path), 0, "read unchanged file");
         }
-        // An inventory hit must not grant playback or create a verified proof.
+        // A subtitle retry after restart can match its job without hashing the
+        // video. Neither this lookup nor inventory can prime verified reads.
         let file = &files[100];
+        let (candidate, stored_sha) = db.subtitle_search_candidate(&file.id).await?.unwrap();
+        assert_eq!(candidate.catalog_item_id, file.catalog_item_id);
+        assert_eq!(candidate.path, file.path);
+        assert_eq!(test_hooks::measure(&file.path), 0);
         let (_, proof) = db.verified_media_file_revision(&file.id).await?.unwrap();
+        assert_eq!(stored_sha, proof.sha256());
         assert_eq!(test_hooks::measure(&file.path), 4096);
         assert!(db.open_verified_media_file(&file.id).await?.is_some());
         assert_eq!(test_hooks::measure(&file.path), 4096);
@@ -1047,6 +1082,7 @@ mod tests {
             .open(&file.path)?
             .set_modified(mtime)?;
         assert!(proof.check_current(file).is_err());
+        assert!(db.subtitle_search_candidate(&file.id).await?.is_none());
         assert_eq!(db.monarr_verified_files(&ids).await?.len(), 100);
         assert_eq!(test_hooks::measure(&file.path), 0);
         assert!(!db.catalog_item_has_identity_hold("scanned").await?);
@@ -1694,6 +1730,10 @@ mod tests {
             true,
         )
         .await?;
+        // Even with every hashing permit held, the metadata-only page
+        // can report the current badge without granting a verified open.
+        let badges = db.monarr_verified_files(std::slice::from_ref(&file.id)).await?;
+        assert!(file.is_monarr_verified(&badges));
         assert!(matches!(
             db.open_verified_media_file(&file.id).await,
             Err(MonarrError::Policy(_))

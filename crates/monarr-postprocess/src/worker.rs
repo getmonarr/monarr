@@ -673,6 +673,11 @@ pub trait PostProcessJobHandler: Send + Sync {
     fn defer_during_plex_streams(&self) -> bool {
         false
     }
+    /// Only discovery can use the stored file identity. The handler must
+    /// verify bytes before any installation or recovery.
+    fn is_subtitle_search(&self, _job: &PostProcessJobRecord) -> bool {
+        false
+    }
     /// A known external cooldown can only postpone work. It cannot grant
     /// access, publish anything or mark a job successful.
     async fn cooldown_before_verification(
@@ -2142,12 +2147,29 @@ impl PostProcessWorker {
         }
     }
 
-    async fn media_revision_available(&self, job: &PostProcessJobRecord) -> bool {
+    async fn media_revision_available(&self, job: &PostProcessJobRecord, search: bool) -> bool {
         let Some(id) = job.media_file_id.as_deref() else {
             return true;
         };
-        let Ok(Some(file)) = self.db.verified_media_file(id).await else {
-            return false;
+        let file = if search {
+            let Ok(Some((file, sha))) = self.db.subtitle_search_candidate(id).await else {
+                return false;
+            };
+            if let Some(pin) = job.detail_json.get("media_fingerprint") {
+                if pin["sha256"] != sha
+                    || pin["dev"] != file.dev
+                    || pin["ino"] != file.ino
+                    || pin["size_bytes"] != file.size_bytes
+                {
+                    return false;
+                }
+            }
+            file
+        } else {
+            let Ok(Some(file)) = self.db.verified_media_file(id).await else {
+                return false;
+            };
+            file
         };
         job.catalog_item_id
             .as_ref()
@@ -2240,7 +2262,8 @@ impl PostProcessWorker {
             }
         }
 
-        if !self.media_revision_available(&job).await {
+        let search = handler.is_subtitle_search(&job);
+        if !self.media_revision_available(&job, search).await {
             job_cancel.cancel();
             let _ = hb_handle.await;
             self.finalize_job_outcome(
@@ -2344,7 +2367,13 @@ impl PostProcessWorker {
                                         }
                                     }
                                 }
-                                let outcome = if !self.media_revision_available(&job).await {
+                                // Retries and empty searches must not hash the movie on exit.
+                                let discovery_only =
+                                    search && !ctx.installed_in_claim.load(Ordering::Acquire);
+                                let outcome = if !self
+                                    .media_revision_available(&job, discovery_only)
+                                    .await
+                                {
                                     JobOutcome::Blocked {
                                         reason: "media file revision changed during processing"
                                             .into(),

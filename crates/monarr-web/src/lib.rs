@@ -118,7 +118,7 @@ use crate::handlers_transfers::{
     api_indexers_delete, api_indexers_list, api_indexers_presets, api_indexers_sync,
     api_indexers_upsert, api_library_node_priority, api_racer_filter_delete,
     api_racer_filter_upsert, api_racer_filters_list, api_racer_status, api_search,
-    api_transfer_add, api_transfer_ban_peers, api_transfer_bindings, api_transfer_blocklist,
+    api_transfer_add, api_transfer_badges, api_transfer_ban_peers, api_transfer_bindings, api_transfer_blocklist,
     api_transfer_control, api_transfer_diagnose, api_transfer_file_priority, api_transfer_inspect,
     api_transfer_limits_get, api_transfer_limits_set, api_transfer_location, api_transfer_migrate,
     api_transfer_routing_get, api_transfer_routing_set, api_transfer_staging_receipt_restore,
@@ -352,6 +352,7 @@ fn build_router_with_telemetry_live_config_and_livetv(
             patch(api_buckets_update).delete(api_buckets_delete),
         )
         .route("/api/v1/transfers", get(api_transfers_list))
+        .route("/api/v1/transfers/badges", get(api_transfer_badges))
         .route(
             "/api/v1/transfers",
             post(api_transfer_add).layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),

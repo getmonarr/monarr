@@ -492,6 +492,9 @@ pub struct TransferInfo {
     /// Server-side projection only. Client input and saved snapshots cannot grant verification.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub monarr_verified: Option<bool>,
+    /// Display only. An owned download is complete but its library import is outstanding.
+    #[serde(default, skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub monarr_import_pending: bool,
     pub id: String,
     pub info_hash: String,
     pub name: String,
@@ -667,6 +670,7 @@ impl Default for TransferInfo {
             error_message: None,
             queue_position: None,
             monarr_verified: None,
+            monarr_import_pending: false,
             info_hash_v2: None,
         }
     }

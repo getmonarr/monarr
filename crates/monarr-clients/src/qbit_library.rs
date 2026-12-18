@@ -1,13 +1,19 @@
 //! Short-lived, read-only file listings for the library. A browser timeout
 //! must not cancel the one expensive request and make the next poll start over.
-//! Proof and mutation checks always fetch their own fresh manifests.
+//! Badge display may share recent manifests. Never cache verification verdicts
+//! or use a display manifest to authorize a mutation.
 use super::{QbitFileJson, QbittorrentBackend};
+use monarr_core::TransferInfo;
 use std::{
+    collections::{BTreeSet, HashMap, VecDeque},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use tokio::{sync::watch, time::Instant};
+use tokio::{
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 
 #[derive(serde::Deserialize)]
 pub struct LibraryManifest {
@@ -44,21 +50,180 @@ impl LibraryManifest {
 
 type Listing = Arc<Vec<LibraryManifest>>;
 type Reader = watch::Receiver<Option<(Instant, Listing)>>;
+type ManifestValue = Option<(Instant, Arc<TransferInfo>)>;
+const MANIFEST_PAGE: usize = 64;
 
-#[derive(Clone, Default)]
-pub(super) struct Inventory(Arc<Mutex<Option<Reader>>>);
+#[derive(Default)]
+struct ManifestSlots {
+    readers: HashMap<String, watch::Receiver<ManifestValue>>,
+    pending: VecDeque<(String, watch::Sender<ManifestValue>)>,
+}
+
+struct ManifestCache {
+    slots: Mutex<ManifestSlots>,
+    workers: Arc<Semaphore>,
+    ttl: Duration,
+}
+
+impl ManifestCache {
+    fn new(workers: usize, ttl: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            slots: Mutex::default(),
+            workers: Arc::new(Semaphore::new(workers)),
+            ttl,
+        })
+    }
+
+    fn slots(&self) -> MutexGuard<'_, ManifestSlots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn read(
+        self: &Arc<Self>,
+        qb: &QbittorrentBackend,
+        hashes: &[String],
+    ) -> Vec<TransferInfo> {
+        let hashes: BTreeSet<_> = hashes
+            .iter()
+            .filter(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        let mut readers = Vec::with_capacity(hashes.len());
+        {
+            let mut slots = self.slots();
+            let ManifestSlots {
+                readers: known,
+                pending,
+            } = &mut *slots;
+            let now = Instant::now();
+            known.retain(|_, rx| match rx.borrow().as_ref() {
+                Some((expires, _)) => *expires > now,
+                None => rx.has_changed().is_ok(),
+            });
+            for hash in hashes {
+                let reader = known.entry(hash.clone()).or_insert_with(|| {
+                    let (tx, rx) = watch::channel(None);
+                    pending.push_back((hash.clone(), tx));
+                    rx
+                });
+                readers.push((hash, reader.clone()));
+            }
+            // Detached workers keep warming the cache after a cancelled poll.
+            // Even a fleet-wide refresh queues only one entry per missing hash.
+            for _ in 0..pending.len().div_ceil(MANIFEST_PAGE) {
+                let Ok(permit) = self.workers.clone().try_acquire_owned() else {
+                    break;
+                };
+                tokio::spawn(self.clone().drain(qb.clone(), permit));
+            }
+        }
+        futures::future::join_all(readers.iter_mut().map(|(_, rx)| async move {
+            let _ = rx.wait_for(Option::is_some).await;
+        }))
+        .await;
+
+        // Invalidation removes pending work and detaches all in-flight readers.
+        // Recheck channel identity before using even a successful response.
+        let current = {
+            let slots = self.slots();
+            let now = Instant::now();
+            readers
+                .into_iter()
+                .filter_map(|(hash, rx)| {
+                    if !slots.readers.get(&hash)?.same_channel(&rx) {
+                        return None;
+                    }
+                    let value = rx.borrow();
+                    let (expires, row) = value.as_ref()?;
+                    (*expires > now).then(|| row.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        current.into_iter().map(|row| (*row).clone()).collect()
+    }
+
+    async fn drain(self: Arc<Self>, qb: QbittorrentBackend, permit: OwnedSemaphorePermit) {
+        loop {
+            let batch = {
+                let mut slots = self.slots();
+                let count = slots.pending.len().min(MANIFEST_PAGE);
+                if count == 0 {
+                    // Release under the enqueue lock. A new caller must see
+                    // either this worker or its available permit.
+                    drop(permit);
+                    return;
+                }
+                slots.pending.drain(..count).collect::<Vec<_>>()
+            };
+            let hashes = batch.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>();
+            // The deadline covers only this page's I/O, never the time spent
+            // waiting for earlier pages of a large inventory to finish.
+            let Ok(Ok(rows)) =
+                tokio::time::timeout(Duration::from_secs(12), qb.library_manifests(&hashes)).await
+            else {
+                continue;
+            };
+            let mut unique = HashMap::with_capacity(rows.len());
+            for row in rows {
+                unique
+                    .entry(row.info_hash.clone())
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some(row));
+            }
+            let expires = Instant::now() + self.ttl;
+            for (hash, tx) in batch {
+                if let Some(Some(row)) = unique.remove(&hash) {
+                    tx.send_replace(Some((expires, Arc::new(row))));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Inventory {
+    listing: Arc<Mutex<Option<Reader>>>,
+    badges: Arc<ManifestCache>,
+    historical: Arc<ManifestCache>,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            listing: Default::default(),
+            badges: ManifestCache::new(3, Duration::from_secs(4)),
+            historical: ManifestCache::new(2, Duration::from_secs(120)),
+        }
+    }
+}
 
 impl Inventory {
     fn slot(&self) -> MutexGuard<'_, Option<Reader>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.listing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn clear(&self) {
         *self.slot() = None;
+        *self.badges.slots() = ManifestSlots::default();
+        *self.historical.slots() = ManifestSlots::default();
     }
 }
 
 impl QbittorrentBackend {
+    /// Share real inline file listings across overlapping REST and websocket
+    /// requests. The caller must still match the current transfer, owner and
+    /// physical files. An absent or ambiguous manifest proves nothing.
+    pub async fn badge_manifests(&self, hashes: &[String]) -> Vec<TransferInfo> {
+        self.library_inventory.badges.read(self, hashes).await
+    }
+
+    /// Historical transfers use independent capacity and a longer-lived file
+    /// list. Check current row identity and physical evidence on every display.
+    /// These snapshots cannot grant transfer ownership or authorize edits.
+    pub async fn historical_manifests(&self, hashes: &[String]) -> Vec<TransferInfo> {
+        self.library_inventory.historical.read(self, hashes).await
+    }
+
     /// Query all instances concurrently. An unavailable instance means that
     /// duplicate hashes cannot yet be ruled out across the fleet.
     pub async fn library_inventories(clients: &[Arc<Self>]) -> Option<Vec<Listing>> {
@@ -136,8 +301,9 @@ impl QbittorrentBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{routing::get, Router};
+    use axum::{extract::Query, routing::get, Router};
     use monarr_core::config::QbittorrentConfig;
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
 
@@ -150,6 +316,154 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    fn manifest(hash: &str) -> serde_json::Value {
+        json!({"name":"movie", "hash":hash, "state":"uploading", "save_path":"/data",
+               "files":[{"name":"movie.mkv","index":1,"size":42,"progress":1}]})
+    }
+
+    #[tokio::test]
+    async fn badge_delta_and_bulk_share_only_overlapping_manifests_despite_cancellation() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let resume = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let qb = client(Router::new().route(
+            "/api/v2/torrents/info",
+            get({
+                let calls = calls.clone();
+                let resume = resume.clone();
+                let started = started.clone();
+                move |Query(q): Query<HashMap<String, String>>| {
+                    let hashes = q["hashes"].clone();
+                    assert_eq!(q["includeFiles"], "true");
+                    calls.lock().unwrap().push(hashes.clone());
+                    let resume = resume.clone();
+                    let started = started.clone();
+                    async move {
+                        if hashes == "a".repeat(40) {
+                            started.notify_one();
+                            resume.notified().await;
+                        }
+                        axum::Json(hashes.split('|').map(manifest).collect::<Vec<_>>())
+                    }
+                }
+            }),
+        ))
+        .await;
+        let delta = tokio::spawn({
+            let qb = qb.clone();
+            async move { qb.badge_manifests(&["a".repeat(40)]).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        delta.abort();
+        let hashes = vec!["A".repeat(40), "a".repeat(40), "b".repeat(64), "bad".into()];
+        let (rows, _) = tokio::join!(qb.badge_manifests(&hashes), async { resume.notify_one() });
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.files[0].index == 1));
+        assert_eq!(qb.badge_manifests(&hashes).await.len(), 2);
+        assert_eq!(*calls.lock().unwrap(), ["a".repeat(40), "b".repeat(64)]);
+    }
+
+    #[tokio::test]
+    async fn badge_batches_reject_ambiguous_or_synthetic_files_and_drop_invalidated_evidence() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let qb = client(Router::new().route(
+            "/api/v2/torrents/info",
+            get({
+                let calls = calls.clone();
+                move |Query(q): Query<HashMap<String, String>>| {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n >= 2 {
+                            return "malformed".to_owned();
+                        }
+                        let hashes = q["hashes"].split('|').collect::<Vec<_>>();
+                        assert!(hashes.len() <= 64);
+                        let mut rows = hashes.into_iter().map(manifest).collect::<Vec<_>>();
+                        if rows.len() == 64 {
+                            rows[0]["files"] = json!([]);
+                            rows[0]["content_path"] = json!("/data/metadata-only");
+                            rows.push(rows[1].clone());
+                        }
+                        serde_json::to_string(&rows).unwrap()
+                    }
+                }
+            }),
+        ))
+        .await;
+        let hashes = (0..65).map(|i| format!("{i:040x}")).collect::<Vec<_>>();
+        let rows = qb.badge_manifests(&hashes).await;
+        assert_eq!(rows.len(), 63);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        qb.invalidate_transfer_caches().await;
+        assert!(qb.badge_manifests(&hashes).await.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn historical_manifests_share_bounded_pages_and_leave_owned_capacity_free() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Semaphore::new(0));
+        let release = Arc::new(Semaphore::new(0));
+        let qb = client(Router::new().route(
+            "/api/v2/torrents/info",
+            get({
+                let calls = calls.clone();
+                let entered = entered.clone();
+                let release = release.clone();
+                move |Query(q): Query<HashMap<String, String>>| {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    async move {
+                        assert_eq!(q["includeFiles"], "true");
+                        let hashes: Vec<_> = q["hashes"].split('|').collect();
+                        assert!(hashes.len() <= MANIFEST_PAGE);
+                        if n < 2 {
+                            assert_eq!(hashes.len(), MANIFEST_PAGE);
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                        }
+                        axum::Json(hashes.into_iter().map(manifest).collect::<Vec<_>>())
+                    }
+                }
+            }),
+        ))
+        .await;
+        let hashes = (0..135).map(|i| format!("{i:040x}")).collect::<Vec<_>>();
+        let first = tokio::spawn({
+            let qb = qb.clone();
+            let hashes = hashes.clone();
+            async move { qb.historical_manifests(&hashes).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        first.abort();
+        // Neither the two workers nor their outstanding slots can block or
+        // satisfy a current owned-transfer lookup.
+        let owned = tokio::time::timeout(Duration::from_secs(5), qb.badge_manifests(&hashes[..1]))
+            .await
+            .unwrap();
+        assert_eq!(owned.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        release.add_permits(2);
+        let (whole, overlap) = tokio::join!(
+            qb.historical_manifests(&hashes),
+            qb.historical_manifests(&hashes[60..]),
+        );
+        assert_eq!(whole.len(), hashes.len());
+        assert_eq!(overlap.len(), hashes.len() - 60);
+        assert_eq!(qb.historical_manifests(&hashes).await.len(), hashes.len());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        qb.invalidate_transfer_caches().await;
+        assert_eq!(qb.historical_manifests(&hashes).await.len(), hashes.len());
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
     }
 
     #[tokio::test]

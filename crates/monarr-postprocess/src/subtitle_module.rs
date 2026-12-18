@@ -5,7 +5,7 @@ use crate::providers::{
 };
 use crate::subtitles::{
     cached_embedded_tracks, discover_all_sidecars, normalize_lang_code,
-    probe_embedded_tracks_cached, ParsedSidecarMetadata,
+    probe_embedded_tracks_for_search, ParsedSidecarMetadata,
 };
 use crate::worker::{
     enqueue_or_requeue_postprocess_job, get_postprocess_job, EnqueuePostprocessJob,
@@ -38,7 +38,7 @@ const DEFAULT_SWEEP_STARTUP_DELAY: Duration = Duration::from_secs(90);
 
 type MutationLockCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
-fn same_scan_target(file: &MediaFileEntry, active: &MediaFileEntry) -> bool {
+pub(crate) fn same_scan_target(file: &MediaFileEntry, active: &MediaFileEntry) -> bool {
     file.id == active.id
         && file.catalog_item_id == active.catalog_item_id
         && file.path == active.path
@@ -597,8 +597,8 @@ impl SubtitleModule {
         self.scan_library_with_live_guard(dry_run, false).await
     }
 
-    /// A scan can outlive a replacement. Bind each actual job (including
-    /// planned jobs) to the owner, bytes and file stamp used in its payload.
+    /// A scan can outlive a replacement. Bind each search to the same owner,
+    /// registered digest and file stamp. Publication verifies the bytes.
     async fn verify_scan_job(
         &self,
         file: &MediaFileEntry,
@@ -608,11 +608,11 @@ impl SubtitleModule {
         let Some(stamp) = spec.detail_json["file_revision"].as_str() else {
             return Ok(false);
         };
-        let Some((active, revision)) = self.db.verified_media_file_revision(&file.id).await? else {
+        let Some((active, digest)) = self.db.subtitle_search_candidate(&file.id).await? else {
             return Ok(false);
         };
         Ok(same_scan_target(file, &active)
-            && spec.detail_json["media_fingerprint"]["sha256"] == revision.sha256()
+            && spec.detail_json["media_fingerprint"]["sha256"] == digest
             && subtitle_file_revision(&active.path).as_deref() == Some(stamp)
             && !self.is_mutations_locked()
             && (!require_live_enabled || self.current_subtitles_cfg().live_enabled))
@@ -636,7 +636,7 @@ impl SubtitleModule {
 
         // An upgrade may have thousands of legacy files without any trusted
         // revisions. Skip that work before reading the catalog or probe cache.
-        // Candidates still need full verification immediately before use.
+        // Recheck the registered digest and current stamp before enqueueing.
         let media_revision_sha_map: HashMap<String, String> = self
             .db
             .with_conn(|conn| {
@@ -709,10 +709,10 @@ impl SubtitleModule {
             })
             .collect();
 
-        // Listing, sidecar discovery and cache lookups need a current scoped
-        // mapping. Only actual probes and selected jobs need to read the video.
+        // Drift defers a search to a later sweep. Do not let a subtitle scan
+        // refresh an inventory stamp by hashing the entire video.
         let ids: Vec<_> = video_files.iter().map(|mf| mf.id.clone()).collect();
-        let indexed = self.db.indexed_media_files(&ids).await?;
+        let indexed = self.db.monarr_revision_badges(&ids).await?;
 
         let held_media_files: HashSet<String> = if dry_run {
             HashSet::new()
@@ -797,7 +797,7 @@ impl SubtitleModule {
                     deferred_probe = true;
                     (Vec::new(), Vec::new())
                 } else {
-                    probe_embedded_tracks_cached(&self.db, &mf.id, &mf.path)
+                    probe_embedded_tracks_for_search(&self.db, &mf.id, &mf.path)
                         .await
                         .map(|p| (p.tracks, p.audio_languages))
                         .unwrap_or_default()
@@ -1217,12 +1217,11 @@ impl SubtitleModule {
         };
 
         // An event can outlive its owner, including legacy path-only imports.
-        // Wait for the next sweep if verification is unavailable.
-        let Ok(Some((mf, revision))) = self.db.verified_media_file_revision(media_file_id).await
-        else {
+        // Wait for the next sweep if the registered revision no longer matches.
+        let Ok(Some((mf, digest))) = self.db.subtitle_search_candidate(media_file_id).await else {
             return;
         };
-        // Re-read after verification so a concurrent claim or cooldown wins.
+        // Re-read after the identity check so a concurrent claim or cooldown wins.
         let Ok(previous) = get_postprocess_job(&self.db, &job_id).await else {
             return;
         };
@@ -1239,7 +1238,7 @@ impl SubtitleModule {
             "dev": mf.dev,
             "ino": mf.ino,
             "size_bytes": mf.size_bytes,
-            "sha256": revision.sha256(),
+            "sha256": digest,
         });
         let dry_run = !self.current_subtitles_cfg().live_enabled;
         let mut force_requeue = false;
@@ -1609,6 +1608,29 @@ pub fn merge_sidecar_rows(
 }
 
 #[cfg(test)]
+pub(crate) fn deny_individual_checks(db: &Database) {
+    // The static capture helper shares a registry across test runtimes. Deny
+    // individual verifications only on this Tokio test's current thread.
+    struct DenyIndividualChecks(std::thread::ThreadId);
+    #[async_trait]
+    impl monarr_core::ByteVerificationAdmission for DenyIndividualChecks {
+        async fn acquire_byte_verify(
+            &self,
+            interactive: bool,
+        ) -> Result<monarr_core::ByteVerifyPermit> {
+            if interactive && std::thread::current().id() == self.0 {
+                return Err(MonarrError::RateLimited {
+                    retry_after_ms: 100,
+                });
+            }
+            Ok(Box::new(()))
+        }
+    }
+
+    db.set_byte_verification_admission(Arc::new(DenyIndividualChecks(std::thread::current().id())));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::providers::OpenSubtitlesV1Provider;
@@ -1620,7 +1642,11 @@ mod tests {
 
     async fn cached_movie(db: &Database, root: &Path) -> Result<MediaFileEntry> {
         let path = root.join("Cached.mkv");
-        std::fs::write(&path, b"cached-movie")?;
+        // EBML header plus a subtitle TrackEntry with language "eng".
+        std::fs::write(
+            &path,
+            b"\x1a\x45\xdf\xa3\x80\xae\x8a\x83\x81\x11\x22\xb5\x9c\x83eng",
+        )?;
         let now = Utc::now();
         let item = CatalogItem {
             id: "cached".into(),
@@ -1659,24 +1685,6 @@ mod tests {
         Ok(file)
     }
 
-    struct IndividualChecks {
-        deny: bool,
-    }
-    #[async_trait]
-    impl monarr_core::ByteVerificationAdmission for IndividualChecks {
-        async fn acquire_byte_verify(
-            &self,
-            interactive: bool,
-        ) -> Result<monarr_core::ByteVerifyPermit> {
-            if interactive && self.deny {
-                return Err(MonarrError::RateLimited {
-                    retry_after_ms: 100,
-                });
-            }
-            Ok(Box::new(()))
-        }
-    }
-
     #[tokio::test]
     async fn item_track_listing_uses_passive_evidence_and_ignores_drift() -> Result<()> {
         let dir = tempdir()?;
@@ -1696,7 +1704,7 @@ mod tests {
             Ok(())
         })
         .await?;
-        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: true }));
+        deny_individual_checks(&db);
         let listing = list_item_tracks(&db, &file.catalog_item_id).await?;
         assert_eq!(listing.len(), 1);
         let probe = listing[0].probe.as_ref().unwrap();
@@ -1705,7 +1713,7 @@ mod tests {
         assert_eq!(listing[0].tracks[0].id, "valid");
         assert!(db.verified_media_file(&file.id).await.is_err());
 
-        std::fs::write(&file.path, b"changed file")?;
+        std::fs::write(&file.path, b"changed movie now")?;
         let listing = list_item_tracks(&db, &file.catalog_item_id).await?;
         assert!(listing[0].probe.is_none());
         assert_eq!(listing[0].sidecars.len(), 1);
@@ -1713,7 +1721,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_event_requires_verified_owner_and_no_held_publication() -> Result<()> {
+    async fn import_event_checks_owner_and_holds_without_rehashing() -> Result<()> {
         let dir = tempdir()?;
         let db = Database::open_in_memory()?;
         let file = cached_movie(&db, dir.path()).await?;
@@ -1739,31 +1747,24 @@ mod tests {
 
         db.set_kv(hold, &json!({"media_file_id":file.id, "state":"done"}))
             .await?;
-        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: true }));
-        module
-            .enqueue_fetch_job_for_media_file(&file.catalog_item_id, &file.id, None, None)
-            .await;
-        assert!(get_postprocess_job(&db, &job_id).await?.is_none());
-        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: false }));
+        let expected = db.capture_file_revision(&file).await?.sha256();
+        deny_individual_checks(&db);
+        assert!(db.verified_media_file(&file.id).await.is_err());
         module
             .enqueue_fetch_job_for_media_file(&file.catalog_item_id, &file.id, None, None)
             .await;
         let job = get_postprocess_job(&db, &job_id).await?.unwrap();
         assert_eq!(job.status, PostProcessJobStatus::Queued);
-        assert_eq!(
-            job.detail_json["media_fingerprint"]["sha256"],
-            Database::capture_media_revision(&file).await?.sha256()
-        );
+        assert_eq!(job.detail_json["media_fingerprint"]["sha256"], expected);
         Ok(())
     }
 
     #[tokio::test]
-    async fn scan_library_uses_index_for_cached_coverage_but_verifies_before_any_job() -> Result<()>
-    {
+    async fn scan_library_plans_and_queues_from_current_metadata_without_rehashing() -> Result<()> {
         let dir = tempdir()?;
         let db = Database::open_in_memory()?;
         let file = cached_movie(&db, dir.path()).await?;
-        db.set_byte_verification_admission(Arc::new(IndividualChecks { deny: true }));
+        deny_individual_checks(&db);
 
         let module = SubtitleModule::new(db.clone(), vec!["en".into()]);
         let covered = module.scan_library(false).await?;
@@ -1774,17 +1775,58 @@ mod tests {
             Some("embedded")
         );
         module.update_config(vec!["es".into()], None);
-        for dry_run in [true, false] {
-            assert!(matches!(
-                module.scan_library(dry_run).await,
-                Err(MonarrError::RateLimited { .. })
-            ));
-            assert!(
-                get_postprocess_job(&db, &format!("bazarr:fetch:{}", file.id))
-                    .await?
-                    .is_none()
+        let id = format!("bazarr:fetch:{}", file.id);
+        for (dry_run, expected) in [
+            (true, PostProcessJobStatus::Planned),
+            (false, PostProcessJobStatus::Queued),
+        ] {
+            let scan = module.scan_library(dry_run).await?;
+            assert_eq!(scan.missing_count, 1);
+            assert_eq!(
+                get_postprocess_job(&db, &id).await?.unwrap().status,
+                expected
             );
         }
+        std::fs::write(&file.path, b"changed movie now")?;
+        assert_eq!(module.scan_library(false).await?.scanned_files, 0);
+        assert!(db
+            .list_media_files(None)
+            .await?
+            .iter()
+            .any(|f| f.id == file.id));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn subtitle_search_probe_reads_headers_without_writing_mediainfo() -> Result<()> {
+        let dir = tempdir()?;
+        let db = Database::open_in_memory()?;
+        let file = cached_movie(&db, dir.path()).await?;
+        deny_individual_checks(&db);
+        let cached = probe_embedded_tracks_for_search(&db, &file.id, &file.path).await?;
+        assert!(cached.cache_hit);
+        assert_eq!(cached.tracks[0].language.as_deref(), Some("en"));
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM media_file_details", [])
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        let probe = probe_embedded_tracks_for_search(&db, &file.id, &file.path).await?;
+        assert!(!probe.cache_hit);
+        assert_eq!(probe.tracks[0].language.as_deref(), Some("en"));
+        assert!(db.get_media_file_details(&file.id).await?.is_none());
+        assert!(
+            crate::subtitles::probe_embedded_tracks_cached(&db, &file.id, &file.path)
+                .await
+                .is_err()
+        );
+
+        std::fs::write(&file.path, b"changed movie now")?;
+        assert!(probe_embedded_tracks_for_search(&db, &file.id, &file.path)
+            .await
+            .is_err());
         Ok(())
     }
 

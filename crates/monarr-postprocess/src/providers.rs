@@ -1,5 +1,5 @@
 use crate::subtitles::{
-    decode_subtitle_bytes_to_utf8, normalize_lang_code, probe_embedded_tracks_cached,
+    decode_subtitle_bytes_to_utf8, normalize_lang_code, probe_embedded_tracks_for_search,
     validate_subtitle_content, SidecarSubtitleFormat, MAX_SUBTITLE_BYTES,
 };
 use async_trait::async_trait;
@@ -666,7 +666,9 @@ pub async fn resolve_effective_profile_for_item(
     get_default_subtitle_language_profile(db).await
 }
 
-pub(crate) fn map_subtitle_track_row(row: &Row<'_>) -> monarr_db::rusqlite::Result<SubtitleTrackRow> {
+pub(crate) fn map_subtitle_track_row(
+    row: &Row<'_>,
+) -> monarr_db::rusqlite::Result<SubtitleTrackRow> {
     let created_s: String = row.get(19)?;
     let updated_s: String = row.get(20)?;
     Ok(SubtitleTrackRow {
@@ -4034,7 +4036,7 @@ impl EmbeddedTrackExtractor {
         video_path: &Path,
         language: &str,
     ) -> Result<Vec<SubtitleCandidate>> {
-        let res = probe_embedded_tracks_cached(&self.db, media_file_id, video_path).await?;
+        let res = probe_embedded_tracks_for_search(&self.db, media_file_id, video_path).await?;
         let norm_lang = normalize_lang_code(language);
         let mut out = Vec::new();
         for t in res.tracks {

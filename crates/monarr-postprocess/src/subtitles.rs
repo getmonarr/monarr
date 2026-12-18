@@ -1193,6 +1193,34 @@ pub fn file_mediainfo_fingerprint(path: &Path) -> Option<String> {
     }
 }
 
+/// Search can use cached metadata or a bounded container header. Keep a cache
+/// miss local to the search, since storing MediaInfo requires byte verification.
+#[cfg(feature = "subtitles")]
+pub(crate) async fn probe_embedded_tracks_for_search(
+    db: &Database,
+    media_file_id: &str,
+    video_path: &Path,
+) -> Result<EmbeddedProbeResult> {
+    let missing = || MonarrError::NotFound("media file".into());
+    let (file, digest) = db
+        .subtitle_search_candidate(media_file_id)
+        .await?
+        .filter(|(file, _)| file.path == video_path)
+        .ok_or_else(missing)?;
+    let result = read_embedded_tracks(db, media_file_id, video_path).await?;
+    if !result.cache_hit
+        && !db
+            .subtitle_search_candidate(media_file_id)
+            .await?
+            .is_some_and(|(current, sha)| {
+                crate::subtitle_module::same_scan_target(&file, &current) && sha == digest
+            })
+    {
+        return Err(missing());
+    }
+    Ok(result)
+}
+
 /// Resolve embedded subtitle tracks by consuming `0020` `media_file_details` (`MediaInfoSummary` +
 /// `mediainfo_fingerprint`) first, falling back to the pure-Rust MKV/MP4 header probe only on cache
 /// miss/staleness and caching the probed summary back into `media_file_details`.
@@ -1208,34 +1236,48 @@ pub async fn probe_embedded_tracks_cached(
     {
         return Err(MonarrError::NotFound("media file".into()));
     }
-    let (current_fp, cached) = cached_embedded_tracks(db, media_file_id, video_path).await?;
-    if let Some(result) = cached {
+    let result = read_embedded_tracks(db, media_file_id, video_path).await?;
+    if result.cache_hit {
         return Ok(result);
     }
-
-    // Cache miss or stale fingerprint: run bounded pure-Rust MKV/MP4 header probe.
-    let probe_path = video_path.to_path_buf();
-    let tracks =
-        tokio::task::spawn_blocking(move || probe_container_embedded_subtitles(&probe_path))
-            .await
-            .map_err(|e| MonarrError::Internal(format!("container probe task failed: {e}")))?;
-
     let mut summary = MediaInfoSummary {
-        probe_source: "container_header".to_string(),
-        subtitle_languages: tracks.iter().filter_map(|t| t.language.clone()).collect(),
-        subtitle_tracks: tracks.clone(),
+        probe_source: result.probe_source.clone(),
+        subtitle_languages: result
+            .tracks
+            .iter()
+            .filter_map(|t| t.language.clone())
+            .collect(),
+        subtitle_tracks: result.tracks.clone(),
         ..Default::default()
     };
     if let Some(ext) = video_path.extension().and_then(|e| e.to_str()) {
         summary.container = Some(ext.to_ascii_lowercase());
     }
 
-    let fingerprint = current_fp
+    let fingerprint = result
+        .fingerprint
         .as_deref()
         .ok_or_else(|| MonarrError::NotFound("media file".into()))?;
     db.save_verified_mediainfo(media_file_id, &summary, fingerprint)
         .await?;
+    Ok(result)
+}
 
+async fn read_embedded_tracks(
+    db: &Database,
+    media_file_id: &str,
+    video_path: &Path,
+) -> Result<EmbeddedProbeResult> {
+    let (current_fp, cached) = cached_embedded_tracks(db, media_file_id, video_path).await?;
+    if let Some(result) = cached {
+        return Ok(result);
+    }
+
+    let probe_path = video_path.to_path_buf();
+    let tracks =
+        tokio::task::spawn_blocking(move || probe_container_embedded_subtitles(&probe_path))
+            .await
+            .map_err(|e| MonarrError::Internal(format!("container probe task failed: {e}")))?;
     Ok(EmbeddedProbeResult {
         audio_languages: Vec::new(),
         audio_verified: false,

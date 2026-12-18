@@ -33,7 +33,7 @@ mod columns;
 mod filters;
 mod grid;
 mod metrics;
-use metrics::TransferRow;
+use metrics::{TransferRow, Verification};
 
 pub(crate) mod inspection;
 mod usenet_retry;
@@ -638,11 +638,30 @@ enum QueueRead {
     Denied,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BadgeScope {
+    Owned,
+    Library,
+}
+
+impl BadgeScope {
+    fn matches(self, key: &str) -> bool {
+        !key.is_empty() && key.starts_with("lib-") == (self == Self::Library)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BadgeRequests {
+    pending: [Option<u32>; 2],
+    library_after: f64,
+}
+
 #[derive(Clone, Copy)]
 struct TransferFeed {
     rows: RwSignal<Vec<TransferRow>>,
     read: RwSignal<QueueRead>,
     request: RwSignal<(u32, bool)>,
+    badges: RwSignal<BadgeRequests>,
     active: Memo<(bool, bool)>,
 }
 
@@ -677,6 +696,7 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
                     v
                 }
                 Err(e) if matches!(e.status, 401 | 403) => {
+                    feed.badges.set(BadgeRequests::default());
                     feed.rows.set(Vec::new());
                     feed.read.set(QueueRead::Denied);
                     return;
@@ -686,7 +706,7 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
                     return;
                 }
             };
-            let items: Vec<TransferRow> = arr_field(&v, &["transfers", "items"])
+            let mut items: Vec<TransferRow> = arr_field(&v, &["transfers", "items"])
                 .iter()
                 .map(TransferRow::from_value)
                 .collect();
@@ -698,8 +718,96 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
             }
             let _ = app.dl_rate_bps.try_set(dl);
             let _ = app.ul_rate_bps.try_set(ul);
+            // A speed-only refresh must not flash or discard a current badge.
+            // The server changes the key when identity or eligibility changes.
+            feed.rows.with_untracked(|old| {
+                let proofs: HashMap<_, _> = old.iter()
+                    .filter(|r| !r.badge_key.is_empty())
+                    .map(|r| (r.badge_key.as_str(), r.verification))
+                    .collect();
+                for row in &mut items {
+                    if let Some(mark) = proofs.get(row.badge_key.as_str()) {
+                        row.verification = *mark;
+                    }
+                }
+            });
             feed.rows.set(items);
             feed.read.set(QueueRead::Ready);
+            fetch_badges(feed, BadgeScope::Owned, force);
+            fetch_badges(feed, BadgeScope::Library, force);
+        }),
+    );
+}
+
+// Keep the slow library scan independent of live import status. A request
+// can outlive several polls, so merge only the keys it started with.
+#[inline(never)]
+fn fetch_badges(feed: TransferFeed, scope: BadgeScope, force: bool) {
+    let mut requests = feed.badges.get_untracked();
+    let index = scope as usize;
+    if requests.pending[index].is_some()
+        || (scope == BadgeScope::Library && !force && js_sys::Date::now() < requests.library_after)
+    {
+        return;
+    }
+    let mut marks: HashMap<_, _> = feed.rows.with_untracked(|rows| {
+        rows.iter()
+            .filter(|r| scope.matches(&r.badge_key))
+            .map(|r| {
+                let fallback = if r.tags.iter().any(|t| verification::is_tag(t)) {
+                    Verification::TagOnly
+                } else {
+                    Verification::Unverified
+                };
+                (r.badge_key.clone(), fallback)
+            })
+            .collect()
+    });
+    if marks.is_empty() {
+        return;
+    }
+    let path = match scope {
+        BadgeScope::Owned => "/api/v1/transfers/badges?scope=owned",
+        BadgeScope::Library => {
+            requests.library_after = js_sys::Date::now() + 60_000.0;
+            "/api/v1/transfers/badges?scope=library"
+        }
+    };
+    let seq = feed.request.get_untracked().0;
+    requests.pending[index] = Some(seq);
+    feed.badges.set(requests);
+    spawn_req_res(
+        "GET",
+        path.into(),
+        None,
+        Box::new(move |res| {
+            if feed.badges.try_get_untracked().and_then(|s| s.pending[index]) != Some(seq) {
+                return;
+            }
+            if matches!(&res, Err(e) if matches!(e.status, 401 | 403)) {
+                feed.badges.set(BadgeRequests::default());
+                feed.request.update(|r| *r = (r.0.wrapping_add(1), false));
+                feed.rows.set(Vec::new());
+                feed.read.set(QueueRead::Denied);
+                return;
+            }
+            feed.badges.update(|s| s.pending[index] = None);
+            let payload = res.unwrap_or(Value::Null);
+            for badge in arr_field(&payload, &["badges"]) {
+                if let Some(mark) = marks.get_mut(s_field(badge, &["badge_key"])) {
+                    let result = Verification::from_value(badge);
+                    if result != Verification::Unavailable {
+                        *mark = result;
+                    }
+                }
+            }
+            feed.rows.update(|rows| {
+                for row in rows {
+                    if let Some(mark) = marks.get(row.badge_key.as_str()) {
+                        row.verification = *mark;
+                    }
+                }
+            });
         }),
     );
 }
@@ -1525,12 +1633,6 @@ fn queue_notice(
     )
 }
 
-// Clients can set cross-seed before a torrent has ever seeded. Suppress it
-// in row labels while retaining the original metadata for filters and details.
-fn show_badge(label: &str) -> bool {
-    !matches!(crate::state::canonical_mod_id(label), "" | "cross-seed")
-}
-
 #[inline(never)]
 fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
     let show_err_hint = !r.tracker_status.is_empty()
@@ -1564,26 +1666,23 @@ fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
         ));
     }
     let mut bot = Vec::new();
-    bot.extend(verification::item_badge(
-        r.monarr_verified,
-        r.tags.iter().any(|tag| verification::is_tag(tag)),
+    bot.extend(r.verification.badge());
+    bot.push(k::span(
+        "badge info sensitive-text",
+        metrics::cell_text(r, "category"),
     ));
+    for tg in r
+        .visible_tags()
+        .filter(|tag| !tag.eq_ignore_ascii_case(&r.category))
+        .take(2)
+    {
+        bot.push(k::span("badge sensitive-text", tg.into()));
+    }
     if !r.instance_id.is_empty() && multi_inst {
         bot.push(k::span("badge mono", r.instance_id.clone()));
     }
     if !tracker_line.is_empty() {
         bot.push(k::span("field-hint sensitive-text trunc", tracker_line));
-    }
-    if show_badge(&r.category) {
-        bot.push(k::span("badge info", r.category.clone()));
-    }
-    for tg in r
-        .tags
-        .iter()
-        .filter(|tag| show_badge(tag) && !verification::is_tag(tag))
-        .take(2)
-    {
-        bot.push(k::span("badge", tg.clone()));
     }
     k::div(
         "",
@@ -2083,6 +2182,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
         rows: transfers,
         read: RwSignal::new(QueueRead::Pending),
         request: RwSignal::new((0, false)),
+        badges: RwSignal::new(BadgeRequests::default()),
         active,
     };
     let routing = hk::sig_null();
@@ -2184,6 +2284,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             previous.set(enabled);
             route_seq.update(|n| *n = n.wrapping_add(1));
             feed.request.update(|r| *r = (r.0.wrapping_add(1), false));
+            feed.badges.set(BadgeRequests::default());
             routing.set(Value::Null);
             feed.read.set(QueueRead::Pending);
             transfers.set(Vec::new());
@@ -2224,10 +2325,11 @@ fn transfers_workspace(app: AppState) -> AnyView {
         if ev.is_null() {
             return;
         }
-        let updated: Vec<TransferRow> = arr_field(&ev, &["updated"])
+        let mut updated: HashMap<_, _> = arr_field(&ev, &["updated"])
             .iter()
             .map(TransferRow::from_value)
             .filter(|r| !r.hash.is_empty())
+            .map(|r| (r.key.clone(), r))
             .collect();
         let removed: BTreeSet<String> = arr_field(&ev, &["removed"])
             .iter()
@@ -2242,13 +2344,18 @@ fn transfers_workspace(app: AppState) -> AnyView {
             if !removed.is_empty() {
                 list.retain(|r| r.instance_id != client || !removed.contains(&r.hash));
             }
-            for u in updated {
-                if let Some(slot) = list.iter_mut().find(|r| r.key == u.key) {
+            for slot in list.iter_mut() {
+                if updated.is_empty() {
+                    break;
+                }
+                if let Some(mut u) = updated.remove(&slot.key) {
+                    if !u.badge_key.is_empty() && u.badge_key == slot.badge_key {
+                        u.verification = slot.verification;
+                    }
                     *slot = u;
-                } else {
-                    list.push(u);
                 }
             }
+            list.extend(updated.into_values());
         });
     }));
 
@@ -2319,6 +2426,11 @@ fn transfers_workspace(app: AppState) -> AnyView {
             let ws_live = app.ws_state.get_untracked().is_live();
             if !ws_live || n % 6 == 0 {
                 fetch_transfers(app, feed, false);
+            } else if transfers.with_untracked(|rows| {
+                rows.iter().any(|r| r.verification == Verification::Loading && BadgeScope::Owned.matches(&r.badge_key))
+            }) {
+                // Coalesce newly completed live transfers on the visible poll.
+                fetch_badges(feed, BadgeScope::Owned, false);
             }
             if enabled.0 && n % 3 == 0 && clients.get_untracked().qbit {
                 fetch_qbit_instances(app);
@@ -3735,11 +3847,9 @@ fn transfer_inspector_drawer(
                                 fmt_bytes(total_sz)
                             ),
                         ),
-                        verification::item_badge(
-                            verification::flag(inf),
-                            verification::tagged(inf),
-                        )
-                        .unwrap_or_else(sk::empty),
+                        metrics::Verification::from_value(inf)
+                            .badge()
+                            .unwrap_or_else(sk::empty),
                         k::div(
                             "flex wrap",
                             vec![
@@ -4801,12 +4911,32 @@ fn transfer_inspector_drawer(
                     ),
                 ];
                 stack.push(k::div("kv-grid", kv_items));
+                let row = TransferRow::from_value(inf);
+                if !row.verification.description().is_empty() {
+                    stack.push(d::div_t("field-hint", row.verification.description().into()));
+                }
                 let mut paths = vec![pk::kv_line(
                     "Save Path: ",
                     "mono sensitive-text",
                     "word-break:break-all;",
                     save_path,
                 )];
+                for (label, key) in [("Category · ", "category"), ("Tags · ", "tags")] {
+                    paths.push(pk::kv_line(
+                        label,
+                        "sensitive-text",
+                        "overflow-wrap:anywhere;",
+                        metrics::cell_text(&row, key),
+                    ));
+                }
+                for job in row.jobs() {
+                    paths.push(pk::kv_line(
+                        "Job ID · ",
+                        "mono sensitive-text",
+                        "overflow-wrap:anywhere;",
+                        job.into(),
+                    ));
+                }
                 push_kv_if(
                     &mut paths,
                     "Content Path: ",

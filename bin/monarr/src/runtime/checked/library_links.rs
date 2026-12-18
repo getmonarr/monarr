@@ -13,55 +13,53 @@ use std::{
 pub(in crate::runtime) async fn annotate_rows(rt: &MonarrRuntime, rows: &mut [TransferInfo]) {
     for row in rows.iter_mut() {
         row.monarr_verified = None;
+        row.monarr_import_pending = false;
     }
-    if !rows
-        .iter()
-        .any(|r| r.tags.iter().any(|t| contains_ownership_tag(t)))
-    {
-        return;
-    }
-    // Only hydrate explicit Monarr-owned jobs. No calls for historical labels.
-    let _ = tokio::time::timeout(Duration::from_secs(3), async {
-        for qb in rt.transfers.qbit_backends().await {
-            let mut targets = rows
-                .iter_mut()
-                .filter(|r| {
-                    r.backend == TransferBackendKind::Qbittorrent
-                        && r.instance_id.eq_ignore_ascii_case(qb.instance_id())
-                        && r.tags.iter().any(|t| contains_ownership_tag(t))
-                        && r.progress == 1.0
-                })
-                .collect::<Vec<_>>();
-            for batch in targets.chunks_mut(64) {
-                let hashes = batch
-                    .iter()
-                    .map(|r| r.info_hash.clone())
-                    .collect::<Vec<_>>();
-                let Ok(manifests) = qb.library_manifests(&hashes).await else {
-                    continue;
-                };
-                for r in batch {
-                    let Some(m) = manifests.iter().find(|m| {
-                        m.info_hash.eq_ignore_ascii_case(&r.info_hash)
-                            && m.save_path == r.save_path
-                            && m.total_bytes == r.total_bytes
-                            && m.added_at == r.added_at
-                            && m.category == r.category
-                            && m.tags == r.tags
-                    }) else {
-                        continue;
-                    };
-                    let Ok(mut val) = serde_json::to_value(m) else {
-                        continue;
-                    };
-                    if super::qbit::annotate(rt, &mut val).await.is_ok() {
-                        r.monarr_verified = val["monarr_verified"].as_bool();
-                    }
-                }
+    // Only real manifests can establish selected slots. Historical file
+    // checks have independent capacity and never enter the managed-tag path.
+    let mut fetches = tokio::task::JoinSet::new();
+    for qb in rt.transfers.qbit_backends().await {
+        let mut hashes = Vec::new();
+        let mut historical = Vec::new();
+        for r in rows.iter().filter(|r| {
+            r.backend == TransferBackendKind::Qbittorrent
+                && r.instance_id.eq_ignore_ascii_case(qb.instance_id())
+                && r.progress == 1.0
+        }) {
+            if r.tags.iter().any(|t| contains_ownership_tag(t)) {
+                hashes.push(r.info_hash.clone());
+            } else {
+                historical.push(r.info_hash.clone());
             }
         }
-    })
-    .await;
+        if !historical.is_empty() {
+            let qb = qb.clone();
+            fetches.spawn(async move {
+                let manifests = qb.historical_manifests(&historical).await;
+                (qb, manifests, true)
+            });
+        }
+        // Evaluate each page as it arrives so a slow later page cannot
+        // expire the fresh manifests from an earlier one.
+        for page in hashes.chunks(64) {
+            let qb = qb.clone();
+            let hashes = page.to_vec();
+            fetches.spawn(async move {
+                let manifests = qb.badge_manifests(&hashes).await;
+                (qb, manifests, false)
+            });
+        }
+    }
+    while let Some(result) = fetches.join_next().await {
+        if let Ok((qb, manifests, historical)) = result {
+            // Unknown evidence stays unset. Never carry forward a previous shield.
+            if historical {
+                let _ = super::qbit::historical::annotate(rt, &qb, rows, manifests).await;
+            } else {
+                let _ = super::qbit::annotate_batch(rt, &qb, rows, manifests).await;
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

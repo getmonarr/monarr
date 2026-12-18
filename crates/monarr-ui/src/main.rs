@@ -161,8 +161,9 @@ fn App() -> impl IntoView {
                 return;
             }
             if kind == "client_health_changed" {
+                // A health change has no rows. Replaying the last delta here
+                // would overwrite a newer transfer list with stale badges.
                 fetch_qbit_instances(app);
-                app.transfer_delta_tick.update(|n| *n += 1);
             }
             if kind.starts_with("live_tv_") {
                 app.livetv_event_tick.update(|n| *n += 1);

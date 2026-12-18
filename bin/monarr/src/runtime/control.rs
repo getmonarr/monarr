@@ -858,7 +858,8 @@ impl ControlPlane for MonarrRuntime {
                     .as_deref()
                     .is_none_or(|v2| !restricted.contains(&v2.trim().to_ascii_lowercase()))
         });
-        self.annotate_transfer_rows(&mut transfers).await;
+        // Keep the list and its summary independent of client file manifests.
+        // The authenticated badge endpoint annotates the filtered snapshot.
         Ok(transfers)
     }
 

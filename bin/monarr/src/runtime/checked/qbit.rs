@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub(super) mod historical;
+
 const TAG: &str = "✓ Monarr Verified";
 const OP: &str = "sync_verified_qbit_tag";
 
@@ -98,7 +100,7 @@ fn current_inode(path: &Path, media: &MediaFileEntry) -> bool {
     }
 }
 
-fn complete(info: &TransferInfo) -> bool {
+fn complete_state(info: &TransferInfo) -> bool {
     info.progress == 1.0
         && info.amount_left.is_none_or(|n| n == 0)
         && info.has_metadata != Some(false)
@@ -111,6 +113,10 @@ fn complete(info: &TransferInfo) -> bool {
             .client_state
             .as_deref()
             .is_some_and(|s| s.ends_with("DL"))
+}
+
+fn complete(info: &TransferInfo) -> bool {
+    complete_state(info)
         && info
             .files
             .iter()
@@ -129,6 +135,7 @@ type Manifest = Vec<(usize, PathBuf, MediaFileEntry)>;
 
 struct Projection {
     verified: HashSet<usize>,
+    import_pending: bool,
     // None means unknown ownership, missing files, or incomplete inventory.
     // Only an intact manifest with a stale proof can lose a managed tag.
     manifest: Option<Manifest>,
@@ -149,80 +156,40 @@ fn project(intact: bool, files: Manifest, proofs: &HashMap<String, MediaFileEntr
     let all = intact && verified.len() == files.len();
     Projection {
         verified,
+        import_pending: false,
         all,
         manifest: intact.then_some(files),
     }
 }
 
-async fn evaluate(
-    rt: &MonarrRuntime,
+// Completion in the client precedes checksum verification and catalog commit.
+// A pending import can explain a missing shield, but never authorize a tag edit.
+fn pending_import(state: TransferBindingState, info: &TransferInfo) -> bool {
+    matches!(
+        state,
+        TransferBindingState::Snatched
+            | TransferBindingState::Downloading
+            | TransferBindingState::PendingUnpack
+            | TransferBindingState::ReadyToImport
+    ) && complete(info)
+}
+
+// Shared by transfer details, bulk display and the strictly live mutation path.
+fn select_manifest(
     qb: &QbittorrentBackend,
     info: &TransferInfo,
-    job: &TorrentAttempt,
-    display_only: bool,
-) -> Result<Projection> {
-    let hash = &info.info_hash;
-    if !exact_owner(job, info)
-        || !qb.owns_attempt(&job.reference()?)
-        || !info.save_path.is_absolute()
-    {
-        return Err(held());
-    }
-    let bindings = rt.db.bindings_for_attempt(hash, Some(&job.job_id)).await?;
-    let [binding] = bindings.as_slice() else {
-        return Err(held());
-    };
-    if binding.id != job.job_id
-        || binding.blocklisted
-        || !binding.info_hash.eq_ignore_ascii_case(hash)
-        || !matches!(
-            binding.state,
-            TransferBindingState::Seeding | TransferBindingState::Imported
-        )
-        || rt
-            .db
-            .is_release_blocklisted(Some(hash), &binding.release_title)
-            .await?
-    {
-        return Err(held());
-    }
-    let id = job.job_id.clone();
-    let category = info.category.clone();
-    let accepted: bool = rt.db.with_conn(move |conn| {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM torrent_attempts WHERE job_id=?1 AND ended_at IS NULL
-             AND submission_state='accepted' AND remote_id IS NOT NULL AND coalesce(category,'')=coalesce(?2,''))",
-            monarr_db::rusqlite::params![id,category], |r| r.get(0)
-        ).map_err(|e| MonarrError::Database(e.to_string()))
-    }).await?;
-    if !accepted {
-        return Err(held());
-    }
-    let slots = rt.db.target_slots(hash, Some(&binding.id)).await?;
-    let media = rt
-        .db
-        .list_media_files(Some(binding.catalog_item_id.clone()))
-        .await?
-        .into_iter()
-        .map(|m| (m.id.clone(), m))
-        .collect::<HashMap<_, _>>();
+    owner: &str,
+    slots: &[TransferFileBinding],
+    media: &HashMap<String, MediaFileEntry>,
+    roots: &[PathBuf],
+) -> Result<(bool, Manifest)> {
     let root = qb.translate_remote_to_local(&info.save_path)?;
-    if !rt
-        .config
-        .read()
-        .await
-        .storage
-        .download_roots
-        .iter()
-        .any(|p| root.starts_with(p))
-    {
+    if !roots.iter().any(|p| root.starts_with(p)) {
         return Err(held());
     }
     let mut by_index = HashMap::new();
-    for slot in &slots {
-        if slot.catalog_item_id != binding.catalog_item_id
-            || by_index.insert(slot.file_index, slot).is_some()
-        {
+    for slot in slots {
+        if slot.catalog_item_id != owner || by_index.insert(slot.file_index, slot).is_some() {
             return Err(held());
         }
     }
@@ -259,21 +226,260 @@ async fn evaluate(
         candidates.push((f.index, path, m.clone()));
     }
     intact &= by_index.is_empty();
-    let physical = candidates
+    Ok((intact, candidates))
+}
+
+fn physical_paths(files: &Manifest) -> Vec<&Path> {
+    files
         .iter()
         .flat_map(|(_, path, m)| [path.as_path(), m.path.as_path()])
+        .collect()
+}
+
+fn current_files(files: Manifest) -> Manifest {
+    files
+        .into_iter()
+        .filter(|(_, path, m)| current_inode(path, m) && current_inode(&m.path, m))
+        .collect()
+}
+
+// File lists can be shared briefly, never the decision. Reject a changed
+// generation, owner, selection or incomplete state even on a cache hit.
+fn same_snapshot(row: &TransferInfo, manifest: &TransferInfo) -> bool {
+    let tags = |info: &TransferInfo| {
+        let mut v = info.tags.clone();
+        v.sort_unstable();
+        v
+    };
+    row.backend == TransferBackendKind::Qbittorrent
+        && row.id == manifest.id
+        && row.instance_id.eq_ignore_ascii_case(&manifest.instance_id)
+        && row.info_hash.eq_ignore_ascii_case(&manifest.info_hash)
+        && row.info_hash_v2 == manifest.info_hash_v2
+        && row.save_path == manifest.save_path
+        && row.content_path == manifest.content_path
+        && row.total_bytes == manifest.total_bytes
+        && row.added_at == manifest.added_at
+        && row.category == manifest.category
+        && tags(row) == tags(manifest)
+        && complete_state(row)
+        && complete(manifest)
+}
+
+pub(super) async fn annotate_batch(
+    rt: &MonarrRuntime,
+    qb: &std::sync::Arc<QbittorrentBackend>,
+    rows: &mut [TransferInfo],
+    manifests: Vec<TransferInfo>,
+) -> Result<()> {
+    if manifests.is_empty() {
+        return Ok(());
+    }
+    let _routes = rt.bt_external_backends.read().await;
+    let active = rt.transfers.qbit_backend(Some(qb.instance_id())).await?;
+    if !std::sync::Arc::ptr_eq(qb, &active) {
+        return Err(held());
+    }
+    let mut manifests_by_hash = HashMap::new();
+    for manifest in manifests {
+        let key = manifest.info_hash.to_ascii_lowercase();
+        manifests_by_hash
+            .entry(key)
+            .and_modify(|m| *m = None)
+            .or_insert(Some(manifest));
+    }
+    let mut targets = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        let key = row.info_hash.to_ascii_lowercase();
+        if let Some(Some(info)) = manifests_by_hash.get(&key) {
+            if same_snapshot(row, info) {
+                targets.push((idx, key, info));
+            }
+        }
+    }
+    let keys = targets
+        .iter()
+        .map(|(_, key, m)| (key.clone(), m.category.clone()))
         .collect::<Vec<_>>();
-    rt.storage.ensure_public_paths(&physical).await?;
-    let files = tokio::task::spawn_blocking(move || {
-        candidates
+    let inputs = rt.db.transfer_badge_inputs(&keys).await?;
+    let owners = inputs
+        .values()
+        .filter_map(|(_, binding, _)| {
+            matches!(
+                binding.state,
+                TransferBindingState::Imported | TransferBindingState::Seeding
+            )
+            .then(|| binding.catalog_item_id.clone())
+        })
+        .collect::<HashSet<_>>();
+    let media = rt
+        .db
+        .list_media_files_for_items(&owners.into_iter().collect::<Vec<_>>())
+        .await?
+        .into_iter()
+        .map(|m| (m.id.clone(), m))
+        .collect::<HashMap<_, _>>();
+    let roots = rt.config.read().await.storage.download_roots.clone();
+    let mut groups = Vec::new();
+    for (idx, hash, info) in targets {
+        let Some((job, binding, slots)) = inputs.get(&hash) else {
+            continue;
+        };
+        if !exact_owner(job, info)
+            || !info.save_path.is_absolute()
+            || !job
+                .reference()
+                .is_ok_and(|reference| qb.owns_attempt(&reference))
+        {
+            continue;
+        }
+        if pending_import(binding.state, info) {
+            rows[idx].monarr_verified = Some(false);
+            rows[idx].monarr_import_pending = true;
+        } else if matches!(
+            binding.state,
+            TransferBindingState::Imported | TransferBindingState::Seeding
+        ) {
+            if let Ok((intact, files)) =
+                select_manifest(qb, info, &binding.catalog_item_id, slots, &media, &roots)
+            {
+                groups.push((idx, intact, files));
+            }
+        }
+    }
+    if groups.is_empty() {
+        return Ok(());
+    }
+
+    // Load the restriction scope once in the common case. If a single target
+    // is restricted, isolate it without dropping unrelated valid badges.
+    let paths = groups
+        .iter()
+        .flat_map(|(_, _, files)| physical_paths(files))
+        .collect::<Vec<_>>();
+    match rt.storage.ensure_public_paths(&paths).await {
+        Ok(()) => {}
+        Err(MonarrError::Policy(_)) => {
+            let mut allowed = Vec::new();
+            for group in groups {
+                if rt
+                    .storage
+                    .ensure_public_paths(&physical_paths(&group.2))
+                    .await
+                    .is_ok()
+                {
+                    allowed.push(group);
+                }
+            }
+            groups = allowed;
+        }
+        Err(e) => return Err(e),
+    }
+    let checked = tokio::task::spawn_blocking(move || {
+        groups
             .into_iter()
-            .filter(|(_, path, m)| current_inode(path, m) && current_inode(&m.path, m))
+            .map(|(idx, intact, files)| {
+                let count = files.len();
+                let files = current_files(files);
+                (idx, intact && files.len() == count, files)
+            })
             .collect::<Vec<_>>()
     })
     .await
     .map_err(|_| held())?;
-    intact &= files.len() == ids.len();
-    let ids = ids.into_iter().collect::<Vec<_>>();
+    let ids = checked
+        .iter()
+        .flat_map(|(_, _, files)| files.iter().map(|(_, _, m)| m.id.clone()))
+        .collect::<Vec<_>>();
+    let proofs = rt.db.monarr_verified_files(&ids).await?;
+    for (idx, intact, files) in checked {
+        rows[idx].monarr_verified = Some(project(intact, files, &proofs).all);
+    }
+    Ok(())
+}
+
+async fn evaluate(
+    rt: &MonarrRuntime,
+    qb: &QbittorrentBackend,
+    info: &TransferInfo,
+    job: &TorrentAttempt,
+    display_only: bool,
+) -> Result<Projection> {
+    let hash = &info.info_hash;
+    if !exact_owner(job, info)
+        || !qb.owns_attempt(&job.reference()?)
+        || !info.save_path.is_absolute()
+    {
+        return Err(held());
+    }
+    let bindings = rt.db.bindings_for_attempt(hash, Some(&job.job_id)).await?;
+    let [binding] = bindings.as_slice() else {
+        return Err(held());
+    };
+    if binding.id != job.job_id
+        || binding.blocklisted
+        || !binding.info_hash.eq_ignore_ascii_case(hash)
+        || rt
+            .db
+            .is_release_blocklisted(Some(hash), &binding.release_title)
+            .await?
+    {
+        return Err(held());
+    }
+    let id = job.job_id.clone();
+    let category = info.category.clone();
+    let accepted: bool = rt.db.with_conn(move |conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM torrent_attempts WHERE job_id=?1 AND ended_at IS NULL
+             AND submission_state='accepted' AND remote_id IS NOT NULL AND coalesce(category,'')=coalesce(?2,''))",
+            monarr_db::rusqlite::params![id,category], |r| r.get(0)
+        ).map_err(|e| MonarrError::Database(e.to_string()))
+    }).await?;
+    if !accepted {
+        return Err(held());
+    }
+    if !matches!(
+        binding.state,
+        TransferBindingState::Seeding | TransferBindingState::Imported
+    ) {
+        if display_only && pending_import(binding.state, info) {
+            return Ok(Projection {
+                import_pending: true,
+                verified: HashSet::new(),
+                manifest: None,
+                all: false,
+            });
+        }
+        return Err(held());
+    }
+    let slots = rt.db.target_slots(hash, Some(&binding.id)).await?;
+    let media = rt
+        .db
+        .list_media_files(Some(binding.catalog_item_id.clone()))
+        .await?
+        .into_iter()
+        .map(|m| (m.id.clone(), m))
+        .collect::<HashMap<_, _>>();
+    let (mut intact, candidates) = select_manifest(
+        qb,
+        info,
+        &binding.catalog_item_id,
+        &slots,
+        &media,
+        &rt.config.read().await.storage.download_roots,
+    )?;
+    rt.storage
+        .ensure_public_paths(&physical_paths(&candidates))
+        .await?;
+    let count = candidates.len();
+    let files = tokio::task::spawn_blocking(move || current_files(candidates))
+        .await
+        .map_err(|_| held())?;
+    intact &= files.len() == count;
+    let ids = files
+        .iter()
+        .map(|(_, _, m)| m.id.clone())
+        .collect::<Vec<_>>();
     let proofs = if display_only {
         rt.db.monarr_verified_files(&ids).await?
     } else {
@@ -285,6 +491,13 @@ async fn evaluate(
 pub(super) async fn annotate(rt: &MonarrRuntime, info: &mut Value) -> Result<()> {
     let row: TransferInfo = serde_json::from_value(info.clone()).map_err(|_| held())?;
     if row.backend != TransferBackendKind::Qbittorrent {
+        return Ok(());
+    }
+    if !row.tags.iter().any(|t| contains_ownership_tag(t)) {
+        // Detail uses the validated /files response, never a synthetic list row.
+        // A missing lookup must leave transfer inspection available.
+        let display = historical::detail(rt, &row).await.unwrap_or(None);
+        annotate_status(info, &row, display.as_ref());
         return Ok(());
     }
     let projection = async {
@@ -313,6 +526,7 @@ pub(super) async fn annotate(rt: &MonarrRuntime, info: &mut Value) -> Result<()>
 }
 
 fn annotate_status(info: &mut Value, row: &TransferInfo, projection: Option<&Projection>) {
+    info["monarr_import_pending"] = json!(projection.is_some_and(|p| p.import_pending));
     info["monarr_verified"] = json!(projection.is_some_and(|p| p.all));
     if let Some(files) = info["files"].as_array_mut() {
         for (value, file) in files.iter_mut().zip(&row.files) {
@@ -547,6 +761,47 @@ mod tests {
             updated_at: media.imported_at,
         };
         (job, info, slot, media)
+    }
+
+    #[test]
+    fn monarr_verified_qbit_bulk_requires_current_complete_snapshot() {
+        let (_, manifest, _, _) = fixture();
+        let mut row = manifest.clone();
+        // List rows may have synthetic files. Only the real manifest supplies slots.
+        row.files.clear();
+        row.tags.reverse();
+        assert!(same_snapshot(&row, &manifest));
+        row.amount_left = Some(1);
+        assert!(!same_snapshot(&row, &manifest));
+        row.amount_left = Some(0);
+        row.added_at += chrono::Duration::seconds(1);
+        assert!(!same_snapshot(&row, &manifest));
+        row.added_at = manifest.added_at;
+        row.tags.push("other".into());
+        assert!(!same_snapshot(&row, &manifest));
+        row.tags = manifest.tags.clone();
+        row.instance_id.push('x');
+        assert!(!same_snapshot(&row, &manifest));
+        let mut changed = manifest.clone();
+        changed.files[0].verified_bytes -= 1;
+        assert!(!same_snapshot(&manifest, &changed));
+    }
+
+    #[test]
+    fn monarr_verified_qbit_pending_import_is_display_only() {
+        let (_, mut row, _, _) = fixture();
+        assert!(pending_import(TransferBindingState::Snatched, &row));
+        assert!(!pending_import(TransferBindingState::Held, &row));
+        assert!(!pending_import(TransferBindingState::Seeding, &row));
+        row.amount_left = Some(1);
+        assert!(!pending_import(TransferBindingState::Snatched, &row));
+        let mut input = json!(row);
+        input["monarr_import_pending"] = json!(true);
+        let restored: TransferInfo = serde_json::from_value(input.clone()).unwrap();
+        assert!(!restored.monarr_import_pending);
+        annotate_status(&mut input, &restored, None);
+        assert_eq!(input["monarr_import_pending"], false);
+        assert_eq!(input["monarr_verified"], false);
     }
 
     #[test]

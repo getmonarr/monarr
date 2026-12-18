@@ -1,7 +1,8 @@
 use crate::torrent_attempts::unique_owner;
 use crate::{
     collect_rows, parse_rfc3339_opt_utc, parse_rfc3339_utc, BlocklistEntryRow, Database,
-    GuardianAuditLogEntry, RacerFilterRow, TrackerAccountStateRecord, TrackerSnatchRecord,
+    GuardianAuditLogEntry, RacerFilterRow, TorrentAttempt, TrackerAccountStateRecord,
+    TrackerSnatchRecord,
 };
 use chrono::{DateTime, Utc};
 use monarr_core::{
@@ -9,6 +10,7 @@ use monarr_core::{
     TransferBinding, TransferBindingState, TransferFileBinding, TransferInfo, TransferState,
 };
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -464,6 +466,90 @@ impl Database {
             |raw| Ok(raw.into_iter().map(build_transfer_binding).collect()),
         )
         .await
+    }
+
+    /// Resolve a page of display candidates in one database turn. A row
+    /// still needs its live owner, selected files and filesystem proofs.
+    pub async fn transfer_badge_inputs(
+        &self,
+        rows: &[(String, Option<String>)],
+    ) -> Result<HashMap<String, (TorrentAttempt, TransferBinding, Vec<TransferFileBinding>)>> {
+        // Conflicting categories for the same hash cannot share a projection.
+        let mut requested = HashMap::new();
+        for (hash, category) in rows {
+            let value = Some(category.as_deref().unwrap_or_default());
+            requested
+                .entry(hash.to_ascii_lowercase())
+                .and_modify(|old| {
+                    if *old != value {
+                        *old = None;
+                    }
+                })
+                .or_insert(value);
+        }
+        let targets = requested
+            .into_iter()
+            .filter_map(|(hash, category)| Some((hash, category?)))
+            .collect::<Vec<_>>();
+        let mut out = HashMap::new();
+        for page in targets.chunks(64) {
+            let json =
+                serde_json::to_string(page).map_err(|e| MonarrError::Database(e.to_string()))?;
+            let raw = self.with_conn(move |conn| {
+                // Compute the unscoped hash exclusions once per page. Applying
+                // lower(info_hash) to all of grab_history per row is expensive.
+                // All active release_blocklist scopes apply without a driver,
+                // instance or catalog scope, as in is_release_blocked_in_tx.
+                let mut stmt = conn.prepare_cached(
+                    "SELECT b.id,b.info_hash,b.catalog_item_id,b.node_ids_json,b.indexer_id,
+                            b.release_title,b.grab_score,b.grab_explanation_json,b.state,
+                            b.hnr_protected,b.blocklisted,b.blocklist_reason,b.created_at,b.updated_at,
+                            b.grab_cf_score
+                     FROM json_each(?1) q
+                     JOIN torrent_attempts a ON a.info_hash=json_extract(q.value,'$[0]')
+                     JOIN transfer_bindings b ON b.id=a.job_id AND b.attempt_id=a.job_id
+                         AND b.info_hash=json_extract(q.value,'$[0]')
+                     JOIN catalog_items c ON c.id=b.catalog_item_id
+                     WHERE a.ended_at IS NULL AND a.submission_state='accepted'
+                       AND a.remote_id IS NOT NULL AND a.driver='qbittorrent'
+                       AND coalesce(a.category,'')=json_extract(q.value,'$[1]')
+                       AND NOT monarr_restricted_kind(c.kind) AND b.blocklisted=0
+                       AND NOT EXISTS (SELECT 1 FROM transfer_bindings other
+                           WHERE other.info_hash=b.info_hash AND other.attempt_id=a.job_id
+                             AND other.id IS NOT b.id)
+                       AND b.info_hash NOT IN (
+                           SELECT lower(info_hash) FROM transfer_bindings WHERE blocklisted=1
+                           UNION ALL SELECT lower(info_hash) FROM grab_history
+                               WHERE outcome='blocklisted' AND info_hash IS NOT NULL
+                           UNION ALL SELECT lower(info_hash) FROM blocklist_entries WHERE info_hash IS NOT NULL
+                           UNION ALL SELECT lower(info_hash) FROM release_blocklist
+                               WHERE active=1 AND info_hash IS NOT NULL
+                       )"
+                ).map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut accepted = Vec::new();
+                for binding in collect_rows(&mut stmt, [json], map_raw_transfer_binding)? {
+                    let hash = &binding.1;
+                    let owner = match unique_owner(conn, hash) {
+                        Ok(Some(owner)) if owner.job_id == binding.0 => owner,
+                        Ok(_) | Err(MonarrError::Policy(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    // Preserve the indexed, trimmed title check from the individual path.
+                    if is_release_blocked_in_tx(conn, None, None, None, &binding.5, None, None, None)? {
+                        continue;
+                    }
+                    let slots = query_target_slots(conn, hash, Some(&owner.job_id))?;
+                    accepted.push((owner, binding, slots));
+                }
+                Ok(accepted)
+            }).await?;
+            for (owner, binding, slots) in raw {
+                let binding = build_transfer_binding(binding);
+                let slots = slots.into_iter().map(build_transfer_file_binding).collect();
+                out.insert(binding.info_hash.clone(), (owner, binding, slots));
+            }
+        }
+        Ok(out)
     }
 
     /// Returns normalized lowercase transfer hashes that have any restricted,
@@ -947,17 +1033,10 @@ impl Database {
         let target = target.map(str::to_owned);
         self.with_conn_map(
             move |conn| {
-                if target.is_none(){unique_owner(conn,&ih)?;}
-                query_transfer_file_bindings(
-                    conn,
-                    "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
-                            catalog_node_id, media_file_id, dev, ino, match_source, confidence,
-                            imported_at, updated_at
-                     FROM transfer_file_bindings WHERE info_hash = ?1 AND (?2 IS NULL OR binding_id=?2)
-                       AND (binding_id='' OR EXISTS (SELECT 1 FROM transfer_bindings b WHERE b.id=binding_id AND b.state!='held'))
-                     ORDER BY file_index ASC,binding_id",
-                    params![ih,target],
-                )
+                if target.is_none() {
+                    unique_owner(conn, &ih)?;
+                }
+                query_target_slots(conn, &ih, target.as_deref())
             },
             |raw| Ok(raw.into_iter().map(build_transfer_file_binding).collect()),
         )
@@ -2496,6 +2575,23 @@ type RawTransferFileBindingTuple = (
     String,
 );
 
+fn query_target_slots(
+    conn: &Connection,
+    hash: &str,
+    target: Option<&str>,
+) -> Result<Vec<RawTransferFileBindingTuple>> {
+    query_transfer_file_bindings(
+        conn,
+        "SELECT info_hash, file_index, relative_path, size_bytes, catalog_item_id,
+                catalog_node_id, media_file_id, dev, ino, match_source, confidence,
+                imported_at, updated_at
+         FROM transfer_file_bindings WHERE info_hash = ?1 AND (?2 IS NULL OR binding_id=?2)
+           AND (binding_id='' OR EXISTS (SELECT 1 FROM transfer_bindings b WHERE b.id=binding_id AND b.state!='held'))
+         ORDER BY file_index ASC,binding_id",
+        params![hash, target],
+    )
+}
+
 fn query_transfer_file_bindings<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
@@ -2592,6 +2688,7 @@ fn build_persisted_transfer(r: RawPersistedTransferRow) -> TransferInfo {
             r.remote
         },
         monarr_verified: None,
+        monarr_import_pending: false,
         info_hash_v2: r.v2,
         info_hash: r.info_hash,
         name: r.name,
@@ -2967,6 +3064,70 @@ async fn grab_history_filters_restricted_catalog_items_across_queries_and_restar
     let reopened = Database::open(&hidden_path)?;
     assert_visible_parity(&reopened).await?;
 
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn transfer_badge_inputs_isolate_invalid_owners_and_refresh_evidence() -> Result<()> {
+    let db = Database::open_in_memory()?;
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "INSERT INTO catalog_items(id,kind,title,root_path,created_at,updated_at)
+             VALUES ('m','movie','Movie','/movies','now','now'),
+                    ('h','adult','Hidden','/hidden','now','now');
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<67)
+             INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,category,target_json,
+                                          remote_id,created_at,accepted_at,generation,submission_state)
+             SELECT 'j'||i,'qbittorrent','a','hash'||i,'radarr','null','r'||i,'now','now',1,
+                    CASE WHEN i=2 THEN 'unknown' ELSE 'accepted' END FROM n;
+             INSERT INTO transfer_bindings(id,attempt_id,info_hash,catalog_item_id,release_title,state,created_at,updated_at)
+             SELECT job_id,job_id,info_hash,CASE WHEN job_id='j3' THEN 'h' ELSE 'm' END,
+                    ' '||job_id||' ',CASE WHEN job_id='j67' THEN 'snatched' ELSE 'seeding' END,
+                    'now','now' FROM torrent_attempts;
+             INSERT INTO transfer_file_bindings(info_hash,binding_id,file_index,relative_path,size_bytes,
+                                                catalog_item_id,match_source,confidence,updated_at)
+             VALUES ('hash1','j1',2,'movie.mkv',10,'m','exact',1.0,'now'),
+                    ('hash1','',3,'legacy.mkv',10,'m','exact',1.0,'now');
+             INSERT INTO torrent_attempts(job_id,driver,instance_id,info_hash,target_json,created_at,generation)
+             VALUES ('ambiguous','qbittorrent','b','hash4','null','now',1);
+             INSERT INTO transfer_bindings(id,attempt_id,info_hash,catalog_item_id,release_title,created_at,updated_at)
+             VALUES ('extra','j5','hash5','h','Another','now','now');
+             INSERT INTO grab_history(id,indexer_id,catalog_item_id,info_hash,release_title,outcome,created_at)
+             VALUES ('history','a','m','HASH6','Other','blocklisted','now');
+             INSERT INTO blocklist_entries(id,source_title,created_at) VALUES ('title','j7','now');
+             INSERT INTO release_blocklist(id,scope_kind,scope_key,info_hash,reason,created_at,updated_at)
+             VALUES ('release','instance_generation','scope','HASH8','test','now','now')",
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))
+    })
+    .await?;
+    let mut rows = (1..=67)
+        .map(|i| (format!("HASH{i}"), Some("radarr".to_owned())))
+        .collect::<Vec<_>>();
+    rows[8].1 = None;
+    let first = db.transfer_badge_inputs(&rows).await?;
+    assert_eq!(first.len(), 59);
+    for i in 2..=9 {
+        assert!(!first.contains_key(&format!("hash{i}")));
+    }
+    assert_eq!(first["hash67"].1.state, TransferBindingState::Snatched);
+    let (job, binding, slots) = &first["hash1"];
+    assert_eq!(job.job_id, binding.id);
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].file_index, 2);
+    db.with_conn(|conn| {
+        conn.execute_batch(
+            "UPDATE torrent_attempts SET ended_at='now' WHERE job_id='j1';
+             UPDATE transfer_bindings SET blocklisted=1 WHERE id='j67'",
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))
+    })
+    .await?;
+    let next = db.transfer_badge_inputs(&rows).await?;
+    assert!(!next.contains_key("hash1"));
+    assert!(!next.contains_key("hash67"));
+    assert_eq!(next.len(), 57);
     Ok(())
 }
 

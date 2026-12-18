@@ -1785,6 +1785,7 @@ impl QbittorrentBackend {
             // qBittorrent 5.0.4 reports "" on v1-only torrents. Keep any
             // nonempty signal, including malformed data, for the handoff guard.
             monarr_verified: None,
+            monarr_import_pending: false,
             info_hash_v2: q.infohash_v2.filter(|hash| !hash.is_empty()),
         }
     }
@@ -1807,8 +1808,18 @@ impl QbittorrentBackend {
         let body = self.get_json_or_text_with_retry(&url).await?;
         let rows: Vec<QbitTorrentJson> = serde_json::from_str(&body)
             .map_err(|_| MonarrError::Network("Invalid torrent inventory".into()))?;
+        // Ambiguity must be detected before filtering metadata-only rows.
+        let mut unique = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for row in &rows {
+            let hash = row.hash.to_ascii_lowercase();
+            if !unique.insert(hash.clone()) {
+                duplicates.insert(hash);
+            }
+        }
         Ok(rows
             .into_iter()
+            .filter(|r| !duplicates.contains(&r.hash.to_ascii_lowercase()))
             .filter(|r| r.files.as_ref().is_some_and(|f| !f.is_empty()))
             .map(|r| Self::to_transfer_info(r, self.instance_id()))
             .collect())
