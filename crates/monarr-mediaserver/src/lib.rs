@@ -1421,6 +1421,25 @@ async fn resolve_allowed_media_path_for_kind(
     .await
 }
 
+fn playback_verification_unavailable_response(retry_after_ms: u64) -> Response {
+    let retry_after_secs = retry_after_ms.div_ceil(1_000).max(1);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "error": "media verification temporarily unavailable; retry shortly",
+        "code": "verification_unavailable",
+        "failure_kind": "server",
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec());
+    build_response(
+        Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::RETRY_AFTER, retry_after_secs.to_string())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CACHE_CONTROL, "private, no-store")
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        Body::from(body),
+    )
+}
+
 /// Authorize the root before reading any content. Use the same descriptor for
 /// range playback so a path substitution cannot redirect the final open.
 pub(crate) async fn open_playback_source(
@@ -1438,8 +1457,33 @@ pub(crate) async fn open_playback_source(
         return Err(missing());
     }
     let path = resolve_allowed_media_path_for_kind(srv, &file.path, initial_parent.kind).await?;
-    let Ok(Some((active, handle))) = srv.db.open_playback_media_file(id).await else {
-        return Err(missing());
+    let (active, handle) = match srv.db.open_playback_media_file(id).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Err(missing()),
+        Err(MonarrError::RateLimited { retry_after_ms }) => {
+            warn!(
+                media_file_id = %id,
+                retry_after_ms,
+                "playback verification rate-limited; returning 503"
+            );
+            return Err(playback_verification_unavailable_response(retry_after_ms));
+        }
+        Err(MonarrError::Policy(msg)) => {
+            warn!(
+                media_file_id = %id,
+                error = %msg,
+                "playback verification blocked by policy/capacity; returning 503"
+            );
+            return Err(playback_verification_unavailable_response(1_000));
+        }
+        Err(err) => {
+            warn!(
+                media_file_id = %id,
+                error = %err,
+                "playback media file verification failed"
+            );
+            return Err(missing());
+        }
     };
     if active.path != file.path || active.catalog_item_id != file.catalog_item_id {
         return Err(missing());
@@ -10901,6 +10945,159 @@ mod tests {
         );
 
         spawn_stub_mgr.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn playback_verification_capacity_errors_return_503_while_unverified_rows_stay_404() {
+        use axum::body::to_bytes;
+        use axum::http::Request;
+        use monarr_core::{ByteVerificationAdmission, ByteVerifyPermit};
+        use std::sync::Mutex;
+        use tower::ServiceExt;
+
+        enum GateMode {
+            Allow,
+            RateLimited(u64),
+            Policy(&'static str),
+        }
+
+        struct TestByteVerifyGate(Mutex<GateMode>);
+
+        #[async_trait]
+        impl ByteVerificationAdmission for TestByteVerifyGate {
+            async fn acquire_byte_verify(&self, _interactive: bool) -> Result<ByteVerifyPermit> {
+                match *self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+                    GateMode::Allow => Ok(Box::new(())),
+                    GateMode::RateLimited(retry_after_ms) => {
+                        Err(MonarrError::RateLimited { retry_after_ms })
+                    }
+                    GateMode::Policy(msg) => Err(MonarrError::Policy(msg.to_string())),
+                }
+            }
+        }
+
+        let allowed_root = tempfile::tempdir().unwrap();
+        let outside_root = tempfile::tempdir().unwrap();
+        let allowed_file = allowed_root.path().join("verified.mp4");
+        let outside_file = outside_root.path().join("outside.mp4");
+        std::fs::write(&allowed_file, b"verified-playback-bytes").unwrap();
+        std::fs::write(&outside_file, b"outside-playback-bytes").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        seed_media_item(
+            &db,
+            "cat-503-ok",
+            "Verified Film",
+            "mf-503-ok",
+            allowed_file.clone(),
+            23,
+            901,
+        )
+        .await;
+        seed_media_item(
+            &db,
+            "cat-503-out",
+            "Outside Film",
+            "mf-503-out",
+            outside_file.clone(),
+            22,
+            902,
+        )
+        .await;
+
+        let gate = Arc::new(TestByteVerifyGate(Mutex::new(GateMode::RateLimited(2_500))));
+        db.set_byte_verification_admission(Arc::clone(&gate) as Arc<dyn ByteVerificationAdmission>);
+
+        let engine = MediaServerEngine::new(MediaServerConfig::default(), db.clone())
+            .with_allowed_media_roots(vec![allowed_root.path().to_path_buf()])
+            .with_user_token("alice", "tok-alice");
+        let app = engine.router();
+
+        // 1. RateLimited on byte verification returns 503 JSON with Retry-After (not 404).
+        for uri in ["/Videos/mf-503-ok/stream", "/stream/mf-503-ok"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-emby-token", "tok-alice")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "uri={uri}");
+            assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "3");
+            assert_eq!(
+                resp.headers().get(header::CACHE_CONTROL).unwrap(),
+                "private, no-store"
+            );
+            let body = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["code"], "verification_unavailable");
+            assert_eq!(json["failure_kind"], "server");
+        }
+
+        // 2. Root confinement runs before byte verification and still fails closed with 403.
+        let outside_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf-503-out/stream")
+                    .header("x-emby-token", "tok-alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outside_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Policy exhaustion returns 503 JSON with Retry-After: 1 and redacts internal detail.
+        *gate.0.lock().unwrap() = GateMode::Policy("internal-capacity-detail");
+        let policy_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf-503-ok/stream")
+                    .header("x-emby-token", "tok-alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(policy_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(policy_resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let policy_body = to_bytes(policy_resp.into_body(), 16 * 1024).await.unwrap();
+        let policy_text = String::from_utf8_lossy(&policy_body);
+        assert!(!policy_text.contains("internal-capacity-detail"));
+        let policy_json: serde_json::Value = serde_json::from_slice(&policy_body).unwrap();
+        assert_eq!(policy_json["code"], "verification_unavailable");
+
+        // 4. Unverified row without media_file_revisions still fails closed with 404.
+        *gate.0.lock().unwrap() = GateMode::Allow;
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM media_file_revisions WHERE media_file_id = 'mf-503-ok'",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/Videos/mf-503-ok/stream")
+                    .header("x-emby-token", "tok-alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+        let missing_body = to_bytes(missing_resp.into_body(), 16 * 1024).await.unwrap();
+        assert_eq!(missing_body.as_ref(), b"media file not found");
     }
 }
 

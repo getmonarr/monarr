@@ -209,13 +209,72 @@ fn detected_cpus() -> usize {
         .fold(available, usize::min)
 }
 
+/// Parse host physical RAM (`MemTotal:`) in bytes from Linux `/proc/meminfo`.
+pub fn parse_proc_meminfo_memtotal_bytes(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let mut parts = rest.split_whitespace();
+            let value = parts.next()?.parse::<u64>().ok()?;
+            if value == 0 {
+                return None;
+            }
+            let multiplier = match parts.next() {
+                None | Some("kB" | "KB" | "KiB") => 1024,
+                Some("B") => 1,
+                Some("mB" | "MB" | "MiB") => MIB,
+                Some("gB" | "GB" | "GiB") => 1024 * MIB,
+                Some(_) => return None,
+            };
+            return Some(value.saturating_mul(multiplier));
+        }
+    }
+    None
+}
+
+/// Read host physical RAM (`MemTotal:`) from `/proc/meminfo` on Linux.
+/// Returns `None` on platforms without procfs (e.g. macOS).
+pub fn detect_linux_memtotal_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_proc_meminfo_memtotal_bytes(&raw)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 impl ContainerMemoryBudget {
     /// Detect container memory limit from Linux cgroup v2 (`/sys/fs/cgroup/memory.max`)
-    /// or cgroup v1 (`/sys/fs/cgroup/memory/memory.limit_in_bytes`), falling back to
-    /// unconstrained defaults on non-Linux hosts (e.g. macOS dev environments).
+    /// or cgroup v1 (`/sys/fs/cgroup/memory/memory.limit_in_bytes`). On uncapped Linux
+    /// hosts, derive a bounded process budget from `/proc/meminfo` `MemTotal:`; fall
+    /// back to unconstrained defaults on non-Linux hosts (e.g. macOS dev environments).
     pub fn detect() -> Self {
         let limit = MemoryCgroup::detect().map(|cg| cg.limit);
-        Self::from_cgroup_limit(limit).with_cpu_limit(detected_cpus())
+        let host_mem_total = if limit.is_none() {
+            detect_linux_memtotal_bytes()
+        } else {
+            None
+        };
+        Self::from_cgroup_and_host_memory(limit, host_mem_total).with_cpu_limit(detected_cpus())
+    }
+
+    /// Build a budget from an explicit cgroup limit when set, or scale an uncapped
+    /// host budget from `MemTotal` (`(mem_total / 8)` clamped to `[512 MiB, 2048 MiB]`,
+    /// capped at half of host RAM on tiny systems).
+    pub fn from_cgroup_and_host_memory(
+        cgroup_limit: Option<u64>,
+        host_mem_total: Option<u64>,
+    ) -> Self {
+        let effective_limit = cgroup_limit.or_else(|| {
+            host_mem_total.map(|mem_total| {
+                let scaled = (mem_total / 8).clamp(512 * MIB, 2048 * MIB);
+                let half_host = (mem_total / 2).max(1);
+                scaled.min(half_host)
+            })
+        });
+        Self::from_cgroup_limit(effective_limit)
     }
 
     fn with_cpu_limit(mut self, cpus: usize) -> Self {
@@ -674,6 +733,92 @@ mod tests {
             ),
             Some(81920 * 1024)
         );
+    }
+
+    #[test]
+    fn uncapped_host_memtotal_scales_budget_while_cgroup_limit_wins() {
+        let meminfo = "MemTotal:       16108928 kB\nMemFree:         1781060 kB\n";
+        assert_eq!(
+            parse_proc_meminfo_memtotal_bytes(meminfo),
+            Some(16_108_928 * 1024)
+        );
+        assert_eq!(parse_proc_meminfo_memtotal_bytes("MemTotal: 0 kB\n"), None);
+        assert_eq!(
+            parse_proc_meminfo_memtotal_bytes("MemFree: 1024 kB\n"),
+            None
+        );
+        assert_eq!(
+            parse_proc_meminfo_memtotal_bytes("MemTotal: 16 bananas\n"),
+            None
+        );
+
+        // Uncapped 16 GiB host derives a 2048 MiB budget (~1433 MiB soft / ~1720 MiB hard).
+        let host16g =
+            ContainerMemoryBudget::from_cgroup_and_host_memory(None, Some(16 * 1024 * MIB));
+        assert_eq!(host16g.limit_bytes, Some(2048 * MIB));
+        assert!(!host16g.constrained_256m);
+        assert!(host16g.allow_ffsubsync);
+        assert_eq!(
+            host16g.soft_rss_bytes,
+            (2048 * MIB).saturating_mul(70) / 100
+        );
+        assert_eq!(
+            host16g.hard_rss_bytes,
+            (2048 * MIB).saturating_mul(84) / 100
+        );
+        let mon16g = MemoryPressureMonitor::new(host16g);
+        assert_eq!(
+            mon16g.evaluate_rss(Some(226 * MIB)),
+            MemoryPressureLevel::Normal
+        );
+        assert_eq!(
+            mon16g.evaluate_rss(Some(1500 * MIB)),
+            MemoryPressureLevel::Soft
+        );
+        assert_eq!(
+            mon16g.evaluate_rss(Some(1800 * MIB)),
+            MemoryPressureLevel::Hard
+        );
+
+        // Uncapped 16108928 kB NAS host keeps 226 MiB steady-state RSS in Normal pressure.
+        let nas = ContainerMemoryBudget::from_cgroup_and_host_memory(
+            None,
+            parse_proc_meminfo_memtotal_bytes(meminfo),
+        );
+        assert_eq!(
+            MemoryPressureMonitor::new(nas).evaluate_rss(Some(226 * MIB)),
+            MemoryPressureLevel::Normal
+        );
+
+        // Clamp bounds on small, large, and tiny uncapped hosts.
+        let host2g = ContainerMemoryBudget::from_cgroup_and_host_memory(None, Some(2 * 1024 * MIB));
+        assert_eq!(host2g.limit_bytes, Some(512 * MIB));
+        let host64g =
+            ContainerMemoryBudget::from_cgroup_and_host_memory(None, Some(64 * 1024 * MIB));
+        assert_eq!(host64g.limit_bytes, Some(2048 * MIB));
+        let tiny512m = ContainerMemoryBudget::from_cgroup_and_host_memory(None, Some(512 * MIB));
+        assert_eq!(tiny512m.limit_bytes, Some(256 * MIB));
+        assert!(tiny512m.constrained_256m);
+
+        // Explicit 256 MiB cgroup strictly overrides a 16 GiB host's MemTotal.
+        let capped256m = ContainerMemoryBudget::from_cgroup_and_host_memory(
+            Some(256 * MIB),
+            Some(16 * 1024 * MIB),
+        );
+        assert_eq!(capped256m.limit_bytes, Some(256 * MIB));
+        assert!(capped256m.constrained_256m);
+        assert!(!capped256m.allow_ffsubsync);
+        assert!(capped256m.hard_rss_bytes < 216 * MIB);
+        assert_eq!(
+            MemoryPressureMonitor::new(capped256m).evaluate_rss(Some(220 * MIB)),
+            MemoryPressureLevel::Hard
+        );
+
+        // Without either cgroup or host MemTotal, preserve the 180/216 MiB baseline contract.
+        let fallback = ContainerMemoryBudget::from_cgroup_and_host_memory(None, None);
+        assert_eq!(fallback.limit_bytes, None);
+        assert_eq!(fallback.soft_rss_bytes, DEFAULT_SOFT_RSS_BYTES);
+        assert_eq!(fallback.hard_rss_bytes, DEFAULT_HARD_RSS_BYTES);
     }
 
     #[test]
