@@ -16,6 +16,7 @@ mod artwork;
 mod captions;
 mod catalog_entry;
 mod episodes;
+mod title_info;
 
 #[inline(never)]
 pub fn global_modals() -> AnyView {
@@ -938,6 +939,7 @@ fn format_node_label(item_kind: &str, node: &Value) -> String {
 
 fn node_card_title(item_kind: &str) -> String {
     match item_kind.trim().to_ascii_lowercase().as_str() {
+        "movie" => "Overview".to_string(),
         "tv" | "series" | "show" | "shows" => "Seasons & Episodes".to_string(),
         "music" => "Albums & Tracks".to_string(),
         "book" => "Works & Editions".to_string(),
@@ -1093,6 +1095,7 @@ fn drawer_separates_episode_coverage_from_active_holds() {
 fn detail_drawer(app: AppState) -> AnyView {
     let prov = dom::sig_null();
     let prov_err = dom::sig_str("");
+    let title_lookup = StoredValue::new(None);
     let rename_out = dom::sig_null();
     let art_kind = dom::sig_str("poster");
     let current_id = dom::sig_str("");
@@ -1113,6 +1116,7 @@ fn detail_drawer(app: AppState) -> AnyView {
             let changed = current_id.get_untracked() != target.item_id;
             if changed {
                 active_tab.set(target.initial_tab.clone());
+                title_lookup.set_value(None);
                 current_id.set(target.item_id.clone());
                 tag_data.set(Value::Null);
                 art_kind.set("poster".into());
@@ -1271,6 +1275,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                 let monitored = b_field(&item, &["monitored"]);
 
                 let ext_ids = arr_field(&data, &["external_ids"]).to_vec();
+                let official_channels = StoredValue::new(data["official_youtube_channels"].clone());
                 let nodes = arr_field(&data, &["nodes"]).to_vec();
                 let grabs = arr_field(&data, &["grab_history"]).to_vec();
                 let raw_transfers = data
@@ -1292,10 +1297,11 @@ fn detail_drawer(app: AppState) -> AnyView {
                     .count();
                 let item_sv = StoredValue::new(item.clone());
                 let source_art = StoredValue::new((poster.clone(), fanart));
+                let (_, media_type) = crate::views::library::kind_badge_spec(&item);
                 let year_label = if year > 0 {
-                    year.to_string()
+                    format!("{media_type} · {year}")
                 } else {
-                    kind.clone()
+                    media_type.into()
                 };
                 let watching = if monitored {
                     "Monitored"
@@ -1499,6 +1505,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                         let item_kind = kind_sv.get_value().to_ascii_lowercase();
                         let mut pane_kids = vec![];
                         if show_status {
+                            pane_kids.push(ext_ids_sv.with_value(|ids| title_info::panel(item_sv, ids, title_lookup)));
                             let mut status = vec![dom::strong_t(availability.get_value())];
                             if !stage.is_empty() {
                                 status.push(dom::span_t("field-hint", stage.into()));
@@ -1510,12 +1517,7 @@ fn detail_drawer(app: AppState) -> AnyView {
                             }
                             pane_kids.push(dom::el("item-lifecycle", status));
                         }
-                        if ns.is_empty() {
-                            pane_kids.push(k::div_text(
-                                "field-hint",
-                                "No entries recorded for this title.".into(),
-                            ));
-                        } else {
+                        if !ns.is_empty() {
                             pane_kids.push(files_sv.with_value(|files| {
                                 episodes::entries(
                                     app,
@@ -1527,8 +1529,20 @@ fn detail_drawer(app: AppState) -> AnyView {
                                     pending_links,
                                 )
                             }));
+                        } else if show_status && item_kind != "movie" {
+                            pane_kids.push(k::div_text(
+                                "field-hint",
+                                "No entries recorded for this title.".into(),
+                            ));
                         }
                         pane_kids.push(episodes::matches_panel(app, &ext_ids_sv.get_value()));
+                        if official_channels.with_value(|ids| ids.as_array().is_some()) {
+                            pane_kids.push(official_channels_panel(
+                                app,
+                                &iid,
+                                official_channels.get_value(),
+                            ));
+                        }
                         if !catalog_entry::child_node_kinds_for_item(&item_kind).is_empty() {
                             pane_kids.push(catalog_entry::native_node_add_disclosure(
                                 app, iid, item_kind, ns,
@@ -2823,6 +2837,77 @@ fn valid_channel_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+fn official_channels_panel(app: AppState, item_id: &str, channels: Value) -> AnyView {
+    let input = dom::sig_str("");
+    let busy = dom::sig_bool(false);
+    let path = crate::api::fmt_wrap("/api/v1/library/", &url_encode(item_id), "/external-ids");
+    let mut rows = vec![dom::div_t(
+        "field-hint",
+        "Only link channel IDs confirmed by the creator. YouTube searches and downloads for this title are limited to these channels.".into(),
+    )];
+    for id in channels
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if valid_channel_id(id) {
+            rows.push(k::div(
+                "flex wrap",
+                vec![
+                    k::span("mono", id.to_string()),
+                    dom::ext_link(
+                        "btn xs",
+                        format!("https://www.youtube.com/channel/{id}"),
+                        "View channel",
+                    ),
+                ],
+            ));
+        }
+    }
+    rows.push(k::div(
+        "flex wrap g-8",
+        vec![
+            dom::input_aria(
+                "text",
+                "f-240",
+                "Channel ID (UC…)",
+                "Official YouTube channel ID",
+                input,
+                None,
+            ),
+            dom::btn_busy_dis(
+                "btn sm",
+                "Link channel",
+                "Linking…",
+                Box::new(move || busy.get()),
+                Box::new(move || busy.get() || !valid_channel_id(input.get().trim())),
+                Box::new(move || {
+                    let id = input.get_untracked();
+                    spawn_req_cb(
+                        app,
+                        "POST",
+                        path.clone(),
+                        Some(json!({"scheme": "youtube_channel", "value": id.trim()})),
+                        Some(busy),
+                        "Could not link channel",
+                        Box::new(move |_| {
+                            app.toast("ok", "Official channel linked");
+                            app.trigger_refresh();
+                        }),
+                    );
+                }),
+            ),
+        ],
+    ));
+    dom::details_box(
+        "card item-matches",
+        "",
+        dom::text("Official YouTube channels"),
+        vec![k::div("stack", rows)],
+    )
+}
+
 fn confirm_channel_grab(app: AppState, channel_id: &str, name: &str) {
     if !valid_channel_id(channel_id) {
         app.toast("danger", "Could not identify the channel for this video.");
@@ -3111,7 +3196,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                             k::dyn_v(Box::new(move || {
                                 let rep = report.get();
                                 if rep.is_null() {
-                                    return dom::div_t("field-hint","Choose a source to start. Release searches can use your indexer allowance.".into());
+                                    return dom::div_t("field-hint","Torrent / Usenet searches all eligible indexers and uses your search allowance. YouTube searches only official channels linked to this title.".into());
                                 }
                                 if let Some(message) = rep["failure"].as_str() {
                                     return dom::div_t("banner warn", message.to_string());
@@ -3139,7 +3224,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                     arr_field(&rep, &["queried_indexers"])
                                         .iter()
                                         .filter_map(Value::as_str)
-                                        .map(ToString::to_string)
+                                        .map(|id| crate::api::format_indexer_badge(id, "", "").0)
                                         .collect();
                                 let active_idx = i_field(&rep, &["active_indexer_count"]);
                                 let dur_ms = i_field(&rep, &["duration_ms"]);
@@ -3176,12 +3261,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 .to_string(),
                                         );
                                     } else if !queried_idx.is_empty() {
-                                        parts.push(crate::api::sbuf!(
-                                            "Search included ",
-                                            queried_idx.len(),
-                                            " providers · ",
-                                            queried_idx.join(", ")
-                                        ));
+                                        parts.push(crate::api::fmt_pre("Searched ", &queried_idx.join(", ")));
                                     } else if active_idx > 0 {
                                         parts.push(crate::api::sbuf!(
                                             active_idx,
@@ -3223,7 +3303,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                     if yt_cands.is_empty() {
                                         out_kids.push(dom::div_t(
                                             "empty-state",
-                                            "No YouTube videos found. Try different search terms."
+                                            "No matches from the official channels. Try different search terms."
                                                 .into(),
                                         ));
                                     }
@@ -3317,6 +3397,10 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                             let can_override = b_field(&r, &["can_override"]);
                                             let mut rel_kids =
                                                 vec![dom::div_t("sensitive-text fw-600", r_title)];
+                                            let covered = arr_field(&r, &["target_node_ids"]).len();
+                                            if covered > 1 && rep["item"]["kind"].as_str() == Some("tv") {
+                                                rel_kids.push(dom::div_t("field-hint", format!("Covers {covered} episodes")));
+                                            }
                                             if !rejs.is_empty() {
                                                 rel_kids
                                                     .push(dom::div_t("field-hint fg-danger", rejs));
@@ -3425,6 +3509,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                                 url
                                             };
                                             let grab = json!({
+                                                "catalog_item_id": item_id.get_value(),
                                                 "url": grab_url,
                                                 "video_id": vid,
                                                 "title": title.clone()
@@ -3483,7 +3568,7 @@ fn interactive_search_modal(app: AppState) -> AnyView {
                                         "card stack",
                                         vec![
                                             k::card_head(
-                                                "YouTube Matches".to_string(),
+                                                "Official YouTube channels".to_string(),
                                                 dom::span_t("badge danger", "YouTube".to_string()),
                                             ),
                                             k::div("stack", yt_rows),

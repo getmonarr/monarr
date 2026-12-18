@@ -30,6 +30,7 @@ fn job_tag(tag: &str) -> bool {
 pub(super) enum Verification {
     Loading,
     Verified,
+    Verifying { pct_tenths: u16, mib_tenths: u32 },
     TagOnly,
     DownloadPending,
     ImportPending,
@@ -37,10 +38,55 @@ pub(super) enum Verification {
     Unavailable,
 }
 
+fn active_verify_progress(row: &Value) -> Option<(u16, u32)> {
+    let vp = row.get("monarr_verify_progress")?;
+    let total = vp.get("total_bytes").and_then(Value::as_u64)?;
+    if total == 0 {
+        return None;
+    }
+    let done = vp
+        .get("bytes_verified")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(total);
+    let pct_tenths = ((u128::from(done) * 1000) / u128::from(total)) as u16;
+    let mib = vp
+        .get("mib_per_sec")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0);
+    let mib_tenths = (mib * 10.0).round().min(f64::from(u32::MAX)) as u32;
+    Some((pct_tenths, mib_tenths))
+}
+
+fn verifying_label(pct_tenths: u16, mib_tenths: u32) -> String {
+    let pct = (pct_tenths + 5) / 10;
+    if mib_tenths >= 100 {
+        crate::api::sbuf!("Verifying ", pct, "% · ", (mib_tenths + 5) / 10, " MiB/s")
+    } else if mib_tenths > 0 {
+        crate::api::sbuf!(
+            "Verifying ",
+            pct,
+            "% · ",
+            mib_tenths / 10,
+            ".",
+            mib_tenths % 10,
+            " MiB/s"
+        )
+    } else {
+        crate::api::sbuf!("Verifying ", pct, "%")
+    }
+}
+
 impl Verification {
     pub(super) fn from_value(row: &Value) -> Self {
         if verification::flag(row) == Some(true) {
             Self::Verified
+        } else if let Some((pct_tenths, mib_tenths)) = active_verify_progress(row) {
+            Self::Verifying {
+                pct_tenths,
+                mib_tenths,
+            }
         } else if b_field(row, &["monarr_import_pending"]) {
             Self::ImportPending
         } else if verification::tagged(row) {
@@ -67,6 +113,7 @@ impl Verification {
         match self {
             Self::Loading => "Checking the current verification status.",
             Self::Verified => "Monarr Verified · All selected media files match their recorded checksums.",
+            Self::Verifying { .. } => "Byte checksum verification in progress.",
             Self::TagOnly => "The client has a prior verification tag. Monarr cannot confirm it for this transfer now.",
             Self::DownloadPending => "Verification is pending until the download completes.",
             Self::ImportPending => "Download complete. Library import and verification are still pending.",
@@ -76,6 +123,25 @@ impl Verification {
     }
 
     pub(super) fn badge(self) -> Option<AnyView> {
+        if let Self::Verifying {
+            pct_tenths,
+            mib_tenths,
+        } = self
+        {
+            let title = crate::api::sbuf!(
+                "Byte checksum verification in progress (",
+                pct_tenths / 10,
+                ".",
+                pct_tenths % 10,
+                "%)."
+            );
+            let label = verifying_label(pct_tenths, mib_tenths);
+            return Some(d::span_kids_title(
+                "queue-proof pending",
+                title,
+                vec![sk::icon(IconKind::Clock, 15), d::span_t("", label)],
+            ));
+        }
         let (class, icon, label) = match self {
             Self::Loading => ("queue-proof pending", IconKind::Clock, "Verifying"),
             Self::Verified => (
@@ -83,6 +149,7 @@ impl Verification {
                 IconKind::Verified,
                 "Verified",
             ),
+            Self::Verifying { .. } => unreachable!(),
             Self::TagOnly => ("queue-proof", IconKind::Info, "Tag only"),
             Self::DownloadPending => ("queue-proof pending", IconKind::Clock, "Pending"),
             Self::ImportPending => ("queue-proof pending", IconKind::Clock, "Import pending"),
@@ -418,10 +485,35 @@ mod tests {
         assert_eq!(Verification::from_value(&row), Verification::Unverified);
         row["monarr_import_pending"] = json!(true);
         assert_eq!(Verification::from_value(&row), Verification::ImportPending);
+        row["monarr_verify_progress"] = json!({
+            "phase": "staging_hash",
+            "bytes_verified": 2714471258_u64,
+            "total_bytes": 5585331810_u64,
+            "mib_per_sec": 907.39
+        });
+        assert_eq!(
+            Verification::from_value(&row),
+            Verification::Verifying {
+                pct_tenths: 485,
+                mib_tenths: 9074,
+            }
+        );
+        assert_eq!(verifying_label(485, 9074), "Verifying 49% · 907 MiB/s");
+        assert_eq!(verifying_label(485, 66), "Verifying 49% · 6.6 MiB/s");
+        assert_eq!(verifying_label(0, 0), "Verifying 0%");
+        row.as_object_mut()
+            .unwrap()
+            .remove("monarr_verify_progress");
         row["monarr_import_pending"] = json!(false);
         row["tags"] = json!(["✓ Monarr Verified"]);
         assert_eq!(Verification::from_value(&row), Verification::TagOnly);
         row["monarr_verified"] = json!(true);
+        row["monarr_verify_progress"] = json!({
+            "phase": "reverify",
+            "bytes_verified": 100,
+            "total_bytes": 1000,
+            "mib_per_sec": 500.0
+        });
         assert_eq!(Verification::from_value(&row), Verification::Verified);
     }
 

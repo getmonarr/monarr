@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-pub const BYTE_VERIFY_BUFFER_BYTES: u64 = 256 * 1024;
+pub const BYTE_VERIFY_BUFFER_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionTier {
@@ -898,6 +898,7 @@ struct SharedAdmissionInner {
     livetv_epg_import: Arc<Semaphore>,
     argon2_kdf: Arc<Semaphore>,
     policy_sync: Arc<Semaphore>,
+    byte_verify_background: Arc<Semaphore>,
 }
 
 impl SharedAdmissionInner {
@@ -952,7 +953,7 @@ impl SharedAdmissionController {
             budget.medium_slot_permits.clamp(1, 2)
         };
         let medium_permits = budget.medium_slot_permits;
-        let byte_verify_permits = if budget.constrained_256m { 2 } else { 4 };
+        let byte_verify_permits = 2;
         let max_waiters = budget.max_queue_waiters();
         let reserved_waiters = budget.reserved_queue_waiters();
         let child_limit = budget.max_child_processes();
@@ -991,6 +992,7 @@ impl SharedAdmissionController {
                 livetv_epg_import: Arc::new(Semaphore::new(1)),
                 argon2_kdf: Arc::new(Semaphore::new(1)),
                 policy_sync: Arc::new(Semaphore::new(1)),
+                byte_verify_background: Arc::new(Semaphore::new(1)),
             }),
         }
     }
@@ -1418,7 +1420,7 @@ impl SharedAdmissionController {
     }
 }
 
-/// Drop-safe leaf-tier lease holding a `256 KiB` memory reservation and `ByteVerify` slot.
+/// Drop-safe leaf-tier lease holding a `1 MiB` memory reservation and `ByteVerify` slot.
 #[derive(Debug)]
 struct ByteVerifyLease {
     _memory_guard: MemoryReservationGuard,
@@ -1441,6 +1443,11 @@ impl ByteVerificationAdmission for SharedAdmissionController {
         };
         let mut req = self.request(Some(AdmissionKind::ByteVerify));
         req.priority = priority;
+        if !interactive {
+            // Cap background byte verification at 1 slot so interactive/import
+            // verification always retains dedicated headroom on the 2-slot tier.
+            req.kind = Some(Arc::clone(&self.inner.byte_verify_background));
+        }
         let admission_permit = tokio::time::timeout(
             wait_timeout,
             self.inner.byte_verify.acquire(req, &self.inner),
@@ -2084,9 +2091,18 @@ mod tests {
             let gate: &dyn ByteVerificationAdmission = &ctrl;
 
             // Normal pressure allows concurrent interactive & background verification and reserves
-            // 256 KiB per worker cleanly.
-            let interactive = gate.acquire_byte_verify(true).await.unwrap();
+            // 1 MiB per worker cleanly, while capping background at 1 slot so interactive retains headroom.
+            assert_eq!(BYTE_VERIFY_BUFFER_BYTES, 1024 * 1024);
+            assert_eq!(ctrl.snapshot().byte_verify_capacity, 2);
             let background = gate.acquire_byte_verify(false).await.unwrap();
+            let mut second_bg = Box::pin(gate.acquire_byte_verify(false));
+            tokio::select! {
+                biased;
+                _ = &mut second_bg => panic!("second background byte_verify exceeded 1-slot background cap"),
+                _ = std::future::ready(()) => {}
+            }
+            let interactive = gate.acquire_byte_verify(true).await.unwrap();
+            drop(second_bg);
             let snap = ctrl.snapshot();
             assert_eq!(snap.byte_verify_available, snap.byte_verify_capacity - 2);
             assert_eq!(snap.reserved_memory_bytes, 2 * BYTE_VERIFY_BUFFER_BYTES);

@@ -15,7 +15,16 @@ impl MonarrRuntime {
         let prov = self.media.provenance_for_item(item_id).await?;
         let kind = prov.item.kind;
         let mut val =
-            serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
+            serde_json::to_value(&prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        #[cfg(feature = "media-feeds")]
+        if matches!(kind, MediaKind::Tv | MediaKind::Movie)
+            && self.gate(ModuleId::MediaFeeds).is_ok()
+        {
+            val["official_youtube_channels"] = json!(
+                monarr_arr::domains::youtube::official_channels(&prov.item, &prov.external_ids)
+                    .unwrap_or_default()
+            );
+        }
         checked::annotate_files(&self.db, &mut val, "files", Some(item_id)).await?;
         if let Ok(enrichment) = self.library_artwork_enrichment().await {
             if let Some(entry) = enrichment.get("items").and_then(|items| items.get(item_id)) {

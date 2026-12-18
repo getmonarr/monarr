@@ -136,6 +136,7 @@ type Manifest = Vec<(usize, PathBuf, MediaFileEntry)>;
 struct Projection {
     verified: HashSet<usize>,
     import_pending: bool,
+    verify_progress: Option<monarr_core::ByteVerifyProgress>,
     // None means unknown ownership, missing files, or incomplete inventory.
     // Only an intact manifest with a stale proof can lose a managed tag.
     manifest: Option<Manifest>,
@@ -157,6 +158,7 @@ fn project(intact: bool, files: Manifest, proofs: &HashMap<String, MediaFileEntr
     Projection {
         verified,
         import_pending: false,
+        verify_progress: None,
         all,
         manifest: intact.then_some(files),
     }
@@ -172,6 +174,27 @@ fn pending_import(state: TransferBindingState, info: &TransferInfo) -> bool {
             | TransferBindingState::PendingUnpack
             | TransferBindingState::ReadyToImport
     ) && complete(info)
+}
+
+async fn pending_verify_progress(
+    rt: &MonarrRuntime,
+    qb: &QbittorrentBackend,
+    hash: &str,
+    info: &TransferInfo,
+) -> Option<monarr_core::ByteVerifyProgress> {
+    let progress = monarr_core::lookup_byte_verify_for_transfer(hash, &[])?;
+    let save = qb.translate_remote_to_local(&info.save_path).ok()?;
+    let mut local_paths = Vec::with_capacity(1 + info.files.len());
+    local_paths.push(save);
+    for f in &info.files {
+        if f.priority == TransferFilePriority::DoNotDownload {
+            continue;
+        }
+        local_paths.push(qb.translate_remote_to_local(&f.path).ok()?);
+    }
+    let refs: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
+    rt.storage.ensure_public_paths(&refs).await.ok()?;
+    Some(progress)
 }
 
 // Shared by transfer details, bulk display and the strictly live mutation path.
@@ -336,6 +359,7 @@ pub(super) async fn annotate_batch(
         if pending_import(binding.state, info) {
             rows[idx].monarr_verified = Some(false);
             rows[idx].monarr_import_pending = true;
+            rows[idx].monarr_verify_progress = pending_verify_progress(rt, qb, &hash, info).await;
         } else if matches!(
             binding.state,
             TransferBindingState::Imported | TransferBindingState::Seeding
@@ -393,6 +417,12 @@ pub(super) async fn annotate_batch(
         .collect::<Vec<_>>();
     let proofs = rt.db.monarr_verified_files(&ids).await?;
     for (idx, intact, files) in checked {
+        let inodes = files
+            .iter()
+            .map(|(_, _, m)| (m.dev, m.ino))
+            .collect::<Vec<_>>();
+        rows[idx].monarr_verify_progress =
+            monarr_core::lookup_byte_verify_for_transfer(&rows[idx].info_hash, &inodes);
         rows[idx].monarr_verified = Some(project(intact, files, &proofs).all);
     }
     Ok(())
@@ -428,11 +458,13 @@ async fn evaluate(
     }
     let id = job.job_id.clone();
     let category = info.category.clone();
+    let catalog_item_id = binding.catalog_item_id.clone();
     let accepted: bool = rt.db.with_conn(move |conn| {
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM torrent_attempts WHERE job_id=?1 AND ended_at IS NULL
-             AND submission_state='accepted' AND remote_id IS NOT NULL AND coalesce(category,'')=coalesce(?2,''))",
-            monarr_db::rusqlite::params![id,category], |r| r.get(0)
+             AND submission_state='accepted' AND remote_id IS NOT NULL AND coalesce(category,'')=coalesce(?2,'')
+             AND EXISTS(SELECT 1 FROM catalog_items c WHERE c.id=?3 AND NOT monarr_restricted_kind(c.kind)))",
+            monarr_db::rusqlite::params![id, category, catalog_item_id], |r| r.get(0)
         ).map_err(|e| MonarrError::Database(e.to_string()))
     }).await?;
     if !accepted {
@@ -445,6 +477,7 @@ async fn evaluate(
         if display_only && pending_import(binding.state, info) {
             return Ok(Projection {
                 import_pending: true,
+                verify_progress: pending_verify_progress(rt, qb, hash, info).await,
                 verified: HashSet::new(),
                 manifest: None,
                 all: false,
@@ -485,7 +518,19 @@ async fn evaluate(
     } else {
         rt.db.monarr_revision_badges(&ids).await?
     };
-    Ok(project(intact, files, &proofs))
+    let inodes = if display_only {
+        files
+            .iter()
+            .map(|(_, _, m)| (m.dev, m.ino))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut proj = project(intact, files, &proofs);
+    if display_only {
+        proj.verify_progress = monarr_core::lookup_byte_verify_for_transfer(hash, &inodes);
+    }
+    Ok(proj)
 }
 
 pub(super) async fn annotate(rt: &MonarrRuntime, info: &mut Value) -> Result<()> {
@@ -528,6 +573,11 @@ pub(super) async fn annotate(rt: &MonarrRuntime, info: &mut Value) -> Result<()>
 fn annotate_status(info: &mut Value, row: &TransferInfo, projection: Option<&Projection>) {
     info["monarr_import_pending"] = json!(projection.is_some_and(|p| p.import_pending));
     info["monarr_verified"] = json!(projection.is_some_and(|p| p.all));
+    if let Some(vp) = projection.and_then(|p| p.verify_progress.as_ref()) {
+        info["monarr_verify_progress"] = json!(vp);
+    } else if let Some(obj) = info.as_object_mut() {
+        obj.remove("monarr_verify_progress");
+    }
     if let Some(files) = info["files"].as_array_mut() {
         for (value, file) in files.iter_mut().zip(&row.files) {
             value["monarr_verified"] =
@@ -797,11 +847,37 @@ mod tests {
         assert!(!pending_import(TransferBindingState::Snatched, &row));
         let mut input = json!(row);
         input["monarr_import_pending"] = json!(true);
+        input["monarr_verify_progress"] = json!({
+            "phase": "staging_hash",
+            "bytes_verified": 1024,
+            "total_bytes": 4096,
+            "mib_per_sec": 500.0,
+            "updated_at": "2026-12-17T23:00:00Z"
+        });
         let restored: TransferInfo = serde_json::from_value(input.clone()).unwrap();
         assert!(!restored.monarr_import_pending);
+        assert!(restored.monarr_verify_progress.is_none());
         annotate_status(&mut input, &restored, None);
         assert_eq!(input["monarr_import_pending"], false);
         assert_eq!(input["monarr_verified"], false);
+        assert!(input.get("monarr_verify_progress").is_none());
+        let active = Projection {
+            verified: HashSet::new(),
+            import_pending: true,
+            verify_progress: Some(monarr_core::ByteVerifyProgress {
+                phase: "installed_verify".into(),
+                bytes_verified: 2048,
+                total_bytes: 4096,
+                mib_per_sec: 907.4,
+                updated_at: chrono::Utc::now(),
+            }),
+            manifest: None,
+            all: false,
+        };
+        annotate_status(&mut input, &restored, Some(&active));
+        assert_eq!(input["monarr_import_pending"], true);
+        assert_eq!(input["monarr_verify_progress"]["phase"], "installed_verify");
+        assert_eq!(input["monarr_verify_progress"]["bytes_verified"], 2048);
     }
 
     #[test]

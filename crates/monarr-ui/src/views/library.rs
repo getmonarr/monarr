@@ -316,7 +316,7 @@ fn item_matches_kind_filter(it: &Value, tab_kind: &str, kind_filter: &str) -> bo
     true
 }
 
-fn kind_badge_spec(it: &Value) -> (&'static str, &'static str) {
+pub(crate) fn kind_badge_spec(it: &Value) -> (&'static str, &'static str) {
     match canonical_item_kind(it).as_str() {
         "youtube" => ("badge danger", "YouTube"),
         "podcast" => ("badge violet", "Podcast"),

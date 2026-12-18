@@ -116,6 +116,8 @@ pub struct StagedDigest {
     stamp: StageStamp,
     #[cfg(unix)]
     sha256: String,
+    #[cfg(unix)]
+    watch: monarr_db::InodeWatch,
 }
 
 #[cfg(unix)]
@@ -144,21 +146,18 @@ impl StageStamp {
         fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && *self == Self::read(&meta))
     }
 
-    fn settled(&self, now: DateTime<Utc>) -> bool {
-        // A subsequent write must move ctime, even if a writer restores mtime.
-        // Decline the shortcut for new or coarse stamps and clock skew.
+    fn precise(&self) -> bool {
         let (sec, nanos) = self.changed;
-        sec > 0
-            && (1..1_000_000_000).contains(&nanos)
-            && DateTime::from_timestamp(sec, nanos as u32)
-                .is_some_and(|t| now.signed_duration_since(t) > chrono::Duration::seconds(2))
+        sec > 0 && (1..1_000_000_000).contains(&nanos)
     }
 }
 
 impl StagedDigest {
     #[cfg(unix)]
     fn matches(self, prepared: &PreparedFile) -> bool {
-        self.sha256 == prepared.sha256 && self.stamp.matches_path(&prepared.temporary)
+        self.sha256 == prepared.sha256
+            && self.stamp.matches_path(&prepared.temporary)
+            && self.watch.clean()
     }
 
     #[cfg(not(unix))]
@@ -167,23 +166,72 @@ impl StagedDigest {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn advise_dontneed(file: &File) {
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_dontneed(_: &File) {}
+
+#[cfg(test)]
+mod read_test_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static BYTES: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+
+    pub(super) fn record(path: &Path, bytes: u64) {
+        if let Some(slot) = BYTES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|m| m.get_mut(path))
+        {
+            *slot += bytes;
+        }
+    }
+
+    pub(super) fn measure(path: &Path) -> u64 {
+        BYTES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), 0)
+            .unwrap_or(0)
+    }
+}
+
 fn digest(path: &Path) -> Result<String> {
-    hash_file(StorageEngine::open_source_for_read(path, true)?)
+    let file = StorageEngine::open_source_for_read(path, true)?;
+    let out = hash_file(&file)?;
+    #[cfg(test)]
+    if let Ok(meta) = file.metadata() {
+        read_test_hooks::record(path, meta.len());
+    }
+    Ok(out)
 }
 
 fn preparation_digest(path: &Path) -> Result<(String, Option<StagedDigest>)> {
     #[cfg(unix)]
     {
         let file = StorageEngine::open_source_for_read(path, true)?;
+        let watch = monarr_db::InodeWatch::start(&file);
         let stamp = StageStamp::read(&file.metadata()?);
         let sha256 = hash_file(&file)?;
+        #[cfg(test)]
+        read_test_hooks::record(path, stamp.len);
         if stamp != StageStamp::read(&file.metadata()?) || !stamp.matches_path(path) {
             return Err(conflict(path));
         }
-        let proof = stamp.settled(Utc::now()).then(|| StagedDigest {
-            stamp,
-            sha256: sha256.clone(),
-        });
+        let proof = watch
+            .filter(|w| stamp.precise() && w.clean())
+            .map(|watch| StagedDigest {
+                stamp,
+                sha256: sha256.clone(),
+                watch,
+            });
         Ok((sha256, proof))
     }
     #[cfg(not(unix))]
@@ -192,7 +240,17 @@ fn preparation_digest(path: &Path) -> Result<(String, Option<StagedDigest>)> {
     }
 }
 
-fn hash_file(mut file: impl Read) -> Result<String> {
+fn hash_file(mut file: &File) -> Result<String> {
+    advise_dontneed(file);
+    let (dev, ino, total) = match file.metadata() {
+        Ok(meta) => {
+            let id = StorageEngine::identity_from_metadata(&meta);
+            (id.dev, id.ino, meta.len())
+        }
+        Err(_) => (0, 0, 0),
+    };
+    let progress =
+        monarr_core::ByteVerifyProgressGuard::start("staging_hash", dev, ino, total, None);
     let mut hasher = Sha256::new();
     // Small reads can fetch the same storage record repeatedly on a NAS
     // that caches only metadata. Keep the full, independent pass at each
@@ -201,11 +259,16 @@ fn hash_file(mut file: impl Read) -> Result<String> {
     loop {
         match file.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                progress.advance(n as u64);
+            }
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
     }
+    advise_dontneed(file);
+    drop(progress);
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -285,34 +348,47 @@ impl PreparedFile {
         check_spelling(destination, false)?;
         let dir = parent(destination)?;
         let temporary = StorageEngine::make_unique_tmp_dest(dir, destination)?;
-        let copy = || StorageEngine::copy_to_new_temp_and_sync(source, &temporary, true);
-        let mut guard = match mode {
+        let copy = || {
+            StorageEngine::copy_to_new_temp_and_sync_with_source_digest(source, &temporary, true)
+        };
+        let (mut guard, inline_source_sha256) = match mode {
             ImportMode::Hardlink | ImportMode::HardlinkOrCopy | ImportMode::Move => {
                 match fs::hard_link(source, &temporary) {
-                    Ok(()) => TempFileGuard::new(temporary.clone()),
+                    Ok(()) => (TempFileGuard::new(temporary.clone()), None),
                     Err(e) if mode == ImportMode::Hardlink => return Err(e.into()),
                     Err(_) => copy()?,
                 }
             }
             ImportMode::Copy => copy()?,
-            ImportMode::Reflink => {
-                StorageEngine::reflink_to_new_temp_and_sync(source, destination, &temporary, true)?
-            }
+            ImportMode::Reflink => (
+                StorageEngine::reflink_to_new_temp_and_sync(source, destination, &temporary, true)?,
+                None,
+            ),
             ImportMode::Symlink => {
                 return Err(MonarrError::Policy(
                     "catalog publication requires an independent regular file or hardlink".into(),
                 ))
             }
         };
+        // Flush temporary data and parent directory BEFORE arming the live
+        // InodeWatch in `preparation_digest`, because opening a writable fd for
+        // `sync_data` and closing it emits `IN_CLOSE_WRITE` on Linux inotify.
+        StorageEngine::sync_existing_temp_file(&temporary)?;
+        StorageEngine::sync_parent_dir(dir)?;
         let staged = regular(&temporary)?;
-        let (sha256, mut proof) = preparation_digest(source)?;
-        if !original.same_revision(&staged) {
+        let (sha256, proof) = if original.same_revision(&staged) {
+            preparation_digest(source)?
+        } else {
+            let src_sha = match inline_source_sha256 {
+                Some(sha) => sha,
+                None => preparation_digest(source)?.0,
+            };
             let (copied, copy_proof) = preparation_digest(&temporary)?;
-            if copied != sha256 {
+            if copied != src_sha {
                 return Err(conflict(&temporary));
             }
-            proof = copy_proof;
-        }
+            (src_sha, copy_proof)
+        };
         let receipt = Self {
             source: source.to_owned(),
             destination: destination.to_owned(),
@@ -326,8 +402,6 @@ impl PreparedFile {
         receipt.validate(source_roots, dest_roots)?;
         receipt.check_source()?;
         receipt.check(&receipt.temporary)?;
-        StorageEngine::sync_existing_temp_file(&receipt.temporary)?;
-        StorageEngine::sync_parent_dir(dir)?;
         guard.disarm();
         Ok((receipt, proof))
     }
@@ -538,10 +612,19 @@ impl PreparedFile {
         let prepared = self.clone();
         let src = source_roots.to_vec();
         let dst = dest_roots.to_vec();
+        let fallback_permit = if proof.is_none() {
+            Some(db.acquire_byte_verify_permit(true).await?)
+        } else {
+            None
+        };
+        let info_hash = file.source_info_hash.clone();
         let installed = tokio::task::spawn_blocking(move || {
-            prepared.install_checked(&src, &dst, proof, authorize)?;
-            prepared.installed()?;
-            Ok::<_, MonarrError>(prepared)
+            let _permit = fallback_permit;
+            monarr_core::with_byte_verify_transfer_hash(info_hash.as_deref(), || {
+                prepared.install_checked(&src, &dst, proof, authorize)?;
+                prepared.installed()?;
+                Ok::<_, MonarrError>(prepared)
+            })
         })
         .await
         .map_err(|e| MonarrError::Internal(e.to_string()))??;
@@ -801,24 +884,22 @@ mod tests {
         let dst = tmp.path().join("movie.mkv");
         fs::write(&src, b"original")?;
         let id = StorageEngine::inspect_file(&src)?;
-        let (staged, _) =
+        let (staged, initial_proof) =
             PreparedFile::prepare_with_digest(&src, &dst, &id, ImportMode::Hardlink, &[], &[])?;
         let db = Database::open_in_memory()?;
         let file = monarr_db::MediaFileEntry::discovered("movie", dst.clone(), &src.metadata()?);
         let proof = || -> Result<StagedDigest> {
+            let f = StorageEngine::open_source_for_read(&staged.temporary, true)?;
+            let watch =
+                monarr_db::InodeWatch::start(&f).ok_or_else(|| conflict(&staged.temporary))?;
             Ok(StagedDigest {
-                stamp: StageStamp::read(&staged.temporary.metadata()?),
+                stamp: StageStamp::read(&f.metadata()?),
                 sha256: staged.sha256.clone(),
+                watch,
             })
         };
         let stamp = proof()?.stamp;
-        let (sec, nanos) = stamp.changed;
-        let changed = DateTime::from_timestamp(sec, nanos as u32).unwrap();
-        assert!(!stamp.settled(changed + chrono::Duration::seconds(2)));
-        assert_eq!(
-            stamp.settled(changed + chrono::Duration::seconds(3)),
-            nanos > 0
-        );
+        assert_eq!(stamp.precise(), stamp.changed.1 > 0);
         assert!(matches!(
             staged
                 .publish_video_checked(
@@ -840,6 +921,10 @@ mod tests {
             .write(true)
             .open(&src)?
             .set_modified(modified)?;
+        // Live watch invalidates any proof captured before the tamper immediately.
+        if let Some(p) = initial_proof {
+            assert!(!p.matches(&staged));
+        }
         // Restart cannot use the transient proof. Restored mtime is insufficient
         // to authorize installation from a tampered temporary.
         let restored = PreparedFile::from_receipt(
@@ -1073,6 +1158,84 @@ mod tests {
         assert!(!src.exists());
         // Second reopen retire remains idempotent and still verifies destination bytes.
         receipt.prepared.retire_original(&[], roots)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn immediate_hardlink_and_copy_publications_reuse_watched_proof_without_extra_reads(
+    ) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let payload = vec![0x42_u8; 262_144];
+
+        // 1. Sub-2s hardlink: prepare_with_digest returns Some(StagedDigest) immediately
+        // without sleeping, and publish_video_checked skips re-reading staged.temporary.
+        let src_hl = dir.path().join("download_hl.mkv");
+        let dst_hl = dir.path().join("library/movie_hl.mkv");
+        fs::write(&src_hl, &payload)?;
+        let id_hl = StorageEngine::inspect_file(&src_hl)?;
+        let (staged_hl, proof_hl) = PreparedFile::prepare_with_digest(
+            &src_hl,
+            &dst_hl,
+            &id_hl,
+            ImportMode::Hardlink,
+            &[],
+            &[],
+        )?;
+        assert!(
+            proof_hl.is_some(),
+            "watched hardlink must return StagedDigest immediately without 2s settle delay"
+        );
+        read_test_hooks::measure(&staged_hl.temporary);
+        let db = Database::open_in_memory()?;
+        let file_hl =
+            monarr_db::MediaFileEntry::discovered("movie-hl", dst_hl.clone(), &src_hl.metadata()?);
+        let rev_hl = staged_hl
+            .publish_video_checked(&[], &[], proof_hl, || Ok(()), &db, &file_hl)
+            .await?;
+        assert_eq!(rev_hl.sha256(), staged_hl.sha256);
+        assert_eq!(
+            read_test_hooks::measure(&staged_hl.temporary),
+            0,
+            "install_checked must reuse watched StagedDigest instead of re-reading temporary"
+        );
+
+        // 2. Copy mode: copy_to_new_temp_and_sync_with_source_digest hashes source inline
+        // during the copy (0 extra source re-reads in prepare_with_digest) and returns StagedDigest.
+        let src_cp = dir.path().join("download_cp.mkv");
+        let dst_cp = dir.path().join("library/movie_cp.mkv");
+        fs::write(&src_cp, &payload)?;
+        let id_cp = StorageEngine::inspect_file(&src_cp)?;
+        read_test_hooks::measure(&src_cp);
+        let (staged_cp, proof_cp) = PreparedFile::prepare_with_digest(
+            &src_cp,
+            &dst_cp,
+            &id_cp,
+            ImportMode::Copy,
+            &[],
+            &[],
+        )?;
+        assert_eq!(
+            read_test_hooks::measure(&src_cp),
+            0,
+            "ImportMode::Copy must compute source SHA-256 inline during copy without re-reading source"
+        );
+        assert!(proof_cp.is_some());
+        read_test_hooks::measure(&staged_cp.temporary);
+        let file_cp = monarr_db::MediaFileEntry::discovered(
+            "movie-cp",
+            dst_cp.clone(),
+            &dst_cp
+                .parent()
+                .unwrap()
+                .metadata()
+                .and_then(|_| staged_cp.temporary.metadata())?,
+        );
+        let rev_cp = staged_cp
+            .publish_video_checked(&[], &[], proof_cp, || Ok(()), &db, &file_cp)
+            .await?;
+        assert_eq!(rev_cp.sha256(), staged_cp.sha256);
+        assert_eq!(read_test_hooks::measure(&staged_cp.temporary), 0);
         Ok(())
     }
 }

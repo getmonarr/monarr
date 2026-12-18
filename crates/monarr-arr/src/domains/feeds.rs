@@ -2498,7 +2498,9 @@ impl RssFeedEngine {
                 let src = part_path.clone();
                 let dst = dest_path.clone();
                 let root_owned = root.clone();
+                let permit = self.db.acquire_byte_verify_permit(true).await?;
                 let prep = blocking_storage(move || {
+                    let _permit = permit;
                     let roots = std::slice::from_ref(&root_owned);
                     PreparedFile::prepare(
                         &src,
@@ -2549,7 +2551,9 @@ impl RssFeedEngine {
                 self.db.check_recovery_claim().await?;
                 let root_owned = root.clone();
                 let prep_pub = prep.clone();
+                let permit = self.db.acquire_byte_verify_permit(true).await?;
                 if let Err(e) = blocking_storage(move || {
+                    let _permit = permit;
                     let roots = std::slice::from_ref(&root_owned);
                     prep_pub.publish_checked(roots, roots, || Ok(()))?;
                     prep_pub.verify_bytes()
@@ -2736,7 +2740,9 @@ impl RssFeedEngine {
     ) -> Result<()> {
         if let Some(prep) = prepared_receipt.cloned() {
             let root_owned = root.to_path_buf();
+            let permit = self.db.acquire_byte_verify_permit(true).await?;
             blocking_storage(move || {
+                let _permit = permit;
                 let roots = std::slice::from_ref(&root_owned);
                 prep.retire_original(roots, roots)
             })
@@ -2778,7 +2784,9 @@ impl RssFeedEngine {
         let root_owned = receipt.root_path.clone();
         let expected_sha = receipt.sha256.clone();
         let dest_owned = receipt.destination.clone();
+        let permit = self.db.acquire_byte_verify_permit(true).await?;
         blocking_storage(move || {
+            let _permit = permit;
             let roots = std::slice::from_ref(&root_owned);
             if let Some(ref sr) = storage_receipt_opt {
                 sr.validate_paths(roots, roots)?;

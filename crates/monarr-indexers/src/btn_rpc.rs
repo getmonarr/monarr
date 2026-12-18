@@ -5,8 +5,8 @@ use monarr_core::irc_locator::{
     BtnTorrentIdResolver, ResolvedDownloadSpec as IrcResolvedDownloadSpec,
 };
 use monarr_core::{
-    redact_url_secrets, IndexerClient, IndexerSearchIntent, MonarrError, ReleaseCandidate,
-    ResolvedDownloadSpec, Result, SearchQuery, SecretString,
+    redact_url_secrets, IndexerClient, IndexerSearchIntent, MediaKind, MonarrError,
+    ReleaseCandidate, ResolvedDownloadSpec, Result, SearchQuery, SecretString,
 };
 use monarr_db::PersistentHourlyQuotaBudget;
 use monarr_kernel::http::SsrfValidatingResolver;
@@ -1794,6 +1794,36 @@ impl BtnJsonRpcClient {
         filter
     }
 
+    fn season_pack_fallback(
+        query: &SearchQuery,
+        intent: IndexerSearchIntent,
+        mut filter: BtnSearchFilter,
+    ) -> Option<BtnSearchFilter> {
+        let season = query.season.filter(|&n| n > 0)?;
+        let episode = query.episode.filter(|&n| n > 0)?;
+        if !matches!(
+            intent,
+            IndexerSearchIntent::Interactive | IndexerSearchIntent::BacklogHunt
+        ) || query.kind != Some(MediaKind::Tv)
+            || (filter.tvdb.is_none() && filter.imdb.is_none())
+            || query.season_pack.is_some()
+            || query.air_date.is_some()
+            || query.absolute_episode.is_some()
+        {
+            return None;
+        }
+        // Sonarr also supplies "Series SxxExx" alongside an IMDb lookup.
+        // Leave other explicit search text scoped to the original request.
+        if let Some(text) = query.text.as_deref().map(str::trim) {
+            if !text.is_empty() && !text.ends_with(&format!(" S{season:02}E{episode:02}")) {
+                return None;
+            }
+        }
+        filter.category = Some(BtnCategory::Season);
+        filter.name = Some(format!("Season {season}"));
+        Some(filter)
+    }
+
     fn map_torrent_to_candidate(&self, key_id: &str, t: &BtnTorrent) -> ReleaseCandidate {
         let id = t
             .torrent_id
@@ -1863,7 +1893,14 @@ impl BtnJsonRpcClient {
     ) -> Result<Vec<ReleaseCandidate>> {
         let filter = Self::build_filter_from_query(query);
         let limit = query.limit.unwrap_or(50).clamp(1, 250);
-        let resp = self.get_torrents(&filter, limit, 0, intent).await?;
+        let mut resp = self.get_torrents(&filter, limit, 0, intent).await?;
+        // BTN can retire individual episodes once a season pack is available.
+        // A successful empty lookup is the only reason to spend another request.
+        if resp.results == 0 && resp.torrents.is_empty() {
+            if let Some(pack) = Self::season_pack_fallback(query, intent, filter) {
+                resp = self.get_torrents(&pack, limit, 0, intent).await?;
+            }
+        }
         let mut out: Vec<ReleaseCandidate> = resp
             .torrents
             .iter()
@@ -2043,6 +2080,28 @@ mod tests {
                     match method {
                         "getTorrents" => {
                             let filter = body.pointer("/params/1").cloned().unwrap_or_default();
+                            if filter["tvdb"] == 123456 {
+                                assert_eq!(body["params"][2], 7);
+                                assert_eq!(body["params"][3], 0);
+                                if filter["category"] == "Episode" {
+                                    assert_eq!(filter["name"], "S04E05");
+                                    return Json(serde_json::json!({
+                                        "id": body["id"], "result": { "results": "0" }, "error": null
+                                    }));
+                                }
+                                assert_eq!(filter, serde_json::json!({
+                                    "tvdb": 123456, "category": "Season", "name": "Season 4"
+                                }));
+                                return Json(serde_json::json!({
+                                    "id": body["id"],
+                                    "result": { "results": 1, "torrents": { "999002": {
+                                        "TvdbID": "123456", "Category": "Season",
+                                        "GroupName": "Season 4",
+                                        "ReleaseName": "Example.Show.S04.1080p.WEB-DL"
+                                    }}},
+                                    "error": null
+                                }));
+                            }
                             if filter.get("series").and_then(|v| v.as_str()) == Some("EmptyShow") {
                                 return Json(serde_json::json!({
                                     "id": body["id"],
@@ -2059,6 +2118,7 @@ mod tests {
                                 }));
                             }
                             if filter.get("series").and_then(|v| v.as_str()) == Some("RateLimited")
+                                || filter["imdb"] == "1234567"
                             {
                                 return Json(serde_json::json!({
                                     "id": body["id"],
@@ -2199,6 +2259,7 @@ mod tests {
         // 4. Search maps string/int fields + caches repeated calls.
         let before = calls.load(Ordering::Relaxed);
         let q = SearchQuery {
+            kind: Some(MediaKind::Tv),
             tvdb_id: Some(371980),
             season: Some(2),
             episode: Some(1),
@@ -2215,6 +2276,41 @@ mod tests {
             first[0].extra.get("origin").map(String::as_str),
             Some("Internal")
         );
+
+        // An empty episode can fall back to the same season, with both requests cached.
+        let before = calls.load(Ordering::Relaxed);
+        let mut missing = SearchQuery {
+            kind: Some(MediaKind::Tv),
+            tvdb_id: Some(123456),
+            season: Some(4),
+            episode: Some(5),
+            limit: Some(7),
+            ..Default::default()
+        };
+        for intent in [
+            IndexerSearchIntent::Interactive,
+            IndexerSearchIntent::BacklogHunt,
+        ] {
+            let rows = client.search_with_intent(&missing, intent).await.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].title, "Example.Show.S04.1080p.WEB-DL");
+            assert_eq!(rows[0].extra["category"], "Season");
+        }
+        missing.season_pack = Some(false);
+        assert!(client.search(&missing).await.unwrap().is_empty());
+        assert_eq!(calls.load(Ordering::Relaxed), before + 2);
+
+        let limited = SearchQuery {
+            tvdb_id: None,
+            imdb_id: Some("tt1234567".into()),
+            season_pack: None,
+            ..missing
+        };
+        assert!(matches!(
+            client.search(&limited).await,
+            Err(MonarrError::Indexer { .. })
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), before + 3);
 
         // 5. test_connection works without exposing PII.
         let msg = client.test_connection().await.unwrap();

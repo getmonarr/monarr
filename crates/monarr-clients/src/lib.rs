@@ -1786,6 +1786,7 @@ impl QbittorrentBackend {
             // nonempty signal, including malformed data, for the handoff guard.
             monarr_verified: None,
             monarr_import_pending: false,
+            monarr_verify_progress: None,
             info_hash_v2: q.infohash_v2.filter(|hash| !hash.is_empty()),
         }
     }

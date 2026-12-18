@@ -1125,6 +1125,7 @@ impl MonarrRuntime {
     #[cfg(all(feature = "media-feeds", feature = "media-library"))]
     pub(super) async fn fetch_interactive_youtube_fallback(
         &self,
+        item: &monarr_core::CatalogItem,
         query: &str,
     ) -> Vec<monarr_media::sonarr_radarr::YouTubeSearchCandidate> {
         let q = query.trim();
@@ -1133,7 +1134,7 @@ impl MonarrRuntime {
         }
         let Ok(Ok(rows)) = tokio::time::timeout(
             INTERACTIVE_YOUTUBE_TIMEOUT,
-            self.youtube.search_youtube_candidates(q, 8),
+            self.youtube.search_youtube_candidates(item, q, 8),
         )
         .await
         else {

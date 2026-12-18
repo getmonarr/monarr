@@ -5487,23 +5487,31 @@ fn dedupe_slot_labels(slots: &[Value]) -> Vec<String> {
     out.into_iter().map(|(_, s)| s).collect()
 }
 
+#[derive(Clone, Copy)]
+struct WantedYouTubeSearch {
+    generation: RwSignal<u64>,
+    loading: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    results: RwSignal<Vec<Value>>,
+}
+
 fn run_yt_search(
     app: AppState,
     cid: String,
     nid: Option<String>,
     q: String,
-    yt_loading: RwSignal<bool>,
-    yt_err: RwSignal<Option<String>>,
-    yt_results: RwSignal<Vec<Value>>,
+    search: WantedYouTubeSearch,
 ) {
     let trimmed = q.trim().to_string();
     if trimmed.is_empty() {
-        yt_err.set(Some("Enter a YouTube search query".to_string()));
+        search.error.set(Some("Enter a YouTube search query".to_string()));
         return;
     }
-    yt_loading.set(true);
-    yt_err.set(None);
-    yt_results.set(Vec::new());
+    let generation = search.generation.get_untracked().wrapping_add(1);
+    search.generation.set(generation);
+    search.loading.set(true);
+    search.error.set(None);
+    search.results.set(Vec::new());
     spawn_req_res(
         "POST",
         "/api/v1/youtube/search-wanted".to_string(),
@@ -5514,14 +5522,18 @@ fn run_yt_search(
             "limit": 8,
         })),
         Box::new(move |res| {
-            let _ = yt_loading.try_set(false);
+            // A previous title's response must never populate this picker.
+            if search.generation.try_get_untracked() != Some(generation) {
+                return;
+            }
+            let _ = search.loading.try_set(false);
             match res {
                 Ok(v) => {
                     let list = arr_field(&v, &["candidates", "items", "results"]).to_vec();
-                    let _ = yt_results.try_set(list);
+                    let _ = search.results.try_set(list);
                 }
                 Err(e) => {
-                    let _ = yt_err.try_set(Some(e.to_string()));
+                    let _ = search.error.try_set(Some(e.to_string()));
                     app.toast(
                         "danger",
                         crate::api::fmt_pre("YouTube search failed: ", &(e)),
@@ -5559,10 +5571,13 @@ fn wanted_workspace(app: AppState) -> AnyView {
 
     let yt_target = RwSignal::new(Option::<(String, Option<String>, String)>::None);
     let yt_query = hk::sig_str("");
-    let yt_loading = hk::sig_bool(false);
+    let search = WantedYouTubeSearch {
+        generation: RwSignal::new(0u64),
+        loading: hk::sig_bool(false),
+        error: RwSignal::new(None),
+        results: hk::sig_vals(),
+    };
     let yt_grabbing_url = RwSignal::new(Option::<String>::None);
-    let yt_results = hk::sig_vals();
-    let yt_err = RwSignal::new(Option::<String>::None);
 
     let last_esc = RwSignal::new(app.escape_tick.get_untracked());
     k::effect(Box::new(move || {
@@ -5884,9 +5899,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                                     id_yt.clone(),
                                     nid_yt.clone(),
                                     yt_q.clone(),
-                                    yt_loading,
-                                    yt_err,
-                                    yt_results,
+                                    search,
                                 );
                             }),
                         ));
@@ -5931,9 +5944,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                                     cid_ent.clone(),
                                     nid_ent.clone(),
                                     yt_query.get_untracked(),
-                                    yt_loading,
-                                    yt_err,
-                                    yt_results,
+                                    search,
                                 );
                             })),
                         ),
@@ -5941,16 +5952,14 @@ fn wanted_workspace(app: AppState) -> AnyView {
                             "btn sm primary",
                             "Search",
                             "Searching...",
-                            Box::new(move || yt_loading.get()),
+                            Box::new(move || search.loading.get()),
                             Box::new(move || {
                                 run_yt_search(
                                     app,
                                     cid_go.clone(),
                                     nid_go.clone(),
                                     yt_query.get_untracked(),
-                                    yt_loading,
-                                    yt_err,
-                                    yt_results,
+                                    search,
                                 );
                             }),
                         ),
@@ -5958,7 +5967,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                 );
 
                 let err_view = k::dyn_v(Box::new(move || {
-                    yt_err
+                    search.error
                         .get()
                         .map(|err| {
                             hk::div_role("banner danger", "", "alert", "", vec![k::span("", err)])
@@ -5967,17 +5976,21 @@ fn wanted_workspace(app: AppState) -> AnyView {
                 }));
 
                 let loading_skel = k::show_if(
-                    Box::new(move || yt_loading.get()),
+                    Box::new(move || search.loading.get()),
                     Box::new(|| sk::el_s("skeleton", "height:120px;", vec![])),
                 );
 
                 let results_view = k::show_if(
-                    Box::new(move || !yt_loading.get()),
+                    Box::new(move || !search.loading.get()),
                     Box::new(move || {
                         k::dyn_v(Box::new(move || {
-                            let cands = yt_results.get();
+                            let cands = search.results.get();
                             if cands.is_empty() {
-                                return sk::empty_state("No YouTube candidates found", "");
+                                return if search.error.get().is_some() {
+                                    sk::empty()
+                                } else {
+                                    sk::empty_state("No matches from the official channels", "Try different search terms.")
+                                };
                             }
                             let cards: Vec<AnyView> = cands
                                 .into_iter()
@@ -6041,7 +6054,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                                             let cid_s = cid_dl.clone();
                                             let nid_s = nid_dl.clone();
                                             yt_grabbing_url.set(Some(url_s.clone()));
-                                            yt_err.set(None);
+                                            search.error.set(None);
                                             spawn_req_res(
                                                 "POST",
                                                 "/api/v1/youtube/grab-wanted".to_string(),
@@ -6063,7 +6076,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                                                         }
                                                         Err(e) => {
                                                             let _ =
-                                                                yt_err.try_set(Some(e.to_string()));
+                                                                search.error.try_set(Some(e.to_string()));
                                                             app.toast(
                                                                 "danger",
                                                                 crate::api::fmt_pre("Download failed: ", &(e)),
@@ -6107,7 +6120,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
                             d::h3_t("sensitive-text", crate::api::fmt_pre("YouTube Search — ", &disp_title)),
                             k::div_text(
                                 "card-sub",
-                                "Search YouTube & grab matching video directly into library"
+                                "Only videos from this title’s official channels appear here. Monarr checks the uploader again before downloading."
                                     .to_string(),
                             ),
                         ],

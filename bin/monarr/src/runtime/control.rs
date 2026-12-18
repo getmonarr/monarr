@@ -1548,6 +1548,12 @@ impl ControlPlane for MonarrRuntime {
             scheme: monarr_core::ExternalIdScheme::parse(scheme),
             value: value.to_string(),
         };
+        #[cfg(feature = "media-feeds")]
+        if ext.scheme == monarr_core::ExternalIdScheme::YouTubeChannel
+            && !monarr_arr::domains::youtube::is_valid_channel_id(&ext.value)
+        {
+            return Err(MonarrError::Parse("Invalid YouTube channel ID.".into()));
+        }
         self.media.add_external_id(ext.clone()).await?;
         serde_json::to_value(ext).map_err(|e| MonarrError::Internal(e.to_string()))
     }
@@ -1861,6 +1867,16 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "requests")]
     async fn submit_request(&self, req: Value) -> Result<Value> {
         self.cp_submit_request(req).await
+    }
+
+    #[cfg(feature = "requests")]
+    async fn submit_admin_request(&self, req: Value) -> Result<Value> {
+        self.gate(ModuleId::Requests)?;
+        self.cp_submit_labeled_request(
+            req,
+            monarr_arr::ops::seerr::LabeledRequestQuota::AdminExempt,
+        )
+        .await
     }
 
     #[cfg(feature = "requests")]
@@ -2769,7 +2785,7 @@ impl ControlPlane for MonarrRuntime {
                 }
                 let videos = tokio::time::timeout(
                     std::time::Duration::from_secs(20),
-                    self.youtube.search_youtube_candidates(&query, 8),
+                    self.youtube.search_youtube_candidates(&item, &query, 8),
                 )
                 .await
                 .map_err(|_| {
@@ -2840,7 +2856,8 @@ impl ControlPlane for MonarrRuntime {
                     }
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(20),
-                        self.youtube.search_youtube_candidates(&yt_q, 8),
+                        self.youtube
+                            .search_youtube_candidates(&report.item, &yt_q, 8),
                     )
                     .await
                     {
@@ -2855,8 +2872,9 @@ impl ControlPlane for MonarrRuntime {
                         }
                     }
                 } else {
-                    report.youtube_candidates =
-                        self.fetch_interactive_youtube_fallback(&yt_q).await;
+                    report.youtube_candidates = self
+                        .fetch_interactive_youtube_fallback(&report.item, &yt_q)
+                        .await;
                 }
             }
         }
@@ -4356,6 +4374,9 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_mutations_allowed("youtube_video_grab").await?;
         let parsed: monarr_arr::domains::youtube::GrabVideoReq = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid grab payload: {e}")))?;
+        if let Some(item_id) = parsed.catalog_item_id.as_deref() {
+            self.gate_catalog_item(item_id).await?;
+        }
         self.youtube.grab_video_or_url(parsed).await
     }
 
@@ -4409,26 +4430,29 @@ impl ControlPlane for MonarrRuntime {
             .map(|n| n as usize)
             .unwrap_or(8)
             .clamp(1, 10);
-        #[cfg(feature = "media-library")]
-        if let Some(id) = req.get("catalog_item_id").and_then(Value::as_str) {
-            self.gate_catalog_item(id).await?;
-            let item = self
-                .db
-                .get_catalog_item(id)
-                .await?
-                .ok_or_else(|| MonarrError::NotFound("Title not found".into()))?;
-            if !matches!(item.kind, MediaKind::Tv | MediaKind::Movie) {
-                return Err(MonarrError::Policy("Select a movie or TV episode.".into()));
-            }
-            self.media
-                .ensure_search_released(id, req.get("node_id").and_then(Value::as_str), None)
-                .await?;
-        } else if req.get("node_id").is_some_and(|n| !n.is_null()) {
-            return Err(MonarrError::Parse(
-                "Missing series for this episode.".into(),
-            ));
+        let id = req
+            .get("catalog_item_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| MonarrError::Parse("Missing 'catalog_item_id'.".into()))?;
+        let item = self
+            .db
+            .get_catalog_item(id)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("Title not found".into()))?;
+        if !matches!(item.kind, MediaKind::Tv | MediaKind::Movie) {
+            return Err(MonarrError::Policy("Select a movie or TV episode.".into()));
         }
-        let candidates = self.youtube.search_youtube_candidates(query, limit).await?;
+        self.gate_media_kind(Some(item.kind))?;
+        #[cfg(feature = "media-library")]
+        self.media
+            .ensure_search_released(id, req.get("node_id").and_then(Value::as_str), None)
+            .await?;
+        let candidates = self
+            .youtube
+            .search_youtube_candidates(&item, query, limit)
+            .await?;
         Ok(json!({ "candidates": candidates }))
     }
 
@@ -8377,6 +8401,36 @@ mod tests {
             assert!(res["youtube_candidates"]
                 .as_array()
                 .is_some_and(Vec::is_empty));
+        }
+
+        #[cfg(feature = "media-feeds")]
+        {
+            // The caller cannot authorize a channel by submitting its name or ID.
+            let unlinked = json!({
+                "catalog_item_id":item.id, "query":"Example", "node_id":"ep-1",
+                "channel_id":"UC5PYHgAzJ1wLEidB58SK6Xw", "source":"youtube"
+            });
+            assert!(matches!(
+                rt.youtube_search_wanted(json!({"query":"Example"})).await,
+                Err(MonarrError::Parse(_))
+            ));
+            assert!(matches!(
+                rt.youtube_search_wanted(unlinked.clone()).await,
+                Err(MonarrError::Policy(_))
+            ));
+            assert!(matches!(
+                rt.interactive_search(&item.id, unlinked).await,
+                Err(MonarrError::Policy(_))
+            ));
+            let both = rt
+                .interactive_search(&item.id, json!({"source":"both", "node_id":"ep-1"}))
+                .await
+                .unwrap();
+            assert_eq!(both["youtube_candidates"], json!([]));
+            assert!(both["errors"]["YouTube"]
+                .as_str()
+                .unwrap()
+                .contains("official"));
         }
 
         // Hot-reload media_feeds=false: explicit include_youtube=true skips YouTube again.

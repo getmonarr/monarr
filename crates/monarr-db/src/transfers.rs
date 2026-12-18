@@ -2725,6 +2725,7 @@ fn build_persisted_transfer(r: RawPersistedTransferRow) -> TransferInfo {
         },
         monarr_verified: None,
         monarr_import_pending: false,
+        monarr_verify_progress: None,
         info_hash_v2: r.v2,
         info_hash: r.info_hash,
         name: r.name,

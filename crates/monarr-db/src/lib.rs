@@ -17,7 +17,7 @@ pub mod youtube;
 mod actor;
 mod arr_backup;
 mod catalog;
-pub use catalog::MediaRevision;
+pub use catalog::{InodeWatch, MediaRevision};
 mod ecosystem;
 mod import_effects;
 mod profiles;

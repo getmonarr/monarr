@@ -459,7 +459,13 @@ pub async fn fetch_player_info(
             "could not extract YouTube video ID from '{url_or_id}'"
         ))
     })?;
-    fetch_player_data(http, &video_id, parse_innertube_player_response).await
+    fetch_player_data(
+        http,
+        INNERTUBE_PLAYER_URL,
+        &video_id,
+        parse_innertube_player_response,
+    )
+    .await
 }
 
 /// Resolve a selected search result without requiring a playable media stream.
@@ -467,10 +473,21 @@ pub(super) async fn fetch_video_owner(
     http: &reqwest::Client,
     video_id: &str,
 ) -> Result<(String, String)> {
+    fetch_video_owner_at(http, video_id, INNERTUBE_PLAYER_URL).await
+}
+
+pub(super) async fn fetch_video_owner_at(
+    http: &reqwest::Client,
+    video_id: &str,
+    player_url: &str,
+) -> Result<(String, String)> {
     if !is_valid_video_id(video_id) {
         return Err(MonarrError::Parse("invalid YouTube video ID".into()));
     }
-    fetch_player_data(http, video_id, |id, _, val| parse_video_owner(id, val)).await
+    fetch_player_data(http, player_url, video_id, |id, _, val| {
+        parse_video_owner(id, val)
+    })
+    .await
 }
 
 fn parse_video_owner(video_id: &str, val: &Value) -> Result<(String, String)> {
@@ -501,6 +518,7 @@ fn parse_video_owner(video_id: &str, val: &Value) -> Result<(String, String)> {
 
 async fn fetch_player_data<T>(
     http: &reqwest::Client,
+    player_url: &str,
     video_id: &str,
     parse: impl Fn(&str, &str, &Value) -> Result<T>,
 ) -> Result<T> {
@@ -513,7 +531,7 @@ async fn fetch_player_data<T>(
             "racyCheckOk": true,
         });
         let resp = match http
-            .post(INNERTUBE_PLAYER_URL)
+            .post(player_url)
             .header(reqwest::header::USER_AGENT, profile.user_agent)
             .json(&body)
             .send()
@@ -965,11 +983,14 @@ fn extract_text(val: Option<&Value>) -> Option<String> {
     None
 }
 
+const VIDEO_BYLINES: [&str; 3] = ["ownerText", "longBylineText", "shortBylineText"];
+const AVATAR_CHANNEL_ID: &str = "/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/navigationEndpoint/browseEndpoint/browseId";
+
 // A byline's display name is not a stable identifier. Keep the linked owner and
 // its label together, even if another byline only contains display text.
 fn video_byline(vr: &Value) -> (Option<&str>, Option<String>) {
     let mut name = None;
-    for field in ["ownerText", "longBylineText", "shortBylineText"] {
+    for field in VIDEO_BYLINES {
         let Some(byline) = vr.get(field) else {
             continue;
         };
@@ -984,10 +1005,9 @@ fn video_byline(vr: &Value) -> (Option<&str>, Option<String>) {
     }
     // Some renderers provide plain byline text and link the channel only
     // through the avatar. Never infer an owner by searching the display name.
-    let owner = vr["channelId"].as_str().or_else(|| {
-        vr.pointer("/channelThumbnailSupportedRenderers/channelThumbnailWithLinkRenderer/navigationEndpoint/browseEndpoint/browseId")
-            .and_then(Value::as_str)
-    });
+    let owner = vr["channelId"]
+        .as_str()
+        .or_else(|| vr.pointer(AVATAR_CHANNEL_ID).and_then(Value::as_str));
     (owner, name)
 }
 
@@ -1802,11 +1822,31 @@ fn parse_duration_text(raw: &str) -> Option<u64> {
     }
 }
 
+// A renderer may link multiple channels, e.g. when collaborators are listed.
+// Only offer the video if every available owner ID agrees.
+fn search_owner_allowed(vr: &Value, owner: Option<&str>, allowed: &[String]) -> bool {
+    let Some(id) = owner.filter(|id| is_valid_channel_id(id)) else {
+        return false;
+    };
+    let bylines = VIDEO_BYLINES
+        .into_iter()
+        .filter_map(|field| vr[field]["runs"].as_array())
+        .flatten()
+        .filter_map(|run| run.pointer("/navigationEndpoint/browseEndpoint/browseId"));
+    allowed.iter().any(|channel| channel == id)
+        && [vr.get("channelId"), vr.pointer(AVATAR_CHANNEL_ID)]
+            .into_iter()
+            .flatten()
+            .chain(bylines)
+            .all(|hint| hint.as_str() == Some(id))
+}
+
 fn collect_search_videos(
     node: &Value,
     seen: &mut HashSet<String>,
     out: &mut Vec<Value>,
     limit: usize,
+    allowed_channels: Option<&[String]>,
 ) {
     if out.len() >= limit {
         return;
@@ -1815,10 +1855,14 @@ fn collect_search_videos(
         Value::Object(map) => {
             if let Some(vr) = map.get("videoRenderer") {
                 if let Some(vid) = vr.get("videoId").and_then(Value::as_str) {
-                    if is_valid_video_id(vid) && seen.insert(vid.to_string()) {
+                    let (owner_id, channel) = video_byline(vr);
+                    if is_valid_video_id(vid)
+                        && allowed_channels
+                            .is_none_or(|ids| search_owner_allowed(vr, owner_id, ids))
+                        && seen.insert(vid.to_string())
+                    {
                         let title =
                             extract_text(vr.get("title")).unwrap_or_else(|| vid.to_string());
-                        let (owner_id, channel) = video_byline(vr);
                         let duration_secs = extract_text(vr.get("lengthText"))
                             .and_then(|s| parse_duration_text(&s));
                         let upload_date =
@@ -1858,7 +1902,7 @@ fn collect_search_videos(
                 }
             }
             for v in map.values() {
-                collect_search_videos(v, seen, out, limit);
+                collect_search_videos(v, seen, out, limit, allowed_channels);
                 if out.len() >= limit {
                     return;
                 }
@@ -1866,7 +1910,7 @@ fn collect_search_videos(
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_search_videos(v, seen, out, limit);
+                collect_search_videos(v, seen, out, limit, allowed_channels);
                 if out.len() >= limit {
                     return;
                 }
@@ -1876,20 +1920,29 @@ fn collect_search_videos(
     }
 }
 
-/// Extract bounded video search candidates from an InnerTube `/youtubei/v1/search` response.
+/// Parse raw InnerTube search metadata without authorizing any videos for download.
 pub fn parse_innertube_search_response(val: &Value, limit: usize) -> Vec<Value> {
+    parse_search_videos(val, limit, None)
+}
+
+fn parse_search_videos(
+    val: &Value,
+    limit: usize,
+    allowed_channels: Option<&[String]>,
+) -> Vec<Value> {
     let limit = limit.clamp(1, 10);
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(limit);
-    collect_search_videos(val, &mut seen, &mut out, limit);
+    collect_search_videos(val, &mut seen, &mut out, limit, allowed_channels);
     out
 }
 
-/// Search YouTube via pure-Rust InnerTube `/youtubei/v1/search` (zero external `yt-dlp` binary).
+/// Search InnerTube for videos owned by one of the supplied channels.
 pub async fn search_videos_innertube(
     http: &reqwest::Client,
     query: &str,
     limit: usize,
+    allowed_channels: &[String],
 ) -> Result<Vec<Value>> {
     let clean_query: String = query
         .chars()
@@ -1900,7 +1953,9 @@ pub async fn search_videos_innertube(
     if clean_query.is_empty() {
         return Err(MonarrError::Parse("search query cannot be empty".into()));
     }
-    let limit = limit.clamp(1, 10);
+    if !allowed_channels.iter().any(|id| is_valid_channel_id(id)) {
+        return Ok(Vec::new());
+    }
     let body = json!({
         "context": {
             "client": {
@@ -1943,7 +1998,7 @@ pub async fn search_videos_innertube(
 
     let val: Value = serde_json::from_slice(&buf)
         .map_err(|e| MonarrError::Network(format!("youtube search invalid JSON: {e}")))?;
-    Ok(parse_innertube_search_response(&val, limit))
+    Ok(parse_search_videos(&val, limit, Some(allowed_channels)))
 }
 
 fn normalize_yt_thumb(raw: Option<&str>) -> Option<String> {
@@ -2454,6 +2509,33 @@ mod tests {
         assert_eq!(rows[1]["channel_id"], CHANNEL_ID);
         assert_eq!(rows[1]["channel"], "Same display name");
         assert!(rows[2]["channel_id"].is_null());
+    }
+
+    #[test]
+    fn wanted_search_filters_owners_before_deduplication_and_limit() {
+        let other = "UC5PYHgAzJ1wLEidB58SK6XW";
+        let payload = json!([
+            {"videoRenderer": {"videoId": V1, "ownerText": owner_byline(other)}},
+            {"videoRenderer": {"videoId": V2, "ownerText": {"simpleText": "Sample channel"}}},
+            {"videoRenderer": {"videoId": V2, "ownerText": owner_byline("UCinvalid")}},
+            {"videoRenderer": {"videoId": V2, "ownerText": owner_byline(CHANNEL_ID),
+                "channelId": other}},
+            {"videoRenderer": {"videoId": V2, "ownerText": owner_byline(CHANNEL_ID),
+                "shortBylineText": owner_byline(other)}},
+            {"videoRenderer": {"videoId": V2, "ownerText": owner_byline(CHANNEL_ID),
+                "channelThumbnailSupportedRenderers": {"channelThumbnailWithLinkRenderer": {
+                    "navigationEndpoint": {"browseEndpoint": {"browseId": other}}
+                }}
+            }},
+            {"videoRenderer": {"videoId": V3, "ownerText": owner_byline(other)}},
+            {"videoRenderer": {"videoId": V3, "ownerText": owner_byline(CHANNEL_ID)}}
+        ]);
+        let channels = [CHANNEL_ID.to_owned(), "UCinvalid".to_owned()];
+        let rows = parse_search_videos(&payload, 1, Some(&channels));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["video_id"], V3);
+        assert_eq!(rows[0]["channel_id"], CHANNEL_ID);
+        assert!(parse_search_videos(&payload, 5, Some(&[])).is_empty());
     }
 
     #[test]

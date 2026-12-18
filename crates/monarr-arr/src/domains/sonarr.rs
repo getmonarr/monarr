@@ -1424,6 +1424,92 @@ mod tests {
     }
 
     #[test]
+    fn episode_search_accepts_matching_btn_season_pack_with_all_episode_targets() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "diplomat".into(),
+            kind: MediaKind::Tv,
+            title: "The Diplomat".into(),
+            year: Some(2023),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/tv/The Diplomat"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({"tvdb_id": 415239, "runtime": 50}),
+            created_at: now,
+            updated_at: now,
+        };
+        let episodes: Vec<_> = (1..=8)
+            .map(|e| (e, format!("Episode {e}"), Some(now - Duration::days(7))))
+            .collect();
+        let mut nodes = SonarrDomain::build_season_nodes(&item.id, 3, &episodes, true);
+        nodes.extend(SonarrDomain::build_season_nodes(
+            &item.id, 4, &episodes, true,
+        ));
+        let selected = nodes.iter().find(|n| n.id == "diplomat:s04e05").unwrap();
+        let packs = [3, 4].map(|season| ReleaseCandidate {
+            id: format!("pack-{season}"),
+            indexer_id: "btn".into(),
+            indexer_name: "BTN".into(),
+            title: format!("The.Diplomat.US.S{season:02}.1080p.NF.WEB-DL.DDP5.1.H.264-NTb"),
+            download_url: String::new(),
+            info_hash: None,
+            size_bytes: 16_000_000_000,
+            seeders: Some(10),
+            leechers: Some(0),
+            is_freeleech: true,
+            download_volume_factor: 0.0,
+            upload_volume_factor: 1.0,
+            published_at: Some(now),
+            categories: vec![5000],
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: Some(415239),
+            protocol: "torrent".into(),
+            extra: BTreeMap::new(),
+        });
+        let rows = SonarrDomain::evaluate_sonarr_candidates(
+            &item,
+            &nodes,
+            Some(selected),
+            &packs,
+            &ArrQualityProfile::preset(&item.quality_profile, item.kind),
+            &[],
+            &DelayProfile::default(),
+            &[],
+            &[],
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            true,
+        );
+        let matching = rows.iter().find(|r| r.candidate.id == "pack-4").unwrap();
+        assert!(matching.title_matched);
+        assert!(
+            matching.decision.approved,
+            "{:?}",
+            matching.decision.rejections
+        );
+        assert_eq!(
+            matching.target_node_ids,
+            (1..=8)
+                .map(|e| format!("diplomat:s04e{e:02}"))
+                .collect::<Vec<_>>()
+        );
+        let wrong = rows.iter().find(|r| r.candidate.id == "pack-3").unwrap();
+        assert!(wrong.title_matched);
+        assert!(!wrong.decision.approved);
+        assert!(wrong
+            .decision
+            .rejections
+            .iter()
+            .any(|r| r.reason == monarr_scoring::DownloadRejectionReason::TitleMismatch));
+    }
+
+    #[test]
     fn daily_anime_and_status_and_hunt_grouping_parity() {
         let now = Utc::now();
         let aired = now - Duration::days(2);

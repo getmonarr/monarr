@@ -2349,11 +2349,10 @@ async fn api_requests_quota(
         return r;
     }
     if let Some(uid) = principal.as_ref().and_then(|p| p.user_id.as_deref()) {
-        match st.control.seerr_user_quota(uid).await {
-            Ok(v) => return Json(v).into_response(),
-            Err(e) if e.is_module_unavailable() => {}
-            Err(e) => return monarr_err_response(&e),
-        }
+        return json_control_result(st.control.seerr_user_quota(uid).await);
+    }
+    if let Err(r) = require_admin(&st, &headers, principal.as_ref()) {
+        return r;
     }
     Json(json!({
         "movie_used": 0,
@@ -2994,7 +2993,7 @@ async fn api_discover_detail(
     }
 }
 
-/// Stable quota and ownership label for an authorized caller without a user account.
+/// Stable ownership label for an authorized caller without a user account.
 /// It derives only from the server-assigned principal kind, never from the request body.
 fn service_request_label(principal: Option<&AuthPrincipal>) -> String {
     format!(
@@ -3238,7 +3237,12 @@ pub(crate) async fn submit_request_normalized_with_headers(
             Err(e) => monarr_err_response(&e),
         };
     }
-    match st.control.submit_request(body).await {
+    // The legacy API token has no AuthPrincipal. Require the same verified
+    // administrator credential as the quota endpoint before exempting it.
+    if let Err(resp) = require_admin(st, headers, principal) {
+        return resp;
+    }
+    match st.control.submit_admin_request(body).await {
         Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
         Err(e) => monarr_err_response(&e),
     }
@@ -5173,7 +5177,7 @@ mod p08a_request_identity_tests {
     use super::{submit_request_normalized, AuthPrincipal};
     use crate::{WebAppState, WebConfig};
     use async_trait::async_trait;
-    use axum::http::StatusCode;
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
     use monarr_core::{EventBus, ModuleDescriptor, ModuleId, ModuleState, Result};
     use monarr_kernel::ControlPlane;
     use serde_json::{json, Value};
@@ -5219,10 +5223,23 @@ mod p08a_request_identity_tests {
             self.calls.lock().unwrap().push(("rich", req));
             Ok(json!({ "id": "req-rich" }))
         }
-        async fn submit_request(&self, req: Value) -> Result<Value> {
-            self.calls.lock().unwrap().push(("labeled", req));
+        async fn submit_admin_request(&self, req: Value) -> Result<Value> {
+            self.calls.lock().unwrap().push(("admin", req));
             Ok(json!({ "id": "req-labeled" }))
         }
+    }
+
+    fn legacy_auth() -> (WebConfig, HeaderMap) {
+        let cfg = WebConfig {
+            auth_token: Some(super::SecretString::new("fixture")),
+            ..WebConfig::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fixture"),
+        );
+        (cfg, headers)
     }
 
     fn session(user_id: Option<&str>, username: &str) -> AuthPrincipal {
@@ -5251,8 +5268,9 @@ mod p08a_request_identity_tests {
     #[tokio::test]
     async fn p08a_submit_binds_requester_to_verified_claims() {
         let ctrl = Arc::new(CaptureControl::default());
+        let (cfg, api_headers) = legacy_auth();
         let st = WebAppState {
-            cfg: WebConfig::default(),
+            cfg,
             control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
             mcp: None,
             events: EventBus::default(),
@@ -5294,18 +5312,37 @@ mod p08a_request_identity_tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
         assert!(ctrl.take().is_empty());
 
+        let resp = submit_request_normalized(&st, None, spoofed_body()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(ctrl.take().is_empty());
+
         // Other authorized principals get a fixed service label and never reach
         // the per-user path with a caller-chosen account.
-        for (p, label) in [
-            (Some(AuthPrincipal::admin_token()), "service:admin_token"),
-            (Some(AuthPrincipal::lan_bypass()), "service:lan_bypass"),
-            (None, "service:api_token"),
+        let no_headers = HeaderMap::new();
+        for (p, label, headers) in [
+            (
+                Some(AuthPrincipal::admin_token()),
+                "service:admin_token",
+                &no_headers,
+            ),
+            (
+                Some(AuthPrincipal::lan_bypass()),
+                "service:lan_bypass",
+                &no_headers,
+            ),
+            (None, "service:api_token", &api_headers),
         ] {
-            let resp = submit_request_normalized(&st, p.as_ref(), spoofed_body()).await;
+            let resp = super::submit_request_normalized_with_headers(
+                &st,
+                p.as_ref(),
+                headers,
+                spoofed_body(),
+            )
+            .await;
             assert_eq!(resp.status(), StatusCode::CREATED, "{label}");
             let calls = ctrl.take();
             assert_eq!(calls.len(), 1, "{label}");
-            assert_eq!(calls[0].0, "labeled", "{label}");
+            assert_eq!(calls[0].0, "admin", "{label}");
             assert!(calls[0].1.get("user_id").is_none(), "{label}");
             assert_eq!(calls[0].1["requested_by"], label);
         }
@@ -5429,8 +5466,6 @@ mod p08a_request_identity_tests {
 
     #[tokio::test]
     async fn p08d_submit_carries_idempotency_key_preserving_verified_identity() {
-        use axum::http::{HeaderMap, HeaderValue};
-
         let ctrl = Arc::new(CaptureControl::default());
         let st = WebAppState {
             cfg: WebConfig::default(),
@@ -5461,11 +5496,11 @@ mod p08a_request_identity_tests {
     #[tokio::test]
     async fn p08e_submit_rich_and_shared_paths_handle_key_no_key_and_redact_errors() {
         use axum::body::to_bytes;
-        use axum::http::{HeaderMap, HeaderValue};
 
         let ctrl = Arc::new(CaptureControl::default());
+        let (cfg, api_headers) = legacy_auth();
         let st = WebAppState {
-            cfg: WebConfig::default(),
+            cfg,
             control: Arc::clone(&ctrl) as Arc<dyn ControlPlane>,
             mcp: None,
             events: EventBus::default(),
@@ -5507,7 +5542,7 @@ mod p08a_request_identity_tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         let calls = ctrl.take();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "labeled");
+        assert_eq!(calls[0].0, "admin");
         assert!(calls[0].1.get("user_id").is_none());
         assert_eq!(calls[0].1["requested_by"], "service:admin_token");
         assert_eq!(calls[0].1["idempotency_key"], "idem-shared-1");
@@ -5516,29 +5551,25 @@ mod p08a_request_identity_tests {
         let mut camel_body = spoofed_body();
         camel_body["idempotencyKey"] = json!("  idem-shared-camel  ");
         let resp =
-            super::submit_request_normalized_with_headers(&st, None, &HeaderMap::new(), camel_body)
+            super::submit_request_normalized_with_headers(&st, None, &api_headers, camel_body)
                 .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let calls = ctrl.take();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "labeled");
+        assert_eq!(calls[0].0, "admin");
         assert!(calls[0].1.get("user_id").is_none());
         assert_eq!(calls[0].1["requested_by"], "service:api_token");
         assert_eq!(calls[0].1["idempotency_key"], "idem-shared-camel");
         assert!(calls[0].1.get("idempotencyKey").is_none());
 
         // Shared/labeled path with no key.
-        let resp = super::submit_request_normalized_with_headers(
-            &st,
-            None,
-            &HeaderMap::new(),
-            spoofed_body(),
-        )
-        .await;
+        let resp =
+            super::submit_request_normalized_with_headers(&st, None, &api_headers, spoofed_body())
+                .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let calls = ctrl.take();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "labeled");
+        assert_eq!(calls[0].0, "admin");
         assert_eq!(calls[0].1["requested_by"], "service:api_token");
         assert!(calls[0].1.get("idempotency_key").is_none());
 

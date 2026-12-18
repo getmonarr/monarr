@@ -14,6 +14,7 @@ pub(in crate::runtime) async fn annotate_rows(rt: &MonarrRuntime, rows: &mut [Tr
     for row in rows.iter_mut() {
         row.monarr_verified = None;
         row.monarr_import_pending = false;
+        row.monarr_verify_progress = None;
     }
     // Only real manifests can establish selected slots. Historical file
     // checks have independent capacity and never enter the managed-tag path.

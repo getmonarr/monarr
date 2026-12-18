@@ -9,11 +9,9 @@ use tokio::sync::watch;
 #[cfg(any(feature = "tv", feature = "movies"))]
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-#[cfg(feature = "tv")]
-use tracing::debug;
-#[cfg(any(feature = "tv", feature = "movies"))]
-use tracing::info;
 use tracing::warn;
+#[cfg(any(feature = "tv", feature = "movies"))]
+use tracing::{debug, info};
 
 use crate::MediaManager;
 
@@ -272,6 +270,31 @@ pub(crate) fn spawn_movie_automation_loops(
     cancel: &CancellationToken,
     handles: &mut Vec<JoinHandle<()>>,
 ) {
+    #[cfg(feature = "movies")]
+    {
+        let mgr = Arc::clone(mgr);
+        let stop = cancel.clone();
+        handles.push(tokio::spawn(async move {
+            // Match the TV backlog cadence, independently of RSS and config refreshes.
+            let mut ticker = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(120),
+                Duration::from_secs(15 * 60),
+            );
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if let Err(err) = mgr.run_movie_backlog_cycle(&stop).await {
+                            warn!(error = %sanitize_error_without_raw_paths(&err.to_string()),
+                                "periodic movie backlog search failed");
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
     let mgr_rss = Arc::clone(mgr);
     let cancel_rss = cancel.clone();
     handles.push(tokio::spawn(run_automation_loop(

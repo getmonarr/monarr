@@ -1,5 +1,6 @@
 [
   ["internal", "", "require_any_module_enabled", "Service prerequisite. Tool discovery checks active modules."],
+  ["internal", "", "submit_admin_request", "Reserved for authenticated web administrators. Use monarr_request_submit for the MCP service identity."],
   ["internal", "", "seerr_compat_request_snapshot seerr_compat_request_ids seerr_compat_user_id seerr_compat_user_request_snapshot", "Internal compatibility identity and snapshot adapters. Use monarr_requests_list or seerr_list_users for scoped views."],
   ["internal", "", "annotate_transfer_rows request_tracking", "Internal web-portal row annotation and tracking projections. Use monarr_transfers_list, monarr_requests_list or monarr_library_list."],
   ["internal", "", "prowlarr_command_record", "Command history is recorded by the service. Query prowlarr_commands_list."],

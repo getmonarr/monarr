@@ -1572,15 +1572,94 @@ impl StorageEngine {
         tmp_dest: &Path,
         nofollow_src: bool,
     ) -> Result<TempFileGuard> {
+        Self::copy_to_new_temp_and_sync_with_source_digest(src, tmp_dest, nofollow_src)
+            .map(|(guard, _)| guard)
+    }
+
+    fn copy_to_new_temp_and_sync_with_source_digest(
+        src: &Path,
+        tmp_dest: &Path,
+        nofollow_src: bool,
+    ) -> Result<(TempFileGuard, Option<String>)> {
         let mut src_file = Self::open_source_for_read(src, nofollow_src)?;
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fadvise(&src_file, 0, None, rustix::fs::Advice::DontNeed);
+        let src_watch = monarr_db::InodeWatch::start(&src_file);
         let src_meta = src_file.metadata()?;
+        let src_id = Self::identity_from_metadata(&src_meta);
+        #[cfg(unix)]
+        let before_stamp = (
+            src_meta.dev(),
+            src_meta.ino(),
+            src_meta.len(),
+            src_meta.mtime(),
+            src_meta.mtime_nsec(),
+            src_meta.ctime(),
+            src_meta.ctime_nsec(),
+        );
+        use std::io::Write;
         Self::ensure_copy_disk_headroom(tmp_dest, src_meta.len())?;
         let mut dst_file = Self::open_nofollow_opts(false, true, true).open(tmp_dest)?;
         let guard = TempFileGuard::new(tmp_dest.to_path_buf());
-        std::io::copy(&mut src_file, &mut dst_file)?;
+        let progress = monarr_core::ByteVerifyProgressGuard::start(
+            "staging_hash",
+            src_id.dev,
+            src_id.ino,
+            src_meta.len(),
+            None,
+        );
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0_u8; 1024 * 1024];
+        loop {
+            match src_file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    dst_file.write_all(&buf[..n])?;
+                    hasher.update(&buf[..n]);
+                    progress.advance(n as u64);
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let _ = rustix::fs::fadvise(&src_file, 0, None, rustix::fs::Advice::DontNeed);
+        drop(progress);
         let _ = dst_file.set_permissions(src_meta.permissions());
         dst_file.sync_data()?;
-        Ok(guard)
+        drop(dst_file);
+
+        let inline_digest = {
+            #[cfg(unix)]
+            {
+                let after_fd = src_file.metadata()?;
+                let after_path = fs::symlink_metadata(src)?;
+                let stamp_of = |m: &fs::Metadata| {
+                    (
+                        m.dev(),
+                        m.ino(),
+                        m.len(),
+                        m.mtime(),
+                        m.mtime_nsec(),
+                        m.ctime(),
+                        m.ctime_nsec(),
+                    )
+                };
+                let stable = after_path.is_file()
+                    && stamp_of(&after_fd) == before_stamp
+                    && stamp_of(&after_path) == before_stamp
+                    && before_stamp.5 > 0
+                    && (1..1_000_000_000).contains(&before_stamp.6)
+                    && src_watch.is_some_and(|w| w.clean());
+                stable.then(|| hex::encode(hasher.finalize()))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = src_watch;
+                None
+            }
+        };
+        Ok((guard, inline_digest))
     }
 
     fn sync_existing_temp_file(tmp_dest: &Path) -> Result<()> {

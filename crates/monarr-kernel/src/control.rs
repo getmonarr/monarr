@@ -466,6 +466,11 @@ pub trait ControlPlane: Send + Sync {
     async fn submit_request(&self, _req: Value) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }
+    /// Native web service admins only. Keep the verified authority separate from
+    /// the request payload. Older backends retain their normal quota policy.
+    async fn submit_admin_request(&self, req: Value) -> Result<Value> {
+        self.submit_request(req).await
+    }
     async fn approve_request(&self, _request_id: &str) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::Requests))
     }

@@ -6,6 +6,8 @@ use super::feed_recycle::{
 mod channel_grab;
 #[cfg(test)]
 mod fallback_tests;
+mod official_channels;
+pub use official_channels::official_channels;
 mod publication;
 #[cfg(test)]
 mod recovery_tests;
@@ -241,6 +243,7 @@ pub struct AddChannelReq {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GrabVideoReq {
+    pub catalog_item_id: Option<String>,
     pub video_id: Option<String>,
     pub url: Option<String>,
     pub title: Option<String>,
@@ -3309,6 +3312,25 @@ impl YouTubeEngine {
             Some(vid) => self.db.get_youtube_video(vid).await?,
             None => None,
         };
+        // Interactive catalog results use the feed queue. Bind the actual URL
+        // we queue (including an existing row) to the verified video.
+        let catalog_url = if let Some(item_id) = req.catalog_item_id.as_deref() {
+            let (url, id) = validate_wanted_youtube_url(req.url.as_deref().unwrap_or_default())?;
+            if requested_id != Some(id.as_str()) {
+                return Err(MonarrError::Parse(
+                    "YouTube URL does not match video_id".into(),
+                ));
+            }
+            let item = self
+                .db
+                .get_catalog_item(item_id)
+                .await?
+                .ok_or_else(|| MonarrError::NotFound("Title not found".into()))?;
+            self.verify_catalog_video(&item, &id).await?;
+            Some(url)
+        } else {
+            None
+        };
         if let Some(existing) = existing {
             let q = req
                 .quality
@@ -3323,7 +3345,7 @@ impl YouTubeEngine {
                     channel_id: existing.channel_id.clone(),
                     extractor: existing.extractor.clone(),
                     title: existing.title.clone(),
-                    webpage_url: existing.webpage_url.clone(),
+                    webpage_url: catalog_url.unwrap_or(existing.webpage_url),
                     description: existing.description.clone(),
                     thumbnail_url: existing.thumbnail_url.clone(),
                     published_at: existing.published_at,
@@ -3386,7 +3408,11 @@ impl YouTubeEngine {
         self.db
             .upsert_youtube_video_queued(&NewYouTubeVideoInput {
                 video_id: video_id.clone(),
-                channel_id: req.channel_id.clone(),
+                channel_id: if catalog_url.is_some() {
+                    None
+                } else {
+                    req.channel_id
+                },
                 extractor,
                 title,
                 webpage_url,
@@ -3406,12 +3432,6 @@ impl YouTubeEngine {
         self.queue_notify.notify_one();
         let row = self.db.get_youtube_video(&video_id).await?;
         Ok(json!({ "queued": true, "video": row }))
-    }
-
-    /// Search YouTube candidates via pure-Rust InnerTube (`/youtubei/v1/search`), safe on
-    /// `FROM scratch` containers without external `yt-dlp`.
-    pub async fn search_youtube_candidates(&self, query: &str, limit: usize) -> Result<Vec<Value>> {
-        youtube_native_extractor::search_videos_innertube(&self.http, query, limit).await
     }
 
     /// Resolve a direct YouTube URL / `@handle` / `UC...` / `PL...` or search YouTube channels
@@ -3526,6 +3546,9 @@ impl YouTubeEngine {
         .await?
         {
             publication::Recovery::Fresh => {
+                // Check before staging or selecting an engine so an ownership
+                // failure can never trigger the external downloader fallback.
+                self.verify_catalog_video(&item, &video_id).await?;
                 tokio::fs::create_dir_all(&staging_dir).await.map_err(|e| {
                     MonarrError::Storage(format!("failed creating staging dir: {e}"))
                 })?;
@@ -8527,7 +8550,7 @@ async fn find_staged_media_file(staging_dir: &Path) -> Result<Option<PathBuf>> {
     Ok(best.map(|(_, p)| p))
 }
 
-pub(super) fn is_valid_channel_id(s: &str) -> bool {
+pub fn is_valid_channel_id(s: &str) -> bool {
     s.starts_with("UC")
         && s.len() == 24
         && s.chars()

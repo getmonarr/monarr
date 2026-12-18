@@ -11313,31 +11313,57 @@ impl MediaManager {
     }
 
     pub(crate) async fn run_tv_backlog_loop(&self, cancel: tokio_util::sync::CancellationToken) {
-        let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(120),
-            Duration::from_secs(15 * 60),
-        );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut delay = Duration::from_secs(120);
         loop {
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return,
-                _ = ticker.tick() => {
-                    if !self.media_cfg().tv_automation_enabled || self.is_stream_deferred() {
-                        continue;
-                    }
-                    match self.run_tv_backlog_hunt(3, None).await {
-                        Ok(report) => info!(
-                            dry_run = report.dry_run,
-                            searched = report.searched_count,
-                            grabbed = report.grabbed_count,
-                            errors = report.errors.len(),
-                            "periodic TV backlog search completed"
-                        ),
-                        Err(err) => warn!(error = %err, "periodic TV backlog search failed"),
-                    }
+                _ = tokio::time::sleep(delay) => {}
+            }
+            delay = self.tv_backlog_cycle().await;
+        }
+    }
+
+    async fn tv_backlog_cycle(&self) -> Duration {
+        const NORMAL: Duration = Duration::from_secs(15 * 60);
+        // Bound catalog scans even when the provider serves cached results.
+        const MIN_SCAN: Duration = Duration::from_secs(30);
+        let cfg = self.media_cfg();
+        if !cfg.tv_automation_enabled || self.is_stream_deferred() {
+            return NORMAL;
+        }
+        let ready = if cfg.tv_automation_dry_run {
+            None
+        } else {
+            self.indexers.tv_backlog_ready_in().await
+        };
+        // Reserve room for both the lookup and the torrent. Readiness is a hint:
+        // every actual send still uses the shared BacklogHunt gate.
+        if let Some(wait) = ready.filter(|wait| !wait.is_zero()) {
+            return wait.clamp(Duration::from_secs(1), NORMAL);
+        }
+        let batch = if ready.is_some() { 1 } else { 3 };
+        match self.run_tv_backlog_hunt(batch, None).await {
+            Ok(report) => {
+                info!(
+                    dry_run = report.dry_run,
+                    searched = report.searched_count,
+                    grabbed = report.grabbed_count,
+                    errors = report.errors.len(),
+                    "periodic TV backlog search completed"
+                );
+                if ready.is_some() && (report.searched_count > 0 || !report.errors.is_empty()) {
+                    return self
+                        .indexers
+                        .tv_backlog_ready_in()
+                        .await
+                        .unwrap_or(NORMAL)
+                        .clamp(MIN_SCAN, NORMAL);
                 }
             }
+            Err(err) => warn!(error = %err, "periodic TV backlog search failed"),
         }
+        NORMAL
     }
 
     /// Bounded backlog hunter executing real `SonarrDomain::build_sonarr_search_queries`
@@ -11368,6 +11394,26 @@ impl MediaManager {
             }
             _ => false,
         }
+    }
+
+    // Read once per cycle. This only informs priority and cooldown skips.
+    // A target still needs an atomic claim and a fresh reservation check.
+    async fn tv_hunt_history(&self) -> Result<HashMap<String, String>> {
+        self.db
+            .with_conn(|conn| {
+                let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT key, updated_at FROM kv_settings WHERE key GLOB 'tv.hunt.false.*'",
+                    )
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(db_err)?;
+                rows.collect::<std::result::Result<HashMap<_, _>, _>>()
+                    .map_err(db_err)
+            })
+            .await
     }
 
     async fn hunt_tv_targets(
@@ -11613,11 +11659,66 @@ impl MediaManager {
         let mut hit_limit = false;
         let mut had_deferral = false;
 
-        // Recent and deferred attempts do not advance the older backlog cursor.
+        // Prioritize one completely missing season that has never been searched.
+        // Keep the cursor for ordinary searches and retries in catalog order.
+        let live_backlog = scope.is_none() && !dry_run;
+        let history = if live_backlog {
+            self.tv_hunt_history().await?
+        } else {
+            HashMap::new()
+        };
+        let mut first_pack = None;
+        let mut eligible_keys = HashSet::new();
+        for prep in &prepared_items {
+            for target in &prep.hunt_targets {
+                let (season, ids, has_season) = match target {
+                    TvHuntTarget::Episode { node_id, .. } => {
+                        eligible_keys.insert(node_id.clone());
+                        continue;
+                    }
+                    TvHuntTarget::SeasonPack {
+                        season_number,
+                        season_node_id,
+                        episode_node_ids,
+                    } => (*season_number, episode_node_ids, season_node_id.is_some()),
+                };
+                let key = format!("{}:s{season:02}", prep.item.id);
+                eligible_keys.insert(key.clone());
+                if !live_backlog
+                    || !has_season
+                    || deferred_set.contains(&key)
+                    || history.contains_key(&format!("tv.hunt.false.{key}"))
+                    || ids.iter().any(|id| prep.queue_by_node.contains_key(id))
+                {
+                    continue;
+                }
+                // Hunt targets already exclude future, unmonitored and reserved
+                // episodes. Compare with the entire catalog season before boosting it.
+                let episodes = prep.nodes.iter().filter(|node| {
+                    node.node_kind == CatalogNodeKind::Episode && node.index_number == Some(season)
+                });
+                if episodes.clone().count() != ids.len()
+                    || !episodes
+                        .clone()
+                        .all(|n| matches!(n.status, NodeStatus::Wanted | NodeStatus::Missing))
+                {
+                    continue;
+                }
+                if let Some(air) = episodes.filter_map(|n| n.air_or_release_at).max() {
+                    if first_pack.as_ref().is_none_or(|(date, _)| air > *date) {
+                        first_pack = Some((air, key));
+                    }
+                }
+            }
+        }
+        deferred_keys.retain(|k| eligible_keys.contains(k));
+
+        // Priority passes do not advance the older backlog cursor.
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum HuntPass {
             Recent,
             DeferredFirst,
+            FirstPack,
             AfterCursor,
             WrapBeforeCursor,
         }
@@ -11628,24 +11729,13 @@ impl MediaManager {
         if !deferred_set.is_empty() {
             passes.push(HuntPass::DeferredFirst);
         }
+        if first_pack.is_some() {
+            passes.push(HuntPass::FirstPack);
+        }
         passes.push(HuntPass::AfterCursor);
         if saved_cursor.is_some() {
             passes.push(HuntPass::WrapBeforeCursor);
         }
-
-        let mut eligible_keys: HashSet<String> = HashSet::new();
-        for prep in &prepared_items {
-            for target in &prep.hunt_targets {
-                let k = match target {
-                    TvHuntTarget::SeasonPack { season_number, .. } => {
-                        format!("{}:s{season_number:02}", prep.item.id)
-                    }
-                    TvHuntTarget::Episode { node_id, .. } => node_id.clone(),
-                };
-                eligible_keys.insert(k);
-            }
-        }
-        deferred_keys.retain(|k| eligible_keys.contains(k));
 
         for pass in passes {
             if had_deferral || hit_limit {
@@ -11685,10 +11775,14 @@ impl MediaManager {
                     };
                     let is_recent = recent.contains(&cooldown_key);
                     let is_deferred = deferred_set.contains(&cooldown_key);
+                    let is_first_pack = first_pack
+                        .as_ref()
+                        .is_some_and(|(_, key)| *key == cooldown_key);
                     let in_pass = match pass {
                         HuntPass::Recent => is_recent,
                         HuntPass::DeferredFirst => !is_recent && is_deferred,
-                        _ => !is_recent && !is_deferred,
+                        HuntPass::FirstPack => is_first_pack,
+                        _ => !is_recent && !is_deferred && !is_first_pack,
                     };
                     if !in_pass {
                         continue;
@@ -11736,6 +11830,11 @@ impl MediaManager {
                     // misses within the existing batch and provider budgets.
                     let cooldown = ChronoDuration::hours(if is_recent { 2 } else { 24 });
                     let cutoff_iso = (now - cooldown).to_rfc3339();
+                    // Avoid a write transaction per cooling target on every fast tick.
+                    if history.get(&key).is_some_and(|ts| ts > &cutoff_iso) {
+                        skipped_cooldown += 1;
+                        continue;
+                    }
                     let claimed = self
                         .db
                         .with_conn(move |conn| {
@@ -11870,7 +11969,16 @@ impl MediaManager {
                                 )
                                 .await
                             {
-                                Ok(_) => grabbed_count += 1,
+                                Ok(binding) => {
+                                    grabbed_count += 1;
+                                    info!(
+                                        binding_id = %binding.id,
+                                        indexer = %best.candidate.indexer_id,
+                                        episodes = binding.node_ids.len(),
+                                        scheduled = scope.is_none(),
+                                        "TV backlog submitted release"
+                                    );
+                                }
                                 Err(e) if Self::tv_hunt_download_deferred(&e) => {
                                     defer(&mut deferred_keys, e.to_string()).await?;
                                     break;
@@ -16179,6 +16287,99 @@ mod tests {
         })
         .await?;
         assert_eq!(mgr.run_tv_backlog_hunt(3, None).await?.searched_count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tv_backlog_paces_btn_and_prioritizes_unsearched_whole_seasons() -> Result<()> {
+        use axum::{routing::post, Json};
+        use monarr_indexers::ControllableIndexerClock;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let calls = seen.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(req): Json<Value>| {
+                calls.lock().unwrap().push(req["params"][1].clone());
+                async move { Json(json!({"id":req["id"], "result":{"results":0}, "error":null})) }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let dir = tempdir()?;
+        let (db, mut mgr) = build_test_tv_manager(dir.path().to_owned());
+        let now = Utc::now();
+        let clock = Arc::new(ControllableIndexerClock::new(now));
+        mgr.indexers = IndexerHub::from_configs_with_clock(
+            &[IndexerConfig {
+                id: "btn-rpc".into(),
+                kind: IndexerKind::BtnJsonRpc,
+                url,
+                api_key: Some(SecretString::new("test")),
+                categories: vec![5000],
+                requests_per_minute: 2,
+                burst: 2,
+                ..Default::default()
+            }],
+            db.clone(),
+            EventBus::default(),
+            clock.clone(),
+        )?;
+        let mut cfg = mgr.media_cfg();
+        cfg.tv_automation_enabled = true;
+        cfg.tv_automation_dry_run = false;
+        mgr.update_media_config(cfg);
+        let item = CatalogItem {
+            id: "series".into(),
+            kind: MediaKind::Tv,
+            title: "Example Series".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: dir.path().join("Example Series"),
+            status: "wanted".into(),
+            metadata_json: json!({"tvdb_id":1001}),
+            created_at: now,
+            updated_at: now,
+        };
+        std::fs::create_dir_all(&item.root_path)?;
+        db.upsert_catalog_item(&item).await?;
+        let mut episodes = Vec::new();
+        for season in 1..=3 {
+            for number in 1..=4 {
+                let air = if season == 3 && number == 4 {
+                    now + ChronoDuration::days(1)
+                } else {
+                    now - ChronoDuration::days(40 - season * 10)
+                };
+                episodes.push(json!({
+                    "id":season*10+number, "season":season, "number":number,
+                    "name":"Episode", "airstamp":air, "type":"regular"
+                }));
+            }
+        }
+        mgr.sync_tv_episodes_from_tvmaze_array(&item, &episodes)
+            .await?;
+        // S03 has a future episode. S02 is the newest wholly missing pack.
+        // A clean miss spends the lookup and the title fallback, then stops.
+        let wait = mgr.tv_backlog_cycle().await;
+        assert_eq!(seen.lock().unwrap()[0]["name"], "Season 2");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(wait.as_secs(), 60);
+        assert!(db.get_kv("tv.hunt.false.series:s02").await?.is_some());
+        assert!(db.get_kv("tv.hunt.deferred.v1").await?.is_none());
+        clock.advance_secs(30);
+        assert_eq!(mgr.tv_backlog_cycle().await.as_secs(), 30);
+        assert!(db.get_kv("tv.hunt.false.series:s01").await?.is_none());
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        clock.advance_secs(30);
+        mgr.tv_backlog_cycle().await;
+        assert_eq!(seen.lock().unwrap()[2]["name"], "Season 1");
+        assert!(db.get_kv("tv.hunt.false.series:s01").await?.is_some());
+        server.abort();
         Ok(())
     }
 

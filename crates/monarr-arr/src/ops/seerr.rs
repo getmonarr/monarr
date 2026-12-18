@@ -102,6 +102,13 @@ pub struct SubmitRequestInput {
     pub requested_by: String,
 }
 
+/// Selected by the authenticated caller, independently of the stored requester label.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LabeledRequestQuota {
+    Weekly,
+    AdminExempt,
+}
+
 /// Rich multi-user request payload supporting TMDB/TVDB IDs, season-level TV requests, and 4K slots.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SubmitRichRequestInput {
@@ -363,6 +370,22 @@ impl RequestsEngine {
         input: SubmitRichRequestInput,
         key: Option<&str>,
     ) -> Result<MediaRequestRecord> {
+        self.submit_labeled_request_with_quota(
+            requested_by,
+            input,
+            key,
+            LabeledRequestQuota::Weekly,
+        )
+        .await
+    }
+
+    pub async fn submit_labeled_request_with_quota(
+        &self,
+        requested_by: &str,
+        input: SubmitRichRequestInput,
+        key: Option<&str>,
+        quota_policy: LabeledRequestQuota,
+    ) -> Result<MediaRequestRecord> {
         input.kind.ensure_public_catalog()?;
         let cfg = self.current_cfg();
         let title = input.title.trim();
@@ -386,7 +409,7 @@ impl RequestsEngine {
 
         let limit = cfg.default_weekly_quota;
         let label = user_label.clone();
-        let quota = Some(QuotaRule {
+        let quota = (quota_policy == LabeledRequestQuota::Weekly).then(|| QuotaRule {
             kind: None,
             since: Utc::now() - ChronoDuration::days(7),
             limit: limit as usize,

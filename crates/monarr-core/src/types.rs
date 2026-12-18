@@ -573,6 +573,9 @@ pub struct TransferInfo {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub monarr_import_pending: bool,
+    /// Display-only live SHA-256 verification progress while an owned file is being hashed.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub monarr_verify_progress: Option<ByteVerifyProgress>,
     pub id: String,
     pub info_hash: String,
     pub name: String,
@@ -749,9 +752,182 @@ impl Default for TransferInfo {
             queue_position: None,
             monarr_verified: None,
             monarr_import_pending: false,
+            monarr_verify_progress: None,
             info_hash_v2: None,
         }
     }
+}
+
+/// Additive live SHA-256 byte-verification progress for an active file reader.
+/// Contains no paths or media titles and is never persisted to SQLite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ByteVerifyProgress {
+    pub phase: String,
+    pub bytes_verified: u64,
+    pub total_bytes: u64,
+    pub mib_per_sec: f64,
+    pub updated_at: DateTime<Utc>,
+}
+
+struct ActiveByteVerifyReader {
+    dev: u64,
+    ino: u64,
+    total_bytes: u64,
+    phase: &'static str,
+    info_hash: Option<String>,
+    started_at: std::time::Instant,
+    bytes_verified: std::sync::atomic::AtomicU64,
+    updated_epoch_ms: std::sync::atomic::AtomicU64,
+}
+
+fn epoch_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn active_byte_verify_registry(
+) -> &'static std::sync::RwLock<Vec<std::sync::Arc<ActiveByteVerifyReader>>> {
+    static REGISTRY: std::sync::OnceLock<
+        std::sync::RwLock<Vec<std::sync::Arc<ActiveByteVerifyReader>>>,
+    > = std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+std::thread_local! {
+    static SCOPED_BYTE_VERIFY_HASH: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Scopes an owning transfer `info_hash` onto the current blocking thread while
+/// `monarr-storage` stages or verifies an import file.
+pub fn with_byte_verify_transfer_hash<T>(info_hash: Option<&str>, op: impl FnOnce() -> T) -> T {
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCOPED_BYTE_VERIFY_HASH.with(|slot| {
+                slot.replace(self.0.take());
+            });
+        }
+    }
+    let normalized = info_hash
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let prev = SCOPED_BYTE_VERIFY_HASH.with(|slot| slot.replace(normalized));
+    let _reset = Reset(prev);
+    op()
+}
+
+fn current_scoped_byte_verify_hash() -> Option<String> {
+    SCOPED_BYTE_VERIFY_HASH.with(|slot| slot.borrow().clone())
+}
+
+/// RAII guard updating lock-free atomic counters during a single full-file read.
+pub struct ByteVerifyProgressGuard {
+    entry: std::sync::Arc<ActiveByteVerifyReader>,
+}
+
+impl ByteVerifyProgressGuard {
+    pub fn start(
+        phase: &'static str,
+        dev: u64,
+        ino: u64,
+        total_bytes: u64,
+        info_hash: Option<&str>,
+    ) -> Self {
+        let resolved_hash = info_hash
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .or_else(current_scoped_byte_verify_hash);
+        let entry = std::sync::Arc::new(ActiveByteVerifyReader {
+            dev,
+            ino,
+            total_bytes,
+            phase,
+            info_hash: resolved_hash,
+            started_at: std::time::Instant::now(),
+            bytes_verified: std::sync::atomic::AtomicU64::new(0),
+            updated_epoch_ms: std::sync::atomic::AtomicU64::new(epoch_ms_now()),
+        });
+        let mut guard = active_byte_verify_registry()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.push(std::sync::Arc::clone(&entry));
+        Self { entry }
+    }
+
+    #[inline]
+    pub fn advance(&self, delta_bytes: u64) {
+        self.entry
+            .bytes_verified
+            .fetch_add(delta_bytes, std::sync::atomic::Ordering::Relaxed);
+        self.entry
+            .updated_epoch_ms
+            .store(epoch_ms_now(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for ByteVerifyProgressGuard {
+    fn drop(&mut self) {
+        let mut guard = active_byte_verify_registry()
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|item| !std::sync::Arc::ptr_eq(item, &self.entry));
+    }
+}
+
+/// Number of currently executing full-file byte-verification loops.
+pub fn active_byte_verify_readers_count() -> usize {
+    active_byte_verify_registry()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .len()
+}
+
+/// Lookup live verification progress for a validated non-restricted transfer by
+/// owning `info_hash` or verified physical `(dev, ino)` pairs.
+pub fn lookup_byte_verify_for_transfer(
+    info_hash: &str,
+    inodes: &[(u64, u64)],
+) -> Option<ByteVerifyProgress> {
+    let needle = info_hash.trim();
+    let guard = active_byte_verify_registry()
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let matched = guard.iter().rev().find(|r| {
+        let hash_match = !needle.is_empty()
+            && r.info_hash
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(needle));
+        let inode_match =
+            r.dev != 0 && r.ino != 0 && inodes.iter().any(|&(d, i)| d == r.dev && i == r.ino);
+        hash_match || inode_match
+    })?;
+    let bytes = matched
+        .bytes_verified
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .min(matched.total_bytes);
+    let elapsed = matched.started_at.elapsed().as_secs_f64();
+    let mib_per_sec = if elapsed >= 0.005 && bytes > 0 {
+        ((bytes as f64 / 1_048_576.0) / elapsed * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+    let updated_ms = matched
+        .updated_epoch_ms
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let updated_at = i64::try_from(updated_ms)
+        .ok()
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+        .unwrap_or_else(Utc::now);
+    Some(ByteVerifyProgress {
+        phase: matched.phase.to_string(),
+        bytes_verified: bytes,
+        total_bytes: matched.total_bytes,
+        mib_per_sec,
+        updated_at,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

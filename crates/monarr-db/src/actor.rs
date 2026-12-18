@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::Duration;
 use uuid::Uuid;
 
-const DEFAULT_BYTE_VERIFY_CONCURRENCY: usize = 4;
+const DEFAULT_BYTE_VERIFY_CONCURRENCY: usize = 2;
 const DEFAULT_BYTE_VERIFY_MAX_WAITERS: usize = 32;
 const DEFAULT_BYTE_VERIFY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -420,11 +420,7 @@ impl Database {
         Arc::clone(&*guard)
     }
 
-    #[allow(dead_code)]
-    pub(crate) async fn acquire_byte_verify_permit(
-        &self,
-        interactive: bool,
-    ) -> Result<ByteVerifyPermit> {
+    pub async fn acquire_byte_verify_permit(&self, interactive: bool) -> Result<ByteVerifyPermit> {
         self.byte_verify_admission_arc()
             .acquire_byte_verify(interactive)
             .await

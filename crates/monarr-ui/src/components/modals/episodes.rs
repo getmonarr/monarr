@@ -33,7 +33,7 @@ pub(super) fn matches_panel(app: AppState, ids: &[Value]) -> AnyView {
     }.into_any()
 }
 
-fn provider_ids(ids: &[Value]) -> BTreeMap<String, BTreeSet<String>> {
+pub(super) fn provider_ids(ids: &[Value]) -> BTreeMap<String, BTreeSet<String>> {
     let mut pairs = BTreeMap::<String, BTreeSet<String>>::new();
     for row in ids {
         let provider = s_field(row, &["scheme", "provider", "source"]).trim();
@@ -42,6 +42,7 @@ fn provider_ids(ids: &[Value]) -> BTreeMap<String, BTreeSet<String>> {
             "tmdb" => "TMDB",
             "tvdb" => "TVDB",
             "tvmaze" => "TVmaze",
+            "youtube_channel" | "you_tube_channel" => continue,
             "" => "Other provider",
             _ => provider,
         };

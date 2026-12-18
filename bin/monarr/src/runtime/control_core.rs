@@ -291,6 +291,11 @@ impl MonarrRuntime {
                 .iter()
                 .any(|&id| self.registry.is_enabled_sync(id));
 
+        let adm = self.admission.snapshot();
+        let byte_verify_active = adm
+            .byte_verify_capacity
+            .saturating_sub(adm.byte_verify_available);
+
         #[allow(unused_mut)]
         let mut status = json!({
             "instance_name": instance_name,
@@ -302,6 +307,13 @@ impl MonarrRuntime {
             "db_journal_mode": journal,
             "indexed_inodes": inode_stats.total_files,
             "inode_stats": inode_stats,
+            "byte_verify": {
+                "capacity": adm.byte_verify_capacity,
+                "active": byte_verify_active,
+                "reading": monarr_core::active_byte_verify_readers_count(),
+                "waiting": adm.byte_verify_waiting,
+                "available": adm.byte_verify_available,
+            },
             "runtime_mutations_locked": lock_runtime_mutations,
             "postprocess_available": postprocess_available,
             "compat_shims": compat_shims,

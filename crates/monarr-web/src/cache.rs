@@ -260,6 +260,7 @@ async fn collect_badges(st: &WebAppState, candidates: &[(String, &TransferInfo)]
                         "badge_key": key,
                         "monarr_verified": row.monarr_verified,
                         "monarr_import_pending": row.monarr_import_pending,
+                        "monarr_verify_progress": row.monarr_verify_progress,
                 }),
             )
         })

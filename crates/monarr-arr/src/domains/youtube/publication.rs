@@ -478,8 +478,10 @@ async fn validate_pending_replay(
     let src_owned = src.to_path_buf();
     let staging_owned = staging_dir.map(Path::to_path_buf);
     let dest_root_owned = dest_root.to_path_buf();
+    let permit = db.acquire_byte_verify_permit(true).await?;
 
     let (source_roots, dest_roots) = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let (source_roots, dest_roots) =
             resolve_and_validate_roots(&src_owned, staging_owned.as_deref(), &dest_root_owned)
                 .map_err(|e| preserve_error_class(e, "youtube publication replay roots invalid"))?;
@@ -616,7 +618,10 @@ pub(crate) async fn reserve_publication(
         .await;
     }
 
-    let staged = prepare_media_publication(src, dest, staging_dir, dest_root).await?;
+    let staged = {
+        let _permit = db.acquire_byte_verify_permit(true).await?;
+        prepare_media_publication(src, dest, staging_dir, dest_root).await?
+    };
     let file_id = Uuid::new_v4().to_string();
     let storage_receipt = staged.prepared.to_receipt(
         PublicationMode::Move,
@@ -751,8 +756,10 @@ impl DurablePublication {
         let prepared = self.prepared.clone();
         let source_roots = self.source_roots.clone();
         let dest_roots = self.dest_roots.clone();
+        let permit = self.db.acquire_byte_verify_permit(true).await?;
 
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let dest_root = dest_roots.first().ok_or_else(|| {
                 MonarrError::Config("youtube publication missing destination root".into())
             })?;
@@ -875,7 +882,9 @@ impl DurablePublication {
         let prepared = self.prepared.clone();
         let source_roots = self.source_roots.clone();
         let dest_roots = self.dest_roots.clone();
+        let permit = self.db.acquire_byte_verify_permit(true).await?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let dest_root = dest_roots.first().ok_or_else(|| {
                 MonarrError::Config("youtube publication missing destination root".into())
             })?;

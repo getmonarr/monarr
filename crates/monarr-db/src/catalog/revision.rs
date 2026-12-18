@@ -13,6 +13,7 @@ use std::sync::Arc;
 mod audit;
 mod recent;
 mod transfer_badges;
+pub use recent::InodeWatch;
 pub(crate) use recent::Recent;
 
 #[derive(Clone)]
@@ -100,6 +101,14 @@ fn open_regular(file: &MediaFileEntry) -> Option<File> {
 fn open_regular(file: &MediaFileEntry) -> Option<File> {
     File::open(&file.path).ok()
 }
+
+#[cfg(target_os = "linux")]
+fn advise_dontneed(file: &File) {
+    let _ = rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_dontneed(_: &File) {}
 
 enum Observation {
     Changed,
@@ -372,14 +381,29 @@ fn observe_cancellable(
             && expected.digest.len() == 32
             && (matches!(check, Check::Inventory(_)) || recent.is_some_and(|r| r.lookup(expected)))
         {
+            if matches!(check, Check::Verified(_)) {
+                advise_dontneed(&handle);
+            }
             stable(&handle)?;
             return Some(Observation::Present(expected.clone(), handle));
         }
     }
+    advise_dontneed(&handle);
     let watch = recent
         .filter(|_| precise)
         .and_then(|_| recent::Watch::start(&handle));
     stable(&handle)?;
+    let phase = match check {
+        Check::Full => "installed_verify",
+        Check::Verified(_) | Check::Inventory(_) | Check::Badge(_) => "reverify",
+    };
+    let progress = monarr_core::ByteVerifyProgressGuard::start(
+        phase,
+        file.dev,
+        file.ino,
+        meta.len(),
+        file.source_info_hash.as_deref(),
+    );
     let mut context = Context::new(&SHA256);
     let mut remaining = meta.len();
     let mut buffer = vec![0; remaining.min(1024 * 1024) as usize];
@@ -391,6 +415,7 @@ fn observe_cancellable(
         handle.read_exact(&mut buffer[..len]).ok()?;
         context.update(&buffer[..len]);
         remaining -= len as u64;
+        progress.advance(len as u64);
         #[cfg(test)]
         {
             test_hooks::count(&file.path, len);
@@ -400,6 +425,8 @@ fn observe_cancellable(
             return None;
         }
     }
+    advise_dontneed(&handle);
+    drop(progress);
     handle.rewind().ok()?;
     let digest = context.finish().as_ref().to_vec();
     stable(&handle)?;
@@ -414,6 +441,90 @@ fn observe_cancellable(
         recent.remember(&revision, watch);
     }
     Some(Observation::Present(revision, handle))
+}
+
+/// Non-hashing fast path for multi-file pages. Returns `Ok(obs)` when the
+/// outcome is settled by metadata or a clean `Recent` watch with zero byte
+/// reads, or `Err(())` when this individual file requires a per-file byte-read
+/// permit.
+fn observe_fast_cancellable(
+    file: &MediaFileEntry,
+    cancelled: &AtomicBool,
+    check: Check<'_>,
+    recent: Option<&Recent>,
+    keep_handle: bool,
+) -> std::result::Result<Option<Observation>, ()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let Some(meta) = file.path.symlink_metadata().ok() else {
+        return Ok(None);
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    if !matches_entry(&meta, file) {
+        return Ok(Some(Observation::Changed));
+    }
+    if matches!(check, Check::Full) {
+        return Err(());
+    }
+    let token = stamp(&meta);
+    let Some(handle) = open_regular(file) else {
+        return Ok(None);
+    };
+    let is_stable = || -> bool {
+        let Some(named) = file.path.symlink_metadata().ok() else {
+            return false;
+        };
+        let Some(opened) = handle.metadata().ok() else {
+            return false;
+        };
+        !cancelled.load(Ordering::Acquire)
+            && matches_entry(&named, file)
+            && matches_entry(&opened, file)
+            && stamp(&opened) == token
+            && stamp(&named) == token
+    };
+    if !is_stable() {
+        return Ok(None);
+    }
+    let precise = precise_identity(&meta);
+    match check {
+        Check::Full => Err(()),
+        Check::Badge(expected) => {
+            if !precise || expected.token != token || expected.digest.len() != 32 || !is_stable() {
+                return Ok(None);
+            }
+            Ok(Some(Observation::Present(expected.clone(), handle)))
+        }
+        Check::Inventory(expected) => {
+            if precise && expected.token == token && expected.digest.len() == 32 {
+                if !is_stable() {
+                    return Ok(None);
+                }
+                return Ok(Some(Observation::Present(expected.clone(), handle)));
+            }
+            Err(())
+        }
+        Check::Verified(expected) => {
+            if precise && expected.token == token && expected.digest.len() == 32 {
+                if recent.is_some_and(|r| r.is_reading(&token)) {
+                    return Err(());
+                }
+                if recent.is_some_and(|r| r.lookup(expected)) {
+                    if keep_handle {
+                        advise_dontneed(&handle);
+                    }
+                    if !is_stable() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Observation::Present(expected.clone(), handle)));
+                }
+            }
+            Err(())
+        }
+    }
 }
 
 pub(super) struct Captured {
@@ -551,42 +662,105 @@ impl Database {
             // immediate Play can reuse it once the matching mapping commits.
             // Passive discovery (including a matching stat token) never primes it.
             let recent = (!discovery).then(|| self.actor.recent_revisions.clone());
-            let mut page_out = run_byte_verify_blocking(
-                self.byte_verify_admission_arc(),
-                false,
-                move |cancelled| {
-                    let mut out = Vec::with_capacity(page.len());
-                    for (file, previous) in page {
-                        if cancelled.load(Ordering::Acquire) {
-                            break;
+            let gate = self.byte_verify_admission_arc();
+            if discovery {
+                // Resolve unchanged stat-token rows in one fast non-hashing check
+                // so a single byte_verify permit is never held across multi-file reads.
+                let (mut resolved, pending) =
+                    run_byte_verify_blocking(gate.clone(), false, move |cancelled| {
+                        let mut slots: Vec<Option<Captured>> =
+                            (0..page.len()).map(|_| None).collect();
+                        let mut pending = Vec::new();
+                        for (idx, (file, previous)) in page.into_iter().enumerate() {
+                            if cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if let Some((_, _, Some(ref baseline))) = previous {
+                                if let Ok(obs) = observe_fast_cancellable(
+                                    &file,
+                                    cancelled,
+                                    Check::Inventory(baseline),
+                                    None,
+                                    false,
+                                ) {
+                                    let revision = match obs {
+                                        Some(Observation::Present(rev, _)) => Some(rev),
+                                        _ => None,
+                                    };
+                                    let (prev_id, base) = match previous {
+                                        Some((id, _, base)) => (Some(id), base),
+                                        None => (None, None),
+                                    };
+                                    slots[idx] = Some(Captured {
+                                        file,
+                                        previous: prev_id,
+                                        baseline: base,
+                                        revision,
+                                    });
+                                    continue;
+                                }
+                            }
+                            pending.push((idx, file, previous));
                         }
-                        // A matching discovery row is a no-op, never a new baseline.
-                        // Keep the row for the transaction's reservation/race checks.
+                        (slots, pending)
+                    })
+                    .await?;
+                for (idx, file, previous) in pending {
+                    let item = run_byte_verify_blocking(gate.clone(), false, move |cancelled| {
                         let check = match &previous {
-                            Some((_, _, Some(baseline))) if discovery => Check::Inventory(baseline),
+                            Some((_, _, Some(baseline))) => Check::Inventory(baseline),
                             _ => Check::Full,
                         };
-                        let revision =
-                            match observe_cancellable(&file, cancelled, check, recent.as_deref()) {
-                                Some(Observation::Present(revision, _)) => Some(revision),
-                                _ => None,
-                            };
+                        let revision = match observe_cancellable(&file, cancelled, check, None) {
+                            Some(Observation::Present(revision, _)) => Some(revision),
+                            _ => None,
+                        };
                         let (previous, baseline) = match previous {
                             Some((id, _, baseline)) => (Some(id), baseline),
                             None => (None, None),
                         };
-                        out.push(Captured {
+                        Captured {
                             file,
                             previous,
                             baseline,
                             revision,
-                        });
-                    }
-                    out
-                },
-            )
-            .await?;
-            captured.append(&mut page_out);
+                        }
+                    })
+                    .await?;
+                    resolved[idx] = Some(item);
+                }
+                for item in resolved.into_iter().flatten() {
+                    captured.push(item);
+                }
+            } else {
+                // Explicit registration reads every file; acquire one permit per file.
+                for (file, previous) in page {
+                    let recent = recent.clone();
+                    let item = run_byte_verify_blocking(gate.clone(), false, move |cancelled| {
+                        let revision = match observe_cancellable(
+                            &file,
+                            cancelled,
+                            Check::Full,
+                            recent.as_deref(),
+                        ) {
+                            Some(Observation::Present(revision, _)) => Some(revision),
+                            _ => None,
+                        };
+                        let (previous, baseline) = match previous {
+                            Some((id, _, baseline)) => (Some(id), baseline),
+                            None => (None, None),
+                        };
+                        Captured {
+                            file,
+                            previous,
+                            baseline,
+                            revision,
+                        }
+                    })
+                    .await?;
+                    captured.push(item);
+                }
+            }
         }
         Ok(captured)
     }
@@ -911,36 +1085,121 @@ impl Database {
         } else {
             self.byte_verify_admission_arc()
         };
-        let checked = run_byte_verify_blocking(gate, interactive, move |cancelled| {
-            let mut checked = Vec::with_capacity(rows.len());
-            for (raw, expected) in rows {
-                if cancelled.load(Ordering::Acquire) {
-                    break;
+        let checked = if rows.len() <= 1 {
+            run_byte_verify_blocking(gate, interactive, move |cancelled| {
+                let mut checked = Vec::with_capacity(rows.len());
+                for (raw, expected) in rows {
+                    if cancelled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let file = build_media_file(raw);
+                    let check = match mode {
+                        PageMode::Open => Check::Full,
+                        PageMode::Playback | PageMode::Single | PageMode::Bulk => {
+                            Check::Verified(&expected)
+                        }
+                        PageMode::Inventory => Check::Inventory(&expected),
+                        PageMode::Badge => Check::Badge(&expected),
+                    };
+                    let proof = match observe_cancellable(&file, cancelled, check, Some(&recent)) {
+                        None => continue,
+                        Some(Observation::Present(actual, handle))
+                            if actual.digest == expected.digest =>
+                        {
+                            Some((actual, keep_handle.then_some(handle)))
+                        }
+                        Some(_) if matches!(mode, PageMode::Badge) => continue,
+                        Some(_) => None,
+                    };
+                    checked.push((file, expected, proof));
                 }
-                let file = build_media_file(raw);
-                let check = match mode {
-                    PageMode::Open => Check::Full,
-                    PageMode::Playback | PageMode::Single | PageMode::Bulk => {
-                        Check::Verified(&expected)
+                checked
+            })
+            .await?
+        } else {
+            // Multi-file pages resolve metadata/Recent hits in a brief non-hashing
+            // pass, then acquire an individual byte_verify permit per actual file read.
+            type CheckedPageRow = (MediaFileEntry, Revision, Option<(Revision, Option<File>)>);
+            let fast_recent = recent.clone();
+            let (mut slots, pending) =
+                run_byte_verify_blocking(gate.clone(), interactive, move |cancelled| {
+                    let mut slots: Vec<Option<CheckedPageRow>> =
+                        (0..rows.len()).map(|_| None).collect();
+                    let mut pending = Vec::new();
+                    for (idx, (raw, expected)) in rows.into_iter().enumerate() {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let file = build_media_file(raw);
+                        let check = match mode {
+                            PageMode::Open => Check::Full,
+                            PageMode::Playback | PageMode::Single | PageMode::Bulk => {
+                                Check::Verified(&expected)
+                            }
+                            PageMode::Inventory => Check::Inventory(&expected),
+                            PageMode::Badge => Check::Badge(&expected),
+                        };
+                        match observe_fast_cancellable(
+                            &file,
+                            cancelled,
+                            check,
+                            Some(&fast_recent),
+                            keep_handle,
+                        ) {
+                            Ok(None) => continue,
+                            Ok(Some(Observation::Present(actual, handle)))
+                                if actual.digest == expected.digest =>
+                            {
+                                slots[idx] = Some((
+                                    file,
+                                    expected,
+                                    Some((actual, keep_handle.then_some(handle))),
+                                ));
+                            }
+                            Ok(Some(_)) if matches!(mode, PageMode::Badge) => continue,
+                            Ok(Some(_)) => {
+                                slots[idx] = Some((file, expected, None));
+                            }
+                            Err(()) => {
+                                pending.push((idx, file, expected));
+                            }
+                        }
                     }
-                    PageMode::Inventory => Check::Inventory(&expected),
-                    PageMode::Badge => Check::Badge(&expected),
-                };
-                let proof = match observe_cancellable(&file, cancelled, check, Some(&recent)) {
-                    None => continue,
-                    Some(Observation::Present(actual, handle))
-                        if actual.digest == expected.digest =>
-                    {
-                        Some((actual, keep_handle.then_some(handle)))
-                    }
-                    Some(_) if matches!(mode, PageMode::Badge) => continue,
-                    Some(_) => None,
-                };
-                checked.push((file, expected, proof));
+                    (slots, pending)
+                })
+                .await?;
+            for (idx, file, expected) in pending {
+                let per_recent = recent.clone();
+                let resolved =
+                    run_byte_verify_blocking(gate.clone(), interactive, move |cancelled| {
+                        let check = match mode {
+                            PageMode::Open => Check::Full,
+                            PageMode::Playback | PageMode::Single | PageMode::Bulk => {
+                                Check::Verified(&expected)
+                            }
+                            PageMode::Inventory => Check::Inventory(&expected),
+                            PageMode::Badge => Check::Badge(&expected),
+                        };
+                        match observe_cancellable(&file, cancelled, check, Some(&per_recent)) {
+                            None => None,
+                            Some(Observation::Present(actual, handle))
+                                if actual.digest == expected.digest =>
+                            {
+                                Some((
+                                    file,
+                                    expected,
+                                    Some((actual, keep_handle.then_some(handle))),
+                                ))
+                            }
+                            Some(_) if matches!(mode, PageMode::Badge) => None,
+                            Some(_) => Some((file, expected, None)),
+                        }
+                    })
+                    .await?;
+                slots[idx] = resolved;
             }
-            checked
-        })
-        .await?;
+            slots.into_iter().flatten().collect()
+        };
         if checked.is_empty() {
             return Ok(Vec::new());
         }
@@ -1946,6 +2205,178 @@ mod tests {
         drop(runtime_gate);
         let fallback = Database::capture_media_revision(&file).await?;
         assert_eq!(fallback.sha256(), r1.sha256());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn per_file_admission_and_live_verify_progress_report_and_clear_cleanly() -> Result<()> {
+        let _static_lock = static_admission_test_lock().lock().await;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        struct CountingGate {
+            inner: crate::actor::StandaloneByteVerifyGate,
+            calls: AtomicUsize,
+        }
+
+        impl monarr_core::ByteVerificationAdmission for CountingGate {
+            fn acquire_byte_verify<'life0, 'async_trait>(
+                &'life0 self,
+                interactive: bool,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<monarr_core::ByteVerifyPermit>>
+                        + Send
+                        + 'async_trait,
+                >,
+            >
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    monarr_core::ByteVerificationAdmission::acquire_byte_verify(
+                        &self.inner,
+                        interactive,
+                    )
+                    .await
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let db = Database::open_in_memory()?;
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "batch-item".into(),
+            kind: MediaKind::Movie,
+            title: "Batch Movie".into(),
+            year: None,
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_owned(),
+            status: "available".into(),
+            metadata_json: serde_json::json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let hash = "f".repeat(40);
+        let mut entries = Vec::new();
+        for idx in 0..3 {
+            let p = dir.path().join(format!("ep{idx}.mkv"));
+            fs::write(&p, vec![idx as u8 + 1; 65_536])?;
+            let mut mf = MediaFileEntry::discovered(
+                &item.id,
+                p,
+                &fs::metadata(dir.path().join(format!("ep{idx}.mkv")))?,
+            );
+            if idx == 0 {
+                mf.source_info_hash = Some(hash.clone());
+            }
+            entries.push(mf);
+        }
+        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        db.register_discovered_media(&[item], entries.clone())
+            .await?;
+        // Pre-warm Recent for ep1 and ep2, leaving ep0 unverified.
+        assert!(db.verified_media_file(&entries[1].id).await?.is_some());
+        assert!(db.verified_media_file(&entries[2].id).await?.is_some());
+        test_hooks::measure(&entries[0].path);
+        test_hooks::measure(&entries[1].path);
+        test_hooks::measure(&entries[2].path);
+
+        let gate = Arc::new(CountingGate {
+            inner: crate::actor::StandaloneByteVerifyGate::new(2, 8, Duration::from_secs(5)),
+            calls: AtomicUsize::new(0),
+        });
+        db.set_byte_verification_admission(gate.clone());
+
+        let mut pause = test_hooks::arm(entries[0].path.clone());
+        let db_bg = db.clone();
+        let ids_bg = ids.clone();
+        let task = tokio::spawn(async move { db_bg.verified_media_files(&ids_bg).await });
+        pause.entered.notified().await;
+
+        let live = monarr_core::lookup_byte_verify_for_transfer(
+            &hash,
+            &[(entries[0].dev, entries[0].ino)],
+        )
+        .expect("mid-read progress must be visible for active transfer");
+        assert_eq!(live.phase, "reverify");
+        assert_eq!(live.total_bytes, 65_536);
+        assert!(monarr_core::active_byte_verify_readers_count() >= 1);
+
+        pause.release();
+        let verified = task.await.unwrap()?;
+        assert_eq!(verified.len(), 3);
+        assert!(
+            monarr_core::lookup_byte_verify_for_transfer(
+                &hash,
+                &[(entries[0].dev, entries[0].ino)],
+            )
+            .is_none(),
+            "completed reader must remove itself from active progress registry"
+        );
+        assert_eq!(test_hooks::measure(&entries[0].path), 65_536);
+        assert_eq!(test_hooks::measure(&entries[1].path), 0);
+        assert_eq!(test_hooks::measure(&entries[2].path), 0);
+        // 1 brief fast-path permit + 1 per-file byte-read permit for ep0 = 2 permits (not 1 held across all 3, nor 3 full permits).
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
+
+        // Second sweep hits Recent for all 3 files: 0 byte reads and only 1 brief fast-path check.
+        gate.calls.store(0, Ordering::SeqCst);
+        assert_eq!(db.verified_media_files(&ids).await?.len(), 3);
+        assert_eq!(test_hooks::measure(&entries[0].path), 0);
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+
+        #[cfg(target_os = "linux")]
+        {
+            // Verify > 32 files (40 files) stay cached in single-FD multiplexed Recent,
+            // and IN_Q_OVERFLOW purges all entries fail-closed.
+            let mut many = Vec::new();
+            let many_item = CatalogItem {
+                id: "many-item".into(),
+                kind: MediaKind::Movie,
+                title: "Many".into(),
+                year: None,
+                external_id: None,
+                monitored: true,
+                quality_profile: "default".into(),
+                root_path: dir.path().to_owned(),
+                status: "available".into(),
+                metadata_json: serde_json::json!({}),
+                created_at: now,
+                updated_at: now,
+            };
+            for idx in 0..40 {
+                let p = dir.path().join(format!("many_{idx}.mkv"));
+                fs::write(&p, [idx as u8; 4096])?;
+                many.push(MediaFileEntry::discovered(
+                    &many_item.id,
+                    p.clone(),
+                    &fs::metadata(&p)?,
+                ));
+            }
+            let many_ids: Vec<String> = many.iter().map(|e| e.id.clone()).collect();
+            db.register_discovered_media(&[many_item], many.clone())
+                .await?;
+            assert_eq!(db.verified_media_files(&many_ids).await?.len(), 40);
+            for f in &many {
+                test_hooks::measure(&f.path);
+            }
+            assert_eq!(db.verified_media_files(&many_ids).await?.len(), 40);
+            for f in &many {
+                assert_eq!(test_hooks::measure(&f.path), 0);
+            }
+            db.actor.recent_revisions.simulate_overflow_for_test();
+            assert!(db.verified_media_file(&many[0].id).await?.is_some());
+            assert_eq!(test_hooks::measure(&many[0].path), 4096);
+        }
 
         Ok(())
     }

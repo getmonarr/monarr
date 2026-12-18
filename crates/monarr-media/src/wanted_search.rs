@@ -28,6 +28,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[cfg(feature = "tv")]
 use std::collections::HashSet;
+#[cfg(feature = "movies")]
+use tokio_util::sync::CancellationToken;
 
 const MIN_LIMIT: usize = 1;
 const MAX_LIMIT: usize = 25;
@@ -192,7 +194,116 @@ fn item_is_active_monitored(item: &CatalogItem) -> bool {
         && !item.status.eq_ignore_ascii_case("retired")
 }
 
+#[cfg(any(feature = "tv", feature = "movies"))]
+fn wanted_targets(listed: &Value, canary_ids: &[String]) -> Vec<WantedTarget> {
+    let mut targets: Vec<WantedTarget> = listed
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let catalog_item_id = row
+                .get("catalog_item_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            if !canary_ids.is_empty() && !canary_ids.contains(&catalog_item_id) {
+                return None;
+            }
+            let node_id = row
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            Some(WantedTarget {
+                catalog_item_id,
+                node_id,
+            })
+        })
+        .collect();
+
+    targets.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    targets.dedup();
+    targets
+}
+
 impl MediaManager {
+    /// Rotate through released, missing movies. The cursor is independent of explicit
+    /// Wanted previews, but both paths share the atomic 24-hour claim and dispatch lock.
+    #[cfg(feature = "movies")]
+    pub(crate) async fn run_movie_backlog_cycle(&self, cancel: &CancellationToken) -> Result<()> {
+        const CURSOR: &str = "movie.hunt.cursor.v1";
+        const SEARCH_LIMIT: usize = 3;
+        let kind = MediaKind::Movie;
+        if cancel.is_cancelled() || self.is_stream_deferred() {
+            return Ok(());
+        }
+        let guard = self.automation_guard(kind);
+        let Ok(cfg) = self.ensure_live_wanted_domain_allowed(kind) else {
+            return Ok(());
+        };
+        let owner = monarr_core::movie_owner::current()?;
+        let listed = self.list_wanted_missing(Some(kind)).await?;
+        let mut targets = wanted_targets(&listed, &normalized_canary_ids(&cfg.canary_item_ids));
+        let cursor = self.db.get_kv(CURSOR).await?;
+        let after = cursor.as_ref().and_then(Value::as_str).unwrap_or_default();
+        let split = targets.partition_point(|t| t.catalog_item_id.as_str() <= after);
+        targets.rotate_left(split);
+
+        let mut last = after;
+        let mut searched = 0;
+        let mut grabbed = 0;
+        let mut deferred = 0;
+        // Bound local rechecks too, even if the whole page is cooling down.
+        for target in targets.iter().take(MAX_LIMIT) {
+            if searched >= SEARCH_LIMIT
+                || cancel.is_cancelled()
+                || self.is_stream_deferred()
+                || *self.cfg_watch.borrow() != guard.cfg_generation
+                || !self.mutation_policy().allows_kind(kind)
+            {
+                break;
+            }
+            last = &target.catalog_item_id;
+            if owner.is_some_and(|o| o.item_id == target.catalog_item_id) {
+                continue;
+            }
+            match self
+                .execute_movie_wanted_target(
+                    false,
+                    guard,
+                    &cfg.download_category,
+                    target,
+                    Some(cancel),
+                )
+                .await
+            {
+                Ok(None) => continue,
+                Ok(Some(WantedOutcome::Grabbed)) => grabbed += 1,
+                Ok(Some(WantedOutcome::Deferred)) => deferred += 1,
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    // A bad target must not pin the rest of the queue behind it.
+                    self.db.set_kv(CURSOR, &json!(last)).await?;
+                    return Err(err);
+                }
+            }
+            searched += 1;
+        }
+        if last != after {
+            self.db.set_kv(CURSOR, &json!(last)).await?;
+        }
+        tracing::info!(
+            searched,
+            grabbed,
+            deferred,
+            "periodic movie backlog search completed"
+        );
+        Ok(())
+    }
+
     /// Bounded, explicit native backlog search for missing or cutoff-unmet TV/Movie targets.
     ///
     /// When `preview_only` is `true`, returns the bounded target slice without performing
@@ -295,36 +406,7 @@ impl MediaManager {
 
             let canary_ids =
                 normalized_canary_ids(&self.media_cfg().domain_automation(kind).canary_item_ids);
-            let mut targets: Vec<WantedTarget> = listed
-                .get("items")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|row| {
-                    let catalog_item_id = row
-                        .get("catalog_item_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())?
-                        .to_string();
-                    if !canary_ids.is_empty() && !canary_ids.contains(&catalog_item_id) {
-                        return None;
-                    }
-                    let node_id = row
-                        .get("node_id")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToOwned::to_owned);
-                    Some(WantedTarget {
-                        catalog_item_id,
-                        node_id,
-                    })
-                })
-                .collect();
-
-            targets.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-            targets.dedup();
+            let mut targets = wanted_targets(&listed, &canary_ids);
 
             if after_key.is_none() {
                 let deferred_list = self.load_wanted_deferred(kind, cutoff).await?;
@@ -621,15 +703,16 @@ impl MediaManager {
                     .await
             }
             #[cfg(feature = "movies")]
-            MediaKind::Movie => {
-                self.execute_movie_wanted_target(
+            MediaKind::Movie => Ok(self
+                .execute_movie_wanted_target(
                     cutoff,
                     guard,
                     &domain_cfg.download_category,
                     target,
+                    None,
                 )
-                .await
-            }
+                .await?
+                .unwrap_or(WantedOutcome::Held)),
             _ => unreachable!(),
         }
     }
@@ -947,6 +1030,8 @@ impl MediaManager {
         (quality != ArrQuality::Unknown).then(|| quality.resolution_px() >= 2160)
     }
 
+    /// Return None when no search was attempted (ineligible, reserved or cooling down).
+    /// Such rows must not consume the scheduler's indexer budget.
     #[cfg(feature = "movies")]
     async fn execute_movie_wanted_target(
         &self,
@@ -954,21 +1039,22 @@ impl MediaManager {
         guard: crate::AutomationGuard,
         download_category: &str,
         target: &WantedTarget,
-    ) -> Result<WantedOutcome> {
+        scheduled: Option<&CancellationToken>,
+    ) -> Result<Option<WantedOutcome>> {
         if target.node_id.is_some() {
-            return Ok(WantedOutcome::Held);
+            return Ok(None);
         }
         let Some((item, reserved)) = self
             .revalidate_movie_wanted_target(&target.catalog_item_id, cutoff)
             .await?
         else {
-            return Ok(WantedOutcome::Held);
+            return Ok(None);
         };
         let Some(claim) = self
             .begin_wanted_target_cooldown(MediaKind::Movie, cutoff, target)
             .await?
         else {
-            return Ok(WantedOutcome::Held);
+            return Ok(None);
         };
 
         let rep = self
@@ -997,7 +1083,8 @@ impl MediaManager {
                     claim,
                     WantedOutcome::Deferred,
                 )
-                .await;
+                .await
+                .map(Some);
         }
 
         let best_idx = rep.results.iter().position(|r| {
@@ -1018,7 +1105,8 @@ impl MediaManager {
                     claim,
                     WantedOutcome::NoMatch,
                 )
-                .await;
+                .await
+                .map(Some);
         };
         let best = rep.results.into_iter().nth(best_idx).expect("valid index");
 
@@ -1034,16 +1122,24 @@ impl MediaManager {
                     claim,
                     WantedOutcome::NoMatch,
                 )
-                .await;
+                .await
+                .map(Some);
         };
 
         let _dispatch_guard = self.lock_item_dispatch(&item.id).await;
-        let fresh_reserved = self.read_video_reservations(&item.id).await?;
-        if fresh_reserved.blocks_movie(
-            &best.candidate.title,
-            &[],
-            Self::movie_candidate_incoming_uhd(&best.candidate.title),
-        ) {
+        // The search may have outlived a module stop or a concurrent library import.
+        let fresh = self
+            .revalidate_movie_wanted_target(&item.id, cutoff)
+            .await?;
+        if scheduled.is_some_and(|stop| stop.is_cancelled() || self.is_stream_deferred())
+            || fresh.is_none_or(|(_, reserved)| {
+                reserved.blocks_movie(
+                    &best.candidate.title,
+                    &[],
+                    Self::movie_candidate_incoming_uhd(&best.candidate.title),
+                )
+            })
+        {
             return self
                 .finalize_wanted_target_outcome(
                     MediaKind::Movie,
@@ -1052,7 +1148,8 @@ impl MediaManager {
                     claim,
                     WantedOutcome::Held,
                 )
-                .await;
+                .await
+                .map(Some);
         }
 
         let outcome = match crate::sonarr_radarr::catalog_review::ACTIVE_GRAB_SEARCH_INTENT
@@ -1086,6 +1183,7 @@ impl MediaManager {
         };
         self.finalize_wanted_target_outcome(MediaKind::Movie, cutoff, target, claim, outcome)
             .await
+            .map(Some)
     }
 }
 
@@ -2467,15 +2565,24 @@ mod tests {
     }
 
     #[cfg(feature = "movies")]
-    #[tokio::test]
-    async fn wanted_search_movie_live_rejects_mismatched_revision_and_accepts_current_revision() {
-        let dir = tempdir().unwrap();
+    async fn movie_search_fixture(
+        dir: &tempfile::TempDir,
+        cancel_on_search: Option<CancellationToken>,
+    ) -> (
+        MediaManager,
+        Database,
+        Arc<MockTransferBackend>,
+        Arc<AtomicUsize>,
+    ) {
         let indexer_calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = indexer_calls.clone();
         let app = Router::new().route(
             "/api",
             get(move || {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
+                if let Some(stop) = &cancel_on_search {
+                    stop.cancel();
+                }
                 async {
                     r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:torznab="http://torznab.com/schemas/2015/feed">
@@ -2530,6 +2637,134 @@ mod tests {
         .await
         .unwrap();
 
+        (mgr, db, backend, indexer_calls)
+    }
+
+    #[cfg(feature = "movies")]
+    #[tokio::test]
+    async fn movie_backlog_cancelled_during_search_releases_claim_without_dispatch() {
+        let dir = tempdir().unwrap();
+        let stop = CancellationToken::new();
+        let (mgr, _, backend, _) = movie_search_fixture(&dir, Some(stop.clone())).await;
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        assert!(stop.is_cancelled());
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), 0);
+        mgr.run_movie_backlog_cycle(&CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "movies")]
+    #[tokio::test]
+    async fn movie_backlog_respects_runtime_gates_and_active_transfers() {
+        let dir = tempdir().unwrap();
+        let (mgr, db, backend, calls) = movie_search_fixture(&dir, None).await;
+        let stop = CancellationToken::new();
+        let cfg = mgr.media_cfg();
+        for blocked in [
+            MediaConfig {
+                movie_automation_enabled: false,
+                ..cfg.clone()
+            },
+            MediaConfig {
+                movie_automation_dry_run: true,
+                ..cfg.clone()
+            },
+            MediaConfig {
+                movie_canary_item_ids: vec!["other".into()],
+                ..cfg.clone()
+            },
+        ] {
+            mgr.update_media_config(blocked);
+            mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        }
+        mgr.update_media_config(cfg);
+        let cancelled = stop.child_token();
+        cancelled.cancel();
+        mgr.run_movie_backlog_cycle(&cancelled).await.unwrap();
+        let streaming = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        mgr.set_stream_deferral_flag(streaming.clone());
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        streaming.store(false, Ordering::SeqCst);
+        let policy = mgr.mutation_policy();
+        mgr.set_mutation_policy(MutationPolicy {
+            lock_runtime_mutations: true,
+            allow_movies_in_shadow: false,
+            ..policy.clone()
+        });
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        mgr.set_mutation_policy(policy);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        let first_calls = calls.load(Ordering::SeqCst);
+        assert!(first_calls > 0);
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), 1);
+        // Even after the search cooldown expires, the outstanding transfer owns the movie.
+        db.delete_kv("wanted.hunt.cooldown.v1.movie.false.mov-arrival-rev:*")
+            .await
+            .unwrap();
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), first_calls);
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "movies")]
+    #[tokio::test]
+    async fn movie_backlog_pages_past_misses_and_skips_ineligible_movies() {
+        let dir = tempdir().unwrap();
+        let (mgr, db, backend, calls) = movie_search_fixture(&dir, None).await;
+        let stop = CancellationToken::new();
+        let arrival = db
+            .get_catalog_item("mov-arrival-rev")
+            .await
+            .unwrap()
+            .unwrap();
+        for id in [
+            "available",
+            "future",
+            "ignored",
+            "miss-1",
+            "miss-2",
+            "miss-3",
+        ] {
+            let mut movie = arrival.clone();
+            movie.id = id.into();
+            movie.title = format!("Unrelated {id}");
+            movie.root_path = dir.path().join(id);
+            movie.external_id = None;
+            movie.metadata_json = json!({"digital_release": if id == "future" {
+                Utc::now() + ChronoDuration::days(30)
+            } else {
+                Utc::now() - ChronoDuration::days(30)
+            }});
+            movie.monitored = id != "ignored";
+            if id == "available" {
+                movie.status = "available".into();
+            }
+            db.upsert_catalog_item(&movie).await.unwrap();
+        }
+
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            db.get_kv("movie.hunt.cursor.v1").await.unwrap(),
+            Some(json!("miss-3"))
+        );
+        assert!(calls.load(Ordering::SeqCst) >= 3);
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        assert_eq!(backend.dispatched.load(Ordering::SeqCst), 1);
+        let after_wrap = calls.load(Ordering::SeqCst);
+        mgr.run_movie_backlog_cycle(&stop).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), after_wrap);
+    }
+
+    #[cfg(feature = "movies")]
+    #[tokio::test]
+    async fn wanted_search_movie_live_rejects_mismatched_revision_and_accepts_current_revision() {
+        let dir = tempdir().unwrap();
+        let (mgr, _db, backend, indexer_calls) = movie_search_fixture(&dir, None).await;
         let preview = mgr
             .wanted_search(MediaKind::Movie, false, 5, true, None)
             .await

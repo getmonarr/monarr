@@ -170,17 +170,22 @@ impl ClockRateBucket {
         }
     }
 
-    /// Non-mutating token check so rejected hourly quota never consumes burst tokens.
-    pub(crate) fn has_token(&self) -> std::result::Result<(), Duration> {
+    /// Estimate refill time without reserving tokens. A burst of one can only
+    /// accumulate a single request, even for a multi-request operation.
+    pub(crate) fn ready_in(&self, requests: u32) -> Duration {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.refill(&mut st);
-        if st.tokens >= 1.0 {
-            Ok(())
-        } else {
-            let deficit = 1.0 - st.tokens;
-            let wait_ms = (deficit / self.refill_per_ms).ceil().max(1.0) as u64;
-            Err(Duration::from_millis(wait_ms))
+        let deficit = f64::from(requests).min(self.capacity) - st.tokens;
+        if deficit <= 0.0 {
+            return Duration::ZERO;
         }
+        Duration::from_millis((deficit / self.refill_per_ms).ceil().max(1.0) as u64)
+    }
+
+    /// Non-mutating token check so rejected hourly quota never consumes burst tokens.
+    pub(crate) fn has_token(&self) -> std::result::Result<(), Duration> {
+        let wait = self.ready_in(1);
+        wait.is_zero().then_some(()).ok_or(wait)
     }
 
     pub(crate) fn try_acquire(&self) -> std::result::Result<(), Duration> {

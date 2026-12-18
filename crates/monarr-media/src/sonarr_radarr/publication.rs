@@ -474,6 +474,19 @@ impl MediaManager {
         Ok(accepted_slots.len() > 1)
     }
 
+    async fn blocking_byte_verify<T: Send + 'static>(
+        &self,
+        info_hash: Option<String>,
+        op: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let permit = self.db.acquire_byte_verify_permit(true).await?;
+        blocking(move || {
+            let _permit = permit;
+            monarr_core::with_byte_verify_transfer_hash(info_hash.as_deref(), op)
+        })
+        .await
+    }
+
     async fn commit_publication(
         &self,
         key: String,
@@ -483,7 +496,7 @@ impl MediaManager {
     ) -> Result<()> {
         let revision = match installed {
             Some(revision) => revision,
-            None => Database::capture_media_revision(&intent.file).await?,
+            None => self.db.capture_file_revision(&intent.file).await?,
         };
         if revision.sha256() != intent.video.sha256 {
             return Err(conflict());
@@ -666,13 +679,15 @@ impl MediaManager {
                         let validator = self.reader_validator().ok_or_else(conflict)?;
                         let video = intent.video.clone();
                         let scope = self.publication_roots(intent.kind, intent.rename);
-                        let installed_path = blocking(move || {
-                            video.validate(&scope.source, &scope.dest)?;
-                            video.installed()?;
-                            video.verify_bytes()?;
-                            Ok(video.destination)
-                        })
-                        .await?;
+                        let hash = intent.file.source_info_hash.clone();
+                        let installed_path = self
+                            .blocking_byte_verify(hash, move || {
+                                video.validate(&scope.source, &scope.dest)?;
+                                video.installed()?;
+                                video.verify_bytes()?;
+                                Ok(video.destination)
+                            })
+                            .await?;
                         let proof = self
                             .run_reader_validation(validator, installed_path)
                             .await?;
@@ -757,7 +772,8 @@ impl MediaManager {
                 Ok(())
             }).await?;
             let current = intent.clone();
-            blocking(move || {
+            let hash = intent.file.source_info_hash.clone();
+            self.blocking_byte_verify(hash, move || {
                 for f in current.files() {
                     f.validate(&roots.source, &roots.dest)?;
                     f.installed()?;
@@ -825,7 +841,9 @@ impl MediaManager {
     async fn verify_committed_replay(&self, intent: &Publication, roots: &Roots) -> Result<()> {
         let work = intent.clone();
         let scope = roots.clone();
-        blocking(move || {
+        let needs_bytes = !work.companions.is_empty() || work.node_ids.is_some();
+        let hash = work.file.source_info_hash.clone();
+        let run = move || {
             work.check_set(&scope)?;
             for f in &work.companions {
                 f.verify_bytes()?;
@@ -835,8 +853,12 @@ impl MediaManager {
                 work.video.verify_bytes()?;
             }
             Ok(())
-        })
-        .await
+        };
+        if needs_bytes {
+            self.blocking_byte_verify(hash, run).await
+        } else {
+            blocking(run).await
+        }
     }
 
     /// Return the committed manual import's `file.id` only when the exact
@@ -1014,17 +1036,19 @@ impl MediaManager {
                 if let Some(validator) = reader_validator {
                     let check_saved = saved.clone();
                     let scope = roots.clone();
-                    let target = blocking(move || {
-                        check_saved.video.validate(&scope.source, &scope.dest)?;
-                        if check_saved.video.installed().is_ok() {
-                            check_saved.video.verify_bytes()?;
-                            Ok(check_saved.video.destination)
-                        } else {
-                            check_saved.video.check_source()?;
-                            Ok(check_saved.video.source)
-                        }
-                    })
-                    .await?;
+                    let hash = saved.file.source_info_hash.clone();
+                    let target = self
+                        .blocking_byte_verify(hash, move || {
+                            check_saved.video.validate(&scope.source, &scope.dest)?;
+                            if check_saved.video.installed().is_ok() {
+                                check_saved.video.verify_bytes()?;
+                                Ok(check_saved.video.destination)
+                            } else {
+                                check_saved.video.check_source()?;
+                                Ok(check_saved.video.source)
+                            }
+                        })
+                        .await?;
                     let proof = self.run_reader_validation(validator, target).await?;
                     proof.validate()?;
                     let digest_mismatch = proof.source_sha256 != saved.video.sha256;
@@ -1153,75 +1177,77 @@ impl MediaManager {
             let source = source.to_owned();
             let root = item.root_path.clone();
             let kind = item.kind;
-            let (mut prepared, staged_digest) = blocking(move || {
-                let mut file = file;
-                let retire = rename
-                    || (mode == ImportMode::Move
-                        && file.source_info_hash.is_none()
-                        && expected.nlink == 1);
-                // Sibling files on disk are not part of the pilot's verified slot.
-                let pairs = if is_video && !pilot {
-                    sidecars(&source, &file.path)?
-                } else {
-                    Vec::new()
-                };
-                let (video, staged_digest) = PreparedFile::prepare_with_digest(
-                    &source,
-                    &file.path,
-                    &expected,
-                    mode,
-                    &paths.source,
-                    &paths.dest,
-                )?;
-                let mut companions = Vec::new();
-                let result = (|| {
-                    for (a, b) in pairs {
-                        let id = StorageEngine::catalog_source_identity(&a, &paths.source)?;
-                        let method = if rename {
-                            ImportMode::Move
-                        } else {
-                            ImportMode::Copy
-                        };
-                        companions.push(PreparedFile::prepare(
-                            &a,
-                            &b,
-                            &id,
-                            method,
-                            &paths.source,
-                            &paths.dest,
-                        )?);
-                    }
-                    Ok::<_, MonarrError>(())
-                })();
-                if let Err(e) = result {
-                    for pending in companions.iter().chain([&video]) {
-                        let _ = pending.discard_uncommitted_under_roots(&paths.dest);
-                    }
-                    return Err(e);
-                }
-                file.dev = video.staged.dev;
-                file.ino = video.staged.ino;
-                file.size_bytes = video.staged.size_bytes;
-                Ok((
-                    Publication {
-                        file,
-                        root,
-                        kind,
+            let stage_hash = file.source_info_hash.clone();
+            let (mut prepared, staged_digest) = self
+                .blocking_byte_verify(stage_hash, move || {
+                    let mut file = file;
+                    let retire = rename
+                        || (mode == ImportMode::Move
+                            && file.source_info_hash.is_none()
+                            && expected.nlink == 1);
+                    // Sibling files on disk are not part of the pilot's verified slot.
+                    let pairs = if is_video && !pilot {
+                        sidecars(&source, &file.path)?
+                    } else {
+                        Vec::new()
+                    };
+                    let (video, staged_digest) = PreparedFile::prepare_with_digest(
+                        &source,
+                        &file.path,
+                        &expected,
                         mode,
-                        video,
-                        companions,
-                        binding,
-                        rename,
-                        retire,
-                        committed: false,
-                        node_ids,
-                        reader_pages: None,
-                        reader_comic_info: None,
-                    },
-                    staged_digest,
-                ))
-            })
-            .await?;
+                        &paths.source,
+                        &paths.dest,
+                    )?;
+                    let mut companions = Vec::new();
+                    let result = (|| {
+                        for (a, b) in pairs {
+                            let id = StorageEngine::catalog_source_identity(&a, &paths.source)?;
+                            let method = if rename {
+                                ImportMode::Move
+                            } else {
+                                ImportMode::Copy
+                            };
+                            companions.push(PreparedFile::prepare(
+                                &a,
+                                &b,
+                                &id,
+                                method,
+                                &paths.source,
+                                &paths.dest,
+                            )?);
+                        }
+                        Ok::<_, MonarrError>(())
+                    })();
+                    if let Err(e) = result {
+                        for pending in companions.iter().chain([&video]) {
+                            let _ = pending.discard_uncommitted_under_roots(&paths.dest);
+                        }
+                        return Err(e);
+                    }
+                    file.dev = video.staged.dev;
+                    file.ino = video.staged.ino;
+                    file.size_bytes = video.staged.size_bytes;
+                    Ok((
+                        Publication {
+                            file,
+                            root,
+                            kind,
+                            mode,
+                            video,
+                            companions,
+                            binding,
+                            rename,
+                            retire,
+                            committed: false,
+                            node_ids,
+                            reader_pages: None,
+                            reader_comic_info: None,
+                        },
+                        staged_digest,
+                    ))
+                })
+                .await?;
             if let Some(proof) = validated_proof.as_ref() {
                 if proof.source_sha256 != prepared.video.sha256 {
                     for f in prepared.files() {
@@ -1262,7 +1288,9 @@ impl MediaManager {
             let db = self.db.clone();
             let work = intent.clone();
             let scope = roots.clone();
-            let (work, scope) = blocking(move || {
+            let pre_reads = !work.companions.is_empty() || !is_video;
+            let pre_hash = work.file.source_info_hash.clone();
+            let pre_op = move || {
                 work.check_set(&scope)?;
                 let binding = work.binding.as_deref();
                 let authorize = || {
@@ -1280,8 +1308,12 @@ impl MediaManager {
                         .publish_checked(&scope.source, &scope.dest, authorize)?;
                 }
                 Ok((work, scope))
-            })
-            .await?;
+            };
+            let (work, scope) = if pre_reads {
+                self.blocking_byte_verify(pre_hash, pre_op).await?
+            } else {
+                blocking(pre_op).await?
+            };
             let installed = if is_video {
                 let db = self.db.clone();
                 let binding = work.binding.clone();
@@ -1303,7 +1335,9 @@ impl MediaManager {
             } else {
                 None
             };
-            blocking(move || {
+            let post_reads = !work.companions.is_empty() || work.node_ids.is_some();
+            let post_hash = work.file.source_info_hash.clone();
+            let post_op = move || {
                 for f in &work.companions {
                     f.verify_bytes()?;
                 }
@@ -1313,8 +1347,12 @@ impl MediaManager {
                     work.video.verify_bytes()?;
                 }
                 Ok(())
-            })
-            .await?;
+            };
+            if post_reads {
+                self.blocking_byte_verify(post_hash, post_op).await?;
+            } else {
+                blocking(post_op).await?;
+            }
             #[cfg(all(test, feature = "tv"))]
             {
                 crate::usenet_tests::publication_checkpoint("installed");

@@ -82,8 +82,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   }));
   await mock('transfers', () => ({ transfers: rows() }));
   let badges = [];
-  await mock('transfers/badges?scope=owned', () => ({ badges }));
-  await mock('transfers/badges?scope=library', () => ({ badges: [] }));
+  await mock('transfers/badges', () => ({ badges }));
   await mock('transfers?summary=true', () => ({
     total: rows().length, active: 2, download_rate_bps: 1350000, upload_rate_bps: 0,
   }));
@@ -257,19 +256,15 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   assert.equal(await idleName.locator('.monarr-verified').count(), 1);
   console.log('PASS client health changes preserve newer transfer verification');
 
-  // Hold the scopes separately. The list and live rates must remain usable.
-  const holdBadges = async scope => {
+  // Hold only the badge response. The list and live rates must remain usable.
+  const delayedBadges = async row => {
+    await mock('transfers', () => ({ transfers: [...rows().slice(0, 2), row] }));
     let hold;
     const held = new Promise(resolve => { hold = resolve; });
-    await page.route(base + '/api/v1/transfers/badges?scope=' + scope, route =>
+    await page.route(base + '/api/v1/transfers/badges', route =>
       route.request().method() === 'GET' ? hold(route) : route.fallback(), { times: 1 });
-    return { held };
-  };
-  const delayedBadges = async (row, extra = []) => {
-    await mock('transfers', () => ({ transfers: [...rows().slice(0, 2), row, ...extra] }));
-    const { held } = await holdBadges('owned');
     await page.getByTitle('Refresh current view', { exact: true }).click();
-    await idleName.getByText('Verifying', { exact: true }).waitFor();
+    try { await idleName.getByText('Verifying', { exact: true }).waitFor({ timeout: 4000 }); } catch (e) { console.error('DEBUG_IDLE_HTML:', await idleName.innerHTML()); throw e; }
     assert.equal(await idleName.locator('.monarr-verified').count(), 0);
     return held;
   };
@@ -279,15 +274,7 @@ runWithBrowserSession(async ({ page, base, errors }) => {
     await idle.locator('td[data-col=up]').getByText(speed + ' B/s', { exact: true }).waitFor();
   };
   const eligible = { ...completed, badge_key: 'one', added_at: '2026-01-01T00:00:00Z' };
-  const historical = { ...rows()[2], info_hash: 'd'.repeat(40), name: 'Archive',
-    badge_key: 'lib-one', added_at: '2025-01-01T00:00:00Z' };
-  const archive = queue.locator('tr.clickable', { hasText: 'Archive' });
-  const libraryUrl = base + '/api/v1/transfers/badges?scope=library';
-  let libraryReads = 0;
-  page.on('request', req => { if (req.url() === libraryUrl) libraryReads++; });
-  const library = await holdBadges('library');
-  const initial = await delayedBadges(eligible, [historical]);
-  const slow = await library.held;
+  const initial = await delayedBadges(eligible);
   await liveRate(eligible, 256);
   badges = [{ badge_key: 'one', monarr_verified: true }];
   await initial.fulfill({ json: { badges } });
@@ -296,24 +283,6 @@ runWithBrowserSession(async ({ page, base, errors }) => {
   await liveRate(eligible, 512);
   assert.equal(await idleName.locator('.monarr-verified').count(), 1);
   console.log('PASS transfer list and live rates load independently of badges');
-
-  await archive.getByText('Verifying', { exact: true }).waitFor();
-  await slow.fulfill({ json: { badges: [{ badge_key: 'lib-one', monarr_verified: true }] } });
-  await archive.locator('.monarr-verified').waitFor();
-  stream.send(JSON.stringify({ type: 'transfer_delta', instance_id: 'demo',
-    updated: [{ ...historical, upload_rate_bps: 640 }], removed: [] }));
-  await archive.locator('td[data-col=up]').getByText('640 B/s', { exact: true }).waitFor();
-  assert.equal(libraryReads, 1);
-  assert.equal(await archive.locator('.monarr-verified').count(), 1);
-  assert.equal(await idleName.locator('.monarr-verified').count(), 1);
-  // Explicit refresh bypasses the library cooldown. Its empty result can
-  // downgrade the old tag but cannot clear the owned proof.
-  await page.getByTitle('Refresh current view', { exact: true }).click();
-  await archive.getByText('Tag only', { exact: true }).waitFor();
-  assert.equal(libraryReads, 2);
-  assert.equal(await archive.locator('.monarr-verified').count(), 0);
-  assert.equal(await idleName.locator('.monarr-verified').count(), 1);
-  console.log('PASS library and owned badges resolve independently across live updates');
 
   // The hash is unchanged, but the client removed and re-added this torrent.
   badges = [];

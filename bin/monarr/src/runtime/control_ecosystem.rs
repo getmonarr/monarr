@@ -635,6 +635,16 @@ impl MonarrRuntime {
                 _ => {}
             }
         }
+        self.cp_submit_labeled_request(req, monarr_arr::ops::seerr::LabeledRequestQuota::Weekly)
+            .await
+    }
+
+    #[cfg(feature = "requests")]
+    pub(super) async fn cp_submit_labeled_request(
+        &self,
+        req: Value,
+        quota: monarr_arr::ops::seerr::LabeledRequestQuota,
+    ) -> Result<Value> {
         self.ensure_mutations_allowed("submit_request").await?;
         // The key is opaque client data. It only selects a replay and never a principal.
         const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
@@ -684,7 +694,7 @@ impl MonarrRuntime {
         })).map_err(|e| MonarrError::Parse(format!("invalid media request: {e}")))?;
         let rec = self
             .seerr
-            .submit_labeled_request_keyed(&requested_by, input, idempotency_key)
+            .submit_labeled_request_with_quota(&requested_by, input, idempotency_key, quota)
             .await?;
         serde_json::to_value(rec).map_err(|e| MonarrError::Internal(e.to_string()))
     }

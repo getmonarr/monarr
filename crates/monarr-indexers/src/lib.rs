@@ -4697,6 +4697,46 @@ impl IndexerHub {
         self.db.insert_grab_history(record).await
     }
 
+    /// Time until the next TV backlog opportunity when native BTN is the sole
+    /// TV hunt provider. Mixed providers retain the normal fan-out cadence.
+    /// This is advisory only. Every send still passes through its own gate.
+    pub async fn tv_backlog_ready_in(&self) -> Option<Duration> {
+        self.hydrate_provider_quotas_if_needed().await;
+        let gate = {
+            let indexers = self.indexers.read().await;
+            let mut tv = indexers.iter().filter(|m| {
+                let caps = &m.capabilities;
+                m.cfg.enabled
+                    && m.searchable
+                    && caps.hunt_enabled
+                    && (caps.supported_kinds.is_empty()
+                        || caps.supported_kinds.contains(&MediaKind::Tv))
+                    && (caps.categories.is_empty()
+                        || caps.categories.iter().any(|&c| category_matches(c, 5000)))
+            });
+            let provider = tv.next()?;
+            if provider.btn_rpc.is_none() || tv.next().is_some() {
+                return None;
+            }
+            provider.gate_core(Arc::clone(&self.clock))
+        };
+
+        // Leave room for a search and its torrent payload. If multiple slots
+        // must expire, recheck the shared ledger at the next rolling expiry.
+        let mut wait = gate.bucket.ready_in(2);
+        if let Err(until) = gate.breaker.check_ready() {
+            wait = wait.max((until - self.clock.now_utc()).to_std().unwrap_or_default());
+        }
+        let Ok((used, cap, reserve, reset)) = gate.quota.snapshot_shared().await else {
+            return Some(wait.max(Duration::from_secs(60)));
+        };
+        let background = cap.saturating_sub(reserve);
+        if background.saturating_sub(used) < background.min(2) {
+            wait = wait.max(Duration::from_secs(reset.max(1)));
+        }
+        Some(wait)
+    }
+
     pub async fn remaining_hourly_quota(&self, indexer_id: &str) -> Option<u32> {
         self.hydrate_provider_quotas_if_needed().await;
         let quota = {
@@ -7163,6 +7203,105 @@ mod tests {
             .get("btn_ip_approval")
             .is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tv_backlog_ready_in_tracks_refill_circuit_and_shared_reserve() -> Result<()> {
+        let clock = Arc::new(ControllableIndexerClock::new(Utc::now()));
+        let db = Database::open_in_memory()?;
+        let btn = IndexerConfig {
+            id: "btn-rpc".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: "https://example.test/".into(),
+            categories: vec![5000],
+            requests_per_minute: 2,
+            burst: 2,
+            max_queries_per_hour: Some(5),
+            interactive_reserve: Some(1),
+            ..Default::default()
+        };
+        let hub = IndexerHub::from_configs_with_clock(
+            &[btn],
+            db.clone(),
+            EventBus::default(),
+            clock.clone(),
+        )?;
+        assert_eq!(hub.tv_backlog_ready_in().await, Some(Duration::ZERO));
+        let gate = hub.indexers.read().await[0].gate_core(clock.clone());
+        let cancel = CancellationToken::new();
+        for seconds in [30, 60] {
+            gate.authorize_send(IndexerSearchIntent::BacklogHunt, &cancel, true)
+                .await
+                .unwrap();
+            assert_eq!(
+                hub.tv_backlog_ready_in().await,
+                Some(Duration::from_secs(seconds))
+            );
+        }
+        assert_eq!(gate.quota.remaining(), 3);
+        gate.breaker
+            .record_permanent_failure_transition("busy".into(), 90);
+        assert_eq!(
+            hub.tv_backlog_ready_in().await,
+            Some(Duration::from_secs(90))
+        );
+        clock.advance_secs(90);
+        assert_eq!(hub.tv_backlog_ready_in().await, Some(Duration::ZERO));
+
+        // Another consumer leaves one background call, enough for the search
+        // alone. Wait for the first call to expire without touching the reserve.
+        let other = PersistentHourlyQuotaBudget::load_from_db_with_clock(
+            db,
+            "btn",
+            5,
+            1,
+            clock.quota_clock(),
+        )
+        .await?;
+        other
+            .try_acquire(IndexerSearchIntent::Interactive)
+            .await
+            .unwrap();
+        assert_eq!(
+            hub.tv_backlog_ready_in().await,
+            Some(Duration::from_secs(3510))
+        );
+        clock.advance_secs(3510);
+        assert_eq!(hub.tv_backlog_ready_in().await, Some(Duration::ZERO));
+        assert_eq!(gate.quota.remaining(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tv_backlog_ready_in_only_accelerates_sole_native_btn() -> Result<()> {
+        let btn = IndexerConfig {
+            id: "btn-rpc".into(),
+            kind: IndexerKind::BtnJsonRpc,
+            url: "https://example.test/".into(),
+            categories: vec![5040],
+            burst: 1,
+            ..Default::default()
+        };
+        let mut other = IndexerConfig {
+            id: "other".into(),
+            url: "https://example.org/api".into(),
+            categories: vec![2000],
+            ..Default::default()
+        };
+        let build = |configs: &[IndexerConfig]| {
+            IndexerHub::from_configs(configs, Database::open_in_memory()?, EventBus::default())
+        };
+        let movies = build(std::slice::from_ref(&other))?;
+        assert_eq!(movies.tv_backlog_ready_in().await, None);
+        let hub = build(&[btn.clone(), other.clone()])?;
+        assert_eq!(hub.tv_backlog_ready_in().await, Some(Duration::ZERO));
+        other.categories = vec![5030];
+        let mixed = build(&[btn.clone(), other.clone()])?;
+        assert_eq!(mixed.tv_backlog_ready_in().await, None);
+        other.hunt_enabled = false;
+        let sole = build(&[btn, other])?;
+        assert_eq!(sole.tv_backlog_ready_in().await, Some(Duration::ZERO));
         Ok(())
     }
 
