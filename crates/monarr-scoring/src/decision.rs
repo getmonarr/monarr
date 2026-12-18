@@ -110,8 +110,32 @@ impl UpgradableSpecification {
     }
 
     pub fn custom_format_cutoff_not_met(profile: &ArrQualityProfile, current_score: i32) -> bool {
+        Self::custom_format_cutoff_not_met_with_threshold(
+            profile,
+            profile.cutoff_format_score,
+            current_score,
+        )
+    }
+
+    pub fn custom_format_cutoff_not_met_for_disk(
+        profile: &ArrQualityProfile,
+        custom_formats: &[CustomFormat],
+        current_score: i32,
+    ) -> bool {
+        Self::custom_format_cutoff_not_met_with_threshold(
+            profile,
+            profile.effective_disk_cutoff_format_score(custom_formats),
+            current_score,
+        )
+    }
+
+    fn custom_format_cutoff_not_met_with_threshold(
+        profile: &ArrQualityProfile,
+        upgrade_cf_cutoff: i32,
+        current_score: i32,
+    ) -> bool {
         let cutoff = if profile.upgrade_allowed {
-            profile.cutoff_format_score
+            upgrade_cf_cutoff
         } else {
             profile.min_format_score
         };
@@ -136,6 +160,28 @@ impl UpgradableSpecification {
         current_cf_score: i32,
         new_quality: &QualityModel,
         new_cf_score: i32,
+    ) -> Result<(), DownloadRejection> {
+        Self::is_upgradable_with_cf_cutoff(
+            profile,
+            proper_pref,
+            current_quality,
+            current_cf_score,
+            new_quality,
+            new_cf_score,
+            profile.cutoff_format_score,
+        )
+    }
+
+    /// Like `is_upgradable`, allowing callers comparing against on-disk episode
+    /// files to pass an adjusted `cf_cutoff` (excluding pack-only bonuses).
+    pub fn is_upgradable_with_cf_cutoff(
+        profile: &ArrQualityProfile,
+        proper_pref: ProperDownloadTypes,
+        current_quality: &QualityModel,
+        current_cf_score: i32,
+        new_quality: &QualityModel,
+        new_cf_score: i32,
+        cf_cutoff: i32,
     ) -> Result<(), DownloadRejection> {
         let quality_compare = profile.compare_quality(new_quality.quality, current_quality.quality);
 
@@ -203,12 +249,11 @@ impl UpgradableSpecification {
             ));
         }
 
-        if current_cf_score >= profile.cutoff_format_score {
+        if current_cf_score >= cf_cutoff {
             return Err(DownloadRejection::permanent(
                 DownloadRejectionReason::CustomFormatCutoffMet,
                 format!(
-                    "Existing Custom Format score ({current_cf_score}) already meets cutoff ({})",
-                    profile.cutoff_format_score
+                    "Existing Custom Format score ({current_cf_score}) already meets cutoff ({cf_cutoff})"
                 ),
             ));
         }
@@ -484,11 +529,22 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
     let matched = calculate_matching_custom_formats(input.rules.custom_formats, &cf_input);
     let mut matched_custom_formats = Vec::with_capacity(matched.len());
     let mut cf_score = 0i32;
+    let mut upgrade_disk_cf_score = 0i32;
     for cf in &matched {
         let s = input.rules.profile.score_for_custom_format(cf, None);
         cf_score += s;
+        // Positive pack-only ReleaseType bonuses prefer full season packs over
+        // single-episode candidates without triggering phantom CF upgrades
+        // over already-satisfied individual episode files on disk.
+        if !cf.is_pack_only_release_type() || s < 0 {
+            upgrade_disk_cf_score += s;
+        }
         matched_custom_formats.push((cf.name.clone(), s));
     }
+    let disk_cf_cutoff = input
+        .rules
+        .profile
+        .effective_disk_cutoff_format_score(input.rules.custom_formats);
 
     // 1. ProtocolSpecification
     if !input.rules.delay_profile.protocol_allowed(&input.protocol) {
@@ -848,13 +904,14 @@ pub fn evaluate_download_decision(input: &DecisionEvaluationInput<'_>) -> Downlo
 
     // 10. UpgradeDiskSpecification
     for existing in &input.existing_disk {
-        if let Err(rej) = UpgradableSpecification::is_upgradable(
+        if let Err(rej) = UpgradableSpecification::is_upgradable_with_cf_cutoff(
             input.rules.profile,
             input.proper_preference,
             &existing.quality,
             existing.custom_format_score,
             &quality,
-            cf_score,
+            upgrade_disk_cf_score,
+            disk_cf_cutoff,
         ) {
             rejections.push(rej);
         }
@@ -1827,5 +1884,242 @@ mod tests {
         assert_ne!(input.policy_revision(), baseline);
         input.rules = rules;
         assert_eq!(input.policy_revision(), baseline);
+    }
+
+    #[test]
+    fn season_pack_cf_bonus_does_not_regrab_satisfied_720p_but_prefers_packs_on_quality_upgrade() {
+        use crate::custom_formats::{CustomFormatSpecKind, CustomFormatSpecification};
+        use crate::parser::parse_episode_title;
+        use crate::profiles::QualityProfileItem;
+        use crate::quality::Revision;
+
+        let mut profile = ArrQualityProfile::preset("HD-1080p", monarr_core::MediaKind::Tv);
+        // Rank WEB 720p above WEB 1080p and set cutoff to WEB 720p, matching a 720p-first profile.
+        profile.items = vec![
+            QualityProfileItem {
+                id: 9,
+                name: None,
+                quality: Some(ArrQuality::Hdtv1080p),
+                items: vec![],
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+            QualityProfileItem {
+                id: 7,
+                name: None,
+                quality: Some(ArrQuality::Bluray1080p),
+                items: vec![],
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+            QualityProfileItem {
+                id: 1002,
+                name: Some("WEB 1080p".into()),
+                quality: None,
+                items: vec![ArrQuality::Webrip1080p, ArrQuality::Webdl1080p],
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+            QualityProfileItem {
+                id: 1001,
+                name: Some("WEB 720p".into()),
+                quality: None,
+                items: vec![ArrQuality::Webrip720p, ArrQuality::Webdl720p],
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+        ];
+        profile.cutoff_id = 1001;
+        profile.upgrade_allowed = true;
+        profile.cutoff_format_score = 5000;
+        profile.min_upgrade_format_score = 2000;
+        profile.format_scores.insert("Season Pack".into(), 5000);
+        profile.format_scores.insert("WEB Tier 01".into(), 1700);
+        profile.format_scores.insert("AMZN".into(), 75);
+        profile.format_scores.insert("x265 (HD)".into(), -10_000);
+
+        let season_pack_cf = CustomFormat {
+            id: "sp".into(),
+            name: "Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "Season Pack".into(),
+                negate: false,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: crate::parser::ReleaseType::SeasonPack,
+                },
+            }],
+        };
+        let web_tier_cf = CustomFormat {
+            id: "wt1".into(),
+            name: "WEB Tier 01".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "NTb".into(),
+                negate: false,
+                required: false,
+                spec: CustomFormatSpecKind::ReleaseGroup {
+                    pattern: "^NTb$".into(),
+                },
+            }],
+        };
+        let x265_cf = CustomFormat {
+            id: "x265".into(),
+            name: "x265 (HD)".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "x265".into(),
+                negate: false,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseTitle {
+                    pattern: r"\b[xh]\.?265\b".into(),
+                },
+            }],
+        };
+        let cfs = vec![season_pack_cf, web_tier_cf, x265_cf];
+        let delay = DelayProfile::default();
+        let rules = DecisionRules::new(&profile, &cfs, &delay, &[]);
+
+        let pack_title = "Show.Name.S01.720p.AMZN.WEB-DL.DDP5.1.H.264-NTb";
+        let parsed_pack = parse_episode_title(pack_title);
+        let eval_against = |existing: ExistingMediaSnapshot| {
+            evaluate_download_decision(&DecisionEvaluationInput {
+                release_title: pack_title.into(),
+                protocol: "torrent".into(),
+                size_bytes: 5_000_000_000,
+                seeders: Some(10),
+                peers: Some(10),
+                min_seeders: 0,
+                age_minutes: 100.0,
+                indexer_id: "btn".into(),
+                indexer_priority: 1,
+                indexer_flags: IndexerFlags::default(),
+                blocklisted: false,
+                user_invoked_search: false,
+                proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+                rules,
+                item_tags: &[],
+                existing_disk: vec![existing],
+                existing_queue: vec![],
+                domain: DomainDecisionContext::Tv {
+                    parsed: &parsed_pack,
+                    is_anime: false,
+                    episode_runtimes_mins: vec![22; 10],
+                    episode_air_dates: vec![Some(Utc::now() - Duration::days(30)); 10],
+                    allow_multi_season: false,
+                    allow_split_episode: false,
+                    season_pack_only: false,
+                    original_language: None,
+                },
+            })
+        };
+
+        // 1 & 2: Already WEBDL-720p (scored 1775 or 0 after rename) must NOT re-grab for Season Pack bonus.
+        for score in [1775, 0] {
+            let dec = eval_against(ExistingMediaSnapshot {
+                quality: QualityModel {
+                    quality: ArrQuality::Webdl720p,
+                    revision: Revision::default(),
+                },
+                custom_format_score: score,
+                release_group: Some("NTb".into()),
+            });
+            assert!(!dec.approved, "score={score} should be rejected: {dec:?}");
+            assert!(
+                dec.rejections.iter().any(|r| {
+                    matches!(
+                        r.reason,
+                        DownloadRejectionReason::CustomFormatCutoffMet
+                            | DownloadRejectionReason::CustomFormatScoreNotImproved
+                    )
+                }),
+                "{:?}",
+                dec.rejections
+            );
+        }
+
+        // 3: Already WEBDL-720p with negative CF (-10000 x265) MUST upgrade to clean Season Pack.
+        let neg_dec = eval_against(ExistingMediaSnapshot {
+            quality: QualityModel {
+                quality: ArrQuality::Webdl720p,
+                revision: Revision::default(),
+            },
+            custom_format_score: -10_000,
+            release_group: None,
+        });
+        assert!(neg_dec.approved, "{:?}", neg_dec.rejections);
+        assert_eq!(neg_dec.custom_format_score, 6700);
+
+        // 4: Existing WEBDL-1080p under 720p-first profile upgrades to WEBDL-720p Season Pack with full 6700 ranking score.
+        let q_dec = eval_against(ExistingMediaSnapshot {
+            quality: QualityModel {
+                quality: ArrQuality::Webdl1080p,
+                revision: Revision::default(),
+            },
+            custom_format_score: 1700,
+            release_group: Some("NTb".into()),
+        });
+        assert!(q_dec.approved, "{:?}", q_dec.rejections);
+        assert_eq!(q_dec.custom_format_score, 6700);
+
+        // 5: Negatively penalized Season Pack (-10000) is still rejected against 0 disk file.
+        let mut neg_pack_profile = profile.clone();
+        neg_pack_profile
+            .format_scores
+            .insert("Season Pack".into(), -10_000);
+        let neg_pack_rules = DecisionRules::new(&neg_pack_profile, &cfs, &delay, &[]);
+        let neg_pack_dec = evaluate_download_decision(&DecisionEvaluationInput {
+            release_title: pack_title.into(),
+            protocol: "torrent".into(),
+            size_bytes: 5_000_000_000,
+            seeders: Some(10),
+            peers: Some(10),
+            min_seeders: 0,
+            age_minutes: 100.0,
+            indexer_id: "btn".into(),
+            indexer_priority: 1,
+            indexer_flags: IndexerFlags::default(),
+            blocklisted: false,
+            user_invoked_search: false,
+            proper_preference: ProperDownloadTypes::PreferAndUpgrade,
+            rules: neg_pack_rules,
+            item_tags: &[],
+            existing_disk: vec![ExistingMediaSnapshot {
+                quality: QualityModel {
+                    quality: ArrQuality::Webdl720p,
+                    revision: Revision::default(),
+                },
+                custom_format_score: 0,
+                release_group: None,
+            }],
+            existing_queue: vec![],
+            domain: DomainDecisionContext::Tv {
+                parsed: &parsed_pack,
+                is_anime: false,
+                episode_runtimes_mins: vec![22; 10],
+                episode_air_dates: vec![Some(Utc::now() - Duration::days(30)); 10],
+                allow_multi_season: false,
+                allow_split_episode: false,
+                season_pack_only: false,
+                original_language: None,
+            },
+        });
+        assert!(!neg_pack_dec.approved);
+        assert!(neg_pack_dec
+            .rejections
+            .iter()
+            .any(|r| { r.reason == DownloadRejectionReason::CustomFormatScoreNotImproved }));
     }
 }

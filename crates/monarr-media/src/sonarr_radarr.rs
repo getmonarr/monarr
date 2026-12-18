@@ -3535,8 +3535,8 @@ impl MediaManager {
                 continue;
             }
             let rank = profile.compare_quality(next.quality, current.quality);
-            if next_px < old_px
-                || rank.is_lt()
+            if rank.is_lt()
+                || (rank.is_eq() && next_px < old_px)
                 || (next.quality == current.quality && next.revision < current.revision)
             {
                 return Err(MonarrError::Policy(format!(
@@ -3552,13 +3552,14 @@ impl MediaManager {
                     file.id
                 )));
             }
-            let upgrade = UpgradableSpecification::is_upgradable(
+            let upgrade = UpgradableSpecification::is_upgradable_with_cf_cutoff(
                 profile,
                 monarr_scoring::ProperDownloadTypes::PreferAndUpgrade,
                 &current,
                 current_cf,
                 &next,
                 cf_score,
+                profile.effective_disk_cutoff_format_score(&formats),
             );
             if !keep
                 && known_points.is_some()

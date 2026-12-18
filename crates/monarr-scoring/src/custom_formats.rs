@@ -325,6 +325,44 @@ pub struct CustomFormat {
     pub default_score: Option<i32>,
 }
 
+impl CustomFormat {
+    /// Returns `true` when this Custom Format requires a multi-episode pack
+    /// `ReleaseType` (`SeasonPack` or `MultiSeasonPack`) that an individual
+    /// episode file on disk (`SingleEpisode` or `Unknown`) can never match.
+    pub fn is_pack_only_release_type(&self) -> bool {
+        let rt_specs: Vec<(bool, bool, ReleaseType)> = self
+            .specifications
+            .iter()
+            .filter_map(|s| match &s.spec {
+                CustomFormatSpecKind::ReleaseType { release_type } => {
+                    Some((s.required, s.negate, *release_type))
+                }
+                _ => None,
+            })
+            .collect();
+        if rt_specs.is_empty() {
+            return false;
+        }
+        let group_matches_rt = |rt: ReleaseType| -> bool {
+            let any_required_failed = rt_specs.iter().any(|(req, negate, target)| {
+                let raw = rt == *target;
+                let ok = if *negate { !raw } else { raw };
+                *req && !ok
+            });
+            let all_false = rt_specs.iter().all(|(_, negate, target)| {
+                let raw = rt == *target;
+                let ok = if *negate { !raw } else { raw };
+                !ok
+            });
+            !(any_required_failed || all_false)
+        };
+        (group_matches_rt(ReleaseType::SeasonPack)
+            || group_matches_rt(ReleaseType::MultiSeasonPack))
+            && !group_matches_rt(ReleaseType::SingleEpisode)
+            && !group_matches_rt(ReleaseType::Unknown)
+    }
+}
+
 fn default_managed_by_user() -> String {
     "user".to_string()
 }
@@ -1241,5 +1279,114 @@ mod tests {
             fancy_regex_backtrack_exceeded_count() > before_count,
             "expected BacktrackLimitExceeded counter to increment"
         );
+    }
+
+    #[test]
+    fn is_pack_only_release_type_classifies_specs_accurately() {
+        let season_pack = CustomFormat {
+            id: "sp".into(),
+            name: "Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "Season Pack".into(),
+                negate: false,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: ReleaseType::SeasonPack,
+                },
+            }],
+        };
+        assert!(season_pack.is_pack_only_release_type());
+
+        let multi_pack = CustomFormat {
+            id: "msp".into(),
+            name: "Multi Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "Multi".into(),
+                negate: false,
+                required: false,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: ReleaseType::MultiSeasonPack,
+                },
+            }],
+        };
+        assert!(multi_pack.is_pack_only_release_type());
+
+        let negated_pack = CustomFormat {
+            id: "nsp".into(),
+            name: "Not Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "Not Season Pack".into(),
+                negate: true,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: ReleaseType::SeasonPack,
+                },
+            }],
+        };
+        assert!(!negated_pack.is_pack_only_release_type());
+
+        let single_ep = CustomFormat {
+            id: "se".into(),
+            name: "Single Episode".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "Single Episode".into(),
+                negate: false,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: ReleaseType::SingleEpisode,
+                },
+            }],
+        };
+        assert!(!single_ep.is_pack_only_release_type());
+
+        let compound_pack = CustomFormat {
+            id: "csp".into(),
+            name: "WEB Tier 01 Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![
+                CustomFormatSpecification {
+                    name: "Season Pack".into(),
+                    negate: false,
+                    required: true,
+                    spec: CustomFormatSpecKind::ReleaseType {
+                        release_type: ReleaseType::SeasonPack,
+                    },
+                },
+                CustomFormatSpecification {
+                    name: "NTb".into(),
+                    negate: false,
+                    required: false,
+                    spec: CustomFormatSpecKind::ReleaseGroup {
+                        pattern: "^NTb$".into(),
+                    },
+                },
+            ],
+        };
+        assert!(compound_pack.is_pack_only_release_type());
+
+        let non_rt = CustomFormat {
+            id: "web".into(),
+            name: "WEB Tier 01".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "NTb".into(),
+                negate: false,
+                required: false,
+                spec: CustomFormatSpecKind::ReleaseGroup {
+                    pattern: "^NTb$".into(),
+                },
+            }],
+        };
+        assert!(!non_rt.is_pack_only_release_type());
     }
 }

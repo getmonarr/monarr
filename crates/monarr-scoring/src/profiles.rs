@@ -238,6 +238,23 @@ impl ArrQualityProfile {
             .sum()
     }
 
+    /// Custom Format cutoff score adjusted for comparisons against individual
+    /// files on disk. Positive scores from pack-only `ReleaseType` formats
+    /// (`SeasonPack` / `MultiSeasonPack`) can never be matched by an individual
+    /// on-disk episode file and inflate `cutoff_format_score` artificially.
+    pub fn effective_disk_cutoff_format_score(&self, custom_formats: &[CustomFormat]) -> i32 {
+        let pack_only_bonus: i32 = custom_formats
+            .iter()
+            .filter(|cf| cf.is_pack_only_release_type())
+            .map(|cf| self.score_for_custom_format(cf, None).max(0))
+            .fold(0_i32, i32::saturating_add);
+        if pack_only_bonus > 0 && self.cutoff_format_score >= pack_only_bonus {
+            self.cutoff_format_score - pack_only_bonus
+        } else {
+            self.cutoff_format_score
+        }
+    }
+
     /// Calculate score for canonical Custom Formats carrying explicit `trash_id`.
     pub fn calculate_custom_format_score_canonical(
         &self,
@@ -1340,7 +1357,7 @@ pub fn compare_quality_and_revision(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::custom_formats::CustomFormatSpecKind;
+    use crate::custom_formats::{CustomFormatSpecKind, CustomFormatSpecification};
 
     #[test]
     fn canonical_and_legacy_json_normalize_and_roundtrip_arr_v3() {
@@ -1478,5 +1495,43 @@ mod tests {
         .unwrap();
         assert_eq!(qp.calculate_custom_format_score(&[&ccf.format]), 2500);
         assert_eq!(qp.get_cutoff_index().index, 1);
+    }
+
+    #[test]
+    fn effective_disk_cutoff_strips_pack_only_bonus_when_included_in_cutoff() {
+        let mut qp = ArrQualityProfile::preset("HD-1080p", MediaKind::Tv);
+        let sp = CustomFormat {
+            id: "sonarr:39".into(),
+            name: "Season Pack".into(),
+            include_when_renaming: false,
+            default_score: None,
+            specifications: vec![CustomFormatSpecification {
+                name: "Season Pack".into(),
+                negate: false,
+                required: true,
+                spec: CustomFormatSpecKind::ReleaseType {
+                    release_type: crate::parser::ReleaseType::SeasonPack,
+                },
+            }],
+        };
+
+        assert_eq!(
+            qp.effective_disk_cutoff_format_score(&[]),
+            qp.cutoff_format_score
+        );
+
+        qp.format_scores.insert("Season Pack".into(), 5000);
+        qp.cutoff_format_score = 5000;
+        assert_eq!(qp.effective_disk_cutoff_format_score(&[sp.clone()]), 0);
+
+        qp.cutoff_format_score = 6700;
+        assert_eq!(qp.effective_disk_cutoff_format_score(&[sp.clone()]), 1700);
+
+        qp.cutoff_format_score = 1700;
+        assert_eq!(qp.effective_disk_cutoff_format_score(&[sp.clone()]), 1700);
+
+        qp.format_scores.insert("Season Pack".into(), -10_000);
+        qp.cutoff_format_score = 1700;
+        assert_eq!(qp.effective_disk_cutoff_format_score(&[sp]), 1700);
     }
 }

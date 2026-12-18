@@ -3520,3 +3520,166 @@ async fn same_quality_format_upgrade_reopens_without_counting_base_rank() {
     assert!(all_files.iter().any(|f| f.id == imported.media_file_id));
     assert!(ep1_lib_path.exists());
 }
+
+#[tokio::test]
+async fn import_file_for_item_allows_720p_over_1080p_when_profile_ranks_720p_higher() {
+    let dir = tempdir().unwrap();
+    let tv_root = dir.path().join("tv");
+    let dl_root = dir.path().join("downloads");
+    std::fs::create_dir_all(&tv_root).unwrap();
+    std::fs::create_dir_all(&dl_root).unwrap();
+
+    let db = Database::open(&dir.path().join("720p_first_import.db")).unwrap();
+    let events = EventBus::default();
+    let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+    let router = TransferRouter::new(ExternalClientsConfig::default());
+    let mgr = MediaManager::new(
+        MediaConfig {
+            tv_root: tv_root.clone(),
+            ..Default::default()
+        },
+        ImportMode::Copy,
+        db.clone(),
+        StorageEngine::new(db.clone()),
+        indexers,
+        router,
+        events,
+    );
+    mgr.set_storage_media_roots(vec![tv_root.clone()]);
+
+    let now = Utc::now();
+    let profile = monarr_scoring::ArrQualityProfile {
+        id: "tv:720p-first".into(),
+        name: "720p-first-import".into(),
+        kind: MediaKind::Tv,
+        upgrade_allowed: true,
+        cutoff_id: monarr_scoring::ArrQuality::Webdl720p.sonarr_id(),
+        items: vec![
+            monarr_scoring::QualityProfileItem {
+                id: monarr_scoring::ArrQuality::Webdl1080p.sonarr_id(),
+                name: Some("WEBDL-1080p".into()),
+                quality: Some(monarr_scoring::ArrQuality::Webdl1080p),
+                items: Vec::new(),
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+            monarr_scoring::QualityProfileItem {
+                id: monarr_scoring::ArrQuality::Webdl720p.sonarr_id(),
+                name: Some("WEBDL-720p".into()),
+                quality: Some(monarr_scoring::ArrQuality::Webdl720p),
+                items: Vec::new(),
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+        ],
+        min_format_score: 0,
+        cutoff_format_score: 0,
+        min_upgrade_format_score: 1,
+        format_scores: BTreeMap::new(),
+        language: None,
+        source_app: None,
+        quality_definitions: Vec::new(),
+    };
+    monarr_scoring::upsert_canonical_quality_profile(
+        &db,
+        &monarr_scoring::CanonicalQualityProfileRow {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind: MediaKind::Tv,
+            source_app: None,
+            profile,
+            trash_id: None,
+            score_set: None,
+            managed_by: "manual".into(),
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+
+    let series = mgr
+        .add_item(AddCatalogRequest {
+            kind: MediaKind::Tv,
+            title: "DownRank".into(),
+            year: Some(2024),
+            external_id: Some("999003".into()),
+            quality_profile: Some("720p-first-import".into()),
+            monitored: true,
+            root_path: None,
+        })
+        .await
+        .unwrap();
+    let ep1_id = format!("{}:s01e01", series.id);
+    db.upsert_catalog_node(&CatalogNode {
+        id: ep1_id.clone(),
+        catalog_item_id: series.id.clone(),
+        parent_node_id: None,
+        node_kind: CatalogNodeKind::Episode,
+        index_number: Some(1),
+        secondary_index: Some(1),
+        title: "Pilot".into(),
+        monitored: true,
+        air_or_release_at: Some(now - chrono::Duration::days(3)),
+        status: NodeStatus::Wanted,
+        cutoff_met: false,
+        domain_meta: json!({ "sonarr_episode_id": 2 }),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    // Seed 1080p WEB-DL (below cutoff under 720p-first profile).
+    let src_1080 = dl_root.join("DownRank.S01E01.1080p.WEB-DL-GRP.mkv");
+    std::fs::write(&src_1080, b"1080p-bytes").unwrap();
+    let imp_1080 = mgr
+        .import_file_for_item(
+            &series.id,
+            &src_1080,
+            "DownRank.S01E01.1080p.WEB-DL-GRP",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!db.list_catalog_nodes(&series.id).await.unwrap()[0].cutoff_met);
+
+    // Importing higher-ranked 720p WEB-DL succeeds and replaces the 1080p file rather than failing with late downgrade held.
+    let src_720 = dl_root.join("DownRank.S01E01.720p.WEB-DL-GRP.mkv");
+    std::fs::write(&src_720, b"720p-bytes").unwrap();
+    let imp_720 = mgr
+        .import_file_for_item(
+            &series.id,
+            &src_720,
+            "DownRank.S01E01.720p.WEB-DL-GRP",
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(imp_720.dest_path.exists());
+    assert!(db.list_catalog_nodes(&series.id).await.unwrap()[0].cutoff_met);
+    let active = db.list_media_files(Some(series.id.clone())).await.unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, imp_720.media_file_id);
+    assert_ne!(active[0].id, imp_1080.media_file_id);
+
+    // Lower-ranked 1080p imported while higher-ranked 720p is active must still be held.
+    let src_1080_other = dl_root.join("DownRank.S01E01.1080p.WEB-DL-OTHER.mkv");
+    std::fs::write(&src_1080_other, b"1080p-other").unwrap();
+    let err = mgr
+        .import_file_for_item(
+            &series.id,
+            &src_1080_other,
+            "DownRank.S01E01.1080p.WEB-DL-OTHER",
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("late downgrade held"),
+        "expected late downgrade held error, got: {err}"
+    );
+}

@@ -896,8 +896,9 @@ impl MediaManager {
                                 existing_by_node.get(&n.id).is_some_and(|disk| {
                                     !n.cutoff_met
                                 || (profile.upgrade_allowed
-                                    && UpgradableSpecification::custom_format_cutoff_not_met(
+                                    && UpgradableSpecification::custom_format_cutoff_not_met_for_disk(
                                         &profile,
+                                        &custom_formats,
                                         disk.custom_format_score,
                                     ))
                                 })
@@ -1511,8 +1512,9 @@ impl MediaManager {
                         || !n.cutoff_met
                         || (profile.upgrade_allowed
                             && existing_by_node.get(nid).is_some_and(|disk| {
-                                UpgradableSpecification::custom_format_cutoff_not_met(
+                                UpgradableSpecification::custom_format_cutoff_not_met_for_disk(
                                     &profile,
+                                    &custom_formats,
                                     disk.custom_format_score,
                                 )
                             })))
@@ -11527,8 +11529,9 @@ impl MediaManager {
                             .is_some_and(|disk| {
                                 !node.cutoff_met
                                     || (profile.upgrade_allowed
-                                        && UpgradableSpecification::custom_format_cutoff_not_met(
+                                        && UpgradableSpecification::custom_format_cutoff_not_met_for_disk(
                                             &profile,
+                                            &custom_formats,
                                             disk.custom_format_score,
                                         ))
                             })
@@ -21507,6 +21510,255 @@ mod tests {
         let rep3 = mgr2.run_tv_backlog_hunt(5, Some(false)).await?;
         assert_eq!(rep3.skipped_cooldown, 2, "{rep3:?}");
         assert_eq!(rep3.searched_count, 0, "{rep3:?}");
+        Ok(())
+    }
+
+    #[cfg(feature = "tv")]
+    #[tokio::test]
+    async fn tv_backlog_hunt_skips_satisfied_720p_with_season_pack_bonus_and_upgrades_1080p(
+    ) -> Result<()> {
+        let dir = tempdir()?;
+        let tv_root = dir.path().join("tv");
+        let dl_root = dir.path().join("downloads");
+        std::fs::create_dir_all(&tv_root)?;
+        std::fs::create_dir_all(&dl_root)?;
+
+        let seen_tvdb: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_tvdb);
+        let app = Router::new().route(
+            "/api",
+            get(
+                move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                    let log = Arc::clone(&seen_srv);
+                    async move {
+                        let tvdb = q.get("tvdbid").map(String::as_str).unwrap_or("");
+                        if !tvdb.is_empty() {
+                            log.lock().unwrap().push(tvdb.to_string());
+                        }
+                        let body = if tvdb == "9202" {
+                            "<item><title>Show.Beta.S01.720p.AMZN.WEB-DL.DDP5.1.H.264-NTb</title>\
+                             <guid>pack-9202</guid>\
+                             <link>magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</link>\
+                             <enclosure url=\"magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" length=\"1500000000\" type=\"application/x-bittorrent\" />\
+                             <torznab:attr name=\"seeders\" value=\"15\"/>\
+                             <torznab:attr name=\"infohash\" value=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></item>"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                             <rss version=\"2.0\" xmlns:torznab=\"http://torznab.com/schemas/2015/feed\">\
+                             <channel>{body}</channel></rss>"
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/api", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let backend = Arc::new(MockTvBackend {
+            transfers: Mutex::new(Vec::new()),
+            save_root: dl_root.clone(),
+        });
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        router.register_backend(backend.clone()).await;
+
+        let db_path = dir.path().join("tv_season_pack_cf.db");
+        let db = Database::open(&db_path)?;
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(
+            &[IndexerConfig {
+                id: "fixture".into(),
+                name: "Fixture".into(),
+                kind: IndexerKind::Torznab,
+                url,
+                enabled: true,
+                categories: vec![5000],
+                requests_per_minute: 120,
+                burst: 20,
+                hunt_enabled: true,
+                ..Default::default()
+            }],
+            db.clone(),
+            events.clone(),
+        )?;
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: tv_root.clone(),
+                tv_download_category: "tv-sonarr".into(),
+                tv_automation_enabled: true,
+                tv_automation_dry_run: false,
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db.clone(),
+            StorageEngine::new(db.clone()),
+            indexers,
+            router,
+            events,
+        );
+        mgr.set_storage_media_roots(vec![tv_root.clone()]);
+
+        let now = Utc::now();
+        let mut profile = ArrQualityProfile::preset("HD-1080p", MediaKind::Tv);
+        profile.id = "tv:720p-first-pack".into();
+        profile.name = "720p First Season Pack".into();
+        profile.upgrade_allowed = true;
+        profile.items = vec![
+            monarr_scoring::QualityProfileItem {
+                id: 1002,
+                name: Some("WEB 1080p".into()),
+                quality: None,
+                items: vec![ArrQuality::Webrip1080p, ArrQuality::Webdl1080p],
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+            monarr_scoring::QualityProfileItem {
+                id: 1001,
+                name: Some("WEB 720p".into()),
+                quality: None,
+                items: vec![ArrQuality::Webrip720p, ArrQuality::Webdl720p],
+                allowed: true,
+                min_size: None,
+                max_size: None,
+                preferred_size: None,
+            },
+        ];
+        profile.cutoff_id = 1001;
+        profile.cutoff_format_score = 5000;
+        profile.min_upgrade_format_score = 2000;
+        profile.format_scores.insert("Season Pack".into(), 5000);
+        profile.format_scores.insert("WEB Tier 01".into(), 1700);
+        db.upsert_quality_profile(&monarr_db::QualityProfileRow {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            kind: MediaKind::Tv,
+            source_app: None,
+            profile_json: json!(profile),
+            updated_at: now,
+        })
+        .await?;
+        db.upsert_custom_format(&monarr_db::CustomFormatRow {
+            id: "tv:sp".into(),
+            name: "Season Pack".into(),
+            kind: MediaKind::Tv,
+            include_when_renaming: false,
+            updated_at: now,
+            specs_json: json!([monarr_scoring::CustomFormatSpecification {
+                name: "Season Pack".into(),
+                required: true,
+                negate: false,
+                spec: monarr_scoring::CustomFormatSpecKind::ReleaseType {
+                    release_type: monarr_scoring::ReleaseType::SeasonPack,
+                },
+            }]),
+        })
+        .await?;
+        db.upsert_custom_format(&monarr_db::CustomFormatRow {
+            id: "tv:wt1".into(),
+            name: "WEB Tier 01".into(),
+            kind: MediaKind::Tv,
+            include_when_renaming: false,
+            updated_at: now,
+            specs_json: json!([monarr_scoring::CustomFormatSpecification {
+                name: "NTb".into(),
+                required: false,
+                negate: false,
+                spec: monarr_scoring::CustomFormatSpecKind::ReleaseGroup {
+                    pattern: "^NTb$".into(),
+                },
+            }]),
+        })
+        .await?;
+
+        for (id, sid, tvdb, title, file_rel) in [
+            (
+                "sonarr:9201",
+                9201u64,
+                9201u64,
+                "Show Alpha",
+                "Show.Alpha.S01E01.720p.WEB-DL-NTb",
+            ),
+            (
+                "sonarr:9202",
+                9202u64,
+                9202u64,
+                "Show Beta",
+                "Show.Beta.S01E01.1080p.WEB-DL-NTb",
+            ),
+        ] {
+            let rdir = tv_root.join(title);
+            std::fs::create_dir_all(&rdir)?;
+            db.upsert_catalog_item(&CatalogItem {
+                id: id.into(),
+                kind: MediaKind::Tv,
+                title: title.into(),
+                year: Some(2024),
+                external_id: Some(format!("tvdb:{tvdb}")),
+                monitored: true,
+                quality_profile: profile.name.clone(),
+                root_path: rdir,
+                status: "available".into(),
+                metadata_json: json!({ "sonarr_id": sid, "tvdb_id": tvdb }),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+            db.upsert_catalog_node(&CatalogNode {
+                id: format!("{id}:s01e01"),
+                catalog_item_id: id.into(),
+                parent_node_id: Some(format!("{id}:s01")),
+                node_kind: CatalogNodeKind::Episode,
+                index_number: Some(1),
+                secondary_index: Some(1),
+                title: "Pilot".into(),
+                monitored: true,
+                air_or_release_at: Some(now - ChronoDuration::days(10)),
+                status: NodeStatus::Wanted,
+                cutoff_met: false,
+                domain_meta: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
+            let src = dl_root.join(format!("{file_rel}.mkv"));
+            std::fs::write(&src, file_rel.as_bytes())?;
+            mgr.import_file_for_item(id, &src, file_rel, None).await?;
+        }
+
+        let a_ep = db
+            .list_catalog_nodes("sonarr:9201")
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(a_ep.cutoff_met);
+        let b_ep = db
+            .list_catalog_nodes("sonarr:9202")
+            .await?
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!b_ep.cutoff_met);
+
+        let rep = mgr.run_tv_backlog_hunt(5, Some(false)).await?;
+        assert_eq!(rep.searched_count, 1, "{rep:?}");
+        assert_eq!(rep.grabbed_count, 1, "{rep:?}");
+        assert_eq!(*seen_tvdb.lock().unwrap(), vec!["9202".to_string()]);
+        assert!(db
+            .list_transfer_bindings_for_item("sonarr:9201")
+            .await?
+            .is_empty());
+        let b_bindings = db.list_transfer_bindings_for_item("sonarr:9202").await?;
+        assert_eq!(b_bindings.len(), 1);
+        assert_eq!(b_bindings[0].grab_cf_score, 6700);
+        server.abort();
         Ok(())
     }
 }
