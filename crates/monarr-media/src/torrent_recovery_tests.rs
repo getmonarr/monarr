@@ -2052,7 +2052,6 @@ async fn tv_pack_reconcile_holds_already_installed_episodes_across_gen2_and_mirr
                         } else {
                             TransferFilePriority::Normal
                         },
-                        ..Default::default()
                     },
                 ],
                 ..Default::default()

@@ -412,8 +412,20 @@ pub fn render_month_grid(
     let headers = weekday_headers(week_start);
     let grid_days = month_grid_days(anchor.year, anchor.month, week_start);
     let (by_day, _) = group_by_date(events);
-    let width = crate::api::window().inner_width().ok().and_then(|w|w.as_f64()).unwrap_or_default();
-    let max_pills = if width>=2400. {7} else if width>=1750. {5} else if compact { 4 } else { 3 };
+    let width = crate::api::window()
+        .inner_width()
+        .ok()
+        .and_then(|w| w.as_f64())
+        .unwrap_or_default();
+    let max_pills = if width >= 2400. {
+        7
+    } else if width >= 1750. {
+        5
+    } else if compact {
+        4
+    } else {
+        3
+    };
 
     let mut grid_kids: Vec<AnyView> = headers
         .iter()

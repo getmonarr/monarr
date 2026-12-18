@@ -1158,7 +1158,13 @@ impl Database {
     }
 
     /// Global release activity. Apply visibility before counting, faceting or paging.
-    pub async fn activity_records(&self, blocked: bool, offset: u32, search: &str, indexer: &str) -> Result<serde_json::Value> {
+    pub async fn activity_records(
+        &self,
+        blocked: bool,
+        offset: u32,
+        search: &str,
+        indexer: &str,
+    ) -> Result<serde_json::Value> {
         let query = search.trim().to_owned();
         let filter = indexer.to_owned();
         self.with_conn(move |conn| {
@@ -2434,11 +2440,11 @@ fn stream_filtered_video_history<P: rusqlite::Params>(
     since_filter: Option<DateTime<Utc>>,
     max_matches: usize,
 ) -> Result<Vec<GrabHistoryRecord>> {
-    let mut rows = stmt
+    let rows = stmt
         .query_map(params, map_raw_grab_history)
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let mut matched = Vec::new();
-    while let Some(row) = rows.next() {
+    for row in rows {
         let raw = row.map_err(|e| MonarrError::Database(e.to_string()))?;
         let parsed_at = DateTime::parse_from_rfc3339(&raw.9)
             .map(|dt| dt.with_timezone(&Utc))
@@ -2466,6 +2472,8 @@ fn stream_filtered_video_history<P: rusqlite::Params>(
     Ok(matched)
 }
 
+type MusicHistoryRow = (GrabHistoryRecord, u64, Option<u64>, Option<u64>);
+
 fn stream_filtered_music_history<P: rusqlite::Params>(
     stmt: &mut rusqlite::Statement<'_>,
     params: P,
@@ -2473,8 +2481,8 @@ fn stream_filtered_music_history<P: rusqlite::Params>(
     event_types: &std::collections::HashSet<String>,
     since_filter: Option<DateTime<Utc>>,
     max_matches: usize,
-) -> Result<Vec<(GrabHistoryRecord, u64, Option<u64>, Option<u64>)>> {
-    let mut rows = stmt
+) -> Result<Vec<MusicHistoryRow>> {
+    let rows = stmt
         .query_map(params, |row| {
             Ok((
                 map_raw_grab_history(row)?,
@@ -2485,7 +2493,7 @@ fn stream_filtered_music_history<P: rusqlite::Params>(
         })
         .map_err(|e| MonarrError::Database(e.to_string()))?;
     let mut matched = Vec::new();
-    while let Some(row) = rows.next() {
+    for row in rows {
         let (raw, artist_raw, album_raw, track_raw) =
             row.map_err(|e| MonarrError::Database(e.to_string()))?;
         let parsed_at = DateTime::parse_from_rfc3339(&raw.9)
@@ -2738,14 +2746,14 @@ async fn activity_records_page_filter_and_exclude_restricted() -> Result<()> {
              VALUES('restricted','private','b','Hidden release',0,'snatched','now');"
         ).map_err(|e| MonarrError::Database(e.to_string()))
     }).await?;
-    let page = db.activity_records(false,50,"","").await?;
-    assert_eq!(page["total"],61);
-    assert_eq!(page["indexers"],serde_json::json!(["one"]));
-    assert_eq!(page["records"].as_array().unwrap().len(),11);
-    let query = db.activity_records(false,0,"EXAMPLE 61","one").await?;
-    assert_eq!(query["total"],1);
-    assert_eq!(query["records"][0]["library_title"],"Public");
-    assert_eq!(db.activity_records(true,0,"","").await?["total"],0);
+    let page = db.activity_records(false, 50, "", "").await?;
+    assert_eq!(page["total"], 61);
+    assert_eq!(page["indexers"], serde_json::json!(["one"]));
+    assert_eq!(page["records"].as_array().unwrap().len(), 11);
+    let query = db.activity_records(false, 0, "EXAMPLE 61", "one").await?;
+    assert_eq!(query["total"], 1);
+    assert_eq!(query["records"][0]["library_title"], "Public");
+    assert_eq!(db.activity_records(true, 0, "", "").await?["total"], 0);
     Ok(())
 }
 

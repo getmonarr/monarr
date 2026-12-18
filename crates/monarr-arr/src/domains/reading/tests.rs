@@ -27,8 +27,7 @@ fn make_reading_node(
     item_id: &str,
     parent_node_id: Option<&str>,
     node_kind: CatalogNodeKind,
-    index_number: Option<i32>,
-    secondary_index: Option<i32>,
+    (index_number, secondary_index): (Option<i32>, Option<i32>),
     monitored: bool,
     domain_meta: serde_json::Value,
 ) -> CatalogNode {
@@ -60,8 +59,7 @@ fn reading_catalog_books_rejects_missing_or_ambiguous_edition_and_validates_pare
         &item.id,
         None,
         CatalogNodeKind::Work,
-        None,
-        None,
+        (None, None),
         true,
         json!({}),
     );
@@ -72,8 +70,7 @@ fn reading_catalog_books_rejects_missing_or_ambiguous_edition_and_validates_pare
         &item.id,
         Some("work-1"),
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "edition_id": "ed-epub-en", "language": "en" }),
     );
@@ -91,8 +88,7 @@ fn reading_catalog_books_rejects_missing_or_ambiguous_edition_and_validates_pare
         &item.id,
         Some("work-1"),
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "language": "en" }),
     );
@@ -106,8 +102,7 @@ fn reading_catalog_books_rejects_missing_or_ambiguous_edition_and_validates_pare
         &item.id,
         Some("work-1"),
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "edition_id": "ed-1", "edition": "ed-2", "language": "en" }),
     );
@@ -121,8 +116,7 @@ fn reading_catalog_books_rejects_missing_or_ambiguous_edition_and_validates_pare
         &item.id,
         Some("work-1"),
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "edition_id": "ed-1", "editions": ["ed-1", "ed-2"] }),
     );
@@ -150,8 +144,7 @@ fn reading_catalog_illustrated_rejects_missing_parent_ambiguous_edition_and_lang
         &item.id,
         None,
         CatalogNodeKind::Edition,
-        None,
-        None,
+        (None, None),
         true,
         json!({}),
     );
@@ -162,8 +155,7 @@ fn reading_catalog_illustrated_rejects_missing_parent_ambiguous_edition_and_lang
         &item.id,
         Some("ed-viz"),
         CatalogNodeKind::Chapter,
-        Some(1),
-        Some(1),
+        (Some(1), Some(1)),
         true,
         json!({ "language": "en" }),
     );
@@ -179,8 +171,7 @@ fn reading_catalog_illustrated_rejects_missing_parent_ambiguous_edition_and_lang
         &item.id,
         Some("ed-viz"),
         CatalogNodeKind::Chapter,
-        Some(1),
-        Some(1),
+        (Some(1), Some(1)),
         true,
         json!({ "edition_id": "ed-other", "language": "en" }),
     );
@@ -194,8 +185,7 @@ fn reading_catalog_illustrated_rejects_missing_parent_ambiguous_edition_and_lang
         &item.id,
         Some("ed-missing-parent"),
         CatalogNodeKind::Chapter,
-        Some(1),
-        Some(1),
+        (Some(1), Some(1)),
         true,
         json!({ "edition_id": "ed-missing-parent" }),
     );
@@ -209,8 +199,7 @@ fn reading_catalog_illustrated_rejects_missing_parent_ambiguous_edition_and_lang
         &item.id,
         Some("ed-viz"),
         CatalogNodeKind::Chapter,
-        Some(2),
-        Some(1),
+        (Some(2), Some(1)),
         true,
         json!({ "language": "en", "languages": ["en", "ja"] }),
     );
@@ -229,8 +218,7 @@ fn reading_catalog_conservative_acquisition_gate_and_safe_import_path() {
         &item.id,
         None,
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "edition_id": "../ed-1", "language": "en" }),
     );
@@ -276,8 +264,7 @@ async fn reading_catalog_real_db_isolation_between_books_and_illustrated() -> Re
         &book_item.id,
         None,
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "edition_id": "ed-epub", "language": "en" }),
     );
@@ -286,8 +273,7 @@ async fn reading_catalog_real_db_isolation_between_books_and_illustrated() -> Re
         &audio_item.id,
         None,
         CatalogNodeKind::Chapter,
-        Some(1),
-        Some(1),
+        (Some(1), Some(1)),
         true,
         json!({ "edition_id": "ed-m4b", "language": "en" }),
     );
@@ -296,8 +282,7 @@ async fn reading_catalog_real_db_isolation_between_books_and_illustrated() -> Re
         &comic_item.id,
         None,
         CatalogNodeKind::Issue,
-        Some(1),
-        Some(1),
+        (Some(1), Some(1)),
         true,
         json!({ "edition_id": "ed-cbz", "language": "en" }),
     );
@@ -306,8 +291,7 @@ async fn reading_catalog_real_db_isolation_between_books_and_illustrated() -> Re
         &manga_item.id,
         None,
         CatalogNodeKind::Chapter,
-        Some(1),
-        Some(1),
+        (Some(1), Some(1)),
         true,
         json!({ "edition_id": "ed-vol1", "language": "ja" }),
     );
@@ -456,8 +440,7 @@ async fn reading_catalog_stable_per_kind_progress_after_restart() -> Result<()> 
             &item.id,
             None,
             node_kind,
-            Some(1),
-            Some(1),
+            (Some(1), Some(1)),
             true,
             json!({ "edition_id": "ed-1", "language": "en" }),
         );
@@ -568,8 +551,7 @@ fn reading_format_slot_separation_enforces_epub_pdf_vs_m4b_multipart_mp3() {
         &book_item.id,
         None,
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "edition_id": "ed-bad", "language": "en", "format": "m4b" }),
     );
@@ -588,8 +570,7 @@ fn reading_format_slot_separation_enforces_epub_pdf_vs_m4b_multipart_mp3() {
         &audio_item.id,
         None,
         CatalogNodeKind::Chapter,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({ "edition_id": "ed-audio", "language": "en", "format": "epub" }),
     );
@@ -727,8 +708,7 @@ fn reading_variant_isolation_ebook_never_satisfies_narrated_audiobook_or_mismatc
         &audio_item.id,
         None,
         CatalogNodeKind::Edition,
-        Some(1),
-        None,
+        (Some(1), None),
         true,
         json!({
             "work_id": "ol-work-earthsea-1",
@@ -908,8 +888,7 @@ fn reading_shared_decision_context_enforces_medium_language_narration_and_surfac
         &audio_item.id,
         None,
         CatalogNodeKind::Edition,
-        Some(1),
-        Some(1),
+        (Some(1), Some(1)),
         true,
         json!({
             "work_id": "work-earthsea",
@@ -1122,8 +1101,7 @@ async fn reading_shadow_scan_stable_cursor_under_deletes_inserts_and_two_restart
                 id,
                 None,
                 node_kind,
-                Some(1),
-                Some(1),
+                (Some(1), Some(1)),
                 true,
                 json!({ "edition_id": "ed-1", "language": "en" }),
             ))
@@ -1145,8 +1123,7 @@ async fn reading_shadow_scan_stable_cursor_under_deletes_inserts_and_two_restart
             "item-05",
             None,
             CatalogNodeKind::Edition,
-            Some(1),
-            Some(1),
+            (Some(1), Some(1)),
             true,
             json!({ "edition_id": "ed-1", "language": "en" }),
         ))

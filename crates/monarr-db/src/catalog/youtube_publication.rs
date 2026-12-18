@@ -24,12 +24,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn is_lower_sha256_hex(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn required_nonempty_str<'a>(obj: &'a serde_json::Map<String, Value>, field: &str) -> Result<&'a str> {
+fn required_nonempty_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    field: &str,
+) -> Result<&'a str> {
     obj.get(field)
         .and_then(Value::as_str)
         .map(str::trim)
@@ -47,9 +48,9 @@ struct ParsedPending<'a> {
 }
 
 fn parse_pending_receipt<'a>(key: &str, pending: &'a Value) -> Result<ParsedPending<'a>> {
-    let obj = pending
-        .as_object()
-        .ok_or_else(|| MonarrError::Policy("youtube publication receipt must be an object".into()))?;
+    let obj = pending.as_object().ok_or_else(|| {
+        MonarrError::Policy("youtube publication receipt must be an object".into())
+    })?;
 
     if obj.get("committed") != Some(&Value::Bool(false)) {
         return Err(MonarrError::Policy(
@@ -478,7 +479,12 @@ mod tests {
         (key, val)
     }
 
-    fn write_media(path: &Path, owner: &str, file_id: &str, bytes: &[u8]) -> (MediaFileEntry, String) {
+    fn write_media(
+        path: &Path,
+        owner: &str,
+        file_id: &str,
+        bytes: &[u8],
+    ) -> (MediaFileEntry, String) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
         let meta = std::fs::metadata(path).unwrap();
@@ -502,8 +508,14 @@ mod tests {
         db.upsert_catalog_node(&node).await.unwrap();
 
         let (file, sha) = write_media(&dest, "yt-owner", &file_id, b"youtube-bytes");
-        let (key, pending) =
-            make_pending(&source, &dest, &sha, "yt-owner", Some("yt-node-1"), &file_id);
+        let (key, pending) = make_pending(
+            &source,
+            &dest,
+            &sha,
+            "yt-owner",
+            Some("yt-node-1"),
+            &file_id,
+        );
         db.set_kv(&key, &pending).await.unwrap();
 
         // Pending receipt advertises destination in discovery_publication_paths.
@@ -552,11 +564,17 @@ mod tests {
         assert_eq!(updated_item.status, "available");
         assert!(!updated_item.monitored);
         assert_eq!(
-            updated_item.metadata_json.get("custom_note").and_then(Value::as_str),
+            updated_item
+                .metadata_json
+                .get("custom_note")
+                .and_then(Value::as_str),
             Some("keep-me")
         );
         assert_eq!(
-            updated_item.metadata_json.get("is_youtube").and_then(Value::as_bool),
+            updated_item
+                .metadata_json
+                .get("is_youtube")
+                .and_then(Value::as_bool),
             Some(true)
         );
         assert!(updated_item.metadata_json.get("other").is_none());
@@ -566,7 +584,10 @@ mod tests {
         assert_eq!(nodes[0].status, NodeStatus::Available);
         assert!(!nodes[0].monitored);
         assert_eq!(
-            nodes[0].domain_meta.get("keep_node_meta").and_then(Value::as_i64),
+            nodes[0]
+                .domain_meta
+                .get("keep_node_meta")
+                .and_then(Value::as_i64),
             Some(42)
         );
 
@@ -634,16 +655,34 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("finalize aborted"));
 
-        assert!(db.list_media_files(Some("yt-owner".into())).await.unwrap().is_empty());
+        assert!(db
+            .list_media_files(Some("yt-owner".into()))
+            .await
+            .unwrap()
+            .is_empty());
         assert!(db.due_import_effects().await.unwrap().is_empty());
-        assert_eq!(db.get_catalog_item("yt-owner").await.unwrap().unwrap().status, "wanted");
+        assert_eq!(
+            db.get_catalog_item("yt-owner")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "wanted"
+        );
         assert_eq!(db.get_kv(&key).await.unwrap(), Some(pending.clone()));
 
         // Changed root_path in wanted must be rejected.
         let mut bad_root = wanted_item.clone();
         bad_root.root_path = PathBuf::from("/wrong/root");
         let root_err = db
-            .commit_youtube_publication(&key, &pending, &file, &event, Some((&bad_root, None)), |_| Ok(()))
+            .commit_youtube_publication(
+                &key,
+                &pending,
+                &file,
+                &event,
+                Some((&bad_root, None)),
+                |_| Ok(()),
+            )
             .await
             .unwrap_err();
         assert!(matches!(root_err, MonarrError::Policy(_)));

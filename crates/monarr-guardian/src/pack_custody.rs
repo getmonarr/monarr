@@ -171,8 +171,9 @@ fn conflicting_files(conn: &Connection, pack: &PackConflict) -> Result<bool> {
         }
     }
     if different_order && !conflict {
-        conflict = !monarr_db::episode_orders::verified(conn, &pack.catalog_item_id, &pack.binding_id)
-            .map_err(|_| Error::InvalidQuery)?;
+        conflict =
+            !monarr_db::episode_orders::verified(conn, &pack.catalog_item_id, &pack.binding_id)
+                .map_err(|_| Error::InvalidQuery)?;
     }
     Ok(conflict && physical.len() >= 2)
 }

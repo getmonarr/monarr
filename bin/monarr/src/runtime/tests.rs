@@ -611,6 +611,80 @@ async fn full_indexer_persistence_avistaz_flaresolverr_naming_patch_and_mcp_audi
     let audit_json: Value = audit_auth.json().await.unwrap();
     assert_eq!(audit_json["items"][0]["tool"], "monarr_status");
 
+    // 6. POST /api/v1/indexers and PATCH /api/v1/indexers/{id} reject SSRF/invalid URLs with 4xx (not 502) and persist nothing.
+    for (bad_id, bad_url, expected_status) in [
+        (
+            "ssrf-meta",
+            "http://169.254.169.254/latest/meta-data",
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            "ssrf-v6-meta",
+            "http://[::ffff:169.254.169.254]/",
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            "bad-port0",
+            "http://127.0.0.1:0/",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+        (
+            "bad-empty-host",
+            "http://",
+            reqwest::StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let post_bad = client
+            .post(format!("{base}/api/v1/indexers"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({
+                "id": bad_id,
+                "name": format!("Bad {bad_id}"),
+                "kind": "torznab",
+                "url": bad_url,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            post_bad.status(),
+            expected_status,
+            "POST /api/v1/indexers must reject {bad_url} with {expected_status}"
+        );
+        assert!(
+            rt.db.get_native_indexer(bad_id).await.unwrap().is_none(),
+            "rejected POST must not persist {bad_id} to SQLite"
+        );
+        assert!(
+            rt.indexers
+                .list_status()
+                .await
+                .into_iter()
+                .all(|s| s.id != bad_id),
+            "rejected POST must not register {bad_id} in IndexerHub"
+        );
+
+        let patch_bad = client
+            .patch(format!("{base}/api/v1/indexers/torznab-generic"))
+            .header(reqwest::header::AUTHORIZATION, auth)
+            .json(&json!({ "url": bad_url }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            patch_bad.status(),
+            expected_status,
+            "PATCH /api/v1/indexers/torznab-generic must reject {bad_url} with {expected_status}"
+        );
+        let unchanged = rt
+            .db
+            .get_native_indexer("torznab-generic")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.url, "https://tracker.example.org/api");
+    }
+
     cancel.cancel();
     let _ = srv.await;
     let _ = rt.shutdown(std::time::Duration::from_secs(5)).await;
@@ -5805,12 +5879,14 @@ async fn fresh_vault_can_stage_a_provider_password_without_enabling_a_queue() {
     assert!(saved["verify_result"].is_null());
     let list = rt.secrets_list().await.unwrap();
     assert_eq!(slot(&list)["configured"], true);
-    let mut cfg = MonarrConfig::default();
-    cfg.usenet = serde_json::from_value(json!({
-        "servers": [{"name":"primary","host":"news.invalid","username":"fixture",
-                     "password":"${secret:usenet.primary.password}"}]
-    }))
-    .unwrap();
+    let mut cfg = MonarrConfig {
+        usenet: serde_json::from_value(json!({
+            "servers": [{"name":"primary","host":"news.invalid","username":"fixture",
+                         "password":"${secret:usenet.primary.password}"}]
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
     resolve_config_vault_placeholders(&rt.db, &rt.vault, &mut cfg).await;
     assert_eq!(
         cfg.usenet.servers[0]

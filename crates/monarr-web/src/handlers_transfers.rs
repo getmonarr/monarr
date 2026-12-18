@@ -519,7 +519,10 @@ pub(crate) async fn api_transfers_list(
         let mut blocked = 0;
         for t in matched {
             if p.attention {
-                let stalled = t.client_state.as_deref().is_some_and(|v| v.eq_ignore_ascii_case("stalledDL"));
+                let stalled = t
+                    .client_state
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("stalledDL"));
                 if t.state == TransferState::Error || stalled {
                     blocked += 1;
                     if attention.len() < 3 {
@@ -1378,7 +1381,7 @@ pub(crate) async fn api_guardian_prune(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if let Err(error) = body.validate_selection() {
-        return json_err(StatusCode::BAD_REQUEST, &error.to_string());
+        return json_err(StatusCode::BAD_REQUEST, error.to_string());
     }
     let dry_run = body.dry_run.unwrap_or(true);
     let principal = derive_web_principal(&st.cfg, &headers);

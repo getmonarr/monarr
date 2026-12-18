@@ -651,7 +651,9 @@ async fn run_discover_list(
                     &mut page_json,
                     default_media_type.unwrap_or("movie"),
                     Source::Seerr,
-                ).await {
+                )
+                .await
+                {
                     return resp;
                 }
             }
@@ -2417,6 +2419,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
+    type LinkedAccountRow = (String, String, String, String, String);
+    type JellyfinAccountRow = (String, String, String, String, bool, Option<String>);
+
     struct SeerrCompatTestControl {
         submitted: Mutex<Vec<Value>>,
         approved_calls: Mutex<Vec<String>>,
@@ -2483,9 +2488,9 @@ mod tests {
         /// Optional forced error returned by `seerr_request_password_reset`.
         reset_error_override: Mutex<Option<MonarrError>>,
         /// Simulated server-scoped linked accounts: `(user_id, provider, server_id, remote_uid, username)`.
-        linked_accounts_db: Mutex<Vec<(String, String, String, String, String)>>,
+        linked_accounts_db: Mutex<Vec<LinkedAccountRow>>,
         /// Simulated Jellyfin credentials table: `(server_id, remote_uid, username, password, auto_create, user_id_opt)`.
-        jellyfin_accounts_db: Mutex<Vec<(String, String, String, String, bool, Option<String>)>>,
+        jellyfin_accounts_db: Mutex<Vec<JellyfinAccountRow>>,
     }
 
     impl SeerrCompatTestControl {
@@ -2620,7 +2625,12 @@ mod tests {
             Ok(self.tracking_reply.lock().unwrap().clone())
         }
 
-        async fn metadata_lookup(&self, kind: &str, query: &str, year: Option<i32>) -> Result<Value> {
+        async fn metadata_lookup(
+            &self,
+            kind: &str,
+            query: &str,
+            year: Option<i32>,
+        ) -> Result<Value> {
             let mut candidates = vec![json!({
                 "kind":kind, "tmdb_id":550, "title":query, "year":year, "request_id":"private"
             })];
@@ -2720,10 +2730,12 @@ mod tests {
                             {"id":6125, "name":"Walt Disney Animation Studios"}
                         ]),
                         "pixar" => json!([{"id":3, "name":"Pixar"}]),
-                        "dreamworks" if d["page"] == 1 => return Ok(json!({
-                            "page":1, "total_pages":2,
-                            "results":[{"id":91001, "name":"DreamWorks Animation"}]
-                        })),
+                        "dreamworks" if d["page"] == 1 => {
+                            return Ok(json!({
+                                "page":1, "total_pages":2,
+                                "results":[{"id":91001, "name":"DreamWorks Animation"}]
+                            }))
+                        }
                         "dreamworks" => json!([{"id":91002, "name":"DreamWorks Pictures"}]),
                         "universal" => json!([
                             {"id":92001, "name":"Universal Pictures"},
@@ -4188,7 +4200,10 @@ mod tests {
                         && d["query"].as_str().unwrap().eq_ignore_ascii_case(name)
                 })
                 .count();
-            assert_eq!(count, 1, "reuse {name} company IDs across pages and filters");
+            assert_eq!(
+                count, 1,
+                "reuse {name} company IDs across pages and filters"
+            );
         }
         let studios: Vec<_> = calls.filter(|d| d["mode"] == "studio_search").collect();
         assert_eq!(studios.len(), 3);
@@ -4218,7 +4233,10 @@ mod tests {
                 .map(|v| &v["__discover"])
                 .filter(|d| d["mode"] == "studio_search");
             assert_eq!(studio_ids(studios.next().unwrap()), expected, "{query}");
-            assert!(studios.next().is_none(), "combine company IDs in one request");
+            assert!(
+                studios.next().is_none(),
+                "combine company IDs in one request"
+            );
         }
     }
 
@@ -4229,7 +4247,10 @@ mod tests {
         let series = native_search(&app, "q=Disney&kind=tv").await;
         assert_eq!(series["candidates"][0]["kind"], "tv");
         assert!(series.get("studio").is_none());
-        assert!(ctrl.submitted.lock().unwrap().is_empty(), "TV skips studio lookup");
+        assert!(
+            ctrl.submitted.lock().unwrap().is_empty(),
+            "TV skips studio lookup"
+        );
         for query in [
             "q=Disney%20on%20Ice&kind=movie",
             "q=Fight&kind=movie",
@@ -4276,9 +4297,15 @@ mod tests {
             let resp = native(path).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{path}");
             assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-store");
-            let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
             let rows = body["results"].as_array().unwrap();
-            assert_eq!(rows.len(), usize::from(expected.is_some()), "{path}: {body}");
+            assert_eq!(
+                rows.len(),
+                usize::from(expected.is_some()),
+                "{path}: {body}"
+            );
             if let Some(id) = expected {
                 assert_eq!(rows[0]["tmdb_id"], id);
             }
@@ -4295,18 +4322,28 @@ mod tests {
             let (status, body) = call_seerr(&app, "GET", path, Some("seerr-key-123"), None).await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
             let rows = body["results"].as_array().unwrap();
-            assert_eq!(rows.len(), usize::from(!path.contains("/tv/")), "{path}: {body}");
+            assert_eq!(
+                rows.len(),
+                usize::from(!path.contains("/tv/")),
+                "{path}: {body}"
+            );
             assert!(rows.iter().all(|row| row["id"] == 551));
         }
-        for path in ["/api/v1/discover/search?q=Fight", "/api/v1/requests/discover?q=Fight"] {
+        for path in [
+            "/api/v1/discover/search?q=Fight",
+            "/api/v1/requests/discover?q=Fight",
+        ] {
             let resp = native(path).await.unwrap();
-            let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+            let body: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
             assert_eq!(body["candidates"][0]["monarr_status"], "tracking");
             assert!(body["candidates"][0].get("request_id").is_none());
         }
         *ctrl.tracking_reply.lock().unwrap() = Some(json!({"items":[]}));
         let resp = native("/api/v1/discover/popular").await.unwrap();
-        let body: Value = serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
         assert_eq!(body["results"].as_array().unwrap().len(), 2);
         *ctrl.tracking_reply.lock().unwrap() = Some(json!({}));
         let resp = native("/api/v1/discover/popular").await.unwrap();
@@ -8883,10 +8920,11 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::NO_CONTENT);
-        let calls = ctrl.detached_media_calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], ("media-550".to_string(), Some(false)));
-        drop(calls);
+        {
+            let calls = ctrl.detached_media_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0], ("media-550".to_string(), Some(false)));
+        }
         assert!(
             ctrl.deleted_media_db.lock().unwrap().is_empty(),
             "DELETE /api/v1/media/{{id}}/file must NEVER call seerr_media_delete"

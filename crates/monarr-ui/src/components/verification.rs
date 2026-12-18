@@ -54,7 +54,10 @@ pub fn item_badge(result: Option<bool>, has_tag: bool) -> Option<AnyView> {
         None if has_tag => Some(span_kids_title(
             "muted",
             "External verification label · Open the files to check current status".into(),
-            vec![icon(IconKind::Info, 15), span_t("sr-only", "External label only".into())],
+            vec![
+                icon(IconKind::Info, 15),
+                span_t("sr-only", "External label only".into()),
+            ],
         )),
         _ => None,
     }

@@ -835,8 +835,12 @@ pub(crate) async fn api_scoring_explain(
             "missing required query parameter 'title'",
         );
     };
-    if p.kind.as_deref().is_some_and(|kind|
-        !matches!(MediaKind::parse(kind), Some(MediaKind::Tv | MediaKind::Movie))) {
+    if p.kind.as_deref().is_some_and(|kind| {
+        !matches!(
+            MediaKind::parse(kind),
+            Some(MediaKind::Tv | MediaKind::Movie)
+        )
+    }) {
         return json_err(StatusCode::BAD_REQUEST, "choose TV or movie");
     }
     let ep_parsed = parse_episode_title(title);
@@ -887,15 +891,27 @@ pub(crate) async fn api_scoring_explain(
                 inner, raw_id, name, kind,
             )
             .ok()
-        })
-        ;
-    let profile_source = if saved_profile.is_some() { "saved" } else { "preset" };
+        });
+    let profile_source = if saved_profile.is_some() {
+        "saved"
+    } else {
+        "preset"
+    };
     let mut profile = match saved_profile {
         Some(p) => p,
-        None if matches!(profile_ident.trim().to_ascii_lowercase().as_str(),
-            "default" | "uhd-remux" | "2160p" | "uhd" | "hd-bluray-web" | "hd-1080p") =>
-            monarr_scoring::ArrQualityProfile::preset(profile_ident, kind),
-        None => return json_err(StatusCode::BAD_REQUEST, "Unknown quality profile for this media type"),
+        None if matches!(
+            profile_ident.trim().to_ascii_lowercase().as_str(),
+            "default" | "uhd-remux" | "2160p" | "uhd" | "hd-bluray-web" | "hd-1080p"
+        ) =>
+        {
+            monarr_scoring::ArrQualityProfile::preset(profile_ident, kind)
+        }
+        None => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Unknown quality profile for this media type",
+            )
+        }
     };
 
     let q_defs: Vec<monarr_scoring::QualityDefinition> = qds_res
@@ -1021,11 +1037,14 @@ pub(crate) async fn api_scoring_explain(
             "decision".into(),
             serde_json::to_value(&decision).unwrap_or_default(),
         );
-        obj.insert("simulation".into(), json!({
-            "kind": kind.as_str(), "profile": profile.name, "source": profile_source,
-            "runtime_minutes": if kind == MediaKind::Movie {120} else {45},
-            "size_bytes": p.size_bytes, "seeders": 10, "peers": 10
-        }));
+        obj.insert(
+            "simulation".into(),
+            json!({
+                "kind": kind.as_str(), "profile": profile.name, "source": profile_source,
+                "runtime_minutes": if kind == MediaKind::Movie {120} else {45},
+                "size_bytes": p.size_bytes, "seeders": 10, "peers": 10
+            }),
+        );
         obj.insert("canonical".into(), json!(true));
     }
     Json(base).into_response()
@@ -1338,17 +1357,21 @@ pub(crate) async fn api_manual_import_preview(
         Ok(q) => q,
         Err(_) => return json_err(StatusCode::BAD_REQUEST, "invalid query parameters"),
     };
-    let Some(folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(raw_folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return json_err(
             StatusCode::BAD_REQUEST,
             "missing required query parameter 'folder'",
         );
     };
+    let clean_folder = match crate::arr_compat::validate_canonical_abs_path(raw_folder, "folder") {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
     let kind = match parse_optional_media_kind(q.kind.as_deref()) {
         Ok(k) => k,
         Err(resp) => return resp,
     };
-    json_control_result(st.control.manual_import_preview(folder, kind).await)
+    json_control_result(st.control.manual_import_preview(&clean_folder, kind).await)
 }
 
 pub(crate) async fn api_manual_import_execute(
@@ -1359,6 +1382,31 @@ pub(crate) async fn api_manual_import_execute(
 ) -> Response {
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let items_to_check: Vec<&Value> = if let Some(arr) = body.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = body
+        .get("items")
+        .or_else(|| body.get("files"))
+        .and_then(Value::as_array)
+    {
+        arr.iter().collect()
+    } else {
+        vec![&body]
+    };
+    for item in items_to_check {
+        for key in ["path", "folder", "folderName"] {
+            if let Some(raw) = item
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(resp) = crate::arr_compat::validate_canonical_abs_path(raw, key) {
+                    return resp;
+                }
+            }
+        }
     }
     let res = st.control.manual_import_execute(body).await;
     if res.is_ok() {
@@ -1713,8 +1761,16 @@ pub(crate) async fn api_activity_history(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if let (Some(offset), None) = (q.offset, &q.item_id) {
-        return json_control_result(st.control.activity_records(false, offset,
-            q.q.as_deref().unwrap_or_default(), q.indexer.as_deref().unwrap_or_default()).await);
+        return json_control_result(
+            st.control
+                .activity_records(
+                    false,
+                    offset,
+                    q.q.as_deref().unwrap_or_default(),
+                    q.indexer.as_deref().unwrap_or_default(),
+                )
+                .await,
+        );
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     json_control_result(
@@ -1733,8 +1789,16 @@ pub(crate) async fn api_activity_blocklist(
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if let (Some(offset), None) = (q.offset, &q.item_id) {
-        return json_control_result(st.control.activity_records(true, offset,
-            q.q.as_deref().unwrap_or_default(), q.indexer.as_deref().unwrap_or_default()).await);
+        return json_control_result(
+            st.control
+                .activity_records(
+                    true,
+                    offset,
+                    q.q.as_deref().unwrap_or_default(),
+                    q.indexer.as_deref().unwrap_or_default(),
+                )
+                .await,
+        );
     }
     json_control_result(st.control.blocklist_list(q.item_id.as_deref()).await)
 }
@@ -2929,8 +2993,10 @@ mod tests {
         books_enabled: bool,
         illustrated_enabled: bool,
     ) -> WebAppState {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = None;
+        let cfg = WebConfig {
+            auth_token: None,
+            ..Default::default()
+        };
         WebAppState {
             cfg,
             control: Arc::new(MusicGateMockControl {
@@ -3207,8 +3273,10 @@ mod tests {
     }
 
     fn catalog_boundary_test_state(auth_token: Option<&str>) -> WebAppState {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = auth_token.map(|t| monarr_core::SecretString::new(t.to_string()));
+        let cfg = WebConfig {
+            auth_token: auth_token.map(|t| monarr_core::SecretString::new(t.to_string())),
+            ..Default::default()
+        };
         WebAppState {
             cfg,
             control: Arc::new(CatalogErrorBoundaryMockControl),
@@ -3489,8 +3557,10 @@ mod tests {
         auth_token: Option<&str>,
         control: Arc<dyn ControlPlane>,
     ) -> WebAppState {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = auth_token.map(|t| monarr_core::SecretString::new(t.to_string()));
+        let cfg = WebConfig {
+            auth_token: auth_token.map(|t| monarr_core::SecretString::new(t.to_string())),
+            ..Default::default()
+        };
         WebAppState {
             cfg,
             control,
@@ -3869,13 +3939,15 @@ mod tests {
         use axum::http::{Method, Request};
         use tower::ServiceExt;
 
-        let mut cfg = monarr_core::config::WebConfig::default();
-        cfg.auth_token = Some(monarr_core::SecretString::new("cal-secret-token"));
-        cfg.enable_sonarr_compat = false;
-        cfg.enable_radarr_compat = false;
-        cfg.enable_lidarr_compat = false;
-        cfg.enable_seerr_compat = false;
-        cfg.enable_torznab_proxy = false;
+        let cfg = monarr_core::config::WebConfig {
+            auth_token: Some(monarr_core::SecretString::new("cal-secret-token")),
+            enable_sonarr_compat: false,
+            enable_radarr_compat: false,
+            enable_lidarr_compat: false,
+            enable_seerr_compat: false,
+            enable_torznab_proxy: false,
+            ..Default::default()
+        };
         assert!(!cfg.enable_sonarr_compat);
         assert!(!cfg.enable_radarr_compat);
         assert!(!cfg.enable_lidarr_compat);
@@ -3982,5 +4054,77 @@ mod tests {
         assert!(!body.contains("Should Never Leak"));
         assert!(body.ends_with("END:VCALENDAR\r\n"));
         assert!(!body.replace("\r\n", "").contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn api_manual_import_rejects_traversal_relative_and_symlink_paths() {
+        use axum::body::Body;
+        use axum::http::{Method, Request};
+        use tower::ServiceExt;
+
+        let ctrl = Arc::new(NativeCalendarIcsMock);
+        let state = WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(monarr_core::SecretString::new("mi-secret-token")),
+                ..Default::default()
+            },
+            control: ctrl,
+            mcp: None,
+            events: EventBus::default(),
+        };
+        let app = crate::build_router(state, None);
+        let dir = std::env::temp_dir().join(format!("monarr-media-mi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sym_dir = dir.join("link-inbox");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
+
+        let mut bad_gets = vec![
+            "/api/v1/manual-import?folder=/downloads/../etc".to_string(),
+            "/api/v1/manual-import?folder=relative/inbox".to_string(),
+            "/api/v1/manual-import?folder=C:%5Cdownloads%5Cinbox".to_string(),
+        ];
+        #[cfg(unix)]
+        bad_gets.push(format!(
+            "/api/v1/manual-import?folder={}",
+            sym_dir.to_string_lossy()
+        ));
+
+        for uri in bad_gets {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(&uri)
+                        .header(header::AUTHORIZATION, "Bearer mi-secret-token")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "GET {uri}");
+        }
+
+        for body in [
+            json!({ "items": [{ "path": "/downloads/../etc/passwd", "catalog_item_id": "m1" }] }),
+            json!({ "items": [{ "path": "relative/ep.mkv", "catalog_item_id": "m1" }] }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/manual-import")
+                        .header(header::AUTHORIZATION, "Bearer mi-secret-token")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "POST {body}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

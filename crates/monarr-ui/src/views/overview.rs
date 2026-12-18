@@ -1,11 +1,9 @@
 mod layout;
 mod widgets;
 
-use layout::Widget;
-pub(crate) use widgets::pin_action;
 use crate::api::{
-    arr_field, b_field, fmt_speed, format_event_summary, get_stored, i_field,
-    s_field, set_stored, spawn_req_res,
+    arr_field, b_field, fmt_speed, format_event_summary, get_stored, i_field, s_field, set_stored,
+    spawn_req_res,
 };
 use crate::components::dom::*;
 use crate::components::icons::IconKind;
@@ -14,15 +12,17 @@ use crate::components::modals::{incident_has_pr, is_reviewable_pr};
 use crate::json_lite::{json, Value};
 use crate::shell::services::{Indexers, Reports};
 use crate::state::{AppState, LibraryTab, OpsTab, PipelineTab, Route, SettingsTab};
+use layout::Widget;
 use leptos::prelude::*;
+pub(crate) use widgets::pin_action;
 
 /// Deep links should open the selected tool, even after a long Overview agenda.
-pub(super) fn open_workspace(app:AppState,target:Route){
-    let win=crate::api::window();
-    if let Some(root)=win.document().and_then(|doc|doc.get_element_by_id("app")) {
+pub(super) fn open_workspace(app: AppState, target: Route) {
+    let win = crate::api::window();
+    if let Some(root) = win.document().and_then(|doc| doc.get_element_by_id("app")) {
         root.set_scroll_top(0);
     }
-    win.scroll_to_with_x_and_y(0.,0.);
+    win.scroll_to_with_x_and_y(0., 0.);
     app.navigate(target);
 }
 
@@ -82,9 +82,12 @@ pub fn overview_view() -> AnyView {
 
     effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
-        load("/api/v1/transition/status", Box::new(move |v| {
-            let _ = transition_status.try_set(v.unwrap_or_default());
-        }));
+        load(
+            "/api/v1/transition/status",
+            Box::new(move |v| {
+                let _ = transition_status.try_set(v.unwrap_or_default());
+            }),
+        );
         load(
             "/api/v1/assistant/incidents",
             Box::new(move |res| {
@@ -133,7 +136,6 @@ pub fn overview_view() -> AnyView {
             }),
         );
     }));
-
 
     let banners = dyn_v(move || {
         let st = app.status.get();
@@ -195,9 +197,15 @@ pub fn overview_view() -> AnyView {
                     el(
                         "flex wrap",
                         vec![
-                            btn("btn sm primary", if tx_first_boot { "Connect services" } else { "Continue migration" }, move || {
-                                app.navigate(Route::Settings(SettingsTab::Transition))
-                            }),
+                            btn(
+                                "btn sm primary",
+                                if tx_first_boot {
+                                    "Connect services"
+                                } else {
+                                    "Continue migration"
+                                },
+                                move || app.navigate(Route::Settings(SettingsTab::Transition)),
+                            ),
                             btn("btn sm ghost", "Dismiss", move || {
                                 set_stored("monarr_tx_banner_dismissed", "true", true);
                                 tx_banner_dismissed.set(true);
@@ -244,7 +252,11 @@ pub fn overview_view() -> AnyView {
                 ],
             ));
         }
-        if let Some(Indexers { issues: failures, enabled }) = reports.get().indexers {
+        if let Some(Indexers {
+            issues: failures,
+            enabled,
+        }) = reports.get().indexers
+        {
             if failures > 0 {
                 list.push(el(
                     "banner warn",
@@ -288,35 +300,54 @@ pub fn overview_view() -> AnyView {
         let queue = attention.get();
         if queue.as_bool() == Some(false) {
             let time = queue_time.get();
-            list.push(el("banner warn", vec![
-                div_t("f-1", if time.is_empty() {
-                    "Transfer status unavailable".into()
-                } else {
-                    format!("Transfer status unavailable · Last checked at {time}")
-                }),
-                btn("btn sm", "Retry", move || app.trigger_refresh()),
-            ]));
+            list.push(el(
+                "banner warn",
+                vec![
+                    div_t(
+                        "f-1",
+                        if time.is_empty() {
+                            "Transfer status unavailable".into()
+                        } else {
+                            format!("Transfer status unavailable · Last checked at {time}")
+                        },
+                    ),
+                    btn("btn sm", "Retry", move || app.trigger_refresh()),
+                ],
+            ));
         }
         for row in arr_field(&queue, &["attention"]) {
             let hash = s_field(row, &["info_hash"]).to_string();
             let state = s_field(row, &["state"]);
             let name = s_field(row, &["name"]).to_string();
-            list.push(el("banner warn", vec![
-                el("mw-0 f-1", vec![
-                    div_t("fw-600 sensitive-text", name),
-                    div_t("field-hint", format!("{state} · Checked at {}", queue_time.get())),
-                ]),
-                btn("btn sm", "Inspect transfer", move || {
-                    app.focus_transfer_hash.set(Some(hash.clone()));
-                    open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
-                }),
-            ]));
+            list.push(el(
+                "banner warn",
+                vec![
+                    el(
+                        "mw-0 f-1",
+                        vec![
+                            div_t("fw-600 sensitive-text", name),
+                            div_t(
+                                "field-hint",
+                                format!("{state} · Checked at {}", queue_time.get()),
+                            ),
+                        ],
+                    ),
+                    btn("btn sm", "Inspect transfer", move || {
+                        app.focus_transfer_hash.set(Some(hash.clone()));
+                        open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
+                    }),
+                ],
+            ));
         }
         let blocked = i_field(&queue, &["blocked"]);
         if blocked > 3 {
-            list.push(btn_s("btn sm", format!("View queue · {blocked} need attention"), move || {
-                open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
-            }));
+            list.push(btn_s(
+                "btn sm",
+                format!("View queue · {blocked} need attention"),
+                move || {
+                    open_workspace(app, Route::Pipeline(PipelineTab::Transfers));
+                },
+            ));
         }
         list.extend(setup);
         let current = incidents.get();
@@ -416,18 +447,28 @@ pub fn overview_view() -> AnyView {
     el(
         "page-wrap overview-page",
         vec![
-            el("workspace-heading", vec![
-                h2_cls("workspace-title", vec![text("Media overview")]),
-                el("flex wrap", vec![
-                    dashboard.customize(),
-                    btn_icon("btn", IconKind::Schedule, 16, "Calendar", move || {
-                        open_workspace(app, Route::Library(LibraryTab::Schedule))
-                    }),
-                    btn_icon("btn primary", IconKind::Search, 16, "Find & Add", move || {
-                        app.open_find_add("")
-                    }),
-                ]),
-            ]),
+            el(
+                "workspace-heading",
+                vec![
+                    h2_cls("workspace-title", vec![text("Media overview")]),
+                    el(
+                        "flex wrap",
+                        vec![
+                            dashboard.customize(),
+                            btn_icon("btn", IconKind::Schedule, 16, "Calendar", move || {
+                                open_workspace(app, Route::Library(LibraryTab::Schedule))
+                            }),
+                            btn_icon(
+                                "btn primary",
+                                IconKind::Search,
+                                16,
+                                "Find & Add",
+                                move || app.open_find_add(""),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
             el("overview-attention", vec![banners, incident_rows]),
             dashboard.editor(app),
             dashboard.grid(move |widget| match widget {
@@ -437,27 +478,42 @@ pub fn overview_view() -> AnyView {
                     if !app.module_active("bt-external") && !app.module_active("usenet") {
                         return empty();
                     }
-                    let (active, detail) = transfers.get().map_or_else(unavailable, |(n, a, d, u)| (
-                        format!("{a} / {n}"),
-                        format!("↓ {} · ↑ {}", fmt_speed(d), fmt_speed(u)),
-                    ));
+                    let (active, detail) =
+                        transfers.get().map_or_else(unavailable, |(n, a, d, u)| {
+                            (
+                                format!("{a} / {n}"),
+                                format!("↓ {} · ↑ {}", fmt_speed(d), fmt_speed(u)),
+                            )
+                        });
                     summary_item(
-                        IconKind::Pipeline, widget.label(), active, detail,
-                        btn("btn ghost", "View transfers", move || open_workspace(app, Route::Pipeline(PipelineTab::Transfers))),
+                        IconKind::Pipeline,
+                        widget.label(),
+                        active,
+                        detail,
+                        btn("btn ghost", "View transfers", move || {
+                            open_workspace(app, Route::Pipeline(PipelineTab::Transfers))
+                        }),
                     )
                 }),
                 Widget::Playing => now_playing(app),
                 Widget::Calendar => super::schedule::overview_calendar(app),
                 Widget::Find => find_and_add(app),
-                Widget::Services => el("card", vec![
-                    h3_t("card-title", widget.label().into()),
-                    crate::shell::services::details(app),
-                ]),
+                Widget::Services => el(
+                    "card",
+                    vec![
+                        h3_t("card-title", widget.label().into()),
+                        crate::shell::services::details(app),
+                    ],
+                ),
                 Widget::Events => event_viewer(app),
             }),
-            el("overview-tools", vec![
-                disclosure("System health and migration checks", readiness_card),
-            ]),
+            el(
+                "overview-tools",
+                vec![disclosure(
+                    "System health and migration checks",
+                    readiness_card,
+                )],
+            ),
         ],
     )
 }
@@ -486,11 +542,19 @@ fn library_card(app: AppState) -> AnyView {
     }));
     dyn_v(move || {
         let (titles, detail) = library.get().map_or_else(unavailable, |(n, t, m)| {
-            (n.to_string(), crate::api::sbuf!(t, " series · ", m, " movies"))
+            (
+                n.to_string(),
+                crate::api::sbuf!(t, " series · ", m, " movies"),
+            )
         });
         summary_item(
-            IconKind::Library, Widget::Library.label(), titles, detail,
-            btn("btn ghost", "Browse library", move || open_workspace(app, Route::Library(LibraryTab::All))),
+            IconKind::Library,
+            Widget::Library.label(),
+            titles,
+            detail,
+            btn("btn ghost", "Browse library", move || {
+                open_workspace(app, Route::Library(LibraryTab::All))
+            }),
         )
     })
 }
@@ -507,11 +571,14 @@ fn continue_watching(app: AppState) -> AnyView {
             resume.set(Value::Null);
             return;
         }
-        load("/media/resume", Box::new(move |res| {
-            if resume_read.try_get_untracked() == Some(epoch) {
-                resume.set(res.unwrap_or_default());
-            }
-        }));
+        load(
+            "/media/resume",
+            Box::new(move |res| {
+                if resume_read.try_get_untracked() == Some(epoch) {
+                    resume.set(res.unwrap_or_default());
+                }
+            }),
+        );
     }));
     dyn_v(move || {
         let data = resume.get();
@@ -524,19 +591,27 @@ fn continue_watching(app: AppState) -> AnyView {
                 continue;
             }
             let position = crate::api::fmt_duration(secs);
-            entries.push(view! {
-                <button type="button" class="resume-title" data-play="" data-file=file>
-                    {icon(IconKind::Play, 18)}
-                    <span><strong class="sensitive-text">{name}</strong>
-                    <span class="field-hint">{format!("Resume at {position}")}</span></span>
-                </button>
-            }.into_any());
+            entries.push(
+                view! {
+                    <button type="button" class="resume-title" data-play="" data-file=file>
+                        {icon(IconKind::Play, 18)}
+                        <span><strong class="sensitive-text">{name}</strong>
+                        <span class="field-hint">{format!("Resume at {position}")}</span></span>
+                    </button>
+                }
+                .into_any(),
+            );
         }
-        if entries.is_empty() { return empty(); }
-        section("home-shelf", vec![
-            h3_t("card-title", "Continue watching".into()),
-            el("resume-grid", entries),
-        ])
+        if entries.is_empty() {
+            return empty();
+        }
+        section(
+            "home-shelf",
+            vec![
+                h3_t("card-title", "Continue watching".into()),
+                el("resume-grid", entries),
+            ],
+        )
     })
 }
 
@@ -565,18 +640,26 @@ fn now_playing(app: AppState) -> AnyView {
             (s.len().to_string(), "Plex sessions".to_string())
         });
         let summary = summary_item(
-            IconKind::Play, Widget::Playing.label(), playing, detail,
-            btn("btn ghost", "Open Plex", move || open_workspace(app, Route::Ops(OpsTab::Plex))),
+            IconKind::Play,
+            Widget::Playing.label(),
+            playing,
+            detail,
+            btn("btn ghost", "Open Plex", move || {
+                open_workspace(app, Route::Ops(OpsTab::Plex))
+            }),
         );
         let mut cards = vec![summary];
         for session in sessions.unwrap_or_default() {
             let title = s_field(&session, &["title", "grandparent_title"]);
             let user = s_field(&session, &["user", "username"]);
             let state = s_field(&session, &["state", "player_state"]);
-            cards.push(el("subbox sensitive-text", vec![
-                div_t("fw-600", title.into()),
-                div_t("field-hint", format!("{user} · {state}")),
-            ]));
+            cards.push(el(
+                "subbox sensitive-text",
+                vec![
+                    div_t("fw-600", title.into()),
+                    div_t("field-hint", format!("{user} · {state}")),
+                ],
+            ));
         }
         el("stack", cards)
     })
@@ -647,7 +730,21 @@ pub(super) fn event_viewer(app: AppState) -> AnyView {
                                         "Pause Feed".to_string()
                                     }
                                 },
-                                move || frozen.update(|snapshot| *snapshot=if snapshot.is_some(){None}else{Some(app.events.get_untracked().into_iter().take(80).collect())}),
+                                move || {
+                                    frozen.update(|snapshot| {
+                                        *snapshot = if snapshot.is_some() {
+                                            None
+                                        } else {
+                                            Some(
+                                                app.events
+                                                    .get_untracked()
+                                                    .into_iter()
+                                                    .take(80)
+                                                    .collect(),
+                                            )
+                                        }
+                                    })
+                                },
                             ),
                         ],
                     ),
@@ -657,7 +754,9 @@ pub(super) fn event_viewer(app: AppState) -> AnyView {
                 "event-feed",
                 vec![dyn_v(move || {
                     let filt = ev_filter.get();
-                    let list: Vec<Value> = frozen.get().unwrap_or_else(||app.events.get().into_iter().take(80).collect())
+                    let list: Vec<Value> = frozen
+                        .get()
+                        .unwrap_or_else(|| app.events.get().into_iter().take(80).collect())
                         .into_iter()
                         .filter(|e| {
                             if filt == "all" {

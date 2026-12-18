@@ -689,7 +689,8 @@ pub fn subnav_tab(
             on:click=move |_| on_click()>
             {label}
         </button>
-    }.into_any()
+    }
+    .into_any()
 }
 
 pub struct InputCfg {

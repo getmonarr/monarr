@@ -1,5 +1,3 @@
-#![cfg(feature = "guardian")]
-
 use super::{test_monarr_config, TempDirGuard};
 use crate::runtime::*;
 use async_trait::async_trait;

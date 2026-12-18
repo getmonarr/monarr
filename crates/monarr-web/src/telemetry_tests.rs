@@ -117,9 +117,11 @@ impl ControlPlane for MockTelemetryControl {
 }
 
 fn test_state(auth_token: Option<&str>, control: Arc<MockTelemetryControl>) -> WebAppState {
-    let mut cfg = WebConfig::default();
-    cfg.auth_token = auth_token.map(|t| SecretString::new(t.to_string()));
-    cfg.auth_bypass_local_lan = false;
+    let cfg = WebConfig {
+        auth_token: auth_token.map(|t| SecretString::new(t.to_string())),
+        auth_bypass_local_lan: false,
+        ..Default::default()
+    };
     WebAppState {
         cfg,
         control,

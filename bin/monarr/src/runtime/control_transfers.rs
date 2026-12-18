@@ -949,7 +949,9 @@ impl MonarrRuntime {
         if dry_run {
             // Use the precise reviewed subset, including sibling protection. Do not
             // expose the private inode inventory or infer deletion from link counts.
-            result["files_to_remove"] = json!(report.verified_files.iter()
+            result["files_to_remove"] = json!(report
+                .verified_files
+                .iter()
                 .filter_map(|(path, _)| path.file_name().map(|n| n.to_string_lossy()))
                 .collect::<Vec<_>>());
         }
@@ -5827,7 +5829,11 @@ mod tests {
             let pub_guard = rt.media.lock_transfer_publication().await;
             let unreviewed = tokio::time::timeout(
                 Duration::from_secs(3),
-                rt.cp_control_transfer("deadbeef", TransferAction::Remove, DeletePolicy::TorrentOnly),
+                rt.cp_control_transfer(
+                    "deadbeef",
+                    TransferAction::Remove,
+                    DeletePolicy::TorrentOnly,
+                ),
             )
             .await
             .expect("unreviewed removal must be rejected without reading the target");

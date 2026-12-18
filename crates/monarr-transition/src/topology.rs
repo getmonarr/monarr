@@ -697,6 +697,133 @@ pub(crate) fn ownership_keys(path: &Path) -> Vec<PathBuf> {
     keys
 }
 
+pub fn translate_container_path(
+    raw: &Path,
+    mounts: &[MountMapping],
+    remote_mappings: &[HarvestedRemotePathMapping],
+) -> PathBuf {
+    // 1. Find longest-prefix remote path mapping against unmodified `raw`.
+    let mut best_rm: Option<&HarvestedRemotePathMapping> = None;
+    let mut best_rm_len = 0usize;
+    for rm in remote_mappings {
+        if rm.remote_path.as_os_str().is_empty() || rm.remote_path.as_os_str() == "/" {
+            continue;
+        }
+        if raw.starts_with(&rm.remote_path) {
+            let len = rm.remote_path.as_os_str().len();
+            if len > best_rm_len {
+                best_rm_len = len;
+                best_rm = Some(rm);
+            }
+        }
+    }
+    let candidate = if let Some(rm) = best_rm {
+        if let Ok(rel) = raw.strip_prefix(&rm.remote_path) {
+            if rel.as_os_str().is_empty() {
+                rm.local_path.clone()
+            } else {
+                rm.local_path.join(rel)
+            }
+        } else {
+            raw.to_path_buf()
+        }
+    } else {
+        raw.to_path_buf()
+    };
+
+    // 2. Apply longest-prefix container-to-host Docker mount mapping.
+    translate_with_mounts_only(&candidate, mounts).unwrap_or(candidate)
+}
+
+fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists() {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn check_hardlink_pair(domain: &str, dl: &Path, lib: &Path) -> HardlinkCheck {
+    let Some(dl_existing) = nearest_existing_ancestor(dl) else {
+        return HardlinkCheck {
+            domain: domain.to_string(),
+            download_path: dl.to_path_buf(),
+            library_path: lib.to_path_buf(),
+            status: HardlinkStatus::PathUnreachable,
+            download_dev: None,
+            library_dev: None,
+            fix_hint: Some(format!(
+                "Ensure '{}' exists or is mounted into Monarr",
+                dl.display()
+            )),
+        };
+    };
+    let Some(lib_existing) = nearest_existing_ancestor(lib) else {
+        return HardlinkCheck {
+            domain: domain.to_string(),
+            download_path: dl.to_path_buf(),
+            library_path: lib.to_path_buf(),
+            status: HardlinkStatus::PathUnreachable,
+            download_dev: None,
+            library_dev: None,
+            fix_hint: Some(format!(
+                "Ensure '{}' exists or is mounted into Monarr",
+                lib.display()
+            )),
+        };
+    };
+
+    let dl_dev = StorageEngine::inspect_file(&dl_existing)
+        .ok()
+        .map(|f| f.dev);
+    let lib_dev = StorageEngine::inspect_file(&lib_existing)
+        .ok()
+        .map(|f| f.dev);
+
+    match StorageEngine::same_filesystem(&dl_existing, &lib_existing) {
+        Ok(true) => HardlinkCheck {
+            domain: domain.to_string(),
+            download_path: dl.to_path_buf(),
+            library_path: lib.to_path_buf(),
+            status: HardlinkStatus::VerifiedSameFs,
+            download_dev: dl_dev,
+            library_dev: lib_dev,
+            fix_hint: None,
+        },
+        Ok(false) => HardlinkCheck {
+            domain: domain.to_string(),
+            download_path: dl.to_path_buf(),
+            library_path: lib.to_path_buf(),
+            status: HardlinkStatus::CrossFilesystemCopy,
+            download_dev: dl_dev,
+            library_dev: lib_dev,
+            fix_hint: Some(format!(
+                "Mount a shared parent volume containing both '{}' and '{}' (e.g. -v /data:/data) so atomic hardlinks work instead of slow copies",
+                dl.display(),
+                lib.display()
+            )),
+        },
+        Err(_) => HardlinkCheck {
+            domain: domain.to_string(),
+            download_path: dl.to_path_buf(),
+            library_path: lib.to_path_buf(),
+            status: HardlinkStatus::PathUnreachable,
+            download_dev: dl_dev,
+            library_dev: lib_dev,
+            fix_hint: Some("Check filesystem permissions on download and library paths".into()),
+        },
+    }
+}
+
+fn push_unique(vec: &mut Vec<PathBuf>, val: PathBuf) {
+    if !val.as_os_str().is_empty() && !vec.contains(&val) {
+        vec.push(val);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1318,132 +1445,5 @@ mod tests {
             &mapping("qbittorrent", "qbittorrent"),
             &apps
         ));
-    }
-}
-
-pub fn translate_container_path(
-    raw: &Path,
-    mounts: &[MountMapping],
-    remote_mappings: &[HarvestedRemotePathMapping],
-) -> PathBuf {
-    // 1. Find longest-prefix remote path mapping against unmodified `raw`.
-    let mut best_rm: Option<&HarvestedRemotePathMapping> = None;
-    let mut best_rm_len = 0usize;
-    for rm in remote_mappings {
-        if rm.remote_path.as_os_str().is_empty() || rm.remote_path.as_os_str() == "/" {
-            continue;
-        }
-        if raw.starts_with(&rm.remote_path) {
-            let len = rm.remote_path.as_os_str().len();
-            if len > best_rm_len {
-                best_rm_len = len;
-                best_rm = Some(rm);
-            }
-        }
-    }
-    let candidate = if let Some(rm) = best_rm {
-        if let Ok(rel) = raw.strip_prefix(&rm.remote_path) {
-            if rel.as_os_str().is_empty() {
-                rm.local_path.clone()
-            } else {
-                rm.local_path.join(rel)
-            }
-        } else {
-            raw.to_path_buf()
-        }
-    } else {
-        raw.to_path_buf()
-    };
-
-    // 2. Apply longest-prefix container-to-host Docker mount mapping.
-    translate_with_mounts_only(&candidate, mounts).unwrap_or(candidate)
-}
-
-fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
-        cur = p.parent();
-    }
-    None
-}
-
-fn check_hardlink_pair(domain: &str, dl: &Path, lib: &Path) -> HardlinkCheck {
-    let Some(dl_existing) = nearest_existing_ancestor(dl) else {
-        return HardlinkCheck {
-            domain: domain.to_string(),
-            download_path: dl.to_path_buf(),
-            library_path: lib.to_path_buf(),
-            status: HardlinkStatus::PathUnreachable,
-            download_dev: None,
-            library_dev: None,
-            fix_hint: Some(format!(
-                "Ensure '{}' exists or is mounted into Monarr",
-                dl.display()
-            )),
-        };
-    };
-    let Some(lib_existing) = nearest_existing_ancestor(lib) else {
-        return HardlinkCheck {
-            domain: domain.to_string(),
-            download_path: dl.to_path_buf(),
-            library_path: lib.to_path_buf(),
-            status: HardlinkStatus::PathUnreachable,
-            download_dev: None,
-            library_dev: None,
-            fix_hint: Some(format!(
-                "Ensure '{}' exists or is mounted into Monarr",
-                lib.display()
-            )),
-        };
-    };
-
-    let dl_dev = StorageEngine::inspect_file(&dl_existing)
-        .ok()
-        .map(|f| f.dev);
-    let lib_dev = StorageEngine::inspect_file(&lib_existing)
-        .ok()
-        .map(|f| f.dev);
-
-    match StorageEngine::same_filesystem(&dl_existing, &lib_existing) {
-        Ok(true) => HardlinkCheck {
-            domain: domain.to_string(),
-            download_path: dl.to_path_buf(),
-            library_path: lib.to_path_buf(),
-            status: HardlinkStatus::VerifiedSameFs,
-            download_dev: dl_dev,
-            library_dev: lib_dev,
-            fix_hint: None,
-        },
-        Ok(false) => HardlinkCheck {
-            domain: domain.to_string(),
-            download_path: dl.to_path_buf(),
-            library_path: lib.to_path_buf(),
-            status: HardlinkStatus::CrossFilesystemCopy,
-            download_dev: dl_dev,
-            library_dev: lib_dev,
-            fix_hint: Some(format!(
-                "Mount a shared parent volume containing both '{}' and '{}' (e.g. -v /data:/data) so atomic hardlinks work instead of slow copies",
-                dl.display(),
-                lib.display()
-            )),
-        },
-        Err(_) => HardlinkCheck {
-            domain: domain.to_string(),
-            download_path: dl.to_path_buf(),
-            library_path: lib.to_path_buf(),
-            status: HardlinkStatus::PathUnreachable,
-            download_dev: dl_dev,
-            library_dev: lib_dev,
-            fix_hint: Some("Check filesystem permissions on download and library paths".into()),
-        },
-    }
-}
-
-fn push_unique(vec: &mut Vec<PathBuf>, val: PathBuf) {
-    if !val.as_os_str().is_empty() && !vec.contains(&val) {
-        vec.push(val);
     }
 }

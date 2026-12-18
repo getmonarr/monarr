@@ -176,9 +176,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn validate_scoped_ident(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw == raw.trim()
-        && !raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    !raw.is_empty() && raw == raw.trim() && !raw.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn validate_scoped_local_stop_params(
@@ -942,9 +940,7 @@ impl Database {
                 "scoped plex section snapshot is missing".into(),
             ));
         };
-        if sec_snap.section_key != section_key
-            || sec_snap.uuid.as_deref() != Some(section_uuid)
-        {
+        if sec_snap.section_key != section_key || sec_snap.uuid.as_deref() != Some(section_uuid) {
             return Err(MonarrError::Policy(
                 "scoped plex section snapshot metadata mismatch".into(),
             ));
@@ -1076,7 +1072,9 @@ impl Database {
             }
             if ev.section_key == section_key {
                 plex_observed = plex_observed.saturating_add(1);
-                from_events = Some(from_events.map_or(ev.viewed_at_epoch, |prev| prev.max(ev.viewed_at_epoch)));
+                from_events = Some(
+                    from_events.map_or(ev.viewed_at_epoch, |prev| prev.max(ev.viewed_at_epoch)),
+                );
             }
         }
         let from_per_library = if !parsed.events.is_empty() && !has_foreign_events {
@@ -1105,12 +1103,7 @@ impl Database {
         section_uuid: &str,
         local_profile: &str,
     ) -> Result<ScopedCombinedHistorySnapshot> {
-        validate_scoped_local_stop_params(
-            server_scope,
-            section_key,
-            section_uuid,
-            local_profile,
-        )?;
+        validate_scoped_local_stop_params(server_scope, section_key, section_uuid, local_profile)?;
         if !validate_scoped_ident(account_scope) {
             return Err(MonarrError::Policy(
                 "invalid scoped combined history query parameters".into(),
@@ -1165,12 +1158,7 @@ impl Database {
         section_uuid: &str,
         local_profile: &str,
     ) -> Result<u64> {
-        validate_scoped_local_stop_params(
-            server_scope,
-            section_key,
-            section_uuid,
-            local_profile,
-        )?;
+        validate_scoped_local_stop_params(server_scope, section_key, section_uuid, local_profile)?;
 
         let server_scope = server_scope.to_string();
         let section_key = section_key.to_string();
@@ -1948,7 +1936,7 @@ mod tests {
                 section_key: "2".into(),
                 item_type: "movie".into(),
                 parent_rating_key: None,
-                title: format!("Zeta {:04}", i),
+                title: format!("Zeta {i:04}"),
                 year: Some(2024),
                 catalog_item_id: if i % 2 == 0 {
                     Some("sonarr:page".into())
@@ -1973,7 +1961,7 @@ mod tests {
                 section_key: "2".into(),
                 item_type: "movie".into(),
                 parent_rating_key: None,
-                title: format!("Zeta Hidden {:04}", i),
+                title: format!("Zeta Hidden {i:04}"),
                 year: Some(2024),
                 catalog_item_id: Some(" whisparr:page ".into()),
                 catalog_node_id: None,
@@ -2060,7 +2048,8 @@ mod tests {
         let cat_id = cat_id.to_string();
         let kind = kind.to_string();
         let file_id = file_id.to_string();
-        let event_owned = event_id.map(|(eid, prof, is_stop)| (eid.to_string(), prof.to_string(), is_stop));
+        let event_owned =
+            event_id.map(|(eid, prof, is_stop)| (eid.to_string(), prof.to_string(), is_stop));
         let now_str = Utc::now().to_rfc3339();
         db.with_conn(move |conn| {
             conn.execute(
@@ -2135,8 +2124,15 @@ mod tests {
     async fn scoped_local_stop_count_same_ids() {
         let db = Database::open_in_memory().unwrap();
         let now = Utc::now();
-        setup_scoped_stop_fixture(&db, "machine:srv-1", "1", "sec-uuid-1", &["rk-1", "rk-2"], now)
-            .await;
+        setup_scoped_stop_fixture(
+            &db,
+            "machine:srv-1",
+            "1",
+            "sec-uuid-1",
+            &["rk-1", "rk-2"],
+            now,
+        )
+        .await;
 
         seed_catalog_file_and_stop(
             &db,
@@ -2299,8 +2295,15 @@ mod tests {
     async fn scoped_local_stop_count_partial_coverage() {
         let db = Database::open_in_memory().unwrap();
         let now = Utc::now();
-        setup_scoped_stop_fixture(&db, "machine:srv-1", "1", "sec-uuid-1", &["rk-1", "rk-2"], now)
-            .await;
+        setup_scoped_stop_fixture(
+            &db,
+            "machine:srv-1",
+            "1",
+            "sec-uuid-1",
+            &["rk-1", "rk-2"],
+            now,
+        )
+        .await;
 
         seed_catalog_file_and_stop(
             &db,
@@ -2420,7 +2423,10 @@ mod tests {
 
         db.with_conn(|conn| {
             assert!(conn
-                .execute("INSERT INTO local_playback_stops (event_id) VALUES (NULL)", [])
+                .execute(
+                    "INSERT INTO local_playback_stops (event_id) VALUES (NULL)",
+                    []
+                )
                 .is_err());
             assert!(conn
                 .execute(

@@ -1028,9 +1028,11 @@ mod tests {
         addr
     }
 
+    type SeenQbitRequest = (String, String, Option<String>);
+
     async fn spawn_qbit_v52_bearer_stub(
         expected_key: &'static str,
-        seen_requests: Arc<Mutex<Vec<(String, String, Option<String>)>>>,
+        seen_requests: Arc<Mutex<Vec<SeenQbitRequest>>>,
         hit_count: Arc<AtomicUsize>,
     ) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

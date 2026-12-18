@@ -141,7 +141,7 @@ impl McpServer {
         if let Some(mut confirmation) = pending {
             if result["review_digest"] != args["review_digest"]
                 || result["policy_digest"] != args["policy_digest"]
-                || !result["would_prune"].as_u64().is_some_and(|n| n > 0)
+                || result["would_prune"].as_u64().is_none_or(|n| n == 0)
             {
                 return Err(held());
             }

@@ -271,8 +271,7 @@ mod tests {
         list_id: &str,
         kind: &str,
         provider: &str,
-        enabled: bool,
-        enable_auto_add: bool,
+        (enabled, enable_auto_add): (bool, bool),
         config_json: serde_json::Value,
         updated_at: DateTime<Utc>,
     ) {
@@ -392,8 +391,7 @@ mod tests {
             &movie_list_id,
             "movie",
             "plex_watchlist",
-            true,
-            false,
+            (true, false),
             json!({ "request_user_id": user.id }),
             list_updated_at,
         )
@@ -414,8 +412,7 @@ mod tests {
             &tv_list_id,
             "tv",
             "plex_watchlist",
-            true,
-            false,
+            (true, false),
             json!({ "request_user_id": user.id }),
             list_updated_at,
         )
@@ -558,8 +555,7 @@ mod tests {
             &list_id,
             "movie",
             "plex_watchlist",
-            true,
-            false,
+            (true, false),
             json!({ "request_user_id": user.id }),
             list_updated_at,
         )
@@ -640,8 +636,7 @@ mod tests {
             &list_id,
             "movie",
             "plex_watchlist",
-            true,
-            false,
+            (true, false),
             json!({ "request_user_id": user.id }),
             list_updated_at,
         )
@@ -905,8 +900,7 @@ mod tests {
             &any_list_id,
             "any",
             "plex_watchlist",
-            true,
-            false,
+            (true, false),
             json!({ "request_user_id": user.id }),
             list_updated_at,
         )
@@ -1044,8 +1038,7 @@ mod tests {
             &fixed_movie_list_id,
             "movie",
             "plex_watchlist",
-            true,
-            false,
+            (true, false),
             json!({ "request_user_id": user.id }),
             list_updated_at,
         )
@@ -1078,8 +1071,7 @@ mod tests {
             &non_plex_any_list_id,
             "any",
             "trakt",
-            true,
-            false,
+            (true, false),
             json!({ "request_user_id": user.id }),
             list_updated_at,
         )

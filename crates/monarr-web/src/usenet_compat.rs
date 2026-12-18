@@ -628,21 +628,21 @@ fn derive_compat_telemetry_from_native(
     let manual_paused = native
         .get("manual_paused")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
+        .unwrap_or(
             matches!(
                 raw_state,
                 Some("manual_paused" | "manual_and_scheduled_paused")
-            ) || matches!(raw_source, Some("manual" | "both"))
-        });
+            ) || matches!(raw_source, Some("manual" | "both")),
+        );
     let scheduled_paused = native
         .get("scheduled_paused")
         .and_then(Value::as_bool)
-        .unwrap_or_else(|| {
+        .unwrap_or(
             matches!(
                 raw_state,
                 Some("scheduled_paused" | "manual_and_scheduled_paused")
-            ) || matches!(raw_source, Some("schedule" | "both"))
-        });
+            ) || matches!(raw_source, Some("schedule" | "both")),
+        );
 
     let (pause_state, pause_source) = match (manual_paused, scheduled_paused) {
         (false, false) => ("active", "none"),
@@ -5457,8 +5457,13 @@ mod tests {
         assert_eq!(status, BAD);
         assert!(lim_bad["error"].is_string());
 
-        for invalid in [json!({}), json!({"bytes_per_second": -1}), json!({"bytes_per_second": 0.5})] {
-            let (status, _, _) = send(auth_req(Method::PUT, "/api/v1/usenet/limits", invalid)).await;
+        for invalid in [
+            json!({}),
+            json!({"bytes_per_second": -1}),
+            json!({"bytes_per_second": 0.5}),
+        ] {
+            let (status, _, _) =
+                send(auth_req(Method::PUT, "/api/v1/usenet/limits", invalid)).await;
             assert_eq!(status, BAD);
         }
 

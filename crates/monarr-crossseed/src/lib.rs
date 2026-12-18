@@ -4256,8 +4256,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(state_after_defer.last_status, "pending");
-        let cursor=store::search_eligibility(&db,now,Some(14*86400),3*86400).await.unwrap();
-        assert_eq!(cursor["preview_deferred"],1);
+        let cursor = store::search_eligibility(&db, now, Some(14 * 86400), 3 * 86400)
+            .await
+            .unwrap();
+        assert_eq!(cursor["preview_deferred"], 1);
         assert!(state_after_defer.last_searched_at.is_none());
 
         // 2. Now allow search to succeed -> matches candidate and advances the preview cursor only.
@@ -4283,16 +4285,30 @@ mod tests {
             .unwrap();
         assert_eq!(state_after_ok.last_status, "pending");
         assert!(state_after_ok.last_searched_at.is_none());
-        assert_eq!(rep2.injected_count,0);
+        assert_eq!(rep2.injected_count, 0);
         assert!(!dir.path().join("xseed").exists());
-        assert_eq!(store::get_crossseed_summary_counts(&db).await.unwrap().total_matched,0);
-        let cursor=store::search_eligibility(&db,Utc::now(),Some(14*86400),3*86400).await.unwrap();
-        assert_eq!(cursor["due_live"],1);
-        assert_eq!(cursor["due_preview"],0);
-        assert_eq!(cursor["age_excluded"],1);
+        assert_eq!(
+            store::get_crossseed_summary_counts(&db)
+                .await
+                .unwrap()
+                .total_matched,
+            0
+        );
+        let cursor = store::search_eligibility(&db, Utc::now(), Some(14 * 86400), 3 * 86400)
+            .await
+            .unwrap();
+        assert_eq!(cursor["due_live"], 1);
+        assert_eq!(cursor["due_preview"], 0);
+        assert_eq!(cursor["age_excluded"], 1);
         {
-            let _guard=engine.batch_lock.lock().await;
-            assert!(run_proactive_search(&engine, CrossSeedSearchRequest::default(), CancellationToken::new()).await.is_err());
+            let _guard = engine.batch_lock.lock().await;
+            assert!(run_proactive_search(
+                &engine,
+                CrossSeedSearchRequest::default(),
+                CancellationToken::new()
+            )
+            .await
+            .is_err());
         }
 
         // 3. Re-running immediately skips tx:aaaa due to exclude_recent_search_secs cooldown!
@@ -4329,14 +4345,20 @@ mod tests {
         assert_eq!(rss2.fetched_count, 0);
 
         // Apply the exact previously verified candidate without another query or metadata fetch.
-        let preview=engine.runtime_status().await.reviewed.pop().unwrap();
-        let before=queries_seen.lock().await.len();
-        let added=engine.apply_reviewed_candidate(&preview.id).await.unwrap();
+        let preview = engine.runtime_status().await.reviewed.pop().unwrap();
+        let before = queries_seen.lock().await.len();
+        let added = engine.apply_reviewed_candidate(&preview.id).await.unwrap();
         assert!(added.injected);
         assert!(engine.apply_reviewed_candidate(&preview.id).await.is_err());
-        assert_eq!(queries_seen.lock().await.len(),before);
-        assert_eq!(downloads.load(Ordering::SeqCst),1);
-        assert_eq!(store::get_crossseed_summary_counts(&db).await.unwrap().injected_count,1);
+        assert_eq!(queries_seen.lock().await.len(), before);
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store::get_crossseed_summary_counts(&db)
+                .await
+                .unwrap()
+                .injected_count,
+            1
+        );
     }
 
     #[tokio::test]

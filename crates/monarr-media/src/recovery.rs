@@ -534,7 +534,6 @@ mod tests {
                     verified_bytes: e02_bytes.len() as u64,
                     progress: 1.0,
                     priority: e02_priority,
-                    ..Default::default()
                 },
             ],
             ..Default::default()

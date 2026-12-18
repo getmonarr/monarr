@@ -2128,7 +2128,10 @@ async fn home_resume_handler(
         Err(resp) => return resp,
     };
     let mut response = build_resume_items_response(&srv, profile, Some(6)).await;
-    response.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("private, no-store"));
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
     response
 }
 
@@ -4293,14 +4296,24 @@ mod tests {
         assert!((p1_json["position_secs"].as_f64().unwrap() - 120.5).abs() < 1e-6);
         assert_eq!(p1_json["completed"], false);
 
-        let home = app.clone().oneshot(with_loopback(
-            Request::builder().uri("/resume").body(Body::empty()).unwrap(),
-        )).await.unwrap();
+        let home = app
+            .clone()
+            .oneshot(with_loopback(
+                Request::builder()
+                    .uri("/resume")
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
         assert_eq!(home.status(), StatusCode::OK);
         assert_eq!(home.headers()[header::CACHE_CONTROL], "private, no-store");
         let shelf: serde_json::Value = serde_json::from_slice(
-            &axum::body::to_bytes(home.into_body(), 16 * 1024).await.unwrap()
-        ).unwrap();
+            &axum::body::to_bytes(home.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(shelf["Items"][0]["Id"], "mf2");
         assert_eq!(shelf["Items"].as_array().unwrap().len(), 2);
 

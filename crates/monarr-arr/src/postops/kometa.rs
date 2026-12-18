@@ -392,8 +392,12 @@ pub mod db {
     }
 
     /// Import the whole set atomically. A slug or same-name collision must never mutate an existing rule.
-    pub async fn save_rules(db:&Database,rules:&[KometaRuleRow],create_only:bool)->Result<()> {
-        let rules=rules.to_vec();
+    pub async fn save_rules(
+        db: &Database,
+        rules: &[KometaRuleRow],
+        create_only: bool,
+    ) -> Result<()> {
+        let rules = rules.to_vec();
         db.with_conn(move |conn| {
             let tx=conn.transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e|MonarrError::Database(e.to_string()))?;
@@ -1529,7 +1533,7 @@ pub mod rules {
             let Some(key) = k.as_str() else {
                 continue;
             };
-            let before=preds.len();
+            let before = preds.len();
             let key_lc = key.trim().to_ascii_lowercase();
             match key_lc.as_str() {
                 "all" => {
@@ -1697,9 +1701,15 @@ pub mod rules {
                 }
                 _ => {}
             }
-            if preds.len()==before {return Err(MonarrError::Parse(format!("Unsupported or incomplete filter '{key}'")));}
+            if preds.len() == before {
+                return Err(MonarrError::Parse(format!(
+                    "Unsupported or incomplete filter '{key}'"
+                )));
+            }
         }
-        if preds.is_empty() {return Err(MonarrError::Parse("Add at least one filter".into()));}
+        if preds.is_empty() {
+            return Err(MonarrError::Parse("Add at least one filter".into()));
+        }
         if preds.len() == 1 {
             Ok(preds.remove(0))
         } else {
@@ -2186,44 +2196,73 @@ pub mod rules {
                 "collection '{col_name}': Jinja/template directives are ignored; defaulting to smart_filter"
             ));
         }
-        if map.get("all_items").and_then(YamlValue::as_bool)==Some(true) {
+        if map.get("all_items").and_then(YamlValue::as_bool) == Some(true) {
             return Ok(("smart_filter".to_string(), json!({"all_items":true})));
         }
-        Err(MonarrError::Parse(format!("Collection '{col_name}' needs a filter or all_items: true")))
+        Err(MonarrError::Parse(format!(
+            "Collection '{col_name}' needs a filter or all_items: true"
+        )))
     }
 
     /// None means the caller deliberately selected all items of the target kind.
-    pub fn checked_filter(config:&Value)->Result<Option<SmartFilterExpr>> {
-        fn complete(expr:&SmartFilterExpr)->bool {
+    pub fn checked_filter(config: &Value) -> Result<Option<SmartFilterExpr>> {
+        fn complete(expr: &SmartFilterExpr) -> bool {
             match expr {
-                SmartFilterExpr::All(items)|SmartFilterExpr::Any(items)=> !items.is_empty() && items.iter().all(complete),
-                SmartFilterExpr::Not(child)=>complete(child),
-                SmartFilterExpr::Predicate(FilterPredicate::YearBetween{min,max})=> min<=max && *min>0,
-                SmartFilterExpr::Predicate(FilterPredicate::YearEq{value}|FilterPredicate::YearGte{value}|FilterPredicate::YearLte{value})=>*value>0,
-                SmartFilterExpr::Predicate(p)=>serde_json::to_value(p).ok().is_some_and(|value| {
-                    value.get("value").and_then(Value::as_str).is_none_or(|v| !v.trim().is_empty())
-                }),
+                SmartFilterExpr::All(items) | SmartFilterExpr::Any(items) => {
+                    !items.is_empty() && items.iter().all(complete)
+                }
+                SmartFilterExpr::Not(child) => complete(child),
+                SmartFilterExpr::Predicate(FilterPredicate::YearBetween { min, max }) => {
+                    min <= max && *min > 0
+                }
+                SmartFilterExpr::Predicate(
+                    FilterPredicate::YearEq { value }
+                    | FilterPredicate::YearGte { value }
+                    | FilterPredicate::YearLte { value },
+                ) => *value > 0,
+                SmartFilterExpr::Predicate(p) => {
+                    serde_json::to_value(p).ok().is_some_and(|value| {
+                        value
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .is_none_or(|v| !v.trim().is_empty())
+                    })
+                }
             }
         }
-        let all=config.get("all_items").and_then(Value::as_bool)==Some(true);
-        if all && config.get("smart_filter").is_none(){return Ok(None);}
-        let expr=config.get("smart_filter").and_then(|v| serde_json::from_value::<SmartFilterExpr>(v.clone()).ok());
+        let all = config.get("all_items").and_then(Value::as_bool) == Some(true);
+        if all && config.get("smart_filter").is_none() {
+            return Ok(None);
+        }
+        let expr = config
+            .get("smart_filter")
+            .and_then(|v| serde_json::from_value::<SmartFilterExpr>(v.clone()).ok());
         if all || !expr.as_ref().is_some_and(complete) {
-            return Err(MonarrError::Parse("Choose a valid filter or explicitly select all titles.".into()));
+            return Err(MonarrError::Parse(
+                "Choose a valid filter or explicitly select all titles.".into(),
+            ));
         }
         Ok(expr)
     }
 
-    pub fn validate_rule(rule:&KometaRuleRow)->Result<()> {
-        if rule.name.trim().is_empty() || !matches!(rule.rule_kind.as_str(),"collection"|"overlay") ||
-            !matches!(rule.media_kind.as_str(),"movie"|"tv"|"channel_feed") {
-            return Err(MonarrError::Parse("Specify a name, rule type and supported library.".into()));
+    pub fn validate_rule(rule: &KometaRuleRow) -> Result<()> {
+        if rule.name.trim().is_empty()
+            || !matches!(rule.rule_kind.as_str(), "collection" | "overlay")
+            || !matches!(rule.media_kind.as_str(), "movie" | "tv" | "channel_feed")
+        {
+            return Err(MonarrError::Parse(
+                "Specify a name, rule type and supported library.".into(),
+            ));
         }
-        if let Some(schedule)=&rule.schedule_cron {KometaSchedule::parse(schedule)?;}
-        if rule.builder_type=="smart_filter" || rule.rule_kind=="overlay" {
+        if let Some(schedule) = &rule.schedule_cron {
+            KometaSchedule::parse(schedule)?;
+        }
+        if rule.builder_type == "smart_filter" || rule.rule_kind == "overlay" {
             checked_filter(&rule.builder_config_json)?;
         }
-        if rule.rule_kind=="overlay" {super::overlays::selected_style(&rule.overlay_style_json)?;}
+        if rule.rule_kind == "overlay" {
+            super::overlays::selected_style(&rule.overlay_style_json)?;
+        }
         Ok(())
     }
 
@@ -4106,19 +4145,28 @@ pub mod overlays {
 
     /// Missing badge switches are off for operator and scheduled requests. Reject
     /// malformed switches instead of substituting the compositor's all-on defaults.
-    pub fn selected_style(raw:&Value)->Result<OverlayStyleConfig>{
-        let mut style:OverlayStyleConfig=serde_json::from_value(raw.clone())
-            .map_err(|e|MonarrError::Parse(format!("Invalid poster style: {e}")))?;
-        let on=|k:&str|raw.get(k).and_then(Value::as_bool)==Some(true);
-        style.show_resolution=on("show_resolution");
-        style.show_hdr=on("show_hdr");
-        style.show_audio=on("show_audio");
-        style.show_audio_languages=on("show_audio_languages");
-        style.show_ratings=on("show_ratings");
-        style.show_status=on("show_status");
-        style.show_top_250=on("show_top_250");
-        if !(style.show_resolution||style.show_hdr||style.show_audio||style.show_audio_languages||style.show_ratings||style.show_status||style.show_top_250){
-            return Err(MonarrError::Policy("Select at least one poster badge.".into()));
+    pub fn selected_style(raw: &Value) -> Result<OverlayStyleConfig> {
+        let mut style: OverlayStyleConfig = serde_json::from_value(raw.clone())
+            .map_err(|e| MonarrError::Parse(format!("Invalid poster style: {e}")))?;
+        let on = |k: &str| raw.get(k).and_then(Value::as_bool) == Some(true);
+        style.show_resolution = on("show_resolution");
+        style.show_hdr = on("show_hdr");
+        style.show_audio = on("show_audio");
+        style.show_audio_languages = on("show_audio_languages");
+        style.show_ratings = on("show_ratings");
+        style.show_status = on("show_status");
+        style.show_top_250 = on("show_top_250");
+        if !(style.show_resolution
+            || style.show_hdr
+            || style.show_audio
+            || style.show_audio_languages
+            || style.show_ratings
+            || style.show_status
+            || style.show_top_250)
+        {
+            return Err(MonarrError::Policy(
+                "Select at least one poster badge.".into(),
+            ));
         }
         Ok(style)
     }
@@ -4655,12 +4703,17 @@ pub mod overlays {
             self
         }
 
-        pub fn verified_original(&self,st:&KometaOverlayStateRow)->Result<Vec<u8>>{
-            let bytes=self.originals.read(&st.original_rel_path)?;
-            let ct=validate_image_magic(&bytes).ok_or_else(||MonarrError::Storage("Invalid backup image".into()))?;
-            if OverlayOriginalsStore::sanitized_rel_path(&st.plex_item_rating_key,ct)!=st.original_rel_path
-                || sha256_hex(&bytes)!=st.original_sha256 {
-                return Err(MonarrError::Storage("Original poster identity or checksum changed".into()));
+        pub fn verified_original(&self, st: &KometaOverlayStateRow) -> Result<Vec<u8>> {
+            let bytes = self.originals.read(&st.original_rel_path)?;
+            let ct = validate_image_magic(&bytes)
+                .ok_or_else(|| MonarrError::Storage("Invalid backup image".into()))?;
+            if OverlayOriginalsStore::sanitized_rel_path(&st.plex_item_rating_key, ct)
+                != st.original_rel_path
+                || sha256_hex(&bytes) != st.original_sha256
+            {
+                return Err(MonarrError::Storage(
+                    "Original poster identity or checksum changed".into(),
+                ));
             }
             Ok(bytes)
         }
@@ -4802,7 +4855,17 @@ pub mod overlays {
             style: &OverlayStyleConfig,
             dry_run: bool,
         ) -> Result<OverlayApplyResult> {
-            self.apply_reviewed_overlay(db,transport,plex_item,catalog_item,details,style,dry_run,None).await
+            self.apply_reviewed_overlay(
+                db,
+                transport,
+                plex_item,
+                catalog_item,
+                details,
+                style,
+                dry_run,
+                None,
+            )
+            .await
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -4815,7 +4878,7 @@ pub mod overlays {
             details: Option<&MediaInfoDetailsRecord>,
             style: &OverlayStyleConfig,
             dry_run: bool,
-            expected_hash:Option<&str>,
+            expected_hash: Option<&str>,
         ) -> Result<OverlayApplyResult> {
             if catalog_item.kind.is_restricted() {
                 return Err(MonarrError::NotFound(format!(
@@ -4846,7 +4909,9 @@ pub mod overlays {
                 .collect();
 
             if active_badge_texts.is_empty() {
-                return Err(MonarrError::Policy("The chosen badges have no matching metadata for this poster.".into()));
+                return Err(MonarrError::Policy(
+                    "The chosen badges have no matching metadata for this poster.".into(),
+                ));
             }
             let receipt_key = format!(
                 "kometa.overlay.receipt.{}",
@@ -4854,9 +4919,13 @@ pub mod overlays {
             );
             let existing_state = get_kometa_overlay_state(db, &plex_item.rating_key).await?;
 
-            if let Some(st)=&existing_state {
-                if st.catalog_item_id.as_deref()!=Some(catalog_item.id.as_str()) || st.plex_section_key!=plex_item.section_key {
-                    return Err(MonarrError::Policy("Poster backup belongs to a different library item.".into()));
+            if let Some(st) = &existing_state {
+                if st.catalog_item_id.as_deref() != Some(catalog_item.id.as_str())
+                    || st.plex_section_key != plex_item.section_key
+                {
+                    return Err(MonarrError::Policy(
+                        "Poster backup belongs to a different library item.".into(),
+                    ));
                 }
             }
             // Detect whether Plex poster changed externally or needs initial clean backup.
@@ -4983,7 +5052,11 @@ pub mod overlays {
                     // Safety invariant: if applied_hash is set and clean original file is missing,
                     // refuse to composite onto an already-badged Plex poster!
                     match self.originals.read(&st.original_rel_path) {
-                        Ok(bytes) if sha256_hex(&bytes)!=st.original_sha256 => return Err(MonarrError::Storage("Original poster checksum changed.".into())),
+                        Ok(bytes) if sha256_hex(&bytes) != st.original_sha256 => {
+                            return Err(MonarrError::Storage(
+                                "Original poster checksum changed.".into(),
+                            ))
+                        }
                         Ok(bytes) => (
                             st.original_rel_path.clone(),
                             st.original_sha256.clone(),
@@ -5025,8 +5098,10 @@ pub mod overlays {
 
             let applied_hash =
                 compute_applied_overlay_hash(&original_sha256, &signals, style, mi_fp);
-            if expected_hash.is_some_and(|expected|expected!=applied_hash) {
-                return Err(MonarrError::Policy("Poster or badge data changed. Preview again.".into()));
+            if expected_hash.is_some_and(|expected| expected != applied_hash) {
+                return Err(MonarrError::Policy(
+                    "Poster or badge data changed. Preview again.".into(),
+                ));
             }
             if dry_run {
                 return Ok(OverlayApplyResult {
@@ -6542,7 +6617,8 @@ impl CollectionsEngine {
         &self,
         rule_ids: Option<&[String]>,
     ) -> Result<sync::KometaSyncReport> {
-        let all_rules = db::list_kometa_rules(&self.db, Some("collection"), rule_ids.is_none()).await?;
+        let all_rules =
+            db::list_kometa_rules(&self.db, Some("collection"), rule_ids.is_none()).await?;
         let rules: Vec<db::KometaRuleRow> = match rule_ids {
             Some(ids) => all_rules
                 .into_iter()
@@ -6569,7 +6645,8 @@ impl CollectionsEngine {
 
         for rule in &rules {
             rules::validate_rule(rule)?;
-            let target_kind = MediaKind::parse(&rule.media_kind).ok_or_else(||MonarrError::Parse("Unsupported library kind".into()))?;
+            let target_kind = MediaKind::parse(&rule.media_kind)
+                .ok_or_else(|| MonarrError::Parse("Unsupported library kind".into()))?;
             let groups = self
                 .resolve_rule_groups(
                     rule,
@@ -6640,7 +6717,12 @@ impl CollectionsEngine {
             }
         }
 
-        let all_rules = db::list_kometa_rules(&self.db, Some("collection"), !effective_dry_run || rule_ids.is_none()).await?;
+        let all_rules = db::list_kometa_rules(
+            &self.db,
+            Some("collection"),
+            !effective_dry_run || rule_ids.is_none(),
+        )
+        .await?;
         let rules: Vec<db::KometaRuleRow> = match rule_ids {
             Some(ids) => all_rules
                 .into_iter()
@@ -6674,7 +6756,8 @@ impl CollectionsEngine {
 
         for rule in &rules {
             rules::validate_rule(rule)?;
-            let target_kind = MediaKind::parse(&rule.media_kind).ok_or_else(||MonarrError::Parse("Unsupported library kind".into()))?;
+            let target_kind = MediaKind::parse(&rule.media_kind)
+                .ok_or_else(|| MonarrError::Parse("Unsupported library kind".into()))?;
             let matched_map = sync::match_catalog_items_to_plex(
                 &items,
                 &plex_items,
@@ -6863,18 +6946,28 @@ impl CollectionsEngine {
         Ok(report)
     }
 
-    fn scheduled_rule_due(rule:&db::KometaRuleRow,now:DateTime<Utc>)->bool {
-        rule.enabled && rules::KometaSchedule::parse(rule.schedule_cron.as_deref().unwrap_or("all"))
-            .is_ok_and(|schedule|schedule.is_due_at(now))
+    fn scheduled_rule_due(rule: &db::KometaRuleRow, now: DateTime<Utc>) -> bool {
+        rule.enabled
+            && rules::KometaSchedule::parse(rule.schedule_cron.as_deref().unwrap_or("all"))
+                .is_ok_and(|schedule| schedule.is_due_at(now))
     }
 
-    fn overlay_rule_matches(rule:&db::KometaRuleRow,ctx:&rules::FilterEvalContext<'_>)->bool {
-        if rule.rule_kind!="overlay" || !Self::scheduled_rule_due(rule,ctx.now)
-            || ctx.item.kind.is_restricted() || ctx.item.kind==MediaKind::ChannelFeed
-            || MediaKind::parse(&rule.media_kind)!=Some(ctx.item.kind)
-            || (!rule.plex_section_keys.is_empty() && !ctx.plex.is_some_and(|p|rule.plex_section_keys.contains(&p.section_key)))
-            || rules::validate_rule(rule).is_err() {return false;}
-        rules::checked_filter(&rule.builder_config_json).is_ok_and(|expr|expr.is_none_or(|filter|rules::evaluate_smart_filter(&filter,ctx)))
+    fn overlay_rule_matches(rule: &db::KometaRuleRow, ctx: &rules::FilterEvalContext<'_>) -> bool {
+        if rule.rule_kind != "overlay"
+            || !Self::scheduled_rule_due(rule, ctx.now)
+            || ctx.item.kind.is_restricted()
+            || ctx.item.kind == MediaKind::ChannelFeed
+            || MediaKind::parse(&rule.media_kind) != Some(ctx.item.kind)
+            || (!rule.plex_section_keys.is_empty()
+                && !ctx
+                    .plex
+                    .is_some_and(|p| rule.plex_section_keys.contains(&p.section_key)))
+            || rules::validate_rule(rule).is_err()
+        {
+            return false;
+        }
+        rules::checked_filter(&rule.builder_config_json)
+            .is_ok_and(|expr| expr.is_none_or(|filter| rules::evaluate_smart_filter(&filter, ctx)))
     }
 
     /// Stage 3 job dispatcher hook compatible with `PostProcessWorker`.
@@ -6890,13 +6983,19 @@ impl CollectionsEngine {
                 "Plex transport is required to execute Kometa postprocess job".into(),
             ));
         };
-        let dry_run=dry_run || self.current_cfg().dry_run;
+        let dry_run = dry_run || self.current_cfg().dry_run;
         match job_kind {
             "kometa_collection_sync" => {
                 let sec = detail.get("section_key").and_then(Value::as_str);
-                let ids:Vec<_>=db::list_kometa_rules(&self.db,Some("collection"),true).await?
-                    .into_iter().filter(|rule|Self::scheduled_rule_due(rule,Utc::now())).map(|rule|rule.id).collect();
-                let rep = self.reconcile_rules_with_plex(tx,Some(&ids),sec,Some(dry_run),false).await?;
+                let ids: Vec<_> = db::list_kometa_rules(&self.db, Some("collection"), true)
+                    .await?
+                    .into_iter()
+                    .filter(|rule| Self::scheduled_rule_due(rule, Utc::now()))
+                    .map(|rule| rule.id)
+                    .collect();
+                let rep = self
+                    .reconcile_rules_with_plex(tx, Some(&ids), sec, Some(dry_run), false)
+                    .await?;
                 serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
             }
             "kometa_overlay_render" => {
@@ -6931,17 +7030,36 @@ impl CollectionsEngine {
                     return Ok(json!({ "skipped": true, "reason": "channel_feed_excluded" }));
                 }
                 let mi_map = db::load_item_mediainfo_map(&self.db).await?;
-                if !self.current_cfg().apply_overlays || detail.get("catalog_item_id").and_then(Value::as_str)!=Some(cid) {
-                    return Err(MonarrError::Policy("Poster automation disabled or library link changed.".into()));
+                if !self.current_cfg().apply_overlays
+                    || detail.get("catalog_item_id").and_then(Value::as_str) != Some(cid)
+                {
+                    return Err(MonarrError::Policy(
+                        "Poster automation disabled or library link changed.".into(),
+                    ));
                 }
-                let rule_id=detail.get("rule_id").and_then(Value::as_str).ok_or_else(||MonarrError::Parse("Missing poster rule".into()))?;
-                let rule=db::get_kometa_rule(&self.db,rule_id).await?.ok_or_else(||MonarrError::NotFound("Poster rule no longer exists".into()))?;
-                let tags=db::load_catalog_tags_map(&self.db).await?;
-                let ctx=rules::FilterEvalContext{item:&cat_item, mediainfo:mi_map.get(cid), tags:tags.get(cid).map(Vec::as_slice).unwrap_or(&[]), plex:Some(&pitem),now:Utc::now()};
-                if !Self::overlay_rule_matches(&rule,&ctx) || detail.get("rule_updated_at")!=Some(&json!(rule.updated_at)) {
-                    return Err(MonarrError::Policy("Poster rule changed or no longer applies.".into()));
+                let rule_id = detail
+                    .get("rule_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| MonarrError::Parse("Missing poster rule".into()))?;
+                let rule = db::get_kometa_rule(&self.db, rule_id)
+                    .await?
+                    .ok_or_else(|| MonarrError::NotFound("Poster rule no longer exists".into()))?;
+                let tags = db::load_catalog_tags_map(&self.db).await?;
+                let ctx = rules::FilterEvalContext {
+                    item: &cat_item,
+                    mediainfo: mi_map.get(cid),
+                    tags: tags.get(cid).map(Vec::as_slice).unwrap_or(&[]),
+                    plex: Some(&pitem),
+                    now: Utc::now(),
+                };
+                if !Self::overlay_rule_matches(&rule, &ctx)
+                    || detail.get("rule_updated_at") != Some(&json!(rule.updated_at))
+                {
+                    return Err(MonarrError::Policy(
+                        "Poster rule changed or no longer applies.".into(),
+                    ));
                 }
-                let style=overlays::selected_style(&rule.overlay_style_json)?;
+                let style = overlays::selected_style(&rule.overlay_style_json)?;
 
                 let res = self
                     .compositor
@@ -6958,13 +7076,23 @@ impl CollectionsEngine {
                 serde_json::to_value(res).map_err(|e| MonarrError::Internal(e.to_string()))
             }
             "kometa_overlay_reset" => {
-                let rk=detail.get("rating_key").and_then(Value::as_str).ok_or_else(||MonarrError::Parse("Choose one poster to restore.".into()))?;
-                let state=db::get_public_kometa_overlay_state(&self.db,rk).await?
-                    .ok_or_else(||MonarrError::NotFound("Verified original unavailable".into()))?;
-                if state.catalog_item_id.as_deref()!=detail.get("catalog_item_id").and_then(Value::as_str) {
+                let rk = detail
+                    .get("rating_key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| MonarrError::Parse("Choose one poster to restore.".into()))?;
+                let state = db::get_public_kometa_overlay_state(&self.db, rk)
+                    .await?
+                    .ok_or_else(|| MonarrError::NotFound("Verified original unavailable".into()))?;
+                if state.catalog_item_id.as_deref()
+                    != detail.get("catalog_item_id").and_then(Value::as_str)
+                {
                     return Err(MonarrError::Policy("Poster identity changed".into()));
                 }
-                let reverted=usize::from(self.compositor.revert_overlay_for_item(&self.db,tx,rk,dry_run).await?);
+                let reverted = usize::from(
+                    self.compositor
+                        .revert_overlay_for_item(&self.db, tx, rk, dry_run)
+                        .await?,
+                );
                 Ok(json!({ "reverted": reverted, "dry_run": dry_run }))
             }
             other => Err(MonarrError::Parse(format!(
@@ -7416,17 +7544,38 @@ impl CollectionsEngine {
             updated_at: now,
         }];
         if overlays_enabled {
-            let enabled=db::list_kometa_rules(&self.db,Some("overlay"),true).await?;
+            let enabled = db::list_kometa_rules(&self.db, Some("overlay"), true).await?;
             if !enabled.is_empty() {
-                let items:HashMap<_,_>=self.db.list_catalog_items(None).await?.into_iter().map(|it|(it.id.clone(),it)).collect();
-                let mi=db::load_item_mediainfo_map(&self.db).await?;
-                let tags=db::load_catalog_tags_map(&self.db).await?;
+                let items: HashMap<_, _> = self
+                    .db
+                    .list_catalog_items(None)
+                    .await?
+                    .into_iter()
+                    .map(|it| (it.id.clone(), it))
+                    .collect();
+                let mi = db::load_item_mediainfo_map(&self.db).await?;
+                let tags = db::load_catalog_tags_map(&self.db).await?;
                 for p in self.db.list_plex_items(None).await? {
-                    let Some(cid)=p.catalog_item_id.as_deref() else {continue};
-                    if !item_ids.is_empty() && !item_ids.iter().any(|id|id==cid) {continue}
-                    let Some(item)=items.get(cid) else {continue};
-                    let ctx=rules::FilterEvalContext{item, mediainfo:mi.get(cid),tags:tags.get(cid).map(Vec::as_slice).unwrap_or(&[]),plex:Some(&p),now};
-                    let Some(rule)=enabled.iter().find(|rule|Self::overlay_rule_matches(rule,&ctx)) else {continue};
+                    let Some(cid) = p.catalog_item_id.as_deref() else {
+                        continue;
+                    };
+                    if !item_ids.is_empty() && !item_ids.iter().any(|id| id == cid) {
+                        continue;
+                    }
+                    let Some(item) = items.get(cid) else { continue };
+                    let ctx = rules::FilterEvalContext {
+                        item,
+                        mediainfo: mi.get(cid),
+                        tags: tags.get(cid).map(Vec::as_slice).unwrap_or(&[]),
+                        plex: Some(&p),
+                        now,
+                    };
+                    let Some(rule) = enabled
+                        .iter()
+                        .find(|rule| Self::overlay_rule_matches(rule, &ctx))
+                    else {
+                        continue;
+                    };
                     jobs.push(monarr_db::PostprocessJobV2Row {
                         id:format!("kometa:overlay_render:{}",p.rating_key),
                         catalog_item_id:Some(cid.to_owned()),
@@ -7656,14 +7805,16 @@ mod tests {
     }
 
     #[test]
-    fn refuses_missing_criteria_and_default_badges(){
+    fn refuses_missing_criteria_and_default_badges() {
         assert!(checked_filter(&json!({})).is_err());
         assert!(checked_filter(&json!({"smart_filter":{"op":"all","args":[]}})).is_err());
         assert!(checked_filter(&json!({"smart_filter":{"op":"predicate","args":{"field":"title_contains","value":" "}}})).is_err());
-        assert!(checked_filter(&json!({"all_items":true})).unwrap().is_none());
+        assert!(checked_filter(&json!({"all_items":true}))
+            .unwrap()
+            .is_none());
         assert!(parse_kometa_yaml("collections:\n  Incomplete:\n    smart_filter: {}").is_err());
         assert!(selected_style(&json!({})).is_err());
-        let selected=selected_style(&json!({"show_resolution":true})).unwrap();
+        let selected = selected_style(&json!({"show_resolution":true})).unwrap();
         assert!(selected.show_resolution && !selected.show_audio && !selected.show_status);
     }
 
@@ -8214,7 +8365,7 @@ collections:
             .await
             .unwrap();
         assert!(dry_rep.dry_run);
-        assert_eq!((dry_rep.items_added,dry_rep.items_removed),(1,1));
+        assert_eq!((dry_rep.items_added, dry_rep.items_removed), (1, 1));
         assert_eq!(transport.write_calls.load(Ordering::SeqCst), 0);
         assert_eq!(dry_rep.diffs[0].to_add, vec!["rk-2021".to_string()]);
         assert_eq!(dry_rep.diffs[0].to_remove, vec!["rk-1984".to_string()]);
@@ -9024,7 +9175,13 @@ collections:
             vec!["tmdb://329865".into()],
             Some("/library/metadata/201/thumb/orig"),
         );
-        let item_202 = make_item("cat-202", MediaKind::Movie, "Dune", Some(2021), json!({"imdb_rating":8.2}));
+        let item_202 = make_item(
+            "cat-202",
+            MediaKind::Movie,
+            "Dune",
+            Some(2021),
+            json!({"imdb_rating":8.2}),
+        );
         let p_202 = make_plex_item(
             "202",
             "1",
@@ -9034,7 +9191,13 @@ collections:
             vec!["tmdb://438631".into()],
             Some("/library/metadata/202/thumb/orig"),
         );
-        let item_203 = make_item("cat-203", MediaKind::Movie, "Matrix", Some(1999), json!({"imdb_rating":8.2}));
+        let item_203 = make_item(
+            "cat-203",
+            MediaKind::Movie,
+            "Matrix",
+            Some(1999),
+            json!({"imdb_rating":8.2}),
+        );
         let p_203 = make_plex_item(
             "203",
             "1",
@@ -9063,11 +9226,26 @@ collections:
         };
 
         // Empty badge data and stale reviews never upload or affect the second poster.
-        let mut no_badge=item_201.clone();
-        no_badge.metadata_json=json!({});
-        assert!(compositor.apply_overlay_for_item(&db,&tx,&p_201,&no_badge,None,&style,false).await.is_err());
-        assert!(compositor.apply_reviewed_overlay(&db,&tx,&p_201,&item_201,None,&style,false,Some("stale")).await.is_err());
-        assert_eq!(tx.write_calls.load(Ordering::SeqCst),0);
+        let mut no_badge = item_201.clone();
+        no_badge.metadata_json = json!({});
+        assert!(compositor
+            .apply_overlay_for_item(&db, &tx, &p_201, &no_badge, None, &style, false)
+            .await
+            .is_err());
+        assert!(compositor
+            .apply_reviewed_overlay(
+                &db,
+                &tx,
+                &p_201,
+                &item_201,
+                None,
+                &style,
+                false,
+                Some("stale")
+            )
+            .await
+            .is_err());
+        assert_eq!(tx.write_calls.load(Ordering::SeqCst), 0);
 
         // 1. Apply overlay to 201, then simulate remote poster edit (new thumb_path).
         let res_201 = compositor
@@ -9075,12 +9253,12 @@ collections:
             .await
             .unwrap();
         assert!(res_201.uploaded);
-        assert_eq!(tx.uploaded_posters.lock().unwrap().len(),1);
+        assert_eq!(tx.uploaded_posters.lock().unwrap().len(), 1);
         assert!(!tx.uploaded_posters.lock().unwrap().contains_key("202"));
-        let original=get_kometa_overlay_state(&db,"201").await.unwrap().unwrap();
-        assert_eq!(compositor.verified_original(&original).unwrap(),clean_png);
-        let mut wrong=original.clone();
-        wrong.plex_item_rating_key="202".to_string();
+        let original = get_kometa_overlay_state(&db, "201").await.unwrap().unwrap();
+        assert_eq!(compositor.verified_original(&original).unwrap(), clean_png);
+        let mut wrong = original.clone();
+        wrong.plex_item_rating_key = "202".to_string();
         assert!(compositor.verified_original(&wrong).is_err());
         let writes_after_apply = tx.write_calls.load(Ordering::SeqCst);
 

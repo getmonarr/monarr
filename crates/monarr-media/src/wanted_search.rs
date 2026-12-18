@@ -706,7 +706,7 @@ impl MediaManager {
             if node.status == NodeStatus::Available {
                 return Ok(None);
             }
-            if !node.air_or_release_at.is_some_and(|air| air <= now) {
+            if node.air_or_release_at.is_none_or(|air| air > now) {
                 return Ok(None);
             }
         }

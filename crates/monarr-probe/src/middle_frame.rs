@@ -815,7 +815,8 @@ mod tests {
         out.extend_from_slice(&block_size.to_be_bytes());
         out.extend_from_slice(&min_frame.to_be_bytes()[1..4]);
         out.extend_from_slice(&max_frame.to_be_bytes()[1..4]);
-        let packed: u64 = (sample_rate << 44) | ((1 - 1) << 41) | ((16 - 1) << 36) | total_samples;
+        // channels - 1 = 0 (mono), bits_per_sample - 1 = 15 (16-bit)
+        let packed: u64 = (sample_rate << 44) | (15 << 36) | total_samples;
         out.extend_from_slice(&packed.to_be_bytes());
         out.extend_from_slice(&[0u8; 16]); // MD5 placeholder
         let audio_start = out.len();

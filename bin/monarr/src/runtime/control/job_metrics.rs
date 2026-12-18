@@ -253,8 +253,12 @@ async fn collect_snapshot(db: &Database, separate_subtitles: bool) -> Result<Cut
         };
         #[cfg(feature = "bt-external")]
         let protected = if separate_subtitles && conflicts == 0 {
-            monarr_clients::retained::current().ok().flatten()
-                .and_then(|plan| crate::runtime::retained::Protected::reviewed(&tx, plan, acquisition))
+            monarr_clients::retained::current()
+                .ok()
+                .flatten()
+                .and_then(|plan| {
+                    crate::runtime::retained::Protected::reviewed(&tx, plan, acquisition)
+                })
         } else {
             None
         };

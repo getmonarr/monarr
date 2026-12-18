@@ -892,7 +892,7 @@ impl MediaManager {
 
     pub(crate) async fn run_reader_validation(
         &self,
-        validator: std::sync::Arc<dyn Fn(&Path) -> Result<ReaderValidationProof> + Send + Sync>,
+        validator: std::sync::Arc<crate::ReaderProofValidatorFn>,
         path: PathBuf,
     ) -> Result<ReaderValidationProof> {
         let permit = match self.admission_controller() {

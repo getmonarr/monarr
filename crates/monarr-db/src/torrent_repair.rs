@@ -184,8 +184,8 @@ impl TorrentRepairClaim {
             // The normal reservation checks have already excluded conflicts.
             // The new attempt itself is now visible inside this transaction.
             if binding.node_ids.as_slice() != self.node_id.as_slice()
-                || !published(tx, &source.binding, &self.failed_hash)?
-                    .is_some_and(|p| p.key == source.key)
+                || published(tx, &source.binding, &self.failed_hash)?
+                    .is_none_or(|p| p.key != source.key)
                 || !tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM torrent_repair_intents i
                        JOIN media_files f ON f.id=?4 JOIN media_file_revisions r ON r.media_file_id=f.id

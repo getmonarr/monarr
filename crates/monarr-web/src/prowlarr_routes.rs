@@ -448,8 +448,16 @@ pub fn prowlarr_router() -> Router<WebAppState> {
         )
 }
 
-async fn api_indexers_telemetry(State(st): State<WebAppState>, headers: HeaderMap) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+async fn api_indexers_telemetry(
+    State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
+    headers: HeaderMap,
+) -> Response {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_auth(cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.indexer_telemetry_summary().await)
@@ -457,11 +465,16 @@ async fn api_indexers_telemetry(State(st): State<WebAppState>, headers: HeaderMa
 
 pub(crate) async fn api_indexers_patch(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_auth(cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.patch_runtime_indexer(&id, body).await)
@@ -469,10 +482,15 @@ pub(crate) async fn api_indexers_patch(
 
 async fn api_indexers_reset_circuit(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
-    if !check_auth(&st.cfg, &headers) {
+    let cfg = live
+        .as_ref()
+        .map(|Extension(c)| c.0.as_ref())
+        .unwrap_or(&st.cfg);
+    if !check_auth(cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     json_control_result(st.control.reset_indexer_circuit(&id).await)
@@ -1147,7 +1165,7 @@ async fn authorize_prowlarr_proxy(
     connect_info: Option<SocketAddr>,
 ) -> Option<crate::TorznabGateVerified> {
     if let Some(qk) = query_apikey {
-        if crate::validate_torznab_api_key(
+        crate::validate_torznab_api_key(
             cfg,
             &st.control,
             &HeaderMap::new(),
@@ -1155,10 +1173,7 @@ async fn authorize_prowlarr_proxy(
             connect_info,
         )
         .await
-        .is_none()
-        {
-            return None;
-        }
+        .as_ref()?;
     }
     if let Some(verified) =
         crate::validate_torznab_api_key(cfg, &st.control, headers, query_apikey, connect_info).await
@@ -1271,11 +1286,15 @@ async fn resolve_prowlarr_proxy_target(
     Ok(trimmed.to_string())
 }
 
+type TorznabApiExtensions = (
+    Option<Extension<ConnectInfo<SocketAddr>>>,
+    Option<Extension<crate::TorznabGateVerified>>,
+    Option<Extension<crate::EffectiveWebConfig>>,
+);
+
 async fn prowlarr_torznab_indexer_api(
     State(st): State<WebAppState>,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    gate_verified: Option<Extension<crate::TorznabGateVerified>>,
-    live: Option<Extension<crate::EffectiveWebConfig>>,
+    (connect_info, gate_verified, live): TorznabApiExtensions,
     headers: HeaderMap,
     AxumPath(indexer_id): AxumPath<String>,
     Query(mut params): Query<BTreeMap<String, String>>,
@@ -1409,18 +1428,28 @@ struct ProwlarrApiKeyQuery {
     require_revision: bool,
 }
 
-fn check_prowlarr_auth(st: &WebAppState, headers: &HeaderMap, query_apikey: Option<&str>) -> bool {
-    if check_auth(&st.cfg, headers) {
-        return true;
-    }
-    let expected = st
-        .cfg
+fn check_prowlarr_auth(
+    st: &WebAppState,
+    live: Option<&Extension<crate::EffectiveWebConfig>>,
+    headers: &HeaderMap,
+    query_apikey: Option<&str>,
+) -> bool {
+    let cfg = live.map(|Extension(c)| c.0.as_ref()).unwrap_or(&st.cfg);
+    let expected = cfg
         .auth_token
         .as_ref()
         .filter(|s| !s.expose_secret().trim().is_empty());
     let Some(expected) = expected else {
         return true;
     };
+    if let Some(qk) = query_apikey {
+        if SecretString::new(qk.trim().to_string()) != *expected {
+            return false;
+        }
+    }
+    if check_auth(cfg, headers) {
+        return true;
+    }
     if let Some(hdr) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         if SecretString::new(hdr.trim().to_string()) == *expected {
             return true;
@@ -1542,10 +1571,11 @@ async fn prowlarr_api_versions(
 
 async fn prowlarr_system_status(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     Json(json!({
@@ -1564,10 +1594,11 @@ async fn prowlarr_system_status(
 
 async fn prowlarr_health(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let Ok(raw) = st.control.list_indexers().await else {
@@ -1604,10 +1635,11 @@ async fn prowlarr_health(
 
 async fn prowlarr_indexers_list(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     match st.control.list_indexers().await {
@@ -1627,11 +1659,12 @@ async fn prowlarr_indexers_list(
 
 async fn prowlarr_indexer_get(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let Some(mid) = resolve_prowlarr_indexer_id(&st, &id).await else {
@@ -2207,11 +2240,12 @@ fn prowlarr_body_to_native_patch_req(
 
 async fn prowlarr_indexers_upsert(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let req = match prowlarr_body_to_native_create_req(&body, None) {
@@ -2229,12 +2263,13 @@ async fn prowlarr_indexers_upsert(
 
 async fn prowlarr_indexer_update(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProwlarrApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let raw = match st.control.list_indexers().await {
@@ -2275,11 +2310,12 @@ async fn prowlarr_indexer_update(
 
 async fn prowlarr_indexer_delete(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let resolved = resolve_prowlarr_indexer_id(&st, &id).await.unwrap_or(id);
@@ -2288,11 +2324,12 @@ async fn prowlarr_indexer_delete(
 
 async fn prowlarr_indexer_test_body(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let raw_id = body
@@ -2321,11 +2358,12 @@ async fn prowlarr_indexer_test_body(
 
 async fn prowlarr_indexer_test_id(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let resolved = resolve_prowlarr_indexer_id(&st, &id).await.unwrap_or(id);
@@ -2337,10 +2375,11 @@ async fn prowlarr_indexer_test_id(
 
 async fn prowlarr_indexer_status(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     let Ok(raw) = st.control.list_indexers().await else {
@@ -2735,7 +2774,7 @@ async fn prowlarr_grab(
             return json_err(StatusCode::BAD_REQUEST, "nodeIds requires catalogItemId");
         }
         if let Some(cat) = row.get("category") {
-            if !cat.as_str().map(str::trim).is_some_and(|s| !s.is_empty()) {
+            if cat.as_str().map(str::trim).is_none_or(|s| s.is_empty()) {
                 return json_err(StatusCode::BAD_REQUEST, "invalid category");
             }
         }
@@ -3253,10 +3292,11 @@ async fn prowlarr_proxies_delete(
 
 async fn prowlarr_notifications_list(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     match st.control.notification_list_channels().await {
@@ -3274,11 +3314,12 @@ async fn prowlarr_notifications_list(
 
 async fn prowlarr_notifications_upsert(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     Query(q): Query<ProwlarrApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     crate::auth::notif_channel_upsert_normalized(&st, body, None).await
@@ -3286,12 +3327,13 @@ async fn prowlarr_notifications_upsert(
 
 async fn prowlarr_notifications_update(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProwlarrApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     crate::auth::notif_channel_upsert_normalized(&st, body, Some(&id)).await
@@ -3299,11 +3341,12 @@ async fn prowlarr_notifications_update(
 
 async fn prowlarr_notifications_delete(
     State(st): State<WebAppState>,
+    live: Option<Extension<crate::EffectiveWebConfig>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(q): Query<ProwlarrApiKeyQuery>,
 ) -> Response {
-    if !check_prowlarr_auth(&st, &headers, q.apikey.as_deref()) {
+    if !check_prowlarr_auth(&st, live.as_ref(), &headers, q.apikey.as_deref()) {
         return prowlarr_unauth();
     }
     json_control_result(st.control.notification_delete_channel(&id).await)
@@ -3984,6 +4027,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
+    type TorznabCallRecord = (Option<String>, BTreeMap<String, String>, Option<String>);
+    type TorznabDownloadPayload = (Vec<u8>, String, String);
+
     #[derive(Default)]
     struct MockProwlarrControl {
         list_indexers_calls: AtomicUsize,
@@ -3998,10 +4044,10 @@ mod tests {
         upsert_calls: Mutex<Vec<Value>>,
         patch_calls: Mutex<Vec<(String, Value)>>,
         grabs: Mutex<Vec<(String, String, String, Value)>>,
-        torznab_calls: Mutex<Vec<(Option<String>, BTreeMap<String, String>, Option<String>)>>,
+        torznab_calls: Mutex<Vec<TorznabCallRecord>>,
         torznab_result: Mutex<Option<Result<Value>>>,
         torznab_download_calls: Mutex<Vec<(String, String)>>,
-        torznab_download_result: Mutex<Option<Result<(Vec<u8>, String, String)>>>,
+        torznab_download_result: Mutex<Option<Result<TorznabDownloadPayload>>>,
         prowlarr_commands: Mutex<(u64, Vec<Value>)>,
         prowlarr_custom_filters: Mutex<(i64, HashMap<String, Vec<Value>>)>,
         test_fail_ids: Mutex<Vec<String>>,
@@ -4011,14 +4057,23 @@ mod tests {
 
     #[async_trait]
     impl ControlPlane for MockProwlarrControl {
+        async fn require_module_enabled(&self, _id: ModuleId) -> Result<()> {
+            Ok(())
+        }
+        async fn reset_indexer_circuit(&self, id: &str) -> Result<Value> {
+            Ok(json!({ "id": id, "reset": true }))
+        }
+        async fn indexer_telemetry_summary(&self) -> Result<Value> {
+            Ok(json!({ "indexers": [] }))
+        }
         async fn status_json(&self) -> Result<Value> {
             Ok(json!({ "ok": true }))
         }
         async fn list_modules(&self) -> Vec<ModuleDescriptor> {
             vec![]
         }
-        async fn toggle_module(&self, id: ModuleId, enabled: bool) -> Result<ModuleDescriptor> {
-            Err(MonarrError::ModuleDisabled(if enabled { id } else { id }))
+        async fn toggle_module(&self, id: ModuleId, _enabled: bool) -> Result<ModuleDescriptor> {
+            Err(MonarrError::ModuleDisabled(id))
         }
         async fn get_redacted_config(&self) -> Result<Value> {
             if let Some(ref v) = *self.config_override.lock().unwrap() {
@@ -4288,8 +4343,10 @@ mod tests {
     }
 
     fn test_app(control: Arc<MockProwlarrControl>) -> Router {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new("test-prowlarr-key"));
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("test-prowlarr-key")),
+            ..Default::default()
+        };
         let state = WebAppState {
             cfg: cfg.clone(),
             control,
@@ -4446,8 +4503,10 @@ mod tests {
     }
 
     fn torznab_test_app(control: Arc<MockProwlarrControl>) -> Router {
-        let mut cfg = WebConfig::default();
-        cfg.torznab_api_key = Some(SecretString::new("test-torznab-key"));
+        let cfg = WebConfig {
+            torznab_api_key: Some(SecretString::new("test-torznab-key")),
+            ..Default::default()
+        };
         let state = WebAppState {
             cfg,
             control,
@@ -5688,9 +5747,11 @@ mod tests {
         ]));
         *ctrl.test_fail_ids.lock().unwrap() = vec!["idx-fail".to_string()];
 
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new("native-admin-token"));
-        cfg.enable_torznab_proxy = false;
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("native-admin-token")),
+            enable_torznab_proxy: false,
+            ..Default::default()
+        };
         let native_app = |control: Arc<MockProwlarrControl>| {
             let state = WebAppState {
                 cfg: cfg.clone(),
@@ -5825,5 +5886,125 @@ mod tests {
             Some("attachment; filename=\"Show.S01E01.torrent\"")
         );
         assert_eq!(ctrl.prowlarr_download_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn prowlarr_v1_and_native_indexers_honor_rotated_runtime_token() {
+        let mock = Arc::new(MockProwlarrControl::default());
+        *mock.tags_override.lock().unwrap() = Some(vec![]);
+        let ctrl: Arc<dyn ControlPlane> = mock;
+        let boot_cfg = WebConfig {
+            auth_token: Some(SecretString::new("boot-tok-1")),
+            ..Default::default()
+        };
+        let rotated_cfg = WebConfig {
+            auth_token: Some(SecretString::new("rotated-tok-2")),
+            ..Default::default()
+        };
+        let live_cfg = Arc::new(tokio::sync::RwLock::new(rotated_cfg.clone()));
+        let gate = crate::middleware::CompatRouterGateState {
+            boot_cfg: boot_cfg.clone(),
+            control: Arc::clone(&ctrl),
+            live_web_cfg: Some(Arc::clone(&live_cfg)),
+        };
+        let state = WebAppState {
+            cfg: boot_cfg.clone(),
+            control: Arc::clone(&ctrl),
+            mcp: None,
+            events: EventBus::new(16),
+        };
+        let app = Router::new()
+            .merge(prowlarr_router().with_state(state.clone()).layer(
+                axum::middleware::from_fn_with_state(
+                    gate,
+                    crate::middleware::prowlarr_gate_middleware,
+                ),
+            ))
+            .merge(
+                indexer_parity_router()
+                    .with_state(state.clone())
+                    .layer(Extension(crate::EffectiveWebConfig(Arc::new(
+                        rotated_cfg.clone(),
+                    )))),
+            )
+            .route(
+                "/api/v1/indexers/{id}",
+                axum::routing::patch(api_indexers_patch),
+            )
+            .with_state(state)
+            .layer(Extension(crate::EffectiveWebConfig(Arc::new(rotated_cfg))));
+
+        for (method, uri, body) in [
+            ("GET", "/prowlarr/api/v1/system/status", None),
+            ("GET", "/prowlarr/api/v1/health", None),
+            ("GET", "/prowlarr/api/v1/indexer", None),
+            ("GET", "/prowlarr/api/v1/indexer/idx1", None),
+            ("GET", "/prowlarr/api/v1/indexerstatus", None),
+            ("GET", "/prowlarr/api/v1/notification", None),
+            ("GET", "/prowlarr/api/v1/tag", None),
+            ("GET", "/prowlarr/api/v1/config/host", None),
+            ("GET", "/api/v1/indexers/telemetry", None),
+            ("POST", "/api/v1/indexers/idx1/reset-circuit", None),
+            (
+                "PATCH",
+                "/api/v1/indexers/idx1",
+                Some(json!({ "enabled": false })),
+            ),
+        ] {
+            let mut stale_req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-api-key", "boot-tok-1")
+                .header("authorization", "Bearer boot-tok-1");
+            if body.is_some() {
+                stale_req = stale_req.header("content-type", "application/json");
+            }
+            let stale_resp = app
+                .clone()
+                .oneshot(
+                    stale_req
+                        .body(
+                            body.as_ref()
+                                .map(|v| Body::from(v.to_string()))
+                                .unwrap_or_else(Body::empty),
+                        )
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                stale_resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "stale boot token must be rejected for {method} {uri}"
+            );
+
+            let mut rot_req = Request::builder().method(method).uri(uri);
+            if uri.starts_with("/prowlarr/") {
+                rot_req = rot_req.header("x-api-key", "rotated-tok-2");
+            } else {
+                rot_req = rot_req.header("authorization", "Bearer rotated-tok-2");
+            }
+            if body.is_some() {
+                rot_req = rot_req.header("content-type", "application/json");
+            }
+            let rot_resp = app
+                .clone()
+                .oneshot(
+                    rot_req
+                        .body(
+                            body.as_ref()
+                                .map(|v| Body::from(v.to_string()))
+                                .unwrap_or_else(Body::empty),
+                        )
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                rot_resp.status().is_success(),
+                "rotated token must succeed for {method} {uri}, got {}",
+                rot_resp.status()
+            );
+        }
     }
 }

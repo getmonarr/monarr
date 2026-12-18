@@ -231,9 +231,9 @@ pub(crate) fn validate_operation(name: &str, input: &Value) -> Result<()> {
             // Presets supply their own endpoint and ID. Editing an existing
             // tracker must not redirect its vault slots to another endpoint.
             (preset
-                && !body["preset_id"]
+                && body["preset_id"]
                     .as_str()
-                    .is_some_and(|s| !s.trim().is_empty()))
+                    .is_none_or(|s| s.trim().is_empty()))
                 || body.as_object().is_none_or(|obj| {
                     obj.keys().any(|k| {
                         !(preset && k == "preset_id"
@@ -263,7 +263,7 @@ pub(crate) fn validate_operation(name: &str, input: &Value) -> Result<()> {
             }) || (input["dry_run"] != true
                 && ["policy_digest", "review_digest"]
                     .iter()
-                    .any(|k| !input[*k].as_str().is_some_and(|s| !s.trim().is_empty())))
+                    .any(|k| input[*k].as_str().is_none_or(|s| s.trim().is_empty())))
         }
         "seerr_add_issue_comment" => req.get("user_id").is_some(),
         "notification_upsert_channel" | "racer_upsert_network" => req.get("id").is_some(),

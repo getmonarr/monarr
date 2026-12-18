@@ -1885,10 +1885,16 @@ fn live_tv_studio(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyVi
             &["sources", "items"],
             st.sources,
         );
-        fetch_list(
+        fetch_json(
             "/api/v1/livetv/rules".to_string(),
-            &["rules", "items"],
-            st.rules,
+            Box::new(move |v| {
+                let next = arr_field(&v, &["rules", "items"]).to_vec();
+                if st.rules.try_get_untracked().as_ref() != Some(&next) {
+                    let _ = st.rules.try_set(next);
+                    let _ = st.rules_preview.try_set(Value::Null);
+                }
+            }),
+            None,
         );
     }));
 
@@ -2155,6 +2161,7 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                 .map(|r| {
                     let rid = s_field(&r, &["id"]).to_string();
                     let rname = s_field(&r, &["name"]).to_string();
+                    let rname_del = rname.clone();
                     let ract = s_field(&r, &["action_kind"]).to_string();
                     let gre = s_field(&r, &["match_group_regex"]).to_string();
                     let nre = s_field(&r, &["match_name_regex"]).to_string();
@@ -2183,16 +2190,13 @@ fn studio_rules_view(app: AppState, st: StudioState) -> AnyView {
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
-                                    run_api(
-                                        app,
-                                        "DELETE",
+                                    app.confirm_delete(
+                                        "Delete Curation Rule?",
+                                        rname_del.clone(),
+                                        "Deletes this channel curation rule and invalidates any unapplied dry-run preview.".to_string(),
+                                        "Delete Rule",
                                         crate::api::fmt_pre("/api/v1/livetv/rules/", &(url_encode(&rid))),
-                                        Value::Null,
                                         "Rule deleted",
-                                        "Delete failed",
-                                        true,
-                                        Some(Box::new(move |_| st.rules_preview.set(Value::Null))),
-                                        None,
                                     );
                                 }),
                             ),
@@ -4371,6 +4375,7 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                     let id_sync = id.clone();
                     let id_del = id;
                     let name = s_field(&es, &["name"]).to_string();
+                    let name_del = name.clone();
                     let hint = s_field(&es, &["url_hint"]).to_string();
                     let progs = i_field(&es, &["last_programme_count"]);
                     let chs = i_field(&es, &["last_channel_count"]);
@@ -4424,19 +4429,16 @@ fn endpoints_epg_sources_card(app: AppState, ep: EndpointsState) -> AnyView {
                                         "btn xs danger",
                                         "Delete",
                                         Box::new(move || {
-                                            run_api(
-                                                app,
-                                                "DELETE",
+                                            app.confirm_delete(
+                                                "Delete EPG Source?",
+                                                name_del.clone(),
+                                                "Deletes this XMLTV/EPG source and clears its imported program guide data.".to_string(),
+                                                "Delete EPG Source",
                                                 crate::api::fmt_pre(
                                                     "/api/v1/livetv/epg/sources/",
                                                     &(url_encode(&id_del)),
                                                 ),
-                                                Value::Null,
                                                 "EPG source deleted",
-                                                "Delete failed",
-                                                true,
-                                                None,
-                                                None,
                                             );
                                         }),
                                     ),
@@ -4581,6 +4583,7 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
                 .map(|p| {
                     let id = s_field(&p, &["id"]).to_string();
                     let name = s_field(&p, &["name"]).to_string();
+                    let name_del = name.clone();
                     let cnt = i_field(&p, &["channel_count", "channels_count"]);
                     let cap = i_field(&p, &["hdhr_tuner_cap"]);
                     let is_def = b_field(&p, &["is_hdhr_default"]);
@@ -4610,19 +4613,16 @@ fn endpoints_profiles_card(app: AppState, ep: EndpointsState) -> AnyView {
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
-                                    run_api(
-                                        app,
-                                        "DELETE",
+                                    app.confirm_delete(
+                                        "Delete Channel Profile?",
+                                        name_del.clone(),
+                                        "Deletes this Live TV channel profile and its HDHomeRun lineup endpoint.".to_string(),
+                                        "Delete Profile",
                                         crate::api::fmt_pre(
                                             "/api/v1/livetv/profiles/",
                                             &(url_encode(&id)),
                                         ),
-                                        Value::Null,
                                         "Profile deleted",
-                                        "Delete failed",
-                                        true,
-                                        None,
-                                        None,
                                     );
                                 }),
                             ),
@@ -5528,6 +5528,7 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                 .map(|rl| {
                     let id = s_field(&rl, &["id"]).to_string();
                     let nm = s_field(&rl, &["name"]).to_string();
+                    let nm_del = nm.clone();
                     let rx = s_field(&rl, &["title_regex"]).to_string();
                     k::div(
                         "row subbox",
@@ -5537,19 +5538,16 @@ fn live_tv_dvr(app: AppState) -> AnyView {
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
-                                    run_api(
-                                        app,
-                                        "DELETE",
+                                    app.confirm_delete(
+                                        "Delete DVR Rule?",
+                                        nm_del.clone(),
+                                        "Deletes this automatic DVR recording rule. Existing recordings stay in your library.".to_string(),
+                                        "Delete Rule",
                                         crate::api::fmt_pre(
                                             "/api/v1/livetv/dvr/rules/",
                                             &(url_encode(&id)),
                                         ),
-                                        Value::Null,
                                         "Rule deleted",
-                                        "Delete failed",
-                                        true,
-                                        None,
-                                        None,
                                     );
                                 }),
                             ),
@@ -5872,24 +5870,22 @@ fn live_tv_vod(app: AppState, watch_target: RwSignal<Option<Value>>) -> AnyView 
                             }),
                         ));
                     }
+                    let title_del = title.clone();
                     btns.push(k::btn(
                         "btn xs danger",
                         "Delete",
                         Box::new(move || {
-                            run_api(
-                                app,
-                                "DELETE",
+                            app.confirm_delete(
+                                "Delete VOD Download & File?",
+                                title_del.clone(),
+                                "Removes this VOD queue entry and permanently deletes any downloaded media file from disk.".to_string(),
+                                "Delete Entry & File",
                                 crate::api::sbuf!(
                                     "/api/v1/livetv/vod/downloads/",
                                     url_encode(&id_d),
                                     "?delete_file=true"
                                 ),
-                                Value::Null,
                                 "Queue entry removed",
-                                "Delete failed",
-                                true,
-                                None,
-                                None,
                             );
                         }),
                     ));

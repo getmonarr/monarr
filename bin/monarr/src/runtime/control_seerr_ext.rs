@@ -27,7 +27,13 @@ fn request_title_kind(payload: &Value) -> Result<MediaKind> {
     let mut kind = None;
     for key in ["mediaType", "media_type", "kind"] {
         if let Some(value) = payload.get(key) {
-            let next = match value.as_str().unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            let next = match value
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
                 "movie" => MediaKind::Movie,
                 "tv" => MediaKind::Tv,
                 _ => return Err(MonarrError::Parse("mediaType must be movie or tv".into())),
@@ -2651,7 +2657,9 @@ impl MonarrRuntime {
 
         // Per-title opt-out can restrict, but never bypass, the user's sync settings.
         let allow_request = match item.get("auto_request").or_else(|| item.get("autoRequest")) {
-            Some(v) => v.as_bool().ok_or_else(|| MonarrError::Parse("auto_request must be a boolean".into()))?,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| MonarrError::Parse("auto_request must be a boolean".into()))?,
             None => true,
         };
         let entry = self
@@ -2770,7 +2778,10 @@ impl MonarrRuntime {
         let created = self
             .seerr
             .add_blocklist_entry(monarr_arr::ops::seerr::SeerrBlocklistInput {
-                reason: entry.get("reason").and_then(Value::as_str).map(str::to_owned),
+                reason: entry
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 tmdb_id,
                 kind,
                 title,

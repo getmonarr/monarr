@@ -451,7 +451,7 @@ async fn p14_p15_authenticated_published_archive_playback_across_reopen_and_repo
     let replay = reopened_app
         .oneshot(with_loopback(
             Request::builder()
-                .uri(&format!("/stream/{media_file_id}"))
+                .uri(format!("/stream/{media_file_id}"))
                 .header("x-emby-token", auth_token)
                 .header(header::RANGE, &mid_range)
                 .body(Body::empty())

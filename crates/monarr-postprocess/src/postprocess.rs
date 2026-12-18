@@ -100,9 +100,8 @@ fn sha256_hex(data: &[u8]) -> String {
     padded.extend_from_slice(&bit_len.to_be_bytes());
     for chunk in padded.chunks_exact(64) {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            let off = i * 4;
-            w[i] = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        for (slot, block) in w[..16].iter_mut().zip(chunk.chunks_exact(4)) {
+            *slot = u32::from_be_bytes([block[0], block[1], block[2], block[3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -558,7 +557,11 @@ async fn stage_and_record_sidecar_replacement_inner(
         backup_revision,
         backup_mtime_ns,
     ) = match std::fs::symlink_metadata(&dest) {
-        Ok(_) if create_only => return Err(MonarrError::Policy("Subtitle already exists. Kept the existing file.".into())),
+        Ok(_) if create_only => {
+            return Err(MonarrError::Policy(
+                "Subtitle already exists. Kept the existing file.".into(),
+            ))
+        }
         Ok(meta) => {
             if !meta.is_file() {
                 return Err(MonarrError::Policy(
@@ -1157,20 +1160,24 @@ async fn transition_staged_receipt_if_current(
         .await
 }
 
-async fn finish_staged_recovery(
+struct StagedRecoveryOutcome<'a> {
+    next_state: &'a str,
+    hold_reason: Option<&'a str>,
+    verdict: RecoveryVerdict,
+    cleanup_staged: Option<&'a Path>,
+    cleanup_backup: Option<&'a Path>,
+}
+
+async fn apply_staged_recovery(
     ctx: &JobContext,
     key: &str,
     mut receipt: SubtitlePublicationReceipt,
-    next_state: &str,
-    hold_reason: Option<&str>,
-    verdict: RecoveryVerdict,
-    cleanup_staged: Option<&Path>,
-    cleanup_backup: Option<&Path>,
+    outcome: StagedRecoveryOutcome<'_>,
 ) -> Result<RecoveryVerdict> {
     let expected_job_id = receipt.job_id.clone();
     let expected_owner = receipt.owner.clone();
-    receipt.state = next_state.to_string();
-    if let Some(reason) = hold_reason {
+    receipt.state = outcome.next_state.to_string();
+    if let Some(reason) = outcome.hold_reason {
         receipt.hold_reason = Some(reason.to_string());
     }
     receipt.updated_at = Utc::now().to_rfc3339();
@@ -1184,14 +1191,59 @@ async fn finish_staged_recovery(
     .await?
     {
         StagedReceiptTransition::Applied => {
-            cleanup_scratch_paths(cleanup_staged, cleanup_backup);
-            Ok(verdict)
+            cleanup_scratch_paths(outcome.cleanup_staged, outcome.cleanup_backup);
+            Ok(outcome.verdict)
         }
         StagedReceiptTransition::ActiveOwner => Ok(RecoveryVerdict::ActiveOwner),
         StagedReceiptTransition::Changed => Err(MonarrError::Policy(
             "subtitle publication receipt changed during recovery".into(),
         )),
     }
+}
+
+async fn hold_staged_recovery(
+    ctx: &JobContext,
+    key: &str,
+    receipt: SubtitlePublicationReceipt,
+    reason: &str,
+) -> Result<RecoveryVerdict> {
+    apply_staged_recovery(
+        ctx,
+        key,
+        receipt,
+        StagedRecoveryOutcome {
+            next_state: "held",
+            hold_reason: Some(reason),
+            verdict: RecoveryVerdict::Held(reason.to_string()),
+            cleanup_staged: None,
+            cleanup_backup: None,
+        },
+    )
+    .await
+}
+
+async fn finish_staged_recovery(
+    ctx: &JobContext,
+    key: &str,
+    receipt: SubtitlePublicationReceipt,
+    next_state: &str,
+    verdict: RecoveryVerdict,
+    cleanup_staged: Option<&Path>,
+    cleanup_backup: Option<&Path>,
+) -> Result<RecoveryVerdict> {
+    apply_staged_recovery(
+        ctx,
+        key,
+        receipt,
+        StagedRecoveryOutcome {
+            next_state,
+            hold_reason: None,
+            verdict,
+            cleanup_staged,
+            cleanup_backup,
+        },
+    )
+    .await
 }
 
 async fn recover_interrupted_sidecar_for_key(
@@ -1274,15 +1326,11 @@ async fn recover_interrupted_sidecar_for_key(
             && (receipt.old_revision.as_deref().unwrap_or("").is_empty()
                 || receipt.old_sha256.as_deref().unwrap_or("").is_empty()))
     {
-        return finish_staged_recovery(
+        return hold_staged_recovery(
             ctx,
             key,
             receipt,
-            "held",
-            Some("missing subtitle publication receipt identity"),
-            RecoveryVerdict::Held("missing subtitle publication receipt identity".into()),
-            None,
-            None,
+            "missing subtitle publication receipt identity",
         )
         .await;
     }
@@ -1319,17 +1367,11 @@ async fn recover_interrupted_sidecar_for_key(
         || subtitle_file_revision(&video_path).as_deref() != Some(receipt.video_revision.as_str())
         || validate_sidecar_target_path(&video_path, &dest_path).is_err()
     {
-        return finish_staged_recovery(
+        return hold_staged_recovery(
             ctx,
             key,
             receipt,
-            "held",
-            Some("media identity or revision mismatch during subtitle recovery"),
-            RecoveryVerdict::Held(
-                "media identity or revision mismatch during subtitle recovery".into(),
-            ),
-            None,
-            None,
+            "media identity or revision mismatch during subtitle recovery",
         )
         .await;
     }
@@ -1341,15 +1383,11 @@ async fn recover_interrupted_sidecar_for_key(
     match dest_meta {
         Ok(meta) => {
             if !meta.is_file() {
-                return finish_staged_recovery(
+                return hold_staged_recovery(
                     ctx,
                     key,
                     receipt,
-                    "held",
-                    Some("sidecar destination is not a regular file"),
-                    RecoveryVerdict::Held("sidecar destination is not a regular file".into()),
-                    None,
-                    None,
+                    "sidecar destination is not a regular file",
                 )
                 .await;
             }
@@ -1366,7 +1404,6 @@ async fn recover_interrupted_sidecar_for_key(
                     key,
                     receipt,
                     "recovered_original",
-                    None,
                     RecoveryVerdict::RecoveredOriginal,
                     Some(&staged_path),
                     backup_path.as_deref(),
@@ -1377,17 +1414,11 @@ async fn recover_interrupted_sidecar_for_key(
             if cur_sha == receipt.staged_sha256 {
                 if receipt.old_existed {
                     let Some(bp) = backup_path.as_ref() else {
-                        return finish_staged_recovery(
+                        return hold_staged_recovery(
                             ctx,
                             key,
                             receipt,
-                            "held",
-                            Some("missing backup for interrupted subtitle replacement"),
-                            RecoveryVerdict::Held(
-                                "missing backup for interrupted subtitle replacement".into(),
-                            ),
-                            None,
-                            None,
+                            "missing backup for interrupted subtitle replacement",
                         )
                         .await;
                     };
@@ -1396,18 +1427,11 @@ async fn recover_interrupted_sidecar_for_key(
                         || read_subtitle_bytes_bounded(bp).ok().map(|b| sha256_hex(&b))
                             != receipt.old_sha256
                     {
-                        return finish_staged_recovery(
+                        return hold_staged_recovery(
                             ctx,
                             key,
                             receipt,
-                            "held",
-                            Some("backup revision mismatch during interrupted subtitle restore"),
-                            RecoveryVerdict::Held(
-                                "backup revision mismatch during interrupted subtitle restore"
-                                    .into(),
-                            ),
-                            None,
-                            None,
+                            "backup revision mismatch during interrupted subtitle restore",
                         )
                         .await;
                     }
@@ -1435,7 +1459,6 @@ async fn recover_interrupted_sidecar_for_key(
                         key,
                         receipt,
                         "restored_original",
-                        None,
                         RecoveryVerdict::RestoredOriginal,
                         Some(&staged_path),
                         None,
@@ -1460,7 +1483,6 @@ async fn recover_interrupted_sidecar_for_key(
                         key,
                         receipt,
                         "restored_original",
-                        None,
                         RecoveryVerdict::RestoredOriginal,
                         Some(&staged_path),
                         None,
@@ -1502,7 +1524,6 @@ async fn recover_interrupted_sidecar_for_key(
                 key,
                 receipt,
                 "preserved_manual_edit",
-                None,
                 RecoveryVerdict::PreservedManualEdit,
                 Some(&staged_path),
                 backup_path.as_deref(),
@@ -1516,7 +1537,6 @@ async fn recover_interrupted_sidecar_for_key(
                     key,
                     receipt,
                     "recovered_original",
-                    None,
                     RecoveryVerdict::RecoveredOriginal,
                     Some(&staged_path),
                     backup_path.as_deref(),
@@ -1524,15 +1544,11 @@ async fn recover_interrupted_sidecar_for_key(
                 .await;
             }
             let Some(bp) = backup_path.as_ref() else {
-                return finish_staged_recovery(
+                return hold_staged_recovery(
                     ctx,
                     key,
                     receipt,
-                    "held",
-                    Some("missing backup for missing interrupted sidecar"),
-                    RecoveryVerdict::Held("missing backup for missing interrupted sidecar".into()),
-                    None,
-                    None,
+                    "missing backup for missing interrupted sidecar",
                 )
                 .await;
             };
@@ -1541,17 +1557,11 @@ async fn recover_interrupted_sidecar_for_key(
                 || read_subtitle_bytes_bounded(bp).ok().map(|b| sha256_hex(&b))
                     != receipt.old_sha256
             {
-                return finish_staged_recovery(
+                return hold_staged_recovery(
                     ctx,
                     key,
                     receipt,
-                    "held",
-                    Some("backup revision mismatch for missing interrupted sidecar"),
-                    RecoveryVerdict::Held(
-                        "backup revision mismatch for missing interrupted sidecar".into(),
-                    ),
-                    None,
-                    None,
+                    "backup revision mismatch for missing interrupted sidecar",
                 )
                 .await;
             }
@@ -1578,7 +1588,6 @@ async fn recover_interrupted_sidecar_for_key(
                 key,
                 receipt,
                 "restored_original",
-                None,
                 RecoveryVerdict::RestoredOriginal,
                 Some(&staged_path),
                 None,
@@ -4328,14 +4337,22 @@ impl SubtitlePostProcessHandler {
                 )
                 .await
                 {
-                    Ok(true) => return JobOutcome::Succeeded {
-                        result_json: json!({"skipped": "already_subtitled"}),
-                    },
+                    Ok(true) => {
+                        return JobOutcome::Succeeded {
+                            result_json: json!({"skipped": "already_subtitled"}),
+                        }
+                    }
                     Ok(false) => {}
-                    Err(e) => return JobOutcome::Blocked { reason: e.to_string() },
+                    Err(e) => {
+                        return JobOutcome::Blocked {
+                            reason: e.to_string(),
+                        }
+                    }
                 }
             }
-            return self.execute_manual_upload(ctx, job, media_file_id, &ctx_data, false).await;
+            return self
+                .execute_manual_upload(ctx, job, media_file_id, &ctx_data, false)
+                .await;
         }
         if job.detail_json.get("source").and_then(Value::as_str) == Some("manual_upload")
             || job.detail_json.get("action").and_then(Value::as_str) == Some("manual_upload")
@@ -6839,27 +6856,57 @@ echo changed > "$2""#,
         worker.register_handler(Arc::new(handler));
 
         if std::env::var_os("MONARR_TEST_CAPTIONS").is_some() {
-            let cancel=CancellationToken::new();
-            let yt=json!({"action":"youtube_captions","video_id":"abcdefghijk","language":"es"});
-            let local=json!({"action":"transcribe_audio","audio_track":2,"model":"base","language":"fr"});
-            let admission=SharedAdmissionController::new(&ContainerMemoryBudget::from_cgroup_limit(None));
-            let info=captions::languages(&db,&admission,"tv-1","mf-tv-1",&yt).await.unwrap();
-            assert_eq!(info["creator"],json!(["es"]));
-            for (input,provider,content) in [(yt,"youtube_creator","Hola"),(local,"whisper","Bonjour")] {
-                assert!(captions::prepare(&db,"wrong","mf-tv-1",&input).await.is_err());
-                let mut job=EnqueuePostprocessJob::new(provider,"subtitles",PostProcessJobKind::SubtitleFetch,false);
-                job.catalog_item_id=Some("tv-1".into());
-                job.media_file_id=Some("mf-tv-1".into());
-                job.detail_json=captions::prepare(&db,"tv-1","mf-tv-1",&input).await.unwrap();
+            let cancel = CancellationToken::new();
+            let yt = json!({"action":"youtube_captions","video_id":"abcdefghijk","language":"es"});
+            let local =
+                json!({"action":"transcribe_audio","audio_track":2,"model":"base","language":"fr"});
+            let admission =
+                SharedAdmissionController::new(&ContainerMemoryBudget::from_cgroup_limit(None));
+            let info = captions::languages(&db, &admission, "tv-1", "mf-tv-1", &yt)
+                .await
+                .unwrap();
+            assert_eq!(info["creator"], json!(["es"]));
+            for (input, provider, content) in [
+                (yt, "youtube_creator", "Hola"),
+                (local, "whisper", "Bonjour"),
+            ] {
+                assert!(captions::prepare(&db, "wrong", "mf-tv-1", &input)
+                    .await
+                    .is_err());
+                let mut job = EnqueuePostprocessJob::new(
+                    provider,
+                    "subtitles",
+                    PostProcessJobKind::SubtitleFetch,
+                    false,
+                );
+                job.catalog_item_id = Some("tv-1".into());
+                job.media_file_id = Some("mf-tv-1".into());
+                job.detail_json = captions::prepare(&db, "tv-1", "mf-tv-1", &input)
+                    .await
+                    .unwrap();
                 worker.enqueue(&job).await.unwrap();
                 assert!(worker.process_once(&cancel).await.unwrap());
-                let result=crate::worker::get_postprocess_job(&db,provider).await.unwrap().unwrap();
-                assert_eq!(result.status,PostProcessJobStatus::Succeeded,"{:?}",result.last_error);
-                assert_eq!(result.result_json["provider"],provider);
-                assert!(std::fs::read_to_string(result.result_json["path"].as_str().unwrap()).unwrap().contains(content));
-                assert!(captions::prepare(&db,"tv-1","mf-tv-1",&input).await.is_err());
+                let result = crate::worker::get_postprocess_job(&db, provider)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    result.status,
+                    PostProcessJobStatus::Succeeded,
+                    "{:?}",
+                    result.last_error
+                );
+                assert_eq!(result.result_json["provider"], provider);
+                assert!(
+                    std::fs::read_to_string(result.result_json["path"].as_str().unwrap())
+                        .unwrap()
+                        .contains(content)
+                );
+                assert!(captions::prepare(&db, "tv-1", "mf-tv-1", &input)
+                    .await
+                    .is_err());
             }
-            assert_eq!(std::fs::read(&video_path).unwrap(),b"video-bytes");
+            assert_eq!(std::fs::read(&video_path).unwrap(), b"video-bytes");
             // The child has real queue/worker semantics and isolated fake tools.
             // Add a second season, a special, and one unavailable file.
             for name in ["S02E02", "S03E01", "S00E01", "S03E02"] {
@@ -6868,16 +6915,22 @@ echo changed > "$2""#,
                 db.insert_media_file(&MediaFileEntry {
                     id: name.to_string(),
                     ..MediaFileEntry::discovered(
-                        "tv-1", path.clone(), &std::fs::metadata(&path).unwrap(),
+                        "tv-1",
+                        path.clone(),
+                        &std::fs::metadata(&path).unwrap(),
                     )
-                }).await.unwrap();
+                })
+                .await
+                .unwrap();
                 if name == "S03E02" {
                     std::fs::remove_file(path).unwrap();
                 }
             }
             let preview = json!({"action":"transcribe_show","audio_track":2,
                 "model":"base","language":"fr","dry_run":true});
-            let review = captions::transcribe_show(&db,"tv-1",&preview).await.unwrap();
+            let review = captions::transcribe_show(&db, "tv-1", &preview)
+                .await
+                .unwrap();
             assert_eq!(review["eligible"], 3);
             assert_eq!(review["unavailable"], 1);
             assert_eq!(review["existing"], 1);
@@ -6886,40 +6939,54 @@ echo changed > "$2""#,
             let mut confirm = preview.clone();
             confirm["dry_run"] = json!(false);
             confirm["selection"] = review["selection"].clone();
-            assert!(captions::transcribe_show(&db,"tv-1",&confirm).await.is_err());
+            assert!(captions::transcribe_show(&db, "tv-1", &confirm)
+                .await
+                .is_err());
             confirm["confirm"] = json!(true);
             let prior = dir.path().join("Series.S02E02.fr.srt");
-            std::fs::write(&prior,b"prior").unwrap();
-            assert!(captions::transcribe_show(&db,"tv-1",&confirm).await.is_err());
+            std::fs::write(&prior, b"prior").unwrap();
+            assert!(captions::transcribe_show(&db, "tv-1", &confirm)
+                .await
+                .is_err());
             assert!(!worker.process_once(&cancel).await.unwrap());
-            let review = captions::transcribe_show(&db,"tv-1",&preview).await.unwrap();
+            let review = captions::transcribe_show(&db, "tv-1", &preview)
+                .await
+                .unwrap();
             confirm["selection"] = review["selection"].clone();
-            let (a,b) = tokio::join!(
-                captions::transcribe_show(&db,"tv-1",&confirm),
-                captions::transcribe_show(&db,"tv-1",&confirm)
+            let (a, b) = tokio::join!(
+                captions::transcribe_show(&db, "tv-1", &confirm),
+                captions::transcribe_show(&db, "tv-1", &confirm)
             );
-            assert_ne!(a.is_ok(),b.is_ok());
-            assert_eq!(a.or(b).unwrap()["queued"],2);
-            let review = captions::transcribe_show(&db,"tv-1",&preview).await.unwrap();
-            assert_eq!(review["pending"],2);
-            assert_eq!(review["eligible"],0);
+            assert_ne!(a.is_ok(), b.is_ok());
+            assert_eq!(a.or(b).unwrap()["queued"], 2);
+            let review = captions::transcribe_show(&db, "tv-1", &preview)
+                .await
+                .unwrap();
+            assert_eq!(review["pending"], 2);
+            assert_eq!(review["eligible"], 0);
             let mut duplicate = EnqueuePostprocessJob::new(
-                "manual-duplicate", "subtitles", PostProcessJobKind::SubtitleFetch, false,
+                "manual-duplicate",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
             );
-            duplicate.catalog_item_id=Some("tv-1".into());
-            duplicate.media_file_id=Some("S03E01".into());
-            duplicate.detail_json=json!({"action":"transcribe_audio","language":"fr"});
+            duplicate.catalog_item_id = Some("tv-1".into());
+            duplicate.media_file_id = Some("S03E01".into());
+            duplicate.detail_json = json!({"action":"transcribe_audio","language":"fr"});
             assert!(worker.enqueue(&duplicate).await.is_err());
             let late = dir.path().join("Series.S03E01.fr.srt");
-            std::fs::write(&late,b"late").unwrap();
+            std::fs::write(&late, b"late").unwrap();
             for _ in 0..2 {
                 assert!(worker.process_once(&cancel).await.unwrap());
             }
             assert!(!worker.process_once(&cancel).await.unwrap());
-            assert_eq!(std::fs::read(prior).unwrap(),b"prior");
-            assert_eq!(std::fs::read(late).unwrap(),b"late");
-            assert!(std::fs::read_to_string(dir.path().join("Series.S00E01.fr.srt"))
-                .unwrap().contains("Bonjour"));
+            assert_eq!(std::fs::read(prior).unwrap(), b"prior");
+            assert_eq!(std::fs::read(late).unwrap(), b"late");
+            assert!(
+                std::fs::read_to_string(dir.path().join("Series.S00E01.fr.srt"))
+                    .unwrap()
+                    .contains("Bonjour")
+            );
             return;
         }
 
@@ -11516,8 +11583,7 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             assert_eq!(
                 job.status,
                 PostProcessJobStatus::Blocked,
-                "expected {job_id} to be held/blocked, got {:?}",
-                job
+                "expected {job_id} to be held/blocked, got {job:?}"
             );
         }
 

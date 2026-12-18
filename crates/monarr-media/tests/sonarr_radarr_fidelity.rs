@@ -3418,37 +3418,38 @@ async fn same_quality_format_upgrade_reopens_without_counting_base_rank() {
     assert_eq!(cutoff_items.len(), 1);
     assert_eq!(cutoff_items[0]["node_id"], ep2_id);
 
-    let assert_upgrade_eligible = |report: &monarr_media::sonarr_radarr::InteractiveSearchReport| {
-        assert_eq!(report.total_results, 3);
-        assert_eq!(report.approved_count, 1);
-        let upgrade = report
-            .results
-            .iter()
-            .find(|r| r.candidate.title == "Fixture.S01E01.1080p.WEB-DL.DV-NTb")
-            .unwrap();
-        assert!(upgrade.approved);
-        assert_eq!(upgrade.custom_format_score, 100);
-        assert_eq!(upgrade.quality_label, "WEBDL-1080p");
-        let same = report
-            .results
-            .iter()
-            .find(|r| r.candidate.title == "Fixture.S01E01.1080p.WEB-DL-OTHER")
-            .unwrap();
-        assert!(!same.approved);
-        assert!(same.rejections.iter().any(|r| {
-            r.reason == monarr_scoring::DownloadRejectionReason::CustomFormatScoreNotImproved
-        }));
-        let downgrade = report
-            .results
-            .iter()
-            .find(|r| r.candidate.title == "Fixture.S01E01.720p.WEB-DL-GRP")
-            .unwrap();
-        assert!(!downgrade.approved);
-        assert!(downgrade
-            .rejections
-            .iter()
-            .any(|r| r.reason == monarr_scoring::DownloadRejectionReason::BetterQualityExists));
-    };
+    let assert_upgrade_eligible =
+        |report: &monarr_media::sonarr_radarr::InteractiveSearchReport| {
+            assert_eq!(report.total_results, 3);
+            assert_eq!(report.approved_count, 1);
+            let upgrade = report
+                .results
+                .iter()
+                .find(|r| r.candidate.title == "Fixture.S01E01.1080p.WEB-DL.DV-NTb")
+                .unwrap();
+            assert!(upgrade.approved);
+            assert_eq!(upgrade.custom_format_score, 100);
+            assert_eq!(upgrade.quality_label, "WEBDL-1080p");
+            let same = report
+                .results
+                .iter()
+                .find(|r| r.candidate.title == "Fixture.S01E01.1080p.WEB-DL-OTHER")
+                .unwrap();
+            assert!(!same.approved);
+            assert!(same.rejections.iter().any(|r| {
+                r.reason == monarr_scoring::DownloadRejectionReason::CustomFormatScoreNotImproved
+            }));
+            let downgrade = report
+                .results
+                .iter()
+                .find(|r| r.candidate.title == "Fixture.S01E01.720p.WEB-DL-GRP")
+                .unwrap();
+            assert!(!downgrade.approved);
+            assert!(downgrade
+                .rejections
+                .iter()
+                .any(|r| r.reason == monarr_scoring::DownloadRejectionReason::BetterQualityExists));
+        };
 
     let req = InteractiveSearchRequest {
         node_id: Some(ep1_id.clone()),

@@ -39,7 +39,11 @@ fn App() -> impl IntoView {
             app.for_session().toast(&kind, message);
         }
     });
-    let _ = js_sys::Reflect::set(&window(), &JsValue::from_str("monarrGlobeNotice"), notify.as_ref());
+    let _ = js_sys::Reflect::set(
+        &window(),
+        &JsValue::from_str("monarrGlobeNotice"),
+        notify.as_ref(),
+    );
     notify.forget();
 
     // Browser back / forward (popstate)
@@ -236,7 +240,13 @@ fn App() -> impl IntoView {
         let r = app.route.get();
         // Pipeline also calls shared controls that the optimizer can fold into
         // the split administrative module. Wait for its table entries on cold links.
-        if matches!(r, Route::Pipeline(_) | Route::Ops(_) | Route::Settings(_) | Route::Requests(RequestsTab::Users)) {
+        if matches!(
+            r,
+            Route::Pipeline(_)
+                | Route::Ops(_)
+                | Route::Settings(_)
+                | Route::Requests(RequestsTab::Users)
+        ) {
             let status = admin_ready.get();
             if status == Some(false) {
                 return view! {
@@ -255,8 +265,10 @@ fn App() -> impl IntoView {
                         spawn_local(async move {
                             let ok = match load.call0(&JsValue::UNDEFINED) {
                                 Ok(promise) => wasm_bindgen_futures::JsFuture::from(
-                                    js_sys::Promise::resolve(&promise)
-                                ).await.is_ok(),
+                                    js_sys::Promise::resolve(&promise),
+                                )
+                                .await
+                                .is_ok(),
                                 Err(_) => false,
                             };
                             let _ = admin_ready.try_set(Some(ok));

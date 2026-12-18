@@ -220,7 +220,13 @@ fn rule_list(app: AppState, data: RwSignal<Value>, form: RuleForm, posters: bool
             let kind = s_field(rule, &["media_kind"]);
             let mode = match s_field(rule, &["schedule_cron"]) {
                 "never" => "Manual only".into(),
-                "" | "all" => if schedule.is_empty(){"Automatic schedule unavailable".to_string()}else{format!("Automatic · {schedule} UTC · {schedule_mode}")},
+                "" | "all" => {
+                    if schedule.is_empty() {
+                        "Automatic schedule unavailable".to_string()
+                    } else {
+                        format!("Automatic · {schedule} UTC · {schedule_mode}")
+                    }
+                }
                 s => format!("{s} · {schedule_mode}"),
             };
             let desc = format!("{kind} · {criteria} · {mode}");

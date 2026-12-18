@@ -237,7 +237,8 @@
   .library-catalog .alpha-btn,.library-catalog .alpha-btn:first-child {
     flex:none;min-width:max(44px,2.7rem);width:auto;min-height:44px;padding-inline:.5rem
   }
-  .show-tags .btn,.show-tag {min-height:40px}
+  .show-tags .btn,.show-tag {min-height:44px;min-width:44px}
+  .library-catalog button.poster-title,.library-table-title,.request-discovery .poster-details {min-height:44px;min-width:44px}
   .library-catalog table:has(.library-table-title) thead {
     position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%);
   }
@@ -277,8 +278,8 @@
 }
 .item-lifecycle .field-hint {flex:1 1 10rem;color:var(--ink-2)}
 .item-lifecycle .btn {margin-inline-start:auto;min-height:36px}
-@media (max-width:600px), (pointer:coarse) {
-  .item-lifecycle .btn {min-height:44px}
+@media (max-width:900px), (pointer:coarse) {
+  .item-lifecycle .btn {min-height:44px;min-width:44px}
 }
 .item-entries {display:grid;gap:2px}
 .item-entry {display:grid;grid-template-columns:minmax(0,1fr) minmax(110px,auto) minmax(160px,auto);gap:12px;align-items:center;padding:12px 8px;border-bottom:1px solid var(--border-subtle)}
@@ -308,18 +309,18 @@
   .item-entry {grid-template-columns:minmax(0,1fr) minmax(90px,auto);gap:8px}
   .item-entry-actions {grid-column:1/-1;justify-content:flex-start}
   .item-entry-status {max-width:42vw}
-  .item-entry-actions .btn,.artwork-option .btn {min-height:42px}
+  .item-entry-actions .btn,.artwork-option .btn {min-height:44px;min-width:44px}
   .drawer-panel .item-head {display:grid;grid-template-columns:auto minmax(0,1fr) auto}
   .item-head .mw-0 {grid-column:1/3;grid-row:1}
   .item-head .item-thumb + .mw-0 {grid-column:2}
   .item-head > .flex {display:contents}
-  .item-head .btn {min-height:38px}
+  .item-head .btn {min-height:44px;min-width:44px}
   .item-head .btn:last-child {grid-area:1/3}
   .item-head .btn:first-child {grid-area:2/1/3/3;white-space:normal}
   .item-head .btn.danger {grid-area:2/3;white-space:normal}
   .drawer-panel:has(.item-head) > .subnav-bar {padding:4px 10px}
   .drawer-panel:has(.item-head) .subnav-tabs {flex-wrap:wrap;max-width:100%}
-  .drawer-panel:has(.item-head) .subnav-tab {flex:1 0 auto;padding:6px 8px;min-height:38px}
+  .drawer-panel:has(.item-head) .subnav-tab {flex:1 0 auto;padding:6px 8px;min-height:44px}
   .artwork-grid:not(.wide-preview) {grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 
@@ -370,7 +371,7 @@
   .drawer-body:has(#subtitle-video) td {padding:0;border:0;}
   .drawer-body:has(#subtitle-video) td:nth-child(n+4) {grid-column:1/-1}
   .drawer-body:has(#subtitle-video) td .flex {flex-wrap:wrap}
-  .drawer-body:has(#subtitle-video) td .btn {min-height:40px}
+  .drawer-body:has(#subtitle-video) td .btn {min-height:44px;min-width:44px}
 }
 @media (max-width:380px) {
   .drawer-body:has(#subtitle-video) select.f-160 {flex:1 0 100%}

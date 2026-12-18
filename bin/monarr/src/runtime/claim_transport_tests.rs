@@ -447,32 +447,36 @@ async fn kometa_handler_gates_reassigned_and_cancelled_claims_with_zero_mutation
     let _ = handle.await;
 }
 
+type KometaMemberRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+    String,
+);
+
+type KometaOverlayRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
 #[derive(Debug, PartialEq, Eq)]
 struct KometaWriteSnapshot {
-    members: Vec<(
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-        String,
-        String,
-    )>,
-    overlays: Vec<(
-        String,
-        String,
-        Option<String>,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-    )>,
+    members: Vec<KometaMemberRow>,
+    overlays: Vec<KometaOverlayRow>,
     kv: Vec<(String, String, String)>,
 }
 

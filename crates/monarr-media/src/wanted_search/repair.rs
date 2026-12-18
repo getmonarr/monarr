@@ -19,11 +19,8 @@ use tracing::warn;
 
 #[cfg(any(feature = "tv", feature = "movies"))]
 fn repair_kind_compiled(kind: MediaKind) -> bool {
-    match kind {
-        MediaKind::Tv => cfg!(feature = "tv"),
-        MediaKind::Movie => cfg!(feature = "movies"),
-        _ => false,
-    }
+    (kind == MediaKind::Tv && cfg!(feature = "tv"))
+        || (kind == MediaKind::Movie && cfg!(feature = "movies"))
 }
 
 impl MediaManager {
@@ -266,13 +263,16 @@ impl MediaManager {
                 }
 
                 // A hold must survive until the release date is known. Lease expiry
-            // reschedules the check without recording a failed provider attempt.
-            match self.ensure_search_released(&item.id,leased.node_id.as_deref(),None).await {
-                Err(monarr_core::MonarrError::Policy(_))=>continue,
-                Err(monarr_core::MonarrError::NotFound(_)) | Ok(())=>{},
-                Err(error)=>return Err(error)
-            }
-            // Step 4: Re-validate permanent authority and negative controls under the lease.
+                // reschedules the check without recording a failed provider attempt.
+                match self
+                    .ensure_search_released(&item.id, leased.node_id.as_deref(), None)
+                    .await
+                {
+                    Err(monarr_core::MonarrError::Policy(_)) => continue,
+                    Err(monarr_core::MonarrError::NotFound(_)) | Ok(()) => {}
+                    Err(error) => return Err(error),
+                }
+                // Step 4: Re-validate permanent authority and negative controls under the lease.
                 if !self
                     .db
                     .validate_claimed_repair_intent_origin(&leased)
@@ -554,9 +554,7 @@ mod crash_recovery_tests {
         item_id: &str,
         node_ids: Vec<String>,
         category: &str,
-        binding_id: &str,
-        info_hash: &str,
-        release_title: &str,
+        (binding_id, info_hash, release_title): (&str, &str, &str),
         progress: f64,
     ) -> String {
         let now = Utc::now();
@@ -1065,9 +1063,11 @@ mod crash_recovery_tests {
                 "show-crash-tv",
                 vec!["ep-1".into()],
                 "tv",
-                "nzb-crash-tv-1",
-                "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
-                failed_title,
+                (
+                    "nzb-crash-tv-1",
+                    "aaaa1111bbbb2222cccc3333dddd4444eeee5555",
+                    failed_title,
+                ),
                 1.0,
             )
             .await;
@@ -1200,9 +1200,11 @@ mod crash_recovery_tests {
                 "mv-crash-1",
                 vec![],
                 "movies",
-                "nzb-crash-mv-1",
-                "bbbb1111cccc2222dddd3333eeee4444ffff5555",
-                failed_title,
+                (
+                    "nzb-crash-mv-1",
+                    "bbbb1111cccc2222dddd3333eeee4444ffff5555",
+                    failed_title,
+                ),
                 1.0,
             )
             .await;
@@ -1323,9 +1325,11 @@ mod crash_recovery_tests {
             "show-rcpt",
             vec!["ep-1".into()],
             "tv",
-            "nzb-rcpt-1",
-            "cccc1111dddd2222eeee3333ffff4444aaaa5555",
-            failed_title,
+            (
+                "nzb-rcpt-1",
+                "cccc1111dddd2222eeee3333ffff4444aaaa5555",
+                failed_title,
+            ),
             1.0,
         )
         .await;
@@ -1493,9 +1497,7 @@ mod crash_recovery_tests {
                     "show-cap",
                     vec!["ep-cap".into()],
                     "tv",
-                    &binding_id,
-                    &hash,
-                    &title,
+                    (&binding_id, &hash, &title),
                     1.0,
                 )
                 .await;
@@ -1574,9 +1576,11 @@ mod crash_recovery_tests {
                 "show-remount",
                 vec!["ep-r1".into()],
                 "tv",
-                "nzb-remount-1",
-                "dddd1111eeee2222ffff3333aaaa4444bbbb5555",
-                failed_title,
+                (
+                    "nzb-remount-1",
+                    "dddd1111eeee2222ffff3333aaaa4444bbbb5555",
+                    failed_title,
+                ),
                 1.0,
             )
             .await;
@@ -1707,9 +1711,11 @@ mod crash_recovery_tests {
                 "show-neg-ctl",
                 vec!["neg-ep-pack1".into(), "neg-ep-pack2".into()],
                 "tv",
-                "nzb-neg-pack",
-                "1111000011110000111100001111000011110000",
-                "Show.Alpha.S01.1080p.PACK",
+                (
+                    "nzb-neg-pack",
+                    "1111000011110000111100001111000011110000",
+                    "Show.Alpha.S01.1080p.PACK",
+                ),
                 1.0,
             )
             .await;
@@ -1774,7 +1780,12 @@ mod crash_recovery_tests {
             ];
             for (item_id, nodes, cat, bind_id, hash, title) in claimed_cases {
                 let gen = seed_exhausted_job_with_progress(
-                    &db0, item_id, nodes, cat, bind_id, hash, title, 1.0,
+                    &db0,
+                    item_id,
+                    nodes,
+                    cat,
+                    (bind_id, hash, title),
+                    1.0,
                 )
                 .await;
                 let listed = db0.list_exhausted_video_repairs().await.unwrap();

@@ -1,5 +1,3 @@
-#![cfg(feature = "usenet")]
-
 use super::{test_monarr_config, TempDirGuard};
 use crate::runtime::*;
 use chrono::Utc;
@@ -51,31 +49,35 @@ fn capture_file_survival(path: &std::path::Path) -> FileSurvivalSnapshot {
     }
 }
 
+type RetiredUsenetJobRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    String,
+);
+
+type RetiredExternalSubmissionRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    String,
+);
+
 #[derive(Debug, PartialEq, Eq)]
 struct DbSnapshot {
-    usenet_jobs: Vec<(
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        i64,
-        String,
-    )>,
-    external_submissions: Vec<(
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        String,
-        Option<String>,
-        String,
-    )>,
+    usenet_jobs: Vec<RetiredUsenetJobRow>,
+    external_submissions: Vec<RetiredExternalSubmissionRow>,
     transfer_bindings: Vec<(String, String, String, String, String, i64, String)>,
     grab_history: Vec<(String, Option<String>, String)>,
     media_files: Vec<(String, String, String)>,

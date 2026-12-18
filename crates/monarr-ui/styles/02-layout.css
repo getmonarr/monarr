@@ -527,10 +527,10 @@ body {
 }
 @container toolbar (max-width: 42rem) {
   .topbar-left .cmd-trigger-text, .topbar-left .cmd-trigger kbd { display:none; }
-  .topbar-left .cmd-trigger { width:40px; justify-content:center; }
+  .topbar-left .cmd-trigger { width:44px; min-width:44px; justify-content:center; }
 }
 @container toolbar (max-width: 380px) {
-  .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .topbar-left .cmd-trigger { min-width:36px; padding-inline:5px; }
+  .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .topbar-left .cmd-trigger { min-width:44px; min-height:44px; padding-inline:5px; }
   .topbar-right > .service-status { gap:4px; }
   .service-status:has(~ .privacy-pill) .service-label { display:none; }
 }

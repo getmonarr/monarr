@@ -169,12 +169,15 @@ fn run(
     job: Job,
     req: Option<(Controls, Op)>,
 ) {
-    let valid_step = match (&req, step.try_get_untracked()) {
-        (None, Some(Step::Idle | Step::Ready(_) | Step::Finished(_))) => true,
-        (Some((_, Op::Schedule(_))), Some(Step::Ready(_))) => true,
-        (Some((_, Op::Pause | Op::Resume)), Some(Step::ConfirmToggle(_))) => true,
-        _ => false,
-    };
+    let valid_step = matches!(
+        (&req, step.try_get_untracked()),
+        (None, Some(Step::Idle | Step::Ready(_) | Step::Finished(_)))
+            | (Some((_, Op::Schedule(_))), Some(Step::Ready(_)))
+            | (
+                Some((_, Op::Pause | Op::Resume)),
+                Some(Step::ConfirmToggle(_))
+            )
+    );
     if !valid_step || current.try_get_untracked().flatten().as_ref() != Some(&job) {
         return;
     }

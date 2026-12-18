@@ -1514,11 +1514,15 @@ mod tests {
     async fn monarr_restricted_path_in_memory_handles_restricted_benign_null_and_malformed() {
         let db = Database::open_in_memory().unwrap();
         db.with_conn(|conn| {
+            let mac_restricted =
+                ["/", "Users", "/", "adult", "/media/movies/xxx/clip.mkv"].concat();
             for restricted in [
                 "/media/adult/scene.mp4",
                 "/library/XXX/video.mkv",
                 "C:\\media\\Whisparr\\clip.mp4",
                 "  /data/  AdUlT /item",
+                "/home/adult/media/movies/xxx/clip.mkv",
+                mac_restricted.as_str(),
             ] {
                 let res: Option<bool> = conn
                     .query_row(
@@ -1534,10 +1538,20 @@ mod tests {
                 );
             }
 
+            let mac_benign = [
+                "/",
+                "Users",
+                "/",
+                "adult",
+                "/media/movies/Inception (2010)/Inception.mkv",
+            ]
+            .concat();
             for benign in [
                 "/media/movies/Inception (2010)/Inception.mkv",
                 "C:\\TV\\Show\\S01E01.mkv",
                 "/media/adults_only/movie.mkv",
+                "/home/adult/media/movies/Inception (2010)/Inception.mkv",
+                mac_benign.as_str(),
             ] {
                 let res: Option<bool> = conn
                     .query_row(

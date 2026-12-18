@@ -190,18 +190,22 @@ fn follow_links(id: String, state: RwSignal<LinkState>) {
         // scan takes most of its twelve-second timeout to complete.
         for ms in [350, 750, 1500, 2500, 2500, 2500, 2500, 2500] {
             let delay = js_sys::Promise::new(&mut |resolve, _| {
-                let _ = crate::api::window().set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+                let _ = crate::api::window()
+                    .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
             });
             let _ = wasm_bindgen_futures::JsFuture::from(delay).await;
             if state.is_disposed() {
                 return;
             }
-            let Ok(data) = crate::api::api_get(&path).await else { continue };
+            let Ok(data) = crate::api::api_get(&path).await else {
+                continue;
+            };
             if data.pointer("/item/id").and_then(Value::as_str) != Some(id.as_str()) {
                 break;
             }
             if !b_field(&data, &["torrent_links_pending"]) {
-                let matches = arr_field(&data, &["files"]).iter()
+                let matches = arr_field(&data, &["files"])
+                    .iter()
                     .filter(|f| !arr_field(f, &["torrent_matches"]).is_empty())
                     .map(|f| (s_field(f, &["media_file_id"]).to_string(), f.clone()))
                     .collect();

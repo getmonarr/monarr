@@ -135,7 +135,8 @@ fn main() {
         &ui_wasm,
     );
 
-    let admin = fs::read(dist_dir.join("monarr_admin.wasm")).expect("read ui/dist/monarr_admin.wasm");
+    let admin =
+        fs::read(dist_dir.join("monarr_admin.wasm")).expect("read ui/dist/monarr_admin.wasm");
     let admin_v = emit_asset(
         out_path,
         &mut meta,
@@ -144,7 +145,10 @@ fn main() {
         &admin,
     );
     let boot_raw = fs::read_to_string(dist_dir.join("monarr_boot.js")).expect("read boot script");
-    assert!(boot_raw.contains(&format!("/assets/monarr-admin.wasm?v={admin_v}")), "mismatched admin module");
+    assert!(
+        boot_raw.contains(&format!("/assets/monarr-admin.wasm?v={admin_v}")),
+        "mismatched admin module"
+    );
 
     let player = fs::read(ui_dir.join("player.js")).expect("read ui/player.js");
     let player_v = emit_asset(

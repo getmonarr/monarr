@@ -303,7 +303,7 @@ impl McpServer {
 /// Reject ignored keys before the confirmation is issued, even when an optional
 /// section is currently absent. User-defined map keys are data, not config names.
 pub(super) fn validate_patch(patch: &Value) -> Result<()> {
-    if !patch.as_object().is_some_and(|o| !o.is_empty()) {
+    if patch.as_object().is_none_or(|o| o.is_empty()) {
         return Err(MonarrError::Parse(
             "patch must be a non-empty object".into(),
         ));

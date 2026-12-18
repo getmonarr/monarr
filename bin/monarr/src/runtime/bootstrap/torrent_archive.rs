@@ -566,11 +566,11 @@ fn validate_attempt_and_info(
     Ok(())
 }
 
-fn validate_archive_set<'a>(
-    files: &'a [TransferFile],
+fn validate_archive_set(
+    files: &[TransferFile],
     max_files: usize,
     max_output_bytes: u64,
-) -> Result<Vec<&'a TransferFile>> {
+) -> Result<Vec<&TransferFile>> {
     if files.is_empty() {
         return Err(policy("torrent contains no files"));
     }
@@ -928,8 +928,10 @@ mod tests {
         std::fs::create_dir(&staging).unwrap();
         std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let mut usenet_cfg = UsenetConfig::default();
-        usenet_cfg.download_dir = root.join("usenet");
+        let usenet_cfg = UsenetConfig {
+            download_dir: root.join("usenet"),
+            ..Default::default()
+        };
 
         // Positive: explicit valid source grant + scratch grant
         assert!(resolve_and_validate_roots(
@@ -1026,8 +1028,10 @@ mod tests {
         std::os::unix::fs::symlink(&src, &symlink_src).unwrap();
         std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let mut usenet_cfg = UsenetConfig::default();
-        usenet_cfg.download_dir = usenet_dl.clone();
+        let mut usenet_cfg = UsenetConfig {
+            download_dir: usenet_dl.clone(),
+            ..Default::default()
+        };
         usenet_cfg.processing.worker_dir = Some(worker.clone());
 
         // Source overlapping media_roots

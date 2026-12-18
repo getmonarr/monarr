@@ -3,8 +3,8 @@
 
 use crate::{
     check_auth, check_ws_query_token, json_control_result, json_err, monarr_err_response,
-    parse_optional_json_body, EffectiveWebConfig, WebAppState, WebReadCache, INTERNAL_LAN_BYPASS_HEADER,
-    LAN_BYPASS_NONCE,
+    parse_optional_json_body, EffectiveWebConfig, WebAppState, WebReadCache,
+    INTERNAL_LAN_BYPASS_HEADER, LAN_BYPASS_NONCE,
 };
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -2459,9 +2459,9 @@ fn filter_sort(arr: &mut Vec<Value>, q: &DiscoverQuery) {
                 let tb = b.get("title").and_then(Value::as_str).unwrap_or("");
                 ta.to_ascii_lowercase().cmp(&tb.to_ascii_lowercase())
             }),
-            "year" | "release_date" | "newest" => arr.sort_by(|a, b| {
-                item_year(b).unwrap_or(0).cmp(&item_year(a).unwrap_or(0))
-            }),
+            "year" | "release_date" | "newest" => {
+                arr.sort_by_key(|b| std::cmp::Reverse(item_year(b).unwrap_or(0)))
+            }
             "rating" | "vote_average" => arr.sort_by(|a, b| {
                 let ra = a.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
                 let rb = b.get("vote_average").and_then(Value::as_f64).unwrap_or(0.0);
@@ -2508,8 +2508,14 @@ async fn enrich_discover_value(
         };
 
         (lib_items, req_items, plex_items)
-    } else { (Vec::new(), Vec::new(), Vec::new()) };
-    let lookup = tracking.as_ref().ok().and_then(|v| v.as_ref()).map(tracking::Index::new);
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+    let lookup = tracking
+        .as_ref()
+        .ok()
+        .and_then(|v| v.as_ref())
+        .map(tracking::Index::new);
     let enrich_one = |item: &mut Value| {
         if let Some(index) = &lookup {
             index.enrich(item, q.kind.as_deref().unwrap_or("movie"));
@@ -2782,12 +2788,15 @@ async fn studio_movies(
         let Some((name, companies)) = studios::resolve(st, cache, query).await? else {
             return Ok(None);
         };
-        let movies = st.control.submit_request(json!({
-            "__discover": {
-                "mode": "studio_search", "kind": "movie", "studio": companies,
-                "page": page, "year": q.year, "genre": q.genre, "sort": sort,
-            }
-        })).await?;
+        let movies = st
+            .control
+            .submit_request(json!({
+                "__discover": {
+                    "mode": "studio_search", "kind": "movie", "studio": companies,
+                    "page": page, "year": q.year, "genre": q.genre, "sort": sort,
+                }
+            }))
+            .await?;
         Ok(Some((name, movies)))
     };
     // Title lookup has one small result set. Keep it available on the first
@@ -2831,9 +2840,10 @@ async fn studio_movies(
     let mut result = titles.unwrap_or_else(|_| json!({"kind":"movie", "query":query}));
     if let Some(rows) = result["candidates"].as_array_mut() {
         filter_sort(rows, q);
-        candidates.extend(rows.drain(..).filter(|r| {
-            r["tmdb_id"].as_u64().is_none_or(|id| seen.insert(id))
-        }));
+        candidates.extend(
+            rows.drain(..)
+                .filter(|r| r["tmdb_id"].as_u64().is_none_or(|id| seen.insert(id))),
+        );
     }
     result["studio"] = json!(name);
     result["page"] = json!(page);
@@ -2874,7 +2884,11 @@ async fn api_requests_discover(
             Err(e) => monarr_err_response(&e),
         };
     }
-    let category = if q.kind.is_none() { "trending" } else { "movies" };
+    let category = if q.kind.is_none() {
+        "trending"
+    } else {
+        "movies"
+    };
     browse_discover(&st, category, q).await
 }
 
@@ -2890,16 +2904,26 @@ async fn api_discover_category(
         return r;
     }
     let cat = category.trim().to_ascii_lowercase();
-    if !matches!(cat.as_str(), "trending" | "popular" | "movies" | "tv" | "upcoming") {
+    if !matches!(
+        cat.as_str(),
+        "trending" | "popular" | "movies" | "tv" | "upcoming"
+    ) {
         return api_requests_discover(
-            State(st), Extension(cache), Extension(principal), headers, Query(q),
-        ).await;
+            State(st),
+            Extension(cache),
+            Extension(principal),
+            headers,
+            Query(q),
+        )
+        .await;
     }
     browse_discover(&st, &cat, q).await
 }
 
 async fn browse_discover(st: &WebAppState, category: &str, q: DiscoverQuery) -> Response {
-    let kind = if category == "tv" || q.kind.as_deref().and_then(MediaKind::parse) == Some(MediaKind::Tv) {
+    let kind = if category == "tv"
+        || q.kind.as_deref().and_then(MediaKind::parse) == Some(MediaKind::Tv)
+    {
         "tv"
     } else {
         "movie"
@@ -2923,7 +2947,11 @@ async fn browse_discover(st: &WebAppState, category: &str, q: DiscoverQuery) -> 
     }
     let fallback = match category {
         "upcoming" => st.control.horizon_premieres(json!({ "kind":kind })).await,
-        _ if kind == "tv" => st.control.horizon_recent(json!({ "kind":kind, "limit":30 })).await,
+        _ if kind == "tv" => {
+            st.control
+                .horizon_recent(json!({ "kind":kind, "limit":30 }))
+                .await
+        }
         _ => tracking::movies_or_recent(st).await,
     };
     match fallback {
@@ -2954,8 +2982,13 @@ async fn api_discover_detail(
     }
     match st.control.discover_detail(&kind, trimmed_id).await {
         Ok(v) => {
-            let query = DiscoverQuery { kind: Some(kind), ..Default::default() };
-            with_no_store_private(Json(enrich_discover_value(&st, v, &query, false).await).into_response())
+            let query = DiscoverQuery {
+                kind: Some(kind),
+                ..Default::default()
+            };
+            with_no_store_private(
+                Json(enrich_discover_value(&st, v, &query, false).await).into_response(),
+            )
         }
         Err(e) => monarr_err_response(&e),
     }

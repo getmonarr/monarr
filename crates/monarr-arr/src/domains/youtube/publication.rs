@@ -1834,8 +1834,7 @@ mod tests {
             &dest_root2,
         )
         .await
-        .err()
-        .expect("tampered destination recovery must fail");
+        .expect_err("tampered destination recovery must fail");
         assert!(matches!(recov_dest_err, MonarrError::Storage(_)));
         let recov_dest_msg = recov_dest_err.to_string();
         assert!(!recov_dest_msg.contains(&*staging_dir2.to_string_lossy()));

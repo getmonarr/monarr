@@ -142,9 +142,12 @@ impl MonarrRuntime {
                 // No acceptance receipt is synthesized. The existing database
                 // protections and the pinned client-side veto must agree.
                 db.with_conn(move |conn| {
-                    let tx = conn.transaction().map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let tx = conn
+                        .transaction()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
                     super::retained::verify_bindings(&tx, plan)
-                }).await?;
+                })
+                .await?;
             }
         }
         let telemetry_db = monarr_db::TelemetryDb::open_sibling(&db_path)?;
@@ -1837,9 +1840,7 @@ impl MonarrRuntime {
                 &cfg,
                 serving,
                 local_secrets,
-                triage_events,
-                email_events,
-                defer_events,
+                (triage_events, email_events, defer_events),
                 stream_defer_flag,
                 &mut core_tasks,
             );

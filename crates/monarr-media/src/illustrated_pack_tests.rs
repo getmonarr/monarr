@@ -170,7 +170,6 @@ impl TransferBackend for MockIllustratedPackBackend {
                 verified_bytes: sz,
                 progress: 1.0,
                 priority: TransferFilePriority::Normal,
-                ..Default::default()
             });
         }
 
@@ -531,12 +530,13 @@ async fn illustrated_pack_process_completed_transfer_publishes_two_file_pack_rep
 
 #[tokio::test]
 async fn illustrated_pack_holds_mismatch_missing_and_duplicate_before_publication() -> Result<()> {
-    let cases: [(
-        &str,
-        &str,
-        (&[u8], Option<ComicInfoIdentity>),
-        (&[u8], Option<ComicInfoIdentity>),
-    ); 3] = [
+    type PackMismatchCase<'a> = (
+        &'a str,
+        &'a str,
+        (&'a [u8], Option<ComicInfoIdentity>),
+        (&'a [u8], Option<ComicInfoIdentity>),
+    );
+    let cases: [PackMismatchCase<'_>; 3] = [
         (
             "mismatch",
             "d101d101d101d101d101d101d101d101d101d101",

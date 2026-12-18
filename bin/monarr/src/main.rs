@@ -1924,9 +1924,11 @@ async fn async_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         #[cfg(feature = "mcp")]
-        Commands::McpRemote { endpoint, credential_file, legacy_lan } => {
-            mcp_remote::serve(&cli.config, &credential_file, endpoint, legacy_lan).await
-        }
+        Commands::McpRemote {
+            endpoint,
+            credential_file,
+            legacy_lan,
+        } => mcp_remote::serve(&cli.config, &credential_file, endpoint, legacy_lan).await,
         Commands::Mcp => {
             let cfg = MonarrConfig::load_or_default(&cli.config)?;
             init_logging(&cfg.general.log_level, cfg.general.log_json, true);

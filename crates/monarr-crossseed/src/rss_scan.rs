@@ -190,51 +190,89 @@ pub(crate) struct Preview {
 }
 
 impl CrossSeedEngine {
-    async fn remember_preview(&self, bytes:Vec<u8>, report:&crate::CrossSeedMatchReport, cfg:&CrossSeedConfig, indexer:&str, target:&CrossSeedSearchStateRow) {
+    async fn remember_preview(
+        &self,
+        bytes: Vec<u8>,
+        report: &crate::CrossSeedMatchReport,
+        cfg: &CrossSeedConfig,
+        indexer: &str,
+        target: &CrossSeedSearchStateRow,
+    ) {
         const MEMORY_CAP: usize = 8 * 1024 * 1024;
-        let Ok(config)=serde_json::to_value(cfg) else {return};
-        if bytes.len()>MEMORY_CAP {return;}
-        let mut previews=self.previews.lock().await;
-        while previews.len()>=32 || previews.iter().map(|p|p.bytes.len()).sum::<usize>()+bytes.len()>MEMORY_CAP {
+        let Ok(config) = serde_json::to_value(cfg) else {
+            return;
+        };
+        if bytes.len() > MEMORY_CAP {
+            return;
+        }
+        let mut previews = self.previews.lock().await;
+        while previews.len() >= 32
+            || previews.iter().map(|p| p.bytes.len()).sum::<usize>() + bytes.len() > MEMORY_CAP
+        {
             previews.pop_front();
         }
-        previews.push_back(Preview{
-            summary:ReviewedCandidate{
-                id:store::next_record_id(),
-                name:report.candidate_name.clone(),
-                tracker:report.tracker_domain.clone(),
-                partial:report.partial_match,
-                expires_at:Utc::now()+ChronoDuration::hours(1),
+        previews.push_back(Preview {
+            summary: ReviewedCandidate {
+                id: store::next_record_id(),
+                name: report.candidate_name.clone(),
+                tracker: report.tracker_domain.clone(),
+                partial: report.partial_match,
+                expires_at: Utc::now() + ChronoDuration::hours(1),
             },
-            bytes, config, indexer:indexer.into(), source_tracker:target.source_tracker.clone()
+            bytes,
+            config,
+            indexer: indexer.into(),
+            source_tracker: target.source_tracker.clone(),
         });
     }
 
-    pub(crate) async fn reviewed_candidates(&self)->Vec<ReviewedCandidate> {
-        let mut previews=self.previews.lock().await;
-        previews.retain(|p|p.summary.expires_at>Utc::now());
-        previews.iter().map(|p|p.summary.clone()).collect()
+    pub(crate) async fn reviewed_candidates(&self) -> Vec<ReviewedCandidate> {
+        let mut previews = self.previews.lock().await;
+        previews.retain(|p| p.summary.expires_at > Utc::now());
+        previews.iter().map(|p| p.summary.clone()).collect()
     }
 
-    pub async fn apply_reviewed_candidate(&self,id:&str)->Result<crate::CrossSeedMatchReport>{
-        let _guard=self.batch_lock.try_lock().map_err(|_|MonarrError::Policy("A cross-seed operation is already running".into()))?;
-        let cfg=self.config_snapshot().await;
-        if cfg.dry_run {return Err(MonarrError::Policy("Preview-only policy is active".into()));}
-        let preview={
-            let mut previews=self.previews.lock().await;
-            let pos=previews.iter().position(|p|p.summary.id==id && p.summary.expires_at>Utc::now())
-                .ok_or_else(||MonarrError::NotFound("Preview expired, evicted or already used".into()))?;
-            previews.remove(pos).ok_or_else(||MonarrError::NotFound("Preview is no longer available".into()))?
+    pub async fn apply_reviewed_candidate(&self, id: &str) -> Result<crate::CrossSeedMatchReport> {
+        let _guard = self
+            .batch_lock
+            .try_lock()
+            .map_err(|_| MonarrError::Policy("A cross-seed operation is already running".into()))?;
+        let cfg = self.config_snapshot().await;
+        if cfg.dry_run {
+            return Err(MonarrError::Policy("Preview-only policy is active".into()));
+        }
+        let preview = {
+            let mut previews = self.previews.lock().await;
+            let pos = previews
+                .iter()
+                .position(|p| p.summary.id == id && p.summary.expires_at > Utc::now())
+                .ok_or_else(|| {
+                    MonarrError::NotFound("Preview expired, evicted or already used".into())
+                })?;
+            previews
+                .remove(pos)
+                .ok_or_else(|| MonarrError::NotFound("Preview is no longer available".into()))?
         };
-        let source=self.indexer_source().await.ok_or_else(||MonarrError::Config("Indexer source unavailable".into()))?;
-        let domains=source.indexer_domains().await;
-        if serde_json::to_value(&cfg).ok().as_ref()!=Some(&preview.config)
-            || !filter_indexer_ids_for_target(&cfg,preview.source_tracker.as_deref(),&domains).contains(&preview.indexer) {
-            return Err(MonarrError::Policy("Search policy changed or source unavailable. Preview again.".into()));
+        let source = self
+            .indexer_source()
+            .await
+            .ok_or_else(|| MonarrError::Config("Indexer source unavailable".into()))?;
+        let domains = source.indexer_domains().await;
+        if serde_json::to_value(&cfg).ok().as_ref() != Some(&preview.config)
+            || !filter_indexer_ids_for_target(&cfg, preview.source_tracker.as_deref(), &domains)
+                .contains(&preview.indexer)
+        {
+            return Err(MonarrError::Policy(
+                "Search policy changed or source unavailable. Preview again.".into(),
+            ));
         }
         // Full verification, duplicate, ownership, write and client safeguards run again.
-        let result=self.try_match_and_inject_with_source(&preview.bytes,false,TriggerSource::Search).await?;
-        if !result.injected {return Err(MonarrError::Policy(result.reason));}
+        let result = self
+            .try_match_and_inject_with_source(&preview.bytes, false, TriggerSource::Search)
+            .await?;
+        if !result.injected {
+            return Err(MonarrError::Policy(result.reason));
+        }
         Ok(result)
     }
 }
@@ -618,7 +656,10 @@ pub async fn run_proactive_search(
     req: CrossSeedSearchRequest,
     cancel: CancellationToken,
 ) -> Result<CrossSeedSearchReport> {
-    let _guard=engine.batch_lock.try_lock().map_err(|_| MonarrError::Policy("A cross-seed operation is already running".into()))?;
+    let _guard = engine
+        .batch_lock
+        .try_lock()
+        .map_err(|_| MonarrError::Policy("A cross-seed operation is already running".into()))?;
     let cfg = engine.config_snapshot().await;
     let mut report = CrossSeedSearchReport {
         dry_run: cfg.dry_run || req.dry_run.unwrap_or(false),
@@ -626,17 +667,25 @@ pub async fn run_proactive_search(
         started_at: Some(Utc::now()),
         ..Default::default()
     };
-    engine.status.write().await.latest_batch=Some(report.clone());
-    let result=run_batch(engine,&req,&cfg,&mut report,&cancel).await;
-    report.waiting_until=None;
-    report.finished_at=Some(Utc::now());
-    report.cancelled=cancel.is_cancelled();
-    if let Err(e)=&result {report.errors.push(redact_embedded_urls(&e.to_string()));}
+    engine.status.write().await.latest_batch = Some(report.clone());
+    let result = run_batch(engine, &req, &cfg, &mut report, &cancel).await;
+    report.waiting_until = None;
+    report.finished_at = Some(Utc::now());
+    report.cancelled = cancel.is_cancelled();
+    if let Err(e) = &result {
+        report.errors.push(redact_embedded_urls(&e.to_string()));
+    }
     engine.record_search_cycle(&report).await;
-    result.map(|_|report)
+    result.map(|_| report)
 }
 
-async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&CrossSeedConfig,report:&mut CrossSeedSearchReport,cancel:&CancellationToken)->Result<()> {
+async fn run_batch(
+    engine: &CrossSeedEngine,
+    req: &CrossSeedSearchRequest,
+    cfg: &CrossSeedConfig,
+    report: &mut CrossSeedSearchReport,
+    cancel: &CancellationToken,
+) -> Result<()> {
     let dry_run = report.dry_run;
     let Some(indexer_source) = engine.indexer_source().await else {
         return Err(MonarrError::Config(
@@ -650,32 +699,43 @@ async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&Cros
         .search_cadence_secs
         .max(MIN_PRODUCTION_SEARCH_CADENCE_SECS);
 
-    report.targets_discovered=targets_discovered;
-    report.targets_selected=targets.len();
-    engine.status.write().await.latest_batch=Some(report.clone());
+    report.targets_discovered = targets_discovered;
+    report.targets_selected = targets.len();
+    engine.status.write().await.latest_batch = Some(report.clone());
 
     for (idx, target) in targets.iter().enumerate() {
         if cancel.is_cancelled() {
             break;
         }
         if idx > 0 && !req.skip_cadence_sleep {
-            report.waiting_until=Some(Utc::now()+ChronoDuration::seconds(cadence_secs as i64));
-            engine.status.write().await.latest_batch=Some(report.clone());
+            report.waiting_until = Some(Utc::now() + ChronoDuration::seconds(cadence_secs as i64));
+            engine.status.write().await.latest_batch = Some(report.clone());
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(cadence_secs)) => {}
             }
         }
 
-        report.waiting_until=None;
-        engine.status.write().await.latest_batch=Some(report.clone());
+        report.waiting_until = None;
+        engine.status.write().await.latest_batch = Some(report.clone());
         report.targets_searched += 1;
         let allowed_indexers =
-            filter_indexer_ids_for_target(&cfg, target.source_tracker.as_deref(), &domains);
+            filter_indexer_ids_for_target(cfg, target.source_tracker.as_deref(), &domains);
         if (!cfg.indexer_ids.is_empty() || !domains.is_empty()) && allowed_indexers.is_empty() {
-            report.targets_skipped+=1;
-            if dry_run {store::mark_preview(&engine.db,&target.subject_key,"excluded",false).await?;}
-            else {store::mark_crossseed_search_result(&engine.db,&target.subject_key,"excluded",0,false,None).await?;}
+            report.targets_skipped += 1;
+            if dry_run {
+                store::mark_preview(&engine.db, &target.subject_key, "excluded", false).await?;
+            } else {
+                store::mark_crossseed_search_result(
+                    &engine.db,
+                    &target.subject_key,
+                    "excluded",
+                    0,
+                    false,
+                    None,
+                )
+                .await?;
+            }
             continue;
         }
 
@@ -690,9 +750,20 @@ async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&Cros
             target.subject_kind == "data_dir" || parse_release(&target.display_name).is_season_pack;
         let queries = build_crossseed_queries(&target.display_name, &ext_ids, is_pack);
         if queries.is_empty() {
-            report.targets_skipped+=1;
-            if dry_run {store::mark_preview(&engine.db,&target.subject_key,"excluded",false).await?;}
-            else {store::mark_crossseed_search_result(&engine.db,&target.subject_key,"excluded",0,false,None).await?;}
+            report.targets_skipped += 1;
+            if dry_run {
+                store::mark_preview(&engine.db, &target.subject_key, "excluded", false).await?;
+            } else {
+                store::mark_crossseed_search_result(
+                    &engine.db,
+                    &target.subject_key,
+                    "excluded",
+                    0,
+                    false,
+                    None,
+                )
+                .await?;
+            }
             continue;
         }
 
@@ -725,8 +796,8 @@ async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&Cros
             }
 
             for error in fanout.errors.values() {
-                let msg=redact_embedded_urls(error);
-                target_err=Some(msg.clone());
+                let msg = redact_embedded_urls(error);
+                target_err = Some(msg.clone());
                 report.errors.push(msg);
             }
             let mut results = fanout.results;
@@ -746,7 +817,7 @@ async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&Cros
                 let pre = should_fetch_candidate(
                     &engine.db,
                     &engine.transfers,
-                    &cfg,
+                    cfg,
                     &PreFetchCandidate {
                         info_hash: cand.info_hash.as_deref(),
                         title: &cand.title,
@@ -788,7 +859,15 @@ async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&Cros
                             target_matched += 1;
                             report.matched_count += 1;
                             if dry_run && match_rep.piece_verified {
-                                engine.remember_preview(bytes,&match_rep,cfg,&cand.indexer_id,target).await;
+                                engine
+                                    .remember_preview(
+                                        bytes,
+                                        &match_rep,
+                                        cfg,
+                                        &cand.indexer_id,
+                                        target,
+                                    )
+                                    .await;
                             }
                             if match_rep.injected {
                                 report.injected_count += 1;
@@ -797,7 +876,7 @@ async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&Cros
                     }
                     Err(e) => {
                         let msg = redact_embedded_urls(&e.to_string());
-                        target_err=Some(msg.clone());
+                        target_err = Some(msg.clone());
                         report.errors.push(msg);
                     }
                 }
@@ -819,9 +898,17 @@ async fn run_batch(engine:&CrossSeedEngine,req:&CrossSeedSearchRequest,cfg:&Cros
         };
 
         if dry_run {
-            store::mark_preview(&engine.db,&target.subject_key,status,advance).await?;
+            store::mark_preview(&engine.db, &target.subject_key, status, advance).await?;
         } else {
-            store::mark_crossseed_search_result(&engine.db,&target.subject_key,status,target_matched,advance,target_err.as_deref()).await?;
+            store::mark_crossseed_search_result(
+                &engine.db,
+                &target.subject_key,
+                status,
+                target_matched,
+                advance,
+                target_err.as_deref(),
+            )
+            .await?;
         }
     }
     Ok(())

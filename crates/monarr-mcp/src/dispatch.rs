@@ -3815,7 +3815,11 @@ impl McpServer {
                                 let kind = match opt_str(&args, "kind") {
                                     Some("movie") => Some(MediaKind::Movie),
                                     Some("tv") => Some(MediaKind::Tv),
-                                    Some(_) => return Err(MonarrError::Parse("kind must be movie or tv".into())),
+                                    Some(_) => {
+                                        return Err(MonarrError::Parse(
+                                            "kind must be movie or tv".into(),
+                                        ))
+                                    }
                                     None => None,
                                 };
                                 self.control

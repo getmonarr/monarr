@@ -131,9 +131,19 @@ fn redact_cfg_secrets(raw: &str, cfg: &IndexerConfig) -> String {
 
 pub fn validate_indexer_url(raw: &str, indexer_id: &str) -> Result<url::Url> {
     validate_http_url_with_policy(raw, IpScopePolicy::AllowPrivateButBlockMetadata).map_err(|e| {
-        MonarrError::Indexer {
-            indexer: indexer_id.to_string(),
-            message: e.to_string(),
+        match e {
+            MonarrError::Policy(msg) => {
+                if msg.starts_with("invalid outbound url")
+                    || msg.starts_with("unsupported url scheme")
+                    || msg.starts_with("outbound url missing host")
+                    || msg.starts_with("refusing outbound url")
+                {
+                    MonarrError::Config(format!("invalid indexer '{indexer_id}' url: {msg}"))
+                } else {
+                    MonarrError::Policy(format!("indexer '{indexer_id}' url blocked: {msg}"))
+                }
+            }
+            other => MonarrError::Config(format!("invalid indexer '{indexer_id}' url: {other}")),
         }
     })
 }
@@ -6078,9 +6088,14 @@ mod tests {
             .to_string()
             .contains("torznab error 101: Account suspended"));
 
-        // SSRF checks on indexer URL and proxy_url
-        assert!(validate_indexer_url("http://169.254.169.254/latest/meta-data", "s1").is_err());
-        assert!(validate_indexer_url("file:///etc/passwd", "s2").is_err());
+        // SSRF checks on indexer URL and proxy_url (must return client 4xx-mapped Policy/Config, never Indexer/502)
+        let ssrf_err =
+            validate_indexer_url("http://169.254.169.254/latest/meta-data", "s1").unwrap_err();
+        assert!(matches!(ssrf_err, MonarrError::Policy(_)));
+        let scheme_err = validate_indexer_url("file:///etc/passwd", "s2").unwrap_err();
+        assert!(matches!(scheme_err, MonarrError::Config(_)));
+        let port0_err = validate_indexer_url("http://127.0.0.1:0/", "s3").unwrap_err();
+        assert!(matches!(port0_err, MonarrError::Config(_)));
         assert!(validate_proxy_url("http://169.254.169.254:8080").is_err());
         assert!(validate_proxy_url("file:///tmp/sock").is_err());
         assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());

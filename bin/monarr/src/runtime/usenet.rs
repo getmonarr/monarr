@@ -346,8 +346,13 @@ impl MonarrRuntime {
         self.ensure_mutations_allowed("usenet_quotas_put").await?;
         let policies = parse_provider_quota_policies(&body)?;
         let engine = self.usenet.native_queue()?;
-        let expected = body.get("expected").map(parse_provider_quota_policies).transpose()?;
-        engine.replace_provider_quota_policies(policies, expected).await?;
+        let expected = body
+            .get("expected")
+            .map(parse_provider_quota_policies)
+            .transpose()?;
+        engine
+            .replace_provider_quota_policies(policies, expected)
+            .await?;
         self.globe_inputs_cache.invalidate();
         Ok(self
             .project_usenet_quotas_from_engine(engine, chrono::Utc::now())
@@ -533,8 +538,10 @@ mod tests {
     async fn usenet_module_builds_native_without_servers_and_rejects_legacy_jobs() {
         let tmp = TempDirGuard::new("monarr-usenet-module");
         let (web, db, vault, events, router, admission) = test_deps(&tmp.0);
-        let mut cfg = UsenetConfig::default();
-        cfg.download_dir = tmp.0.join("usenet");
+        let cfg = UsenetConfig {
+            download_dir: tmp.0.join("usenet"),
+            ..Default::default()
+        };
 
         let module = UsenetModule::build(&cfg, &web, &db, &vault, &events, &router, &admission)
             .expect("native-only config should build");
@@ -555,9 +562,11 @@ mod tests {
     async fn usenet_module_refuses_non_native_default_instance() {
         let tmp = TempDirGuard::new("monarr-usenet-non-native-default");
         let (web, db, vault, events, router, admission) = test_deps(&tmp.0);
-        let mut cfg = UsenetConfig::default();
-        cfg.download_dir = tmp.0.join("usenet");
-        cfg.default_instance = Some("sabnzbd".to_string());
+        let cfg = UsenetConfig {
+            download_dir: tmp.0.join("usenet"),
+            default_instance: Some("sabnzbd".to_string()),
+            ..Default::default()
+        };
 
         let err = UsenetModule::build(&cfg, &web, &db, &vault, &events, &router, &admission)
             .err()
@@ -575,8 +584,10 @@ mod tests {
 
         let tmp = TempDirGuard::new("monarr-usenet-module-job");
         let (web, db, vault, events, router, admission) = test_deps(&tmp.0);
-        let mut cfg = UsenetConfig::default();
-        cfg.download_dir = tmp.0.join("usenet");
+        let cfg = UsenetConfig {
+            download_dir: tmp.0.join("usenet"),
+            ..Default::default()
+        };
 
         let module = UsenetModule::build(&cfg, &web, &db, &vault, &events, &router, &admission)
             .expect("native-only config should build");
@@ -733,8 +744,10 @@ mod tests {
             (Some("user"), Some("pass\0nil")),
         ];
         for (user, pass) in bad_cases {
-            let mut cfg = UsenetConfig::default();
-            cfg.download_dir = tmp.0.join("usenet");
+            let mut cfg = UsenetConfig {
+                download_dir: tmp.0.join("usenet"),
+                ..Default::default()
+            };
             cfg.servers.push(NntpServerConfig {
                 name: "primary".into(),
                 host: "127.0.0.1".into(),
@@ -795,8 +808,10 @@ mod tests {
 
         let tmp = TempDirGuard::new("monarr-usenet-compat-restarts");
         let (web, db, vault, events, router, admission) = test_deps(&tmp.0);
-        let mut cfg = UsenetConfig::default();
-        cfg.download_dir = tmp.0.join("usenet");
+        let cfg = UsenetConfig {
+            download_dir: tmp.0.join("usenet"),
+            ..Default::default()
+        };
 
         let sab_scope = UsenetCompatConfig {
             enabled: true,

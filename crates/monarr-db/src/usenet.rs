@@ -381,7 +381,9 @@ impl Database {
         instance: &str,
         binding: &TransferBinding,
     ) -> Result<()> {
-        if monarr_core::movie_owner::current()?.is_some_and(|o| o.item_id == binding.catalog_item_id) {
+        if monarr_core::movie_owner::current()?
+            .is_some_and(|o| o.item_id == binding.catalog_item_id)
+        {
             return Err(monarr_core::movie_owner::denied());
         }
         let b = binding.clone();
@@ -473,7 +475,7 @@ impl Database {
         self.with_conn(move |conn| {
             let tx = conn.transaction().map_err(db_err)?;
             let now = Utc::now().to_rfc3339();
-            let failed: Option<(
+            type UnsubmittedUsenetRow = (
                 String,
                 String,
                 Option<String>,
@@ -481,7 +483,8 @@ impl Database {
                 String,
                 Option<i64>,
                 String,
-            )> = tx
+            );
+            let failed: Option<UnsubmittedUsenetRow> = tx
                 .query_row(
                     "UPDATE transfer_bindings SET state='failed', updated_at=?1
                      WHERE id=?2 AND blocklisted=0 AND state='snatched' AND attempt_id=''
@@ -2358,7 +2361,8 @@ mod tests {
             .await?;
         assert_eq!(state, "failed");
 
-        let rows: Vec<(String, String, Option<String>, String, Option<String>)> = db
+        type GrabHistoryDebugRow = (String, String, Option<String>, String, Option<String>);
+        let rows: Vec<GrabHistoryDebugRow> = db
             .with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(

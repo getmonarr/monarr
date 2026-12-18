@@ -46,10 +46,13 @@ pub fn settings_view(tab: Signal<SettingsTab>) -> AnyView {
                 SettingsTab::Profiles => crate::views::settings_profiles::profiles_workspace(),
                 SettingsTab::Vault => render_vault_workspace(app),
                 SettingsTab::Setup => crate::views::settings_setup::setup_workspace(),
-                SettingsTab::Notifications if app.auth.get().is_admin => {
-                    sk::el("page-wrap", vec![crate::views::requests::render_notifications_workspace(app)])
+                SettingsTab::Notifications if app.auth.get().is_admin => sk::el(
+                    "page-wrap",
+                    vec![crate::views::requests::render_notifications_workspace(app)],
+                ),
+                SettingsTab::Notifications => {
+                    sk::div_t("banner warn", "Administrator access required.".into())
                 }
-                SettingsTab::Notifications => sk::div_t("banner warn", "Administrator access required.".into()),
                 SettingsTab::Transition => crate::views::transition::transition_workspace(),
                 SettingsTab::System => crate::views::settings_system::system_workspace(),
             }),

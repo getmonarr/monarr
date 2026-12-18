@@ -2267,7 +2267,7 @@
   .vault-row > * { padding: 0; }
   .vault-state { text-align: right; }
   .vault-detail, .vault-actions { grid-column: 1 / -1; }
-  .vault-actions .btn { flex: 1; min-height: 2.6rem; }
+  .vault-actions .btn { flex: 1; min-height: 44px; min-width: 44px; }
   .vault-search { flex-wrap: wrap; }
   .vault-search input[type=search] { flex-basis: 100%; }
   .vault-search svg { top: 1.35rem; }
@@ -2277,7 +2277,10 @@
   .vault-field .vault-key { grid-row: 2; grid-column: 1 / -1; margin: -.3rem 0 0; }
   .vault-filters { flex-wrap: wrap; padding: .25rem; margin: -.25rem -.25rem .7rem; }
   .vault-filters .chip { flex-shrink: 0; }
-  .vault-filters .chip { min-height: 2.4rem; }
+  .vault-filters .chip { min-height: 44px; min-width: 44px; }
+}
+@media (max-width: 900px), (pointer: coarse) {
+  .vault-filters .chip, .vault-actions .btn, .vault-plan select { min-height: 44px; min-width: 44px; }
 }
 /* Keep the shortcut row in the page flow so it cannot cover form controls. */
 #monarr-workflows-bar { flex-direction: row; justify-content: center; margin: 1rem auto; width: fit-content; max-width: calc(100% - 2rem); }

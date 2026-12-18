@@ -18,6 +18,7 @@ use monarr_scoring::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 
 /// Validate the whole list before dispatch. Ignoring malformed entries or
 /// truncating a request would give callers a misleading success response.
@@ -162,6 +163,75 @@ pub fn unauth_response() -> Response {
         Json(json!({ "message": "Unauthorized" })),
     )
         .into_response()
+}
+
+/// Validate an absolute, canonical POSIX filesystem path (fail-closed):
+/// rejects empty strings, NUL/control bytes, backslashes, relative paths,
+/// `..` traversal segments, and existing symlinks.
+pub(crate) fn validate_canonical_abs_path(
+    raw: &str,
+    field: &str,
+) -> std::result::Result<String, Response> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("'{field}' must not be empty"),
+        ));
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("'{field}' contains invalid control characters"),
+        ));
+    }
+    if trimmed.contains('\\') {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("'{field}' must use canonical POSIX path separators"),
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("'{field}' must be an absolute path"),
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("'{field}' must not contain parent directory traversal ('..')"),
+                ));
+            }
+            Component::CurDir => {}
+            Component::RootDir => normalized.push("/"),
+            Component::Normal(seg) => normalized.push(seg),
+            Component::Prefix(_) => {
+                return Err(json_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("'{field}' contains unsupported path prefix"),
+                ));
+            }
+        }
+    }
+    if std::fs::symlink_metadata(&normalized).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("'{field}' must not be a symlink"),
+        ));
+    }
+    let out = normalized.to_string_lossy().into_owned();
+    if out.is_empty() {
+        return Err(json_err(
+            StatusCode::BAD_REQUEST,
+            format!("'{field}' resolved to empty path"),
+        ));
+    }
+    Ok(out)
 }
 
 pub fn parse_csv_u64(raw: Option<&str>) -> std::result::Result<Option<Vec<u64>>, Response> {

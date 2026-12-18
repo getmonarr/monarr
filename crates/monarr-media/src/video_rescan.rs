@@ -167,6 +167,14 @@ fn build_details_row(
     }
 }
 
+#[cfg(feature = "tv")]
+type TvRescanContext = (
+    Vec<CatalogNode>,
+    Vec<SceneMappingRow>,
+    bool,
+    HashSet<String>,
+);
+
 #[cfg(any(feature = "tv", feature = "movies"))]
 #[allow(clippy::too_many_arguments)]
 fn classify_video_candidate(
@@ -175,12 +183,7 @@ fn classify_video_candidate(
     meta: &std::fs::Metadata,
     alt_titles: &[String],
     #[cfg(feature = "movies")] movie_count_ok: bool,
-    #[cfg(feature = "tv")] tv_context: Option<&(
-        Vec<CatalogNode>,
-        Vec<SceneMappingRow>,
-        bool,
-        HashSet<String>,
-    )>,
+    #[cfg(feature = "tv")] tv_context: Option<&TvRescanContext>,
     #[cfg(feature = "tv")] claimed_tv_nodes_in_scan: &mut HashSet<String>,
 ) -> Option<AdmittedNewFile> {
     let fname = path
@@ -771,8 +774,7 @@ impl MediaManager {
             }
             other => {
                 return Err(MonarrError::Policy(format!(
-                    "rescan_video_item only supports TV and Movie items, got {:?}",
-                    other
+                    "rescan_video_item only supports TV and Movie items, got {other:?}"
                 )));
             }
         }

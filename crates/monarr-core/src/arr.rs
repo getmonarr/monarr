@@ -890,14 +890,24 @@ impl SafetyDecision {
 
     /// The owner must prove both directory entries and preserve both links.
     /// This grants no unlink, single-name staging or ordinary replacement permission.
-    pub fn can_move_superseded_pair(&self, dev: u64, ino: u64, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn can_move_superseded_pair(
+        &self,
+        dev: u64,
+        ino: u64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
         matches!(self.facts.files.as_slice(), [f] if f.stat_ok && f.nlink == 2
             && !f.library_owned && dev != 0 && ino != 0 && (f.dev,f.ino)==(dev,ino))
             && self.permissions.detach.is_known_safe()
-            && Self::evaluate_operations(self.facts.clone(), now).1.is_known_safe()
+            && Self::evaluate_operations(self.facts.clone(), now)
+                .1
+                .is_known_safe()
     }
 
-    fn evaluate_operations(facts: SafetyEvidenceFacts, now: chrono::DateTime<chrono::Utc>) -> (Self, SafetyDisposition) {
+    fn evaluate_operations(
+        facts: SafetyEvidenceFacts,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> (Self, SafetyDisposition) {
         struct SafetyAcc {
             detach: SafetyDisposition,
             unlink: SafetyDisposition,
@@ -1192,14 +1202,17 @@ impl SafetyDecision {
             compute_policy_digest(&facts.policy_context, facts.tracker_rule.as_ref());
         let review_digest = compute_decision_review_digest(&policy_digest, &facts, &permissions);
 
-        (Self {
-            disposition,
-            permissions,
-            facts,
-            reasons: acc.reasons,
-            policy_digest,
-            review_digest,
-        }, pair_move)
+        (
+            Self {
+                disposition,
+                permissions,
+                facts,
+                reasons: acc.reasons,
+                policy_digest,
+                review_digest,
+            },
+            pair_move,
+        )
     }
 
     /// Projects this unified decision onto the legacy `SafetyVerdict` struct.
@@ -2836,7 +2849,8 @@ mod tests {
         assert!(!hl_dec.can_move_superseded_pair(1, 41, now));
         assert!(!hl_dec.can_move_superseded_pair(1, 42, now + chrono::Duration::seconds(301)));
         for change in [
-            (|f: &mut SafetyEvidenceFacts| f.active_readers.active_count = 1) as fn(&mut SafetyEvidenceFacts),
+            (|f: &mut SafetyEvidenceFacts| f.active_readers.active_count = 1)
+                as fn(&mut SafetyEvidenceFacts),
             |f| f.active_readers.check_available = false,
             |f| f.files[0].nlink = 3,
             |f| f.files[0].library_owned = true,
@@ -2845,7 +2859,7 @@ mod tests {
         ] {
             let mut changed = hl_dec.facts.clone();
             change(&mut changed);
-            assert!(!SafetyDecision::evaluate(changed,now).can_move_superseded_pair(1,42,now));
+            assert!(!SafetyDecision::evaluate(changed, now).can_move_superseded_pair(1, 42, now));
         }
 
         // 3. Explicit TorrentOnly without file list permits detach while keeping file ops Unknown.

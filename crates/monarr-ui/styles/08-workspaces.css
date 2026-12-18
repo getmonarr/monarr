@@ -125,7 +125,7 @@
   .globe-topbar .globe-actions {order:-1;}
   .globe-stage .globe-topbar {display:flex; flex-wrap:wrap; justify-content:safe center;}
   .globe-topbar .globe-topbar-left {max-width:100%; overflow-x:auto;}
-  .globe-stage .globe-act-btn, .globe-popover .btn {min-height:42px;}
+  .globe-stage .globe-act-btn, .globe-popover .btn {min-height:44px;min-width:44px;}
 }
 @media(max-width: 700px) {
   .globe-popover {top:8px; max-height:calc(100% - 16px); padding-inline:14px;}
@@ -136,7 +136,7 @@
 .quality-preview { min-height: 100%; }
 @media(max-width: 700px) {
   .display-label { display: none; }
-  .topbar-right .btn.sm, .app-topbar .cmd-trigger { min-width: 44px; min-height: 44px; }
+  .topbar-right .btn.sm, .topbar-right > button.btn.sm, .app-topbar .topbar-left .btn.sm, .app-topbar .cmd-trigger, .app-topbar .topbar-left .cmd-trigger { min-width: 44px; min-height: 44px; }
   .topbar-title-group {position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden;}
   .subnav-bar { padding-inline: 10px; }
 }
@@ -159,9 +159,10 @@
 #monarr-workflows-bar { padding:0 14px; background:transparent; }
 #monarr-workflows-bar summary { cursor:pointer; line-height:44px; color:var(--ink-2); }
 #monarr-workflows-bar nav { padding-bottom:12px; justify-content:center; }
-@media (max-width:700px), (pointer:coarse) {
+@media (max-width:900px), (pointer:coarse) {
   .app-shell { --workspace-target:44px; }
   :root[data-density="compact"] .subnav-tab { min-height:44px; }
-  .app-shell :is(.rail-item,.subnav-tab,.find-media-search .btn,.removal-files summary,.check-row,.modal-foot .btn,.discovery-add .btn) { min-height:44px; }
+  .app-shell :is(.rail-item,.subnav-tab,.find-media-search .btn,.removal-files summary,.check-row,.modal-foot .btn,.discovery-add .btn,.profile-kind .seg-btn,.globe-search-item) { min-height:44px; }
+  .app-shell .profile-kind .seg-btn { min-width:44px; }
   .find-media-search input { font-size:max(16px,var(--text-base)); min-height:44px; }
 }

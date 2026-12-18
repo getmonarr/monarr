@@ -462,7 +462,8 @@ impl MonarrRuntime {
             let mut candidate = cfg.clone();
             candidate.apply_json_patch(&patch)?;
             validate_config_patch_policy(&cfg, &candidate, &patch)?;
-            if cfg.guardian.auto_replace_unregistered && !candidate.guardian.auto_replace_unregistered
+            if cfg.guardian.auto_replace_unregistered
+                && !candidate.guardian.auto_replace_unregistered
                 && !candidate.guardian.lock_dry_run
             {
                 return Err(MonarrError::Policy(
@@ -810,6 +811,7 @@ impl MonarrRuntime {
                 normalize_indexer_slug(source)
             });
         let id = validate_secret_key(&raw_id)?;
+        monarr_indexers::validate_indexer_url(&url, &id)?;
 
         let existing = self.db.get_native_indexer(&id).await?;
         let preset_id =
@@ -3496,9 +3498,11 @@ impl MonarrRuntime {
         // A failed snapshot must never turn into an empty acquisition queue.
         let jobs = super::control::job_metrics::cutover_queues(&self.db).await;
         #[cfg(feature = "bt-external")]
-        let retained = self.transfers.retained_status().await.unwrap_or_else(|_| {
-            Some(json!({"status":"unavailable","write_access":false}))
-        });
+        let retained = self
+            .transfers
+            .retained_status()
+            .await
+            .unwrap_or_else(|_| Some(json!({"status":"unavailable","write_access":false})));
         #[cfg(not(feature = "bt-external"))]
         let retained = None::<Value>;
         let (queue_status, queue_detail) = match &jobs {
@@ -3513,19 +3517,32 @@ impl MonarrRuntime {
         // of the existing schedules has completed.
         #[cfg(feature = "bt-external")]
         let completed = if let (Some(protected), Some(inventory)) = (
-            jobs.as_ref().ok().and_then(|queues| queues.protected.as_ref()),
+            jobs.as_ref()
+                .ok()
+                .and_then(|queues| queues.protected.as_ref()),
             retained.as_ref(),
         ) {
             let modules = self.registry.list().await;
             let running = mode == "live"
-                && cfg.media.tv_automation_enabled && !cfg.media.tv_automation_dry_run
-                && cfg.media.movie_automation_enabled && !cfg.media.movie_automation_dry_run
-                && tv_canary_count == 0 && movie_canary_count == 0
-                && qbit_configured && !qbit_read_only
-                && [ModuleId::MediaTv, ModuleId::MediaMovies, ModuleId::BtExternal]
-                    .iter().all(|id| modules.iter().any(|m| {
-                        m.id == *id && m.enabled && m.state == ModuleState::Running
-                    }));
+                && cfg.media.tv_automation_enabled
+                && !cfg.media.tv_automation_dry_run
+                && cfg.media.movie_automation_enabled
+                && !cfg.media.movie_automation_dry_run
+                && tv_canary_count == 0
+                && movie_canary_count == 0
+                && qbit_configured
+                && !qbit_read_only
+                && [
+                    ModuleId::MediaTv,
+                    ModuleId::MediaMovies,
+                    ModuleId::BtExternal,
+                ]
+                .iter()
+                .all(|id| {
+                    modules
+                        .iter()
+                        .any(|m| m.id == *id && m.enabled && m.state == ModuleState::Running)
+                });
             protected.current_handoff(inventory, running)
         } else {
             None
@@ -3978,54 +3995,56 @@ impl MonarrRuntime {
             let cid = it.id;
             let px_opt = plex_map.get(&cid);
 
-            let resolve_slot =
-                |kind: &str, meta_key: &str| -> (Option<String>, Option<String>, bool) {
-                    let row_opt = art_map.get(&(cid.clone(), kind.to_string()));
-                    let px_has = px_opt.is_some_and(|p| {
-                        if kind == "fanart" {
-                            p.art_path.as_deref().is_some_and(|s| !s.is_empty())
-                        } else {
-                            p.thumb_path.as_deref().is_some_and(|s| !s.is_empty())
-                        }
-                    });
-                    let meta_has = it
-                        .metadata_json
-                        .get(meta_key)
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
+            let resolve_slot = |kind: &str,
+                                meta_key: &str|
+             -> (Option<String>, Option<String>, bool) {
+                let row_opt = art_map.get(&(cid.clone(), kind.to_string()));
+                let px_has = px_opt.is_some_and(|p| {
+                    if kind == "fanart" {
+                        p.art_path.as_deref().is_some_and(|s| !s.is_empty())
+                    } else {
+                        p.thumb_path.as_deref().is_some_and(|s| !s.is_empty())
+                    }
+                });
+                let meta_has = it
+                    .metadata_json
+                    .get(meta_key)
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
 
-                    if let Some(row) = row_opt {
-                        if row.pinned {
+                if let Some(row) = row_opt {
+                    if row.pinned {
                         let mut signed = self.artwork_store.sign_url_for(&cid, kind, -1);
                         // Two pins in one second share a signature. Vary the
                         // cache URL with the stored selection, even on rapid changes.
-                        signed.push_str(&format!("&revision={}", row.updated_at.timestamp_micros()));
-                            return (Some(signed), Some(row.source.clone()), true);
-                        }
-                        if plex_mode == "prefer_plex" && px_has {
-                            let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                            return (Some(signed), Some("plex".to_string()), false);
-                        }
-                        if row.source == "plex" && plex_mode == "off" && !meta_has {
-                            return (None, None, false);
-                        }
-                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                        return (Some(signed), Some(row.source.clone()), false);
+                        signed
+                            .push_str(&format!("&revision={}", row.updated_at.timestamp_micros()));
+                        return (Some(signed), Some(row.source.clone()), true);
                     }
                     if plex_mode == "prefer_plex" && px_has {
                         let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
                         return (Some(signed), Some("plex".to_string()), false);
                     }
-                    if meta_has {
-                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                        return (Some(signed), Some("native".to_string()), false);
+                    if row.source == "plex" && plex_mode == "off" && !meta_has {
+                        return (None, None, false);
                     }
-                    if plex_mode != "off" && px_has {
-                        let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
-                        return (Some(signed), Some("plex".to_string()), false);
-                    }
-                    (None, None, false)
-                };
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some(row.source.clone()), false);
+                }
+                if plex_mode == "prefer_plex" && px_has {
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some("plex".to_string()), false);
+                }
+                if meta_has {
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some("native".to_string()), false);
+                }
+                if plex_mode != "off" && px_has {
+                    let signed = self.artwork_store.sign_url_for(&cid, kind, -1);
+                    return (Some(signed), Some("plex".to_string()), false);
+                }
+                (None, None, false)
+            };
 
             let (signed_poster, poster_src, poster_pinned) = resolve_slot("poster", "poster_url");
             let (signed_fanart, fanart_src, fanart_pinned) = resolve_slot("fanart", "fanart_url");

@@ -1689,7 +1689,10 @@ impl Database {
         self.list_item_tags_by_kind(None).await
     }
 
-    pub async fn list_item_tags_by_kind(&self, kind: Option<MediaKind>) -> Result<HashMap<String, Vec<String>>> {
+    pub async fn list_item_tags_by_kind(
+        &self,
+        kind: Option<MediaKind>,
+    ) -> Result<HashMap<String, Vec<String>>> {
         self.with_conn_map(
             move |conn| {
                 let mut stmt = conn
@@ -1719,12 +1722,24 @@ impl Database {
     /// Keep the read and delta under the same write lock. A failed read must
     /// never be interpreted as permission to replace the current labels.
     pub async fn edit_video_tags(
-        &self, kind: MediaKind, item_id: &str, add: &[String], remove: &[String], expected: Option<&Vec<String>>,
+        &self,
+        kind: MediaKind,
+        item_id: &str,
+        add: &[String],
+        remove: &[String],
+        expected: Option<&Vec<String>>,
     ) -> Result<Vec<String>> {
         if !matches!(kind, MediaKind::Tv | MediaKind::Movie) {
-            return Err(MonarrError::Policy("Only TV and movie tags can be edited here.".into()));
+            return Err(MonarrError::Policy(
+                "Only TV and movie tags can be edited here.".into(),
+            ));
         }
-        let (id, add, remove, expected) = (item_id.to_owned(), add.to_vec(), remove.to_vec(), expected.cloned());
+        let (id, add, remove, expected) = (
+            item_id.to_owned(),
+            add.to_vec(),
+            remove.to_vec(),
+            expected.cloned(),
+        );
         self.with_conn(move |conn| {
             let db_err = |e: rusqlite::Error| MonarrError::Database(e.to_string());
             let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)

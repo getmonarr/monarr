@@ -1183,7 +1183,7 @@ async fn competing_claim_input_replacement_and_disabled_handler_fence_install_ac
             self.install_results
                 .lock()
                 .unwrap()
-                .push(res.as_ref().map(|()| ()).map_err(|e| e.to_string()));
+                .push(res.as_ref().copied().map_err(|e| e.to_string()));
             match res {
                 Ok(()) => JobOutcome::Succeeded {
                     result_json: json!({ "installed": true }),
@@ -1293,7 +1293,7 @@ async fn competing_claim_input_replacement_and_disabled_handler_fence_install_ac
         .expect("worker A started");
 
     // Replace input file bytes on disk AND update media_file_revisions to new digest.
-    std::fs::write(&file.path, &[b'X'; 256])?;
+    std::fs::write(&file.path, [b'X'; 256])?;
     let replacement_sha = Database::capture_media_revision(&file).await?.sha256();
     assert_ne!(initial_sha, replacement_sha);
     let mf_id_u = file.id.clone();

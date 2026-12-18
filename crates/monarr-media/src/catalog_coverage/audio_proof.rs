@@ -1084,8 +1084,10 @@ mod tests {
         let db = Database::open(&dir.path().join("monarr.db"))?;
         let events = EventBus::default();
         let mut rx = events.subscribe();
-        let mut cfg = MediaConfig::default();
-        cfg.book_root = book_root.clone();
+        let cfg = MediaConfig {
+            book_root: book_root.clone(),
+            ..Default::default()
+        };
         let mgr = MediaManager::new(
             cfg,
             ImportMode::Hardlink,

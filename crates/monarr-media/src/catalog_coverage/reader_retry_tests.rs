@@ -210,8 +210,10 @@ async fn setup_reader_mgr(
     let router = TransferRouter::new(ExternalClientsConfig::default());
     router.register_backend(backend.clone()).await;
 
-    let mut cfg = MediaConfig::default();
-    cfg.book_root = book_root;
+    let cfg = MediaConfig {
+        book_root,
+        ..Default::default()
+    };
     let mgr = MediaManager::new(
         cfg,
         ImportMode::Hardlink,

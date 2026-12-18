@@ -457,10 +457,12 @@ fn validate_paths_against_restricted_gates(
     Ok(gates)
 }
 
+type ScanRootsPrep = (Vec<PathBuf>, HashSet<(u64, u64)>);
+
 fn validate_and_filter_scan_roots(
     roots: Vec<PathBuf>,
     restricted_paths: Vec<PathBuf>,
-) -> Result<(Vec<PathBuf>, HashSet<(u64, u64)>)> {
+) -> Result<ScanRootsPrep> {
     let gates = validate_paths_against_restricted_gates(&roots, restricted_paths)?;
 
     let mut seen = HashSet::new();
@@ -2569,10 +2571,10 @@ impl StorageEngine {
                     let entry = match entry_res {
                         Ok(e) => e,
                         Err(err) => {
-                            if !err
-                                .path()
-                                .is_some_and(monarr_core::types::is_restricted_catalog_path)
-                            {
+                            if !err.path().is_some_and(|p| {
+                                let rel = p.strip_prefix(&root).unwrap_or(p);
+                                monarr_core::types::is_restricted_catalog_relative_path(rel)
+                            }) {
                                 skipped_clone.fetch_add(1, Ordering::Relaxed);
                             }
                             continue;
@@ -3844,6 +3846,43 @@ mod tests {
             .unwrap();
         assert_eq!(report.files_indexed, 2);
         assert_eq!(report.skipped_entries, 0);
+
+        // 4. OS user-home ancestor matching restricted component (e.g. /home/adult/media/movies
+        //    or equivalent macOS user-home media root) is allowed as a root while <root>/xxx
+        //    and explicit restricted subdirs remain blocked.
+        let os_home_root = PathBuf::from(["/", "Users", "/", "adult", "/media/movies"].concat());
+        let (filtered_roots, _) =
+            validate_and_filter_scan_roots(vec![os_home_root.clone()], Vec::new())
+                .expect("OS user-home media root must not be rejected as a restricted root");
+        assert!(filtered_roots.len() <= 1);
+        let os_home_public = os_home_root.join("Inception (2010)/Inception.mkv");
+        assert!(
+            validate_paths_against_restricted_gates(&[os_home_public], Vec::new()).is_ok(),
+            "public file under OS user-home media root must be allowed"
+        );
+        for blocked_under_home in [
+            os_home_root.join("xxx"),
+            os_home_root.join("xxx/secret.mkv"),
+            os_home_root.join("adult"),
+            os_home_root.join("whisparr"),
+            PathBuf::from(["/", "Users", "/", "adult", "/adult/movies"].concat()),
+            PathBuf::from("/home/adult/adult/movies"),
+        ] {
+            let err = storage
+                .scan_roots(&[blocked_under_home.clone()], false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy rejection for {}",
+                blocked_under_home.display()
+            );
+            let public_err = storage
+                .ensure_public_paths(&[blocked_under_home.as_path()])
+                .await
+                .unwrap_err();
+            assert!(matches!(public_err, MonarrError::Policy(_)));
+        }
     }
 
     #[tokio::test]

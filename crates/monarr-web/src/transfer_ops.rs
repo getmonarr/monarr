@@ -1075,7 +1075,10 @@ async fn api_qbit_preferences_patch(
     });
     if let Some(expected) = obj.get("expected_current") {
         if !expected.is_object() {
-            return json_err(StatusCode::BAD_REQUEST, "expected_current must be an object");
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "expected_current must be an object",
+            );
         }
         payload["expected_current"] = expected.clone();
     }
@@ -2724,9 +2727,15 @@ mod tests {
             .unwrap();
         assert_eq!(live.status(), StatusCode::OK);
         let result: Value = serde_json::from_slice(
-            &axum::body::to_bytes(live.into_body(), 1024 * 1024).await.unwrap()
-        ).unwrap();
-        assert_eq!(result["payload"]["expected_current"], json!({"dht":true,"max_active_downloads":4}));
+            &axum::body::to_bytes(live.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            result["payload"]["expected_current"],
+            json!({"dht":true,"max_active_downloads":4})
+        );
         assert_eq!(ctrl.pref_patch_calls.load(Ordering::SeqCst), 2);
 
         let r1 = app

@@ -113,96 +113,6 @@ pub(crate) fn normalize_tag(raw: &str) -> Option<String> {
     (!needs_value).then(|| primary.to_owned())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{normalize_lang_code, parse_sidecar_filename};
-
-    #[test]
-    fn catalog_codes_and_aliases_are_unambiguous_and_round_trip() {
-        let catalog = subtitle_language_catalog();
-        let rows = catalog.as_array().unwrap();
-        let mut seen = std::collections::HashSet::new();
-        for row in rows {
-            let canonical = row["code"].as_str().unwrap();
-            let name = row["name"].as_str().unwrap();
-            assert!(!name.is_empty());
-            for entry in std::iter::once(&row["code"]).chain(row["aliases"].as_array().unwrap()) {
-                let tag = entry.as_str().unwrap();
-                assert!(seen.insert(tag), "duplicate tag: {tag}");
-                assert_eq!(normalize_lang_code(tag), canonical);
-                assert_eq!(subtitle_language_name(tag), Some(name));
-            }
-        }
-        assert!(
-            rows.iter()
-                .filter(|row| row["code"].as_str().unwrap().len() == 2)
-                .count()
-                >= 183
-        );
-        for raw in [
-            "und", "mis", "mul", "zxx", "SDH", "CC", "unk", "zz", "en--US", "en-", "en-x",
-        ] {
-            assert_eq!(subtitle_language_name(raw), None, "{raw}");
-        }
-    }
-
-    #[test]
-    fn aliases_regions_and_specific_chinese_languages() {
-        for (tag, canonical) in [
-            (" ENG ", "en"),
-            ("es-419", "es"),
-            ("FRE", "fr"),
-            ("fra", "fr"),
-            ("rus", "ru"),
-            ("pt_BR", "pt"),
-            ("sr-Latn-RS", "sr"),
-            ("zh-Hant-TW", "zh"),
-            ("fil-PH", "fil"),
-            ("alb", "sq"),
-            ("sqi", "sq"),
-            ("per", "fa"),
-            ("fas", "fa"),
-            ("iw", "he"),
-            ("nob", "nb"),
-            ("nno", "nn"),
-            ("zh-yue-HK", "yue"),
-            ("zh_cmn_Hans_CN", "cmn"),
-        ] {
-            assert_eq!(normalize_lang_code(tag), canonical);
-        }
-        assert_eq!(subtitle_language_name("YUE-HK"), Some("Cantonese"));
-        assert_eq!(subtitle_language_name("cmn"), Some("Mandarin Chinese"));
-        assert_eq!(normalize_lang_code("aaa"), "aaa");
-        assert_eq!(subtitle_language_name("aaa"), None);
-    }
-
-    #[test]
-    fn sidecars_disambiguate_hindi_and_hearing_impaired_flags() {
-        for (suffix, lang, impaired) in [
-            ("hi", Some("hi"), false),
-            ("hin", Some("hi"), false),
-            ("hi-IN.sdh", Some("hi"), true),
-            ("en.HI", Some("en"), true),
-            ("hi.es", Some("es"), true),
-            ("pt_BR.cc", Some("pt"), true),
-            ("CC", None, true),
-            ("SDH", None, true),
-            ("mul", None, false),
-            ("und", None, false),
-            ("zxx", None, false),
-            ("mis", None, false),
-        ] {
-            let parsed = parse_sidecar_filename("Movie", &format!("Movie.{suffix}.srt")).unwrap();
-            assert_eq!(parsed.language.as_deref(), lang, "{suffix}");
-            assert_eq!(parsed.hearing_impaired, impaired, "{suffix}");
-        }
-        for bad in ["es.fr", "en--US", "en-", "en.", "en/it", "English"] {
-            assert!(parse_sidecar_filename("Movie", &format!("Movie.{bad}.srt")).is_none());
-        }
-    }
-}
-
 // Canonical code, display label, alternative codes. Sorted by English name.
 #[rustfmt::skip]
 const LANGUAGES: &[Language] = &[
@@ -730,3 +640,93 @@ const LANGUAGES: &[Language] = &[
     ("zu", "Zulu", &["zul"]),
     ("zun", "Zuni", &[]),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{normalize_lang_code, parse_sidecar_filename};
+
+    #[test]
+    fn catalog_codes_and_aliases_are_unambiguous_and_round_trip() {
+        let catalog = subtitle_language_catalog();
+        let rows = catalog.as_array().unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for row in rows {
+            let canonical = row["code"].as_str().unwrap();
+            let name = row["name"].as_str().unwrap();
+            assert!(!name.is_empty());
+            for entry in std::iter::once(&row["code"]).chain(row["aliases"].as_array().unwrap()) {
+                let tag = entry.as_str().unwrap();
+                assert!(seen.insert(tag), "duplicate tag: {tag}");
+                assert_eq!(normalize_lang_code(tag), canonical);
+                assert_eq!(subtitle_language_name(tag), Some(name));
+            }
+        }
+        assert!(
+            rows.iter()
+                .filter(|row| row["code"].as_str().unwrap().len() == 2)
+                .count()
+                >= 183
+        );
+        for raw in [
+            "und", "mis", "mul", "zxx", "SDH", "CC", "unk", "zz", "en--US", "en-", "en-x",
+        ] {
+            assert_eq!(subtitle_language_name(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn aliases_regions_and_specific_chinese_languages() {
+        for (tag, canonical) in [
+            (" ENG ", "en"),
+            ("es-419", "es"),
+            ("FRE", "fr"),
+            ("fra", "fr"),
+            ("rus", "ru"),
+            ("pt_BR", "pt"),
+            ("sr-Latn-RS", "sr"),
+            ("zh-Hant-TW", "zh"),
+            ("fil-PH", "fil"),
+            ("alb", "sq"),
+            ("sqi", "sq"),
+            ("per", "fa"),
+            ("fas", "fa"),
+            ("iw", "he"),
+            ("nob", "nb"),
+            ("nno", "nn"),
+            ("zh-yue-HK", "yue"),
+            ("zh_cmn_Hans_CN", "cmn"),
+        ] {
+            assert_eq!(normalize_lang_code(tag), canonical);
+        }
+        assert_eq!(subtitle_language_name("YUE-HK"), Some("Cantonese"));
+        assert_eq!(subtitle_language_name("cmn"), Some("Mandarin Chinese"));
+        assert_eq!(normalize_lang_code("aaa"), "aaa");
+        assert_eq!(subtitle_language_name("aaa"), None);
+    }
+
+    #[test]
+    fn sidecars_disambiguate_hindi_and_hearing_impaired_flags() {
+        for (suffix, lang, impaired) in [
+            ("hi", Some("hi"), false),
+            ("hin", Some("hi"), false),
+            ("hi-IN.sdh", Some("hi"), true),
+            ("en.HI", Some("en"), true),
+            ("hi.es", Some("es"), true),
+            ("pt_BR.cc", Some("pt"), true),
+            ("CC", None, true),
+            ("SDH", None, true),
+            ("mul", None, false),
+            ("und", None, false),
+            ("zxx", None, false),
+            ("mis", None, false),
+        ] {
+            let parsed = parse_sidecar_filename("Movie", &format!("Movie.{suffix}.srt")).unwrap();
+            assert_eq!(parsed.language.as_deref(), lang, "{suffix}");
+            assert_eq!(parsed.hearing_impaired, impaired, "{suffix}");
+        }
+        for bad in ["es.fr", "en--US", "en-", "en.", "en/it", "English"] {
+            assert!(parse_sidecar_filename("Movie", &format!("Movie.{bad}.srt")).is_none());
+        }
+    }
+}

@@ -301,10 +301,10 @@ impl TmdbClient {
     pub async fn verify_key(&self) -> Result<String> {
         let val = self.get_json("configuration", &[]).await?;
         if val.get("success").and_then(Value::as_bool) == Some(false)
-            || !val
+            || val
                 .pointer("/images/secure_base_url")
                 .and_then(Value::as_str)
-                .is_some_and(|url| !url.trim().is_empty())
+                .is_none_or(|url| url.trim().is_empty())
         {
             return Err(MonarrError::Parse(
                 "TMDB did not return a valid configuration".into(),

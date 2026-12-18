@@ -2712,8 +2712,8 @@ impl Database {
         }
 
         if admitted || pruned || (was_missing && !window.entries.is_empty()) {
-            let encoded = serde_json::to_string(&window)
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let encoded =
+                serde_json::to_string(&window).map_err(|e| MonarrError::Database(e.to_string()))?;
             tx.execute(
                 "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET
@@ -4811,10 +4811,12 @@ mod tests {
         };
 
         let err = db.record_playback_stop_once(&ev).await.unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("injected stop provenance failure"));
-        assert!(db.list_watch_events("cat-stop-rb").await.unwrap().is_empty());
+        assert!(err.to_string().contains("injected stop provenance failure"));
+        assert!(db
+            .list_watch_events("cat-stop-rb")
+            .await
+            .unwrap()
+            .is_empty());
         let stop_count: i64 = db
             .with_conn(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| {

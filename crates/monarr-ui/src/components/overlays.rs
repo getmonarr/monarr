@@ -167,7 +167,7 @@ pub fn danger_confirm_modal() -> AnyView {
     let p_blk = dom::sig_bool(false);
     let p_digests = dom::sig_str("");
     let p_note = dom::sig_str("");
-    let action_error=dom::sig_str("");
+    let action_error = dom::sig_str("");
 
     dom::dyn_v(move || {
         let Some(req) = app.danger_confirm.get() else {
@@ -244,15 +244,27 @@ pub fn danger_confirm_modal() -> AnyView {
                     obj.set_str("policy_digest", pd);
                 }
             }
+            let method = static_method(&req.method);
+            let body = if method == "DELETE" && req.payload.is_null() {
+                None
+            } else {
+                Some(req.payload.clone())
+            };
             spawn_req_res(
-                static_method(&req.method),
+                method,
                 req.endpoint.clone(),
-                Some(req.payload.clone()),
+                body,
                 Box::new(move |res| {
                     busy.set(false);
                     match res {
                         Ok(v) => {
                             app.danger_confirm.set(None);
+                            if req.method == "DELETE"
+                                && req.endpoint.starts_with("/api/v1/buckets/")
+                            {
+                                app.active_bucket.set(String::new());
+                                app.refresh_buckets();
+                            }
                             if req.endpoint.ends_with("/grab-all") {
                                 let queued = crate::api::i_field(&v, &["queued"]);
                                 let seen = crate::api::i_field(&v, &["entries_seen"]);
@@ -272,8 +284,10 @@ pub fn danger_confirm_modal() -> AnyView {
                         }
                         Err(e) => {
                             if req.endpoint.ends_with("/grab-all") {
-                                let _=action_error.try_set(e.to_string());
-                            } else {app.toast("danger", crate::api::fmt_pre("Action failed: ", &(e)))}
+                                let _ = action_error.try_set(e.to_string());
+                            } else {
+                                app.toast("danger", crate::api::fmt_pre("Action failed: ", &(e)))
+                            }
                         }
                     }
                 }),
@@ -281,9 +295,13 @@ pub fn danger_confirm_modal() -> AnyView {
         };
 
         let mut body_kids = Vec::<AnyView>::new();
-        body_kids.push(dom::dyn_v(move ||{
-            let msg=action_error.get();
-            if msg.is_empty(){dom::empty()} else {dom::div_t("banner danger",msg)}
+        body_kids.push(dom::dyn_v(move || {
+            let msg = action_error.get();
+            if msg.is_empty() {
+                dom::empty()
+            } else {
+                dom::div_t("banner danger", msg)
+            }
         }));
         if payload_policy.is_some() || payload_target_count.is_some() {
             let mut badges = Vec::<AnyView>::new();

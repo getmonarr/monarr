@@ -410,9 +410,8 @@ fn submit_row(
     )
 }
 
-#[inline(never)]
-fn submit_native_item(
-    app: AppState,
+#[derive(Clone, Copy)]
+struct NativeItemForm {
     open_tick: RwSignal<u64>,
     kind: RwSignal<String>,
     title: RwSignal<String>,
@@ -422,28 +421,31 @@ fn submit_native_item(
     monitored: RwSignal<bool>,
     busy: RwSignal<bool>,
     err_msg: RwSignal<Option<String>>,
-) {
-    if busy.get_untracked() {
+}
+
+#[inline(never)]
+fn submit_native_item(app: AppState, f: NativeItemForm) {
+    if f.busy.get_untracked() {
         return;
     }
-    let session = open_tick.get_untracked();
+    let session = f.open_tick.get_untracked();
     let allowed = untrack(|| active_native_kinds(app));
-    let t_raw = title.get_untracked();
-    let selected = kind.get_untracked();
-    let y = year.get_untracked();
-    let root = root_path.get_untracked();
-    let bucket = sel_bucket.get_untracked();
-    let monitor = monitored.get_untracked();
+    let t_raw = f.title.get_untracked();
+    let selected = f.kind.get_untracked();
+    let y = f.year.get_untracked();
+    let root = f.root_path.get_untracked();
+    let bucket = f.sel_bucket.get_untracked();
+    let monitor = f.monitored.get_untracked();
     let payload =
         match build_native_item_payload(&selected, &t_raw, &y, &root, &bucket, monitor, &allowed) {
             Ok(p) => p,
             Err(msg) => {
-                err_msg.set(Some(msg));
+                f.err_msg.set(Some(msg));
                 return;
             }
         };
-    err_msg.set(None);
-    busy.set(true);
+    f.err_msg.set(None);
+    f.busy.set(true);
     let t_toast = t_raw.trim().to_string();
     spawn_req_res(
         "POST",
@@ -452,18 +454,18 @@ fn submit_native_item(
         Box::new(move |res| {
             // A previous save may finish after the user closed the panel,
             // switched modes or started another draft in the same panel.
-            let current = open_tick.try_get_untracked() == Some(session)
-                && busy.try_get_untracked() == Some(true);
+            let current = f.open_tick.try_get_untracked() == Some(session)
+                && f.busy.try_get_untracked() == Some(true);
             if current {
-                busy.set(false);
+                f.busy.set(false);
             }
             let same_draft = current
-                && kind.get_untracked() == selected
-                && title.get_untracked() == t_raw
-                && year.get_untracked() == y
-                && root_path.get_untracked() == root
-                && sel_bucket.get_untracked() == bucket
-                && monitored.get_untracked() == monitor;
+                && f.kind.get_untracked() == selected
+                && f.title.get_untracked() == t_raw
+                && f.year.get_untracked() == y
+                && f.root_path.get_untracked() == root
+                && f.sel_bucket.get_untracked() == bucket
+                && f.monitored.get_untracked() == monitor;
             match res {
                 Ok(v) => {
                     let created_id = s_field(&v, &["id"]).trim().to_string();
@@ -481,7 +483,7 @@ fn submit_native_item(
                         }));
                     }
                 }
-                Err(e) if same_draft => err_msg.set(Some(e.to_string())),
+                Err(e) if same_draft => f.err_msg.set(Some(e.to_string())),
                 Err(e) => app.toast("danger", e.to_string()),
             }
         }),
@@ -521,10 +523,19 @@ pub(super) fn native_manual_add_panel(
         kind.set(default_kind.to_string());
     });
 
+    let form = NativeItemForm {
+        open_tick,
+        kind,
+        title,
+        year,
+        root_path,
+        sel_bucket,
+        monitored,
+        busy,
+        err_msg,
+    };
     let submit = move || {
-        submit_native_item(
-            app, open_tick, kind, title, year, root_path, sel_bucket, monitored, busy, err_msg,
-        );
+        submit_native_item(app, form);
     };
 
     Effect::new(move |_| {
@@ -585,10 +596,8 @@ pub(super) fn native_manual_add_panel(
     )
 }
 
-#[inline(never)]
-fn submit_child_node(
-    app: AppState,
-    ctx_sv: StoredValue<(String, String, Vec<Value>)>,
+#[derive(Clone, Copy)]
+struct ChildNodeForm {
     node_kind: RwSignal<String>,
     parent_id: RwSignal<String>,
     title: RwSignal<String>,
@@ -596,15 +605,22 @@ fn submit_child_node(
     sec_num: RwSignal<String>,
     busy: RwSignal<bool>,
     err_msg: RwSignal<Option<String>>,
+}
+
+#[inline(never)]
+fn submit_child_node(
+    app: AppState,
+    ctx_sv: StoredValue<(String, String, Vec<Value>)>,
+    f: ChildNodeForm,
 ) {
-    if busy.get_untracked() {
+    if f.busy.get_untracked() {
         return;
     }
-    let nk = node_kind.get_untracked();
-    let t_raw = title.get_untracked();
-    let p_raw = parent_id.get_untracked();
-    let idx_raw = index_num.get_untracked();
-    let sec_raw = sec_num.get_untracked();
+    let nk = f.node_kind.get_untracked();
+    let t_raw = f.title.get_untracked();
+    let p_raw = f.parent_id.get_untracked();
+    let idx_raw = f.index_num.get_untracked();
+    let sec_raw = f.sec_num.get_untracked();
     let (expected_id, url, payload) = match ctx_sv.with_value(|(iid, ik, ns)| {
         let valid_parents = valid_parent_options(ik, &nk, ns);
         build_child_node_payload(ik, &nk, &t_raw, &p_raw, &idx_raw, &sec_raw, &valid_parents).map(
@@ -619,12 +635,12 @@ fn submit_child_node(
     }) {
         Ok(v) => v,
         Err(msg) => {
-            err_msg.set(Some(msg));
+            f.err_msg.set(Some(msg));
             return;
         }
     };
-    err_msg.set(None);
-    busy.set(true);
+    f.err_msg.set(None);
+    f.busy.set(true);
     let t_toast = t_raw.trim().to_string();
     spawn_req_res(
         "POST",
@@ -638,18 +654,18 @@ fn submit_child_node(
             if !still_here {
                 return;
             }
-            let _ = busy.try_set(false);
+            let _ = f.busy.try_set(false);
             match res {
                 Ok(_) => {
-                    let _ = title.try_set(String::new());
-                    let _ = index_num.try_set(String::new());
-                    let _ = sec_num.try_set(String::new());
-                    let _ = err_msg.try_set(None);
+                    let _ = f.title.try_set(String::new());
+                    let _ = f.index_num.try_set(String::new());
+                    let _ = f.sec_num.try_set(String::new());
+                    let _ = f.err_msg.try_set(None);
                     app.toast("ok", crate::api::fmt_pre("Added ", &t_toast));
                     app.trigger_refresh();
                 }
                 Err(e) => {
-                    let _ = err_msg.try_set(Some(e.to_string()));
+                    let _ = f.err_msg.try_set(Some(e.to_string()));
                 }
             }
         }),
@@ -676,10 +692,17 @@ pub(super) fn native_node_add_disclosure(
 
     let ctx_sv = StoredValue::new((item_id, item_kind, nodes));
 
+    let child_form = ChildNodeForm {
+        node_kind,
+        parent_id,
+        title,
+        index_num,
+        sec_num,
+        busy,
+        err_msg,
+    };
     let submit = move || {
-        submit_child_node(
-            app, ctx_sv, node_kind, parent_id, title, index_num, sec_num, busy, err_msg,
-        );
+        submit_child_node(app, ctx_sv, child_form);
     };
 
     let kind_sel = dom::label_field(

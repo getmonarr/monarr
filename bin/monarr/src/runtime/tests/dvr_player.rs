@@ -154,9 +154,7 @@ async fn start_loopback_web(
 
 async fn cleanup_hls_and_shutdown(
     rt: &Arc<MonarrRuntime>,
-    base: &str,
-    client: &reqwest::Client,
-    auth: &str,
+    (base, client, auth): (&str, &reqwest::Client, &str),
     web_cancel: CancellationToken,
     web_srv: tokio::task::JoinHandle<()>,
     ts_server: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
@@ -966,9 +964,7 @@ async fn dvr_recording_registers_verified_file_and_plays_range_hls_progress_seek
     let task_res = supervised_handle.await;
     cleanup_hls_and_shutdown(
         &rt,
-        &base,
-        &client,
-        auth,
+        (&base, &client, auth),
         web_cancel,
         web_srv,
         Some((ts_cancel, ts_server)),
@@ -1182,7 +1178,7 @@ async fn supervised_playback_panic_drains_sessions_and_shuts_down_runtime_before
     });
 
     let task_res = supervised_handle.await;
-    cleanup_hls_and_shutdown(&rt, &base, &client, auth, web_cancel, web_srv, None, None).await;
+    cleanup_hls_and_shutdown(&rt, (&base, &client, auth), web_cancel, web_srv, None, None).await;
 
     let join_err = task_res.expect_err("supervised task should report simulated panic");
     assert!(join_err.is_panic(), "expected panic JoinError");

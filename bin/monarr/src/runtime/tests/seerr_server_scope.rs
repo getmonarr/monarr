@@ -8,7 +8,7 @@ use monarr_arr::ops::seerr::auth::PermissionFlags;
 use monarr_core::MonarrEvent;
 
 #[cfg(feature = "requests")]
-async fn spawn_mock_plex_tv(
+struct MockPlexTvConfig {
     pin_id: u64,
     pin_code: &'static str,
     allowed_token: &'static str,
@@ -19,8 +19,26 @@ async fn spawn_mock_plex_tv(
     plex_user_id: u64,
     displayed_title: &'static str,
     email: &'static str,
+}
+
+#[cfg(feature = "requests")]
+async fn spawn_mock_plex_tv(
+    cfg: MockPlexTvConfig,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let MockPlexTvConfig {
+        pin_id,
+        pin_code,
+        allowed_token,
+        allowed_machine_id,
+        allowed_server_name,
+        denied_token,
+        denied_machine_id,
+        plex_user_id,
+        displayed_title,
+        email,
+    } = cfg;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -130,18 +148,18 @@ async fn plex_pin_login_enforces_server_membership_and_isolates_same_display_nam
 
     // --- Sequential endpoint 1: machine-alpha ---
     rt.config.write().await.plex.machine_id = Some("machine-alpha".to_string());
-    let (addr_alpha, srv_alpha) = spawn_mock_plex_tv(
-        101,
-        "ALPH",
-        "plex-tok-alpha",
-        "machine-alpha",
-        "Plex Alpha",
-        "plex-tok-foreign-alpha",
-        "machine-unrelated",
-        70001,
-        "Twin Display",
-        "twin-alpha@example.invalid",
-    )
+    let (addr_alpha, srv_alpha) = spawn_mock_plex_tv(MockPlexTvConfig {
+        pin_id: 101,
+        pin_code: "ALPH",
+        allowed_token: "plex-tok-alpha",
+        allowed_machine_id: "machine-alpha",
+        allowed_server_name: "Plex Alpha",
+        denied_token: "plex-tok-foreign-alpha",
+        denied_machine_id: "machine-unrelated",
+        plex_user_id: 70001,
+        displayed_title: "Twin Display",
+        email: "twin-alpha@example.invalid",
+    })
     .await;
     let base_alpha = format!("http://127.0.0.1:{}", addr_alpha.port());
 
@@ -197,18 +215,18 @@ async fn plex_pin_login_enforces_server_membership_and_isolates_same_display_nam
 
     // --- Sequential endpoint 2: machine-beta (shared runtime & database) ---
     rt.config.write().await.plex.machine_id = Some("machine-beta".to_string());
-    let (addr_beta, srv_beta) = spawn_mock_plex_tv(
-        102,
-        "BETA",
-        "plex-tok-beta",
-        "machine-beta",
-        "Plex Beta",
-        "plex-tok-foreign-beta",
-        "machine-alpha",
-        70002,
-        "Twin Display",
-        "twin-beta@example.invalid",
-    )
+    let (addr_beta, srv_beta) = spawn_mock_plex_tv(MockPlexTvConfig {
+        pin_id: 102,
+        pin_code: "BETA",
+        allowed_token: "plex-tok-beta",
+        allowed_machine_id: "machine-beta",
+        allowed_server_name: "Plex Beta",
+        denied_token: "plex-tok-foreign-beta",
+        denied_machine_id: "machine-alpha",
+        plex_user_id: 70002,
+        displayed_title: "Twin Display",
+        email: "twin-beta@example.invalid",
+    })
     .await;
     let base_beta = format!("http://127.0.0.1:{}", addr_beta.port());
 

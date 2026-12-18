@@ -836,12 +836,21 @@ mod regression_tests {
         // A database without retained custody keeps its original behavior.
         db.ensure_catalog_acquisition_allowed("show").await?;
         db.with_conn(|conn| {
-            conn.execute("INSERT INTO kv_settings VALUES ('guardian.pack_conflict.v1.old','{}','1')", []).map_err(db_err)?;
+            conn.execute(
+                "INSERT INTO kv_settings VALUES ('guardian.pack_conflict.v1.old','{}','1')",
+                [],
+            )
+            .map_err(db_err)?;
             assert!(quarantined(conn, "show")?);
             assert!(!quarantined(conn, "pilot")?);
-            conn.execute("DELETE FROM kv_settings WHERE key='guardian.pack_conflict.v1.old'", []).map_err(db_err)?;
+            conn.execute(
+                "DELETE FROM kv_settings WHERE key='guardian.pack_conflict.v1.old'",
+                [],
+            )
+            .map_err(db_err)?;
             Ok(())
-        }).await?;
+        })
+        .await?;
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO kv_settings VALUES ('bt.retained.v1','{}','1')",

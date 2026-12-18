@@ -167,40 +167,39 @@ pub(super) async fn extend(
             continue;
         }
         let records = index.clone();
-        let checked =
-            run_byte_verify_blocking(badge_admission(), false, move |cancelled| {
-                let mut checked = HashMap::new();
-                for (file, k) in rows {
-                    if cancelled.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let (c, m, sha) = records.0[&k];
-                    let token = format!(
-                        "{}:{}:{}:{}:{}:{}:{}",
-                        file.dev,
-                        file.ino,
-                        file.size_bytes,
-                        c.div_euclid(1_000_000_000),
-                        c.rem_euclid(1_000_000_000),
-                        m.div_euclid(1_000_000_000),
-                        m.rem_euclid(1_000_000_000)
-                    );
-                    let evidence = Revision {
-                        digest: sha.to_vec(),
-                        token,
-                    };
-                    if file.path.canonicalize().is_ok_and(|p| p == file.path)
-                        && matches!(
-                            observe_cancellable(&file, cancelled, Check::Badge(&evidence), None),
-                            Some(Observation::Present(..))
-                        )
-                    {
-                        checked.insert(file.id, k);
-                    }
+        let checked = run_byte_verify_blocking(badge_admission(), false, move |cancelled| {
+            let mut checked = HashMap::new();
+            for (file, k) in rows {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
                 }
-                checked
-            })
-            .await?;
+                let (c, m, sha) = records.0[&k];
+                let token = format!(
+                    "{}:{}:{}:{}:{}:{}:{}",
+                    file.dev,
+                    file.ino,
+                    file.size_bytes,
+                    c.div_euclid(1_000_000_000),
+                    c.rem_euclid(1_000_000_000),
+                    m.div_euclid(1_000_000_000),
+                    m.rem_euclid(1_000_000_000)
+                );
+                let evidence = Revision {
+                    digest: sha.to_vec(),
+                    token,
+                };
+                if file.path.canonicalize().is_ok_and(|p| p == file.path)
+                    && matches!(
+                        observe_cancellable(&file, cancelled, Check::Badge(&evidence), None),
+                        Some(Observation::Present(..))
+                    )
+                {
+                    checked.insert(file.id, k);
+                }
+            }
+            checked
+        })
+        .await?;
         if checked.is_empty() {
             continue;
         }

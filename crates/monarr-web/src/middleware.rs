@@ -660,7 +660,7 @@ fn is_prowlarr_ping_probe(req: &axum::extract::Request) -> bool {
 
 pub(crate) async fn prowlarr_gate_middleware(
     State(gate): State<CompatRouterGateState>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: Next,
 ) -> Response {
     if let Err(e) = gate
@@ -679,19 +679,23 @@ pub(crate) async fn prowlarr_gate_middleware(
             .find(|(k, _)| k == "apikey")
             .map(|(_, v)| v.into_owned())
     });
-    let authorized = if check_auth(&live_cfg, req.headers()) {
-        true
-    } else if let Some(expected) = non_empty_secret(&live_cfg.auth_token) {
+    let authorized = if let Some(expected) = non_empty_secret(&live_cfg.auth_token) {
         let expected_sec = SecretString::new(expected.to_string());
-        let hdr_ok = req
-            .headers()
-            .get("x-api-key")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| SecretString::new(v.trim().to_string()) == expected_sec);
-        let q_ok = q_apikey
+        let q_valid = q_apikey
             .as_deref()
-            .is_some_and(|v| SecretString::new(v.trim().to_string()) == expected_sec);
-        hdr_ok || q_ok
+            .map(|v| SecretString::new(v.trim().to_string()) == expected_sec);
+        if q_valid == Some(false) {
+            false
+        } else if check_auth(&live_cfg, req.headers()) {
+            true
+        } else {
+            let hdr_ok = req
+                .headers()
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| SecretString::new(v.trim().to_string()) == expected_sec);
+            hdr_ok || q_valid == Some(true)
+        }
     } else {
         true
     };
@@ -702,6 +706,8 @@ pub(crate) async fn prowlarr_gate_middleware(
         )
             .into_response();
     }
+    req.extensions_mut()
+        .insert(EffectiveWebConfig(Arc::new(live_cfg)));
     next.run(req).await
 }
 
@@ -1762,5 +1768,127 @@ mod tests {
             super::err_status(&monarr_core::MonarrError::InsufficientPar2Recovery),
             axum::http::StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+
+    #[tokio::test]
+    async fn prowlarr_gate_uses_live_rotated_token_and_populates_effective_web_config() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        struct ProwlarrGateTestControl;
+
+        #[async_trait::async_trait]
+        impl monarr_kernel::ControlPlane for ProwlarrGateTestControl {
+            async fn require_module_enabled(
+                &self,
+                _id: monarr_core::ModuleId,
+            ) -> monarr_core::Result<()> {
+                Ok(())
+            }
+            async fn status_json(&self) -> monarr_core::Result<serde_json::Value> {
+                Ok(serde_json::json!({}))
+            }
+            async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+                Vec::new()
+            }
+            async fn toggle_module(
+                &self,
+                id: monarr_core::ModuleId,
+                _enabled: bool,
+            ) -> monarr_core::Result<monarr_core::ModuleDescriptor> {
+                Err(monarr_core::MonarrError::ModuleNotCompiled(id))
+            }
+            async fn get_redacted_config(&self) -> monarr_core::Result<serde_json::Value> {
+                Ok(serde_json::json!({}))
+            }
+            async fn patch_config(
+                &self,
+                _patch: serde_json::Value,
+            ) -> monarr_core::Result<serde_json::Value> {
+                Ok(serde_json::json!({}))
+            }
+        }
+
+        let boot_cfg = monarr_core::config::WebConfig {
+            auth_token: Some(SecretString::new("boot-prowlarr-tok")),
+            ..Default::default()
+        };
+        let rotated_cfg = monarr_core::config::WebConfig {
+            auth_token: Some(SecretString::new("rotated-prowlarr-tok")),
+            ..Default::default()
+        };
+        let live_cfg = std::sync::Arc::new(tokio::sync::RwLock::new(rotated_cfg));
+        let gate = super::CompatRouterGateState {
+            boot_cfg,
+            control: std::sync::Arc::new(ProwlarrGateTestControl),
+            live_web_cfg: Some(live_cfg),
+        };
+        let app = axum::Router::new()
+            .route(
+                "/prowlarr/api/v1/system/status",
+                get(
+                    |ext: Option<axum::Extension<super::EffectiveWebConfig>>| async move {
+                        let tok = ext
+                            .and_then(|axum::Extension(c)| {
+                                c.0.auth_token
+                                    .as_ref()
+                                    .map(|s| s.expose_secret().to_string())
+                            })
+                            .unwrap_or_default();
+                        (StatusCode::OK, tok)
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                gate,
+                super::prowlarr_gate_middleware,
+            ));
+
+        // Stale boot token must be rejected with 401.
+        let stale_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/prowlarr/api/v1/system/status")
+                    .header("x-api-key", "boot-prowlarr-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong query apikey with valid header must fail closed with 401.
+        let mixed_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/prowlarr/api/v1/system/status?apikey=boot-prowlarr-tok")
+                    .header("x-api-key", "rotated-prowlarr-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mixed_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Rotated token succeeds and forwards EffectiveWebConfig with rotated token.
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/prowlarr/api/v1/system/status")
+                    .header("x-api-key", "rotated-prowlarr-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"rotated-prowlarr-tok");
     }
 }

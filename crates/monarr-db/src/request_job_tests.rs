@@ -59,7 +59,12 @@ fn sample_request(id: &str, item_id: &str, now: DateTime<Utc>) -> MediaRequestRe
     }
 }
 
-fn sample_binding(binding_id: &str, info_hash: &str, item_id: &str, now: DateTime<Utc>) -> TransferBinding {
+fn sample_binding(
+    binding_id: &str,
+    info_hash: &str,
+    item_id: &str,
+    now: DateTime<Utc>,
+) -> TransferBinding {
     TransferBinding {
         id: binding_id.into(),
         info_hash: info_hash.into(),
@@ -180,7 +185,8 @@ async fn count_receipts(db: &Database, request_id: &str, revision: &str) -> Resu
 }
 
 #[tokio::test]
-async fn native_usenet_request_job_recovers_once_after_reopen_and_ignores_same_session() -> Result<()> {
+async fn native_usenet_request_job_recovers_once_after_reopen_and_ignores_same_session(
+) -> Result<()> {
     let dir = tempdir()?;
     let db_path = dir.path().join("request-jobs.db");
     let now = Utc::now();
@@ -258,15 +264,18 @@ async fn unaccepted_and_mismatched_generation_and_unrelated_jobs_are_not_recover
     let req_unaccepted = sample_request("req-unaccepted", &item_unaccepted.id, now);
     let rev_unaccepted = req_unaccepted.updated_at.to_rfc3339();
     let hash_unaccepted = "1111111111111111111111111111111111111111";
-    let bind_unaccepted =
-        sample_binding("nzb-bind-unaccepted", hash_unaccepted, &item_unaccepted.id, now);
+    let bind_unaccepted = sample_binding(
+        "nzb-bind-unaccepted",
+        hash_unaccepted,
+        &item_unaccepted.id,
+        now,
+    );
 
     let item_mismatch = sample_catalog_item("cat-mismatch", now);
     let req_mismatch = sample_request("req-mismatch", &item_mismatch.id, now);
     let rev_mismatch = req_mismatch.updated_at.to_rfc3339();
     let hash_mismatch = "2222222222222222222222222222222222222222";
-    let bind_mismatch =
-        sample_binding("nzb-bind-mismatch", hash_mismatch, &item_mismatch.id, now);
+    let bind_mismatch = sample_binding("nzb-bind-mismatch", hash_mismatch, &item_mismatch.id, now);
     let info_mismatch = sample_native_usenet_info(hash_mismatch, now);
 
     let item_missing_binding = sample_catalog_item("cat-missing-binding", now);
@@ -366,9 +375,9 @@ async fn unaccepted_and_mismatched_generation_and_unrelated_jobs_are_not_recover
             )
         );
         assert_eq!(
-            db.native_queue_identities(UsenetQueueLookup::Hashes(vec![
-                hash_missing_binding.into()
-            ]))
+            db.native_queue_identities(UsenetQueueLookup::Hashes(
+                vec![hash_missing_binding.into()]
+            ))
             .await?
             .len(),
             1

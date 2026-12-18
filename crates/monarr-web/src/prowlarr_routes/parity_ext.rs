@@ -2360,6 +2360,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
+    type ExtTorznabCall = (Option<String>, BTreeMap<String, String>);
+
     #[derive(Default)]
     struct ExtMockControl {
         config: Mutex<Value>,
@@ -2374,7 +2376,7 @@ mod tests {
         commands: Mutex<(u64, Vec<Value>)>,
         kv_scopes: Mutex<(i64, HashMap<String, Vec<Value>>)>,
         kv_upsert_calls: Mutex<usize>,
-        torznab_calls: Mutex<Vec<(Option<String>, BTreeMap<String, String>)>>,
+        torznab_calls: Mutex<Vec<ExtTorznabCall>>,
         torznab_downloads: Mutex<Vec<(String, String)>>,
     }
 
@@ -2558,8 +2560,10 @@ mod tests {
     }
 
     fn prowlarr_app(ctrl: Arc<ExtMockControl>) -> Router {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new("ext-key"));
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("ext-key")),
+            ..Default::default()
+        };
         let state = WebAppState {
             cfg: cfg.clone(),
             control: ctrl,
@@ -2572,8 +2576,10 @@ mod tests {
     }
 
     fn hydra_app(ctrl: Arc<ExtMockControl>) -> Router {
-        let mut cfg = WebConfig::default();
-        cfg.torznab_api_key = Some(SecretString::new("hydra-key"));
+        let cfg = WebConfig {
+            torznab_api_key: Some(SecretString::new("hydra-key")),
+            ..Default::default()
+        };
         let state = WebAppState {
             cfg,
             control: ctrl,

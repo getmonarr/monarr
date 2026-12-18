@@ -1334,10 +1334,10 @@ async fn api_library_bulk_delete(
     if !check_auth(&st.cfg, &headers) {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if !body
+    if body
         .get("review_digest")
         .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty())
+        .is_none_or(|s| s.trim().is_empty())
     {
         return json_err(StatusCode::BAD_REQUEST, "preview catalog removal first");
     }
@@ -5168,8 +5168,7 @@ fn normalize_kometa_rule(mut body: Value, id_override: Option<&str>) -> Value {
         } else {
             obj.entry("id".to_string()).or_insert_with(|| json!(""));
         }
-        obj.entry("name".to_string())
-            .or_insert_with(|| json!(""));
+        obj.entry("name".to_string()).or_insert_with(|| json!(""));
         obj.entry("rule_kind".to_string())
             .or_insert_with(|| json!("collection"));
         obj.entry("media_kind".to_string())
@@ -5254,8 +5253,15 @@ async fn api_kometa_rules_upsert(
     if let Err(resp) = validate_feed_or_preset_object(&body) {
         return resp;
     }
-    if body.get("id").and_then(Value::as_str).is_some_and(|s|!s.is_empty()){
-        return json_err_no_store(StatusCode::BAD_REQUEST,"Use the existing rule's update action.");
+    if body
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return json_err_no_store(
+            StatusCode::BAD_REQUEST,
+            "Use the existing rule's update action.",
+        );
     }
     let req = normalize_kometa_rule(body, None);
     control_result_sanitized(st.control.kometa_upsert_rule(req).await)
@@ -5323,7 +5329,9 @@ async fn api_kometa_rules_update(
         Ok(val) => find_kometa_rule_by_id(&val, &id),
         Err(e) => return with_no_store(monarr_err_response(&e)),
     };
-    if existing.is_none(){return json_err_no_store(StatusCode::NOT_FOUND,"Collection rule not found");}
+    if existing.is_none() {
+        return json_err_no_store(StatusCode::NOT_FOUND, "Collection rule not found");
+    }
     let req = merge_kometa_rule_update(existing, body, &id);
     if let Err(resp) = validate_feed_or_preset_object(&req) {
         return resp;
@@ -5373,10 +5381,7 @@ async fn api_kometa_import_yaml(
     let Some(yaml) = body.get("yaml").and_then(Value::as_str) else {
         return json_err_no_store(StatusCode::BAD_REQUEST, "missing 'yaml'");
     };
-    let dry_run = body
-        .get("dry_run")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let dry_run = body.get("dry_run").and_then(Value::as_bool).unwrap_or(true);
     control_result_sanitized(st.control.kometa_import_yaml(yaml, dry_run).await)
 }
 
@@ -5583,10 +5588,17 @@ async fn api_kometa_poster_get(
                 }
             }
         }
-        return json_err_no_store(StatusCode::NOT_FOUND,"Verified poster backup unavailable");
+        return json_err_no_store(StatusCode::NOT_FOUND, "Verified poster backup unavailable");
     }
     if q.overlay_preview == Some(1) {
-        if let Ok(v) = st.control.kometa_overlay_preview(&id, json!({"show_resolution":true,"show_hdr":true,"show_audio":true})).await {
+        if let Ok(v) = st
+            .control
+            .kometa_overlay_preview(
+                &id,
+                json!({"show_resolution":true,"show_hdr":true,"show_audio":true}),
+            )
+            .await
+        {
             if let Some(b64) = v.get("jpeg_base64").and_then(Value::as_str) {
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
                     return with_no_store(
@@ -6440,10 +6452,14 @@ async fn api_native_library_item_file_get(
     }
 }
 
+type ParityAdminExtensions = (
+    Option<Extension<crate::EffectiveWebConfig>>,
+    Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+);
+
 async fn api_native_library_item_file_edit(
     State(st): State<WebAppState>,
-    eff_cfg_ext: Option<Extension<crate::EffectiveWebConfig>>,
-    maybe_principal: Option<Extension<Option<crate::auth::AuthPrincipal>>>,
+    (eff_cfg_ext, maybe_principal): ParityAdminExtensions,
     cache: Option<Extension<Arc<WebReadCache>>>,
     headers: HeaderMap,
     AxumPath((id, file_id)): AxumPath<(String, String)>,
@@ -8371,8 +8387,7 @@ mod tests {
             domain: Option<&str>,
         ) -> Result<Value> {
             self.record(format!(
-                "native_library_files_list:{:?}:{:?}",
-                catalog_item_id, domain
+                "native_library_files_list:{catalog_item_id:?}:{domain:?}"
             ));
             Ok(json!({
                 "catalog_item_id": catalog_item_id,
@@ -8789,8 +8804,10 @@ mod tests {
     #[tokio::test]
     async fn api_rss_feeds_prune_enforces_admin_auth_defaults_to_preview_and_applies_explicitly() {
         let ctrl = Arc::new(RssPruneMockControl::new());
-        let mut cfg = monarr_core::config::WebConfig::default();
-        cfg.auth_token = Some(monarr_core::SecretString::new("prune-admin-tok"));
+        let cfg = monarr_core::config::WebConfig {
+            auth_token: Some(monarr_core::SecretString::new("prune-admin-tok")),
+            ..Default::default()
+        };
         let st = WebAppState {
             cfg,
             control: Arc::clone(&ctrl) as Arc<dyn monarr_kernel::ControlPlane>,

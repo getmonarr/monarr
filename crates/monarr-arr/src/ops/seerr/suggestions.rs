@@ -867,26 +867,31 @@ mod engine_tests {
             .unwrap()
     }
 
-    async fn insert_horizon_title(
-        db: &Database,
-        id: &str,
-        kind: &str,
-        title: &str,
+    struct HorizonTitleSeed<'a> {
+        id: &'a str,
+        kind: &'a str,
+        title: &'a str,
         year: Option<i64>,
         tmdb_id: Option<i64>,
         tvdb_id: Option<i64>,
-        genre: Option<&str>,
-        curation_state: &str,
-        catalog_item_id: Option<&str>,
+        genre: Option<&'a str>,
+        curation_state: &'a str,
+        catalog_item_id: Option<&'a str>,
         heat_score: i64,
-    ) {
-        let id = id.to_owned();
-        let kind = kind.to_owned();
-        let title = title.to_owned();
+    }
+
+    async fn insert_horizon_title(db: &Database, seed: HorizonTitleSeed<'_>) {
+        let id = seed.id.to_owned();
+        let kind = seed.kind.to_owned();
+        let title = seed.title.to_owned();
         let norm = title.to_ascii_lowercase();
-        let genre = genre.map(str::to_owned);
-        let curation_state = curation_state.to_owned();
-        let catalog_item_id = catalog_item_id.map(str::to_owned);
+        let year = seed.year;
+        let tmdb_id = seed.tmdb_id;
+        let tvdb_id = seed.tvdb_id;
+        let genre = seed.genre.map(str::to_owned);
+        let curation_state = seed.curation_state.to_owned();
+        let catalog_item_id = seed.catalog_item_id.map(str::to_owned);
+        let heat_score = seed.heat_score;
         let now = Utc::now().to_rfc3339();
         db.with_conn(move |conn| {
             conn.execute(
@@ -1011,16 +1016,18 @@ mod engine_tests {
         .await?;
         insert_horizon_title(
             &db,
-            "ht-watched",
-            "movie",
-            "Watched Sci-Fi",
-            Some(2024),
-            Some(1001),
-            None,
-            Some("Sci-Fi, Thriller"),
-            "active",
-            Some(&cat_id),
-            90,
+            HorizonTitleSeed {
+                id: "ht-watched",
+                kind: "movie",
+                title: "Watched Sci-Fi",
+                year: Some(2024),
+                tmdb_id: Some(1001),
+                tvdb_id: None,
+                genre: Some("Sci-Fi, Thriller"),
+                curation_state: "active",
+                catalog_item_id: Some(&cat_id),
+                heat_score: 90,
+            },
         )
         .await;
 
@@ -1084,58 +1091,66 @@ mod engine_tests {
         // Candidate Horizon titles: matching, hidden, conflicted, excluded, already-requested, non-matching.
         insert_horizon_title(
             &db,
-            "ht-match-movie",
-            "movie",
-            "Matching Movie",
-            Some(2026),
-            Some(2002),
-            None,
-            Some("Action, Sci-Fi"),
-            "active",
-            None,
-            85,
+            HorizonTitleSeed {
+                id: "ht-match-movie",
+                kind: "movie",
+                title: "Matching Movie",
+                year: Some(2026),
+                tmdb_id: Some(2002),
+                tvdb_id: None,
+                genre: Some("Action, Sci-Fi"),
+                curation_state: "active",
+                catalog_item_id: None,
+                heat_score: 85,
+            },
         )
         .await;
         insert_horizon_title(
             &db,
-            "ht-match-tv",
-            "tv",
-            "Matching Show",
-            Some(2025),
-            None,
-            Some(3003),
-            Some("Thriller"),
-            "active",
-            None,
-            70,
+            HorizonTitleSeed {
+                id: "ht-match-tv",
+                kind: "tv",
+                title: "Matching Show",
+                year: Some(2025),
+                tmdb_id: None,
+                tvdb_id: Some(3003),
+                genre: Some("Thriller"),
+                curation_state: "active",
+                catalog_item_id: None,
+                heat_score: 70,
+            },
         )
         .await;
         insert_horizon_title(
             &db,
-            "ht-hidden",
-            "movie",
-            "Hidden Movie",
-            Some(2026),
-            Some(2004),
-            None,
-            Some("Sci-Fi"),
-            "ignored",
-            None,
-            99,
+            HorizonTitleSeed {
+                id: "ht-hidden",
+                kind: "movie",
+                title: "Hidden Movie",
+                year: Some(2026),
+                tmdb_id: Some(2004),
+                tvdb_id: None,
+                genre: Some("Sci-Fi"),
+                curation_state: "ignored",
+                catalog_item_id: None,
+                heat_score: 99,
+            },
         )
         .await;
         insert_horizon_title(
             &db,
-            "ht-unrelated",
-            "movie",
-            "Comedy Movie",
-            Some(2026),
-            Some(2005),
-            None,
-            Some("Comedy"),
-            "active",
-            None,
-            99,
+            HorizonTitleSeed {
+                id: "ht-unrelated",
+                kind: "movie",
+                title: "Comedy Movie",
+                year: Some(2026),
+                tmdb_id: Some(2005),
+                tvdb_id: None,
+                genre: Some("Comedy"),
+                curation_state: "active",
+                catalog_item_id: None,
+                heat_score: 99,
+            },
         )
         .await;
 
@@ -1270,30 +1285,34 @@ mod engine_tests {
         .await?;
         insert_horizon_title(
             &db,
-            "ht-6001",
-            "movie",
-            "Verified Sci-Fi",
-            Some(2024),
-            Some(6001),
-            None,
-            Some("Sci-Fi"),
-            "active",
-            Some(&cat_id),
-            90,
+            HorizonTitleSeed {
+                id: "ht-6001",
+                kind: "movie",
+                title: "Verified Sci-Fi",
+                year: Some(2024),
+                tmdb_id: Some(6001),
+                tvdb_id: None,
+                genre: Some("Sci-Fi"),
+                curation_state: "active",
+                catalog_item_id: Some(&cat_id),
+                heat_score: 90,
+            },
         )
         .await;
         insert_horizon_title(
             &db,
-            "ht-6002",
-            "movie",
-            "Rec Sci-Fi",
-            Some(2026),
-            Some(6002),
-            None,
-            Some("Sci-Fi"),
-            "active",
-            None,
-            85,
+            HorizonTitleSeed {
+                id: "ht-6002",
+                kind: "movie",
+                title: "Rec Sci-Fi",
+                year: Some(2026),
+                tmdb_id: Some(6002),
+                tvdb_id: None,
+                genre: Some("Sci-Fi"),
+                curation_state: "active",
+                catalog_item_id: None,
+                heat_score: 85,
+            },
         )
         .await;
 
@@ -1467,16 +1486,18 @@ mod engine_tests {
             .await?;
             insert_horizon_title(
                 &db,
-                &format!("ht-seed-{idx}"),
-                "movie",
-                &format!("Seed {idx}"),
-                Some(2024),
-                Some(tmdb_id),
-                None,
-                Some("Sci-Fi"),
-                "active",
-                Some(&cat_id),
-                90,
+                HorizonTitleSeed {
+                    id: &format!("ht-seed-{idx}"),
+                    kind: "movie",
+                    title: &format!("Seed {idx}"),
+                    year: Some(2024),
+                    tmdb_id: Some(tmdb_id),
+                    tvdb_id: None,
+                    genre: Some("Sci-Fi"),
+                    curation_state: "active",
+                    catalog_item_id: Some(&cat_id),
+                    heat_score: 90,
+                },
             )
             .await;
             let req = MediaRequestRecord {
@@ -1513,16 +1534,18 @@ mod engine_tests {
         // Candidate shared across both users.
         insert_horizon_title(
             &db,
-            "ht-shared-candidate",
-            "movie",
-            "Shared Sci-Fi Candidate",
-            Some(2026),
-            Some(7100),
-            None,
-            Some("Sci-Fi"),
-            "active",
-            None,
-            85,
+            HorizonTitleSeed {
+                id: "ht-shared-candidate",
+                kind: "movie",
+                title: "Shared Sci-Fi Candidate",
+                year: Some(2026),
+                tmdb_id: Some(7100),
+                tvdb_id: None,
+                genre: Some("Sci-Fi"),
+                curation_state: "active",
+                catalog_item_id: None,
+                heat_score: 85,
+            },
         )
         .await;
 
@@ -1824,16 +1847,18 @@ mod engine_tests {
         .await?;
         insert_horizon_title(
             &db,
-            "ht-9001",
-            "movie",
-            "4K Mismatch",
-            Some(2024),
-            Some(9001),
-            None,
-            Some("Fantasy"),
-            "active",
-            Some(&cat_4k_mismatch),
-            80,
+            HorizonTitleSeed {
+                id: "ht-9001",
+                kind: "movie",
+                title: "4K Mismatch",
+                year: Some(2024),
+                tmdb_id: Some(9001),
+                tvdb_id: None,
+                genre: Some("Fantasy"),
+                curation_state: "active",
+                catalog_item_id: Some(&cat_4k_mismatch),
+                heat_score: 80,
+            },
         )
         .await;
         let req_4k_mismatch = MediaRequestRecord {
@@ -1947,16 +1972,18 @@ mod engine_tests {
         .await?;
         insert_horizon_title(
             &db,
-            "ht-9002",
-            "tv",
-            "Mystery Show",
-            Some(2024),
-            None,
-            Some(9002),
-            Some("Mystery"),
-            "active",
-            Some(&cat_tv),
-            80,
+            HorizonTitleSeed {
+                id: "ht-9002",
+                kind: "tv",
+                title: "Mystery Show",
+                year: Some(2024),
+                tmdb_id: None,
+                tvdb_id: Some(9002),
+                genre: Some("Mystery"),
+                curation_state: "active",
+                catalog_item_id: Some(&cat_tv),
+                heat_score: 80,
+            },
         )
         .await;
 

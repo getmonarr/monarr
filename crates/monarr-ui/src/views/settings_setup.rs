@@ -378,7 +378,7 @@ fn nav_footer(cls: &'static str, label: &'static str, app: AppState, route: Rout
     d::el("mt-a", vec![nav_btn(cls, label, app, route)])
 }
 
-fn readiness_meter_tile(
+struct ReadinessMeter {
     title: &'static str,
     badge_tone: &'static str,
     badge_lbl: String,
@@ -387,19 +387,21 @@ fn readiness_meter_tile(
     now: i64,
     max: i64,
     hint: &'static str,
-) -> AnyView {
+}
+
+fn readiness_meter_tile(m: ReadinessMeter) -> AnyView {
     d::el(
         "subbox stack",
         vec![
             d::el(
                 "row",
                 vec![
-                    d::strong_t(title.to_string()),
-                    d::status_badge(badge_tone, badge_lbl),
+                    d::strong_t(m.title.to_string()),
+                    d::status_badge(m.badge_tone, m.badge_lbl),
                 ],
             ),
-            d::progress_bar(pct, "progress-track", bar_tone, now, max),
-            d::div_t("field-hint", hint.to_string()),
+            d::progress_bar(m.pct, "progress-track", m.bar_tone, m.now, m.max),
+            d::div_t("field-hint", m.hint.to_string()),
         ],
     )
 }
@@ -777,26 +779,26 @@ fn render_readiness_section(app: AppState, ob: Value) -> AnyView {
     let meters = d::el(
         "two-col",
         vec![
-            readiness_meter_tile(
-                "Core Stack Readiness",
-                if core_ok { "ok" } else { "warn" },
-                crate::api::sbuf!(core_done, " / ", core_total, " ready"),
-                core_pct,
-                if core_ok { "ok" } else { "accent" },
-                core_done,
-                core_total,
-                "Vault, Indexers, Metadata, Plex & Email Alerts",
-            ),
-            readiness_meter_tile(
-                "Optional Capabilities",
-                if opt_done == opt_total { "ok" } else { "info" },
-                crate::api::sbuf!(opt_done, " / ", opt_total, " active"),
-                opt_pct,
-                if opt_done == opt_total { "ok" } else { "info" },
-                opt_done,
-                opt_total,
-                "IRC Racer, IRC Email Bridge & AI Assistant",
-            ),
+            readiness_meter_tile(ReadinessMeter {
+                title: "Core Stack Readiness",
+                badge_tone: if core_ok { "ok" } else { "warn" },
+                badge_lbl: crate::api::sbuf!(core_done, " / ", core_total, " ready"),
+                pct: core_pct,
+                bar_tone: if core_ok { "ok" } else { "accent" },
+                now: core_done,
+                max: core_total,
+                hint: "Vault, Indexers, Metadata, Plex & Email Alerts",
+            }),
+            readiness_meter_tile(ReadinessMeter {
+                title: "Optional Capabilities",
+                badge_tone: if opt_done == opt_total { "ok" } else { "info" },
+                badge_lbl: crate::api::sbuf!(opt_done, " / ", opt_total, " active"),
+                pct: opt_pct,
+                bar_tone: if opt_done == opt_total { "ok" } else { "info" },
+                now: opt_done,
+                max: opt_total,
+                hint: "IRC Racer, IRC Email Bridge & AI Assistant",
+            }),
         ],
     );
 
@@ -2286,10 +2288,11 @@ pub fn setup_workspace() -> AnyView {
                                 "stack g-2",
                                 vec![
                                     d::span_t("field-label caps", grp.title),
-                                    (!grp.description.is_empty()).then(|| {
+                                    if !grp.description.is_empty() {
                                         d::div_t("field-hint", grp.description)
-                                    })
-                                    .unwrap_or_else(d::empty),
+                                    } else {
+                                        d::empty()
+                                    },
                                 ],
                             ),
                             d::span_t(
@@ -2481,14 +2484,14 @@ mod tests {
         assert!(runtime_locked(&json!({"runtime_mutations_locked":true})));
         assert!(!runtime_locked(&json!({"runtime_mutations_locked":false})));
         let mut row = json!({"id":"web", "enabled":true,"runtime_toggleable":true});
-        assert!(module_block(&row,ModuleStatus::Running,false).is_some());
+        assert!(module_block(&row, ModuleStatus::Running, false).is_some());
         row["id"] = json!("requests");
-        assert!(module_block(&row,ModuleStatus::Running,false).is_none());
-        assert!(module_block(&row,ModuleStatus::Running,true).is_some());
-        assert!(module_block(&row,ModuleStatus::Stopping,false).is_some());
+        assert!(module_block(&row, ModuleStatus::Running, false).is_none());
+        assert!(module_block(&row, ModuleStatus::Running, true).is_some());
+        assert!(module_block(&row, ModuleStatus::Stopping, false).is_some());
         row["enabled"] = json!(false);
         row["dependency_satisfied"] = json!(false);
-        assert!(module_block(&row,ModuleStatus::Disabled,false).is_some());
+        assert!(module_block(&row, ModuleStatus::Disabled, false).is_some());
     }
 
     #[test]

@@ -11,8 +11,8 @@ use crate::components::modals::global_modals;
 use crate::components::overlays::{danger_confirm_modal, toast_stack, tv_nag_banner};
 use crate::json_lite::{json, Value};
 use crate::state::{
-    parse_module_status, AppState, HelpContext, LibraryTab, PipelineTab,
-    RequestsTab, Route, SettingsTab,
+    parse_module_status, AppState, HelpContext, LibraryTab, PipelineTab, RequestsTab, Route,
+    SettingsTab,
 };
 use crate::views::settings::SETTINGS_SECTIONS;
 use leptos::prelude::*;
@@ -400,7 +400,9 @@ fn route_matches_group(cur: &Route, target: &Route) -> bool {
             Route::Overview | Route::Library(LibraryTab::Schedule) => "Home",
             Route::Requests(RequestsTab::Discover) => "Discover",
             Route::Library(_) => "Library",
-            Route::Pipeline(_) | Route::Globe | Route::Requests(RequestsTab::Requests | RequestsTab::Issues) => "Activity",
+            Route::Pipeline(_)
+            | Route::Globe
+            | Route::Requests(RequestsTab::Requests | RequestsTab::Issues) => "Activity",
             Route::Settings(_) | Route::Ops(_) | Route::Requests(RequestsTab::Users) => "Manage",
         }
     }
@@ -655,7 +657,9 @@ fn modules_popover_view(app: AppState) -> AnyView {
                     dom::el(
                         "flex",
                         vec![
-                            dom::btn("btn xs", "Refresh", move || crate::views::settings_setup::refresh_modules(app)),
+                            dom::btn("btn xs", "Refresh", move || {
+                                crate::views::settings_setup::refresh_modules(app)
+                            }),
                             dom::btn("btn xs", "Close", move || {
                                 app.modules_popover_open.set(false);
                             }),
@@ -665,24 +669,33 @@ fn modules_popover_view(app: AppState) -> AnyView {
             ),
             services::details(app),
             dom::strong_t("Runtime modules".into()),
-            dom::div_t("field-hint", "Changes affect this running server. Startup settings stay unchanged.".into()),
-            dom::el("module-list", vec![dom::dyn_v(move || {
-                let mut rows = Vec::new();
-                for m in app.modules.get() {
-                    let st = parse_module_status(&m);
-                    let name = s_field(&m, &["display_name", "name", "id"]);
-                    let mut labels = vec![dom::strong_t(name.to_string())];
-                    let error = s_field(&m, &["last_error"]);
-                    if !error.is_empty() {
-                        labels.push(dom::div_t("field-hint fg-danger", error.into()));
+            dom::div_t(
+                "field-hint",
+                "Changes affect this running server. Startup settings stay unchanged.".into(),
+            ),
+            dom::el(
+                "module-list",
+                vec![dom::dyn_v(move || {
+                    let mut rows = Vec::new();
+                    for m in app.modules.get() {
+                        let st = parse_module_status(&m);
+                        let name = s_field(&m, &["display_name", "name", "id"]);
+                        let mut labels = vec![dom::strong_t(name.to_string())];
+                        let error = s_field(&m, &["last_error"]);
+                        if !error.is_empty() {
+                            labels.push(dom::div_t("field-hint fg-danger", error.into()));
+                        }
+                        rows.push(dom::el(
+                            "module-line",
+                            vec![
+                                dom::el("mw-0", labels),
+                                crate::views::settings_setup::module_actions(app, &m, st),
+                            ],
+                        ));
                     }
-                    rows.push(dom::el("module-line", vec![
-                        dom::el("mw-0", labels),
-                        crate::views::settings_setup::module_actions(app, &m, st),
-                    ]));
-                }
-                rows.into_any()
-            })]),
+                    rows.into_any()
+                })],
+            ),
         ],
     )
 }
@@ -717,33 +730,42 @@ fn target_instance_row(app: AppState, speed_inst: RwSignal<String>) -> AnyView {
     }))
 }
 
+#[derive(Clone, Copy)]
+struct SpeedPopoverCtx {
+    app: AppState,
+    routing_info: RwSignal<Value>,
+    speed_inst: RwSignal<String>,
+    dl_lim_kib: RwSignal<String>,
+    ul_lim_kib: RwSignal<String>,
+    alt_dl_kib: RwSignal<String>,
+    alt_up_kib: RwSignal<String>,
+    alt_speed: RwSignal<bool>,
+    lim_busy: RwSignal<bool>,
+    route_busy: RwSignal<bool>,
+}
+
 #[inline(never)]
 fn speed_client_btn(
-    app: AppState,
+    ctx: SpeedPopoverCtx,
     kind: String,
     label: String,
     is_active: bool,
     ver_badge: Option<(&'static str, String, String)>,
-    route_busy: RwSignal<bool>,
-    routing_info: RwSignal<Value>,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    alt_speed: RwSignal<bool>,
 ) -> AnyView {
     let label_toast = label.clone();
     view! {
         <button
             type="button"
             class=if is_active { "seg-btn active" } else { "seg-btn" }
-            disabled=move || route_busy.get()
+            disabled=move || ctx.route_busy.get()
             aria-pressed=is_active.to_string()
             on:click=move |_| {
-                if is_active || route_busy.get_untracked() {
+                if is_active || ctx.route_busy.get_untracked() {
                     return;
                 }
                 let next_kind = kind.clone();
                 let next_label = label_toast.clone();
-                route_busy.set(true);
+                ctx.route_busy.set(true);
                 spawn_local(async move {
                     let res = api_post(
                         "/api/v1/transfers/routing",
@@ -752,17 +774,22 @@ fn speed_client_btn(
                     .await;
                     match res {
                         Ok(updated) => {
-                            routing_info.set(updated);
+                            ctx.routing_info.set(updated);
                             if let Ok(lim) = api_get("/api/v1/transfers/limits").await {
-                                apply_limits_value(&lim, dl_lim_kib, ul_lim_kib, alt_speed);
+                                apply_limits_value(
+                                    &lim,
+                                    ctx.dl_lim_kib,
+                                    ctx.ul_lim_kib,
+                                    ctx.alt_speed,
+                                );
                             }
-                            route_busy.set(false);
-                            app.toast("ok", crate::api::fmt_pre("Default BT client set to ", &(next_label)));
-                            app.trigger_refresh();
+                            ctx.route_busy.set(false);
+                            ctx.app.toast("ok", crate::api::fmt_pre("Default BT client set to ", &(next_label)));
+                            ctx.app.trigger_refresh();
                         }
                         Err(e) => {
-                            route_busy.set(false);
-                            app.toast("danger", crate::api::fmt_pre("Default client switch failed: ", &(e)));
+                            ctx.route_busy.set(false);
+                            ctx.app.toast("danger", crate::api::fmt_pre("Default client switch failed: ", &(e)));
                         }
                     }
                 });
@@ -827,46 +854,41 @@ fn speed_cap_row(id: &'static str, label: &'static str, sig: RwSignal<String>) -
 }
 
 #[inline(never)]
-fn apply_speed_limits(
-    app: AppState,
-    speed_inst: RwSignal<String>,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    alt_dl_kib: RwSignal<String>,
-    alt_up_kib: RwSignal<String>,
-    alt_speed: RwSignal<bool>,
-    lim_busy: RwSignal<bool>,
-) {
-    let dl = dl_lim_kib
+fn apply_speed_limits(ctx: SpeedPopoverCtx) {
+    let dl = ctx
+        .dl_lim_kib
         .get_untracked()
         .trim()
         .parse::<u64>()
         .unwrap_or(0)
         .saturating_mul(1024);
-    let ul = ul_lim_kib
+    let ul = ctx
+        .ul_lim_kib
         .get_untracked()
         .trim()
         .parse::<u64>()
         .unwrap_or(0)
         .saturating_mul(1024);
-    let alt_dl = alt_dl_kib
+    let alt_dl = ctx
+        .alt_dl_kib
         .get_untracked()
         .trim()
         .parse::<u64>()
         .unwrap_or(0)
         .saturating_mul(1024);
-    let alt_ul = alt_up_kib
+    let alt_ul = ctx
+        .alt_up_kib
         .get_untracked()
         .trim()
         .parse::<u64>()
         .unwrap_or(0)
         .saturating_mul(1024);
-    let alt = alt_speed.get_untracked();
-    let raw_inst = speed_inst.get_untracked();
-    let qid = resolve_qbit_target_id(app, &raw_inst);
+    let alt = ctx.alt_speed.get_untracked();
+    let raw_inst = ctx.speed_inst.get_untracked();
+    let qid = resolve_qbit_target_id(ctx.app, &raw_inst);
     if !qid.is_empty() {
         spawn_req_cb(
-            app,
+            ctx.app,
             "PUT",
             crate::api::fmt_wrap(
                 "/api/v1/qbit/instances/",
@@ -879,17 +901,23 @@ fn apply_speed_limits(
                 "alt_dl_limit": alt_dl as i64,
                 "alt_up_limit": alt_ul as i64,
             })),
-            Some(lim_busy),
+            Some(ctx.lim_busy),
             "Save Speed Limits V2 failed",
             Box::new(move |v| {
-                apply_speed_limits_v2(&v, dl_lim_kib, ul_lim_kib, alt_dl_kib, alt_up_kib);
-                app.toast("ok", "Global & Alt speed limits saved");
-                app.trigger_refresh();
+                apply_speed_limits_v2(
+                    &v,
+                    ctx.dl_lim_kib,
+                    ctx.ul_lim_kib,
+                    ctx.alt_dl_kib,
+                    ctx.alt_up_kib,
+                );
+                ctx.app.toast("ok", "Global & Alt speed limits saved");
+                ctx.app.trigger_refresh();
             }),
         );
     } else {
         spawn_req_cb(
-            app,
+            ctx.app,
             "PUT",
             limits_endpoint(&raw_inst),
             Some(json!({
@@ -897,30 +925,27 @@ fn apply_speed_limits(
                 "upload_limit_bps": ul,
                 "alt_speed_enabled": alt,
             })),
-            Some(lim_busy),
+            Some(ctx.lim_busy),
             "Save limits failed",
             Box::new(move |v| {
-                apply_limits_value(&v, dl_lim_kib, ul_lim_kib, alt_speed);
-                app.toast("ok", "Global speed limits saved");
-                app.trigger_refresh();
+                apply_limits_value(&v, ctx.dl_lim_kib, ctx.ul_lim_kib, ctx.alt_speed);
+                ctx.app.toast("ok", "Global speed limits saved");
+                ctx.app.trigger_refresh();
             }),
         );
     }
 }
 
 #[inline(never)]
-fn speed_popover_view(
-    app: AppState,
-    routing_info: RwSignal<Value>,
-    speed_inst: RwSignal<String>,
-    dl_lim_kib: RwSignal<String>,
-    ul_lim_kib: RwSignal<String>,
-    alt_dl_kib: RwSignal<String>,
-    alt_up_kib: RwSignal<String>,
-    alt_speed: RwSignal<bool>,
-    lim_busy: RwSignal<bool>,
-    route_busy: RwSignal<bool>,
-) -> AnyView {
+fn speed_popover_view(ctx: SpeedPopoverCtx) -> AnyView {
+    let app = ctx.app;
+    let routing_info = ctx.routing_info;
+    let speed_inst = ctx.speed_inst;
+    let dl_lim_kib = ctx.dl_lim_kib;
+    let ul_lim_kib = ctx.ul_lim_kib;
+    let alt_dl_kib = ctx.alt_dl_kib;
+    let alt_up_kib = ctx.alt_up_kib;
+    let lim_busy = ctx.lim_busy;
     let presets = [
         ("0", "Unlimited"),
         ("5120", "5 MiB/s"),
@@ -1024,18 +1049,7 @@ fn speed_popover_view(
                                         None
                                     }
                                 });
-                                speed_client_btn(
-                                    app,
-                                    kind,
-                                    label,
-                                    is_active,
-                                    ver_badge,
-                                    route_busy,
-                                    routing_info,
-                                    dl_lim_kib,
-                                    ul_lim_kib,
-                                    alt_speed,
-                                )
+                                speed_client_btn(ctx, kind, label, is_active, ver_badge)
                             })
                             .collect();
                         dom::el("segmented speed-clients", btns)
@@ -1217,10 +1231,7 @@ fn speed_popover_view(
                                 Box::new(move || lim_busy.get()),
                                 Box::new(|| "Apply Limits".to_string()),
                                 Box::new(move || {
-                                    apply_speed_limits(
-                                        app, speed_inst, dl_lim_kib, ul_lim_kib, alt_dl_kib,
-                                        alt_up_kib, alt_speed, lim_busy,
-                                    );
+                                    apply_speed_limits(ctx);
                                 }),
                             ),
                         ],
@@ -1240,7 +1251,8 @@ fn portal_seg_tab(app: AppState, tab: RequestsTab, label: &'static str) -> AnyVi
             on:click=move |_| app.navigate(Route::Requests(tab))>
             {label}
         </button>
-    }.into_any()
+    }
+    .into_any()
 }
 
 #[inline(never)]
@@ -1712,7 +1724,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
             {dom::show_if_boxed(
                 Box::new(move || app.speed_popover_open.get()),
                 Box::new(move || {
-                    speed_popover_view(
+                    speed_popover_view(SpeedPopoverCtx {
                         app,
                         routing_info,
                         speed_inst,
@@ -1723,7 +1735,7 @@ pub fn admin_shell(children: AnyView) -> AnyView {
                         alt_speed,
                         lim_busy,
                         route_busy,
-                    )
+                    })
                 }),
             )}
 
@@ -1868,7 +1880,9 @@ pub fn hydrate_shell(app: AppState) {
         }
         let epoch = app.module_epoch.get_untracked();
         match api_get("/api/v1/modules").await {
-            Ok(_) if app.module_epoch.get_untracked() != epoch || app.module_change.get_untracked().is_some() => {},
+            Ok(_)
+                if app.module_epoch.get_untracked() != epoch
+                    || app.module_change.get_untracked().is_some() => {}
             Ok(v) => {
                 let _ = app.modules.try_set(arr_field(&v, &["modules"]).to_vec());
             }
@@ -1959,8 +1973,14 @@ mod shell_sync_tests {
             &Route::Requests(RequestsTab::Issues),
             &Route::Pipeline(PipelineTab::Transfers),
         ));
-        assert!(route_matches_group(&Route::Ops(OpsTab::Guardian), &Route::Settings(SettingsTab::Setup)));
-        assert!(route_matches_group(&Route::Library(LibraryTab::Schedule), &Route::Overview));
+        assert!(route_matches_group(
+            &Route::Ops(OpsTab::Guardian),
+            &Route::Settings(SettingsTab::Setup)
+        ));
+        assert!(route_matches_group(
+            &Route::Library(LibraryTab::Schedule),
+            &Route::Overview
+        ));
         assert!(route_matches_group(
             &Route::Pipeline(PipelineTab::History),
             &Route::Pipeline(PipelineTab::Transfers),

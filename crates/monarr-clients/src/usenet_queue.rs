@@ -360,13 +360,14 @@ impl UsenetQueueBackend {
                     }
                 }
 
-                let sub_row: Option<(
+                type UsenetSubmissionRow = (
                     Option<String>,
                     Option<String>,
                     String,
                     Option<String>,
                     Option<String>,
-                )> = conn
+                );
+                let sub_row: Option<UsenetSubmissionRow> = conn
                     .query_row(
                         "SELECT binding_id, category, state, marker, remote_id
                          FROM external_usenet_submissions

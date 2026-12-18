@@ -863,7 +863,7 @@ impl ControlPlane for MonarrRuntime {
         Ok(transfers)
     }
 
-    #[cfg(all(feature="bt-external",feature="media-library"))]
+    #[cfg(all(feature = "bt-external", feature = "media-library"))]
     async fn annotate_transfer_rows(&self, rows: &mut [TransferInfo]) {
         checked::annotate_rows(self, rows).await;
     }
@@ -2667,8 +2667,9 @@ impl ControlPlane for MonarrRuntime {
         let parsed: monarr_media::sonarr_radarr::InteractiveSearchRequest = if req.is_null() {
             Default::default()
         } else {
-            serde_json::from_value(req)
-                .map_err(|e| MonarrError::Parse(format!("invalid interactive_search payload: {e}")))?
+            serde_json::from_value(req).map_err(|e| {
+                MonarrError::Parse(format!("invalid interactive_search payload: {e}"))
+            })?
         };
         if source == "youtube" || source == "special_title" {
             self.media
@@ -2721,7 +2722,8 @@ impl ControlPlane for MonarrRuntime {
             }
             if source == "special_title" {
                 let Some(t) = target.filter(|n| {
-                    n.node_kind == monarr_core::CatalogNodeKind::Episode && n.index_number == Some(0)
+                    n.node_kind == monarr_core::CatalogNodeKind::Episode
+                        && n.index_number == Some(0)
                 }) else {
                     return Err(MonarrError::Policy(
                         "Select an individual special first.".into(),
@@ -2752,7 +2754,9 @@ impl ControlPlane for MonarrRuntime {
                     self.youtube.search_youtube_candidates(&query, 8),
                 )
                 .await
-                .map_err(|_| MonarrError::Network("YouTube timed out. Try again later.".into()))??;
+                .map_err(|_| {
+                    MonarrError::Network("YouTube timed out. Try again later.".into())
+                })??;
                 return Ok(
                     json!({"source":"youtube","query":query,"youtube_candidates":Self::interactive_videos(videos),"results":[]}),
                 );
@@ -2833,7 +2837,8 @@ impl ControlPlane for MonarrRuntime {
                         }
                     }
                 } else {
-                    report.youtube_candidates = self.fetch_interactive_youtube_fallback(&yt_q).await;
+                    report.youtube_candidates =
+                        self.fetch_interactive_youtube_fallback(&yt_q).await;
                 }
             }
         }
@@ -2842,7 +2847,8 @@ impl ControlPlane for MonarrRuntime {
         if let Some(rows) = output["results"].as_array_mut() {
             for (value, row) in rows.iter_mut().zip(&report.results) {
                 value["can_override"] = json!(
-                    !monarr_db::CatalogCoverage::supports(report.item.kind) && row.override_allowed()
+                    !monarr_db::CatalogCoverage::supports(report.item.kind)
+                        && row.override_allowed()
                 );
             }
         }
@@ -2967,12 +2973,25 @@ impl ControlPlane for MonarrRuntime {
         self.media.list_activity_queue().await
     }
 
-    async fn activity_records(&self, blocked: bool, offset: u32, search: &str, indexer: &str) -> Result<Value> {
+    async fn activity_records(
+        &self,
+        blocked: bool,
+        offset: u32,
+        search: &str,
+        indexer: &str,
+    ) -> Result<Value> {
         self.gate_media_kind(None)?;
-        let mut page = self.db.activity_records(blocked, offset, search, indexer).await?;
+        let mut page = self
+            .db
+            .activity_records(blocked, offset, search, indexer)
+            .await?;
         if page["records"].as_array().is_some_and(|a| !a.is_empty()) {
             let report = self.indexer_status_report_for_enrichment().await;
-            enrich_indexer_rows(&mut page["records"], &build_indexer_display_map(&report), "indexer_id");
+            enrich_indexer_rows(
+                &mut page["records"],
+                &build_indexer_display_map(&report),
+                "indexer_id",
+            );
         }
         Ok(page)
     }
@@ -3047,16 +3066,21 @@ impl ControlPlane for MonarrRuntime {
         self.gate_media_kind(None)?;
         let entry = self.db.get_blocklist_entry(id).await?;
         if let Some(item_id) = entry.as_ref().and_then(|e| e.catalog_item_id.as_ref()) {
-            self.gate_catalog_item(&item_id).await?;
-            self.ensure_item_mutations_allowed(&item_id, "blocklist_remove")
+            self.gate_catalog_item(item_id).await?;
+            self.ensure_item_mutations_allowed(item_id, "blocklist_remove")
                 .await?;
         } else {
             self.ensure_mutations_allowed("blocklist_remove").await?;
         }
         let deleted = self.db.delete_blocklist_entry(id).await?;
         let still_blocked = if let Some(row) = entry {
-            self.db.is_release_blocklisted(row.info_hash.as_deref(), &row.source_title).await.ok()
-        } else { None };
+            self.db
+                .is_release_blocklisted(row.info_hash.as_deref(), &row.source_title)
+                .await
+                .ok()
+        } else {
+            None
+        };
         Ok(serde_json::json!({ "deleted": deleted, "id": id, "still_blocked": still_blocked }))
     }
 
@@ -4431,7 +4455,8 @@ impl ControlPlane for MonarrRuntime {
 
     async fn secrets_visibility_set(&self, req: Value) -> Result<Value> {
         let _mutation_guard = self.try_acquire_transition_read_gate("secrets_visibility_set")?;
-        self.ensure_mutations_allowed("secrets_visibility_set").await?;
+        self.ensure_mutations_allowed("secrets_visibility_set")
+            .await?;
         self.cp_secrets_visibility_set(req).await
     }
 
@@ -5668,7 +5693,13 @@ impl ControlPlane for MonarrRuntime {
         let counts = monarr_crossseed::get_crossseed_summary_counts(&self.db).await?;
         let cursor = monarr_crossseed::get_search_cursor_stats(&self.db).await?;
         let cfg = self.crossseed.config_snapshot().await;
-        let eligibility = monarr_crossseed::store::search_eligibility(&self.db, chrono::Utc::now(), cfg.exclude_older_secs,cfg.exclude_recent_search_secs).await?;
+        let eligibility = monarr_crossseed::store::search_eligibility(
+            &self.db,
+            chrono::Utc::now(),
+            cfg.exclude_older_secs,
+            cfg.exclude_recent_search_secs,
+        )
+        .await?;
         Ok(json!({
             "eligibility":eligibility,
             "runtime": rt,
@@ -5687,9 +5718,11 @@ impl ControlPlane for MonarrRuntime {
         self.gate(ModuleId::CrossSeed)?;
         // A missing or invalid request may never inherit live policy.
         let mut parsed: monarr_crossseed::CrossSeedSearchRequest =
-            serde_json::from_value(req.clone()).map_err(|_|MonarrError::Policy("Invalid cross-seed search request".into()))?;
+            serde_json::from_value(req.clone())
+                .map_err(|_| MonarrError::Policy("Invalid cross-seed search request".into()))?;
         if parsed.dry_run == Some(false) {
-            self.ensure_mutations_allowed("crossseed_search_scan").await?;
+            self.ensure_mutations_allowed("crossseed_search_scan")
+                .await?;
             if self.crossseed.config_snapshot().await.dry_run {
                 return Err(MonarrError::Policy("Preview-only policy is active".into()));
             }
@@ -5697,9 +5730,13 @@ impl ControlPlane for MonarrRuntime {
             parsed.dry_run = Some(true);
         }
         if let Some(candidate) = req.get("reviewed_candidate") {
-            let id=candidate.as_str().filter(|id| !id.is_empty() && parsed.dry_run==Some(false))
-                .ok_or_else(||MonarrError::Policy("Confirm a specific reviewed candidate".into()))?;
-            let result=self.crossseed.apply_reviewed_candidate(id).await?;
+            let id = candidate
+                .as_str()
+                .filter(|id| !id.is_empty() && parsed.dry_run == Some(false))
+                .ok_or_else(|| {
+                    MonarrError::Policy("Confirm a specific reviewed candidate".into())
+                })?;
+            let result = self.crossseed.apply_reviewed_candidate(id).await?;
             return serde_json::to_value(result).map_err(|e| MonarrError::Internal(e.to_string()));
         }
         let rep = monarr_crossseed::run_proactive_search(
@@ -6513,7 +6550,8 @@ impl ControlPlane for MonarrRuntime {
         is_4k: Option<bool>,
         expected_file_ids: &[String],
     ) -> Result<Value> {
-        self.cp_detach_files_checked(media_id, is_4k, Some(expected_file_ids.to_vec())).await
+        self.cp_detach_files_checked(media_id, is_4k, Some(expected_file_ids.to_vec()))
+            .await
     }
 
     async fn prowlarr_custom_filters_list(&self, principal_key: &str) -> Result<Value> {
@@ -7800,12 +7838,19 @@ impl ControlPlane for MonarrRuntime {
         self.gate(ModuleId::Collections)?;
         let rules =
             monarr_arr::postops::kometa::db::list_kometa_rules(&self.db, None, false).await?;
-        let sections:Vec<_>=self.db.list_plex_sections().await?.into_iter()
-            .filter(|s|matches!(s.section_type.as_str(),"movie"|"show"))
-            .map(|s|json!({"key":s.section_key,"title":s.title,"kind":s.section_type})).collect();
-        let cfg=self.kometa.current_cfg();
-        Ok(json!({ "count": rules.len(), "rules": rules, "sections":sections,
-            "schedule":cfg.schedule_cron,"automatic_preview":cfg.dry_run,"poster_automation":cfg.apply_overlays }))
+        let sections: Vec<_> = self
+            .db
+            .list_plex_sections()
+            .await?
+            .into_iter()
+            .filter(|s| matches!(s.section_type.as_str(), "movie" | "show"))
+            .map(|s| json!({"key":s.section_key,"title":s.title,"kind":s.section_type}))
+            .collect();
+        let cfg = self.kometa.current_cfg();
+        Ok(
+            json!({ "count": rules.len(), "rules": rules, "sections":sections,
+            "schedule":cfg.schedule_cron,"automatic_preview":cfg.dry_run,"poster_automation":cfg.apply_overlays }),
+        )
     }
 
     #[cfg(feature = "collections")]
@@ -7814,16 +7859,19 @@ impl ControlPlane for MonarrRuntime {
         self.ensure_mutations_allowed("kometa_upsert_rule").await?;
         let mut rule: monarr_arr::postops::kometa::db::KometaRuleRow = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid kometa rule payload: {e}")))?;
-        let create=rule.id.trim().is_empty();
+        let create = rule.id.trim().is_empty();
         if create {
-            rule.id=uuid::Uuid::new_v4().to_string();
-            rule.enabled=false;
-        } else if monarr_arr::postops::kometa::db::get_kometa_rule(&self.db,&rule.id).await?.is_none() {
+            rule.id = uuid::Uuid::new_v4().to_string();
+            rule.enabled = false;
+        } else if monarr_arr::postops::kometa::db::get_kometa_rule(&self.db, &rule.id)
+            .await?
+            .is_none()
+        {
             return Err(MonarrError::NotFound("Collection rule not found".into()));
         }
         monarr_arr::postops::kometa::rules::validate_rule(&rule)?;
-        rule.updated_at=chrono::Utc::now();
-        monarr_arr::postops::kometa::db::save_rules(&self.db,&[rule.clone()],create).await?;
+        rule.updated_at = chrono::Utc::now();
+        monarr_arr::postops::kometa::db::save_rules(&self.db, &[rule.clone()], create).await?;
         serde_json::to_value(rule).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
@@ -7841,22 +7889,36 @@ impl ControlPlane for MonarrRuntime {
         if !dry_run {
             self.ensure_mutations_allowed("kometa_import_yaml").await?;
         }
-        use monarr_arr::postops::kometa::{db,rules};
-        let mut parsed=rules::parse_kometa_yaml(yaml)?;
-        if parsed.rules.is_empty(){return Err(MonarrError::Parse("No supported collection or poster rules.".into()));}
-        let current=db::list_kometa_rules(&self.db,None,false).await?;
-        let mut names=std::collections::HashSet::new();
-        let mut ids=std::collections::HashSet::new();
-        for r in current {names.insert((r.rule_kind,r.name.trim().to_lowercase()));ids.insert(r.id);}
+        use monarr_arr::postops::kometa::{db, rules};
+        let mut parsed = rules::parse_kometa_yaml(yaml)?;
+        if parsed.rules.is_empty() {
+            return Err(MonarrError::Parse(
+                "No supported collection or poster rules.".into(),
+            ));
+        }
+        let current = db::list_kometa_rules(&self.db, None, false).await?;
+        let mut names = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for r in current {
+            names.insert((r.rule_kind, r.name.trim().to_lowercase()));
+            ids.insert(r.id);
+        }
         for r in &mut parsed.rules {
-            r.enabled=false;
+            r.enabled = false;
             rules::validate_rule(r)?;
-            if !names.insert((r.rule_kind.clone(),r.name.trim().to_lowercase())) || !ids.insert(r.id.clone()) {
-                return Err(MonarrError::Policy(format!("Duplicate rule '{}'. Rename it or edit the existing rule.",r.name)));
+            if !names.insert((r.rule_kind.clone(), r.name.trim().to_lowercase()))
+                || !ids.insert(r.id.clone())
+            {
+                return Err(MonarrError::Policy(format!(
+                    "Duplicate rule '{}'. Rename it or edit the existing rule.",
+                    r.name
+                )));
             }
         }
-        let imported_rules=if dry_run {0}else {
-            db::save_rules(&self.db,&parsed.rules,true).await?;
+        let imported_rules = if dry_run {
+            0
+        } else {
+            db::save_rules(&self.db, &parsed.rules, true).await?;
             parsed.rules.len()
         };
         Ok(json!({
@@ -7935,7 +7997,8 @@ impl ControlPlane for MonarrRuntime {
     #[cfg(feature = "media-movies")]
     async fn bulk_edit_movie_tags(&self, req: Value) -> Result<Value> {
         self.gate(ModuleId::MediaMovies)?;
-        self.ensure_movie_mutations_allowed("bulk_edit_movie_tags").await?;
+        self.ensure_movie_mutations_allowed("bulk_edit_movie_tags")
+            .await?;
         let parsed: monarr_media::tv_automation::VideoBulkEditRequest = serde_json::from_value(req)
             .map_err(|e| MonarrError::Parse(format!("invalid movie tag edit: {e}")))?;
         let rep = self.media.bulk_edit_movie_tags(parsed).await?;
@@ -7944,7 +8007,9 @@ impl ControlPlane for MonarrRuntime {
 
     async fn catalog_video_tags(&self, kind: MediaKind, item_id: Option<&str>) -> Result<Value> {
         if !matches!(kind, MediaKind::Tv | MediaKind::Movie) {
-            return Err(MonarrError::Policy("Expected a TV or movie catalog.".into()));
+            return Err(MonarrError::Policy(
+                "Expected a TV or movie catalog.".into(),
+            ));
         }
         self.gate_media_kind(Some(kind))?;
         let mut by_item = self.db.list_item_tags_by_kind(Some(kind)).await?;
@@ -7953,10 +8018,20 @@ impl ControlPlane for MonarrRuntime {
         for tags in by_item.values() {
             labels.extend(tags.iter().cloned());
         }
-        let profiles = self.db.list_delay_profiles(Some(kind)).await?
-            .into_iter().map(|p| p.profile_json)
-            .chain(self.db.list_release_profiles(Some(kind)).await?
-                .into_iter().filter(|p| p.enabled).map(|p| p.profile_json));
+        let profiles = self
+            .db
+            .list_delay_profiles(Some(kind))
+            .await?
+            .into_iter()
+            .map(|p| p.profile_json)
+            .chain(
+                self.db
+                    .list_release_profiles(Some(kind))
+                    .await?
+                    .into_iter()
+                    .filter(|p| p.enabled)
+                    .map(|p| p.profile_json),
+            );
         for profile in profiles {
             if let Some(tags) = profile["tags"].as_array() {
                 rules.extend(tags.iter().filter_map(Value::as_str).map(str::to_owned));
@@ -9484,7 +9559,7 @@ mod requester_suggestions_tests {
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
-        for bad_uid in ["", "  ", " user-1", "user-1 ", "user\n1", "user\01"] {
+        for bad_uid in ["", "  ", " user-1", "user-1 ", "user\n1", "user\u{0}1"] {
             let err = rt.seerr_compat_user_id(bad_uid).await.unwrap_err();
             assert!(matches!(err, MonarrError::Parse(_)), "got {err:?}");
         }

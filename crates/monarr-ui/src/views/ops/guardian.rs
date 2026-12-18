@@ -1990,6 +1990,11 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
 
                     let r_toggle = r.clone();
                     let id_del = id;
+                    let rule_lbl = if disp.is_empty() {
+                        domain.clone()
+                    } else {
+                        disp.clone()
+                    };
 
                     let mut sub_row =
                         vec![d::span_t("field-hint mono sensitive-text", domain.clone())];
@@ -2082,20 +2087,16 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                         "btn xs danger",
                                         "Delete",
                                         Box::new(move || {
-                                            spawn_req_cb(
-                                                app,
-                                                "DELETE",
+                                            app.confirm_delete(
+                                                "Delete Tracker Rule?",
+                                                rule_lbl.clone(),
+                                                "Deletes this tracker HnR & ratio rule. Matching transfers will revert to lower-priority or built-in defaults.".to_string(),
+                                                "Delete Rule",
                                                 crate::api::fmt_pre(
                                                     "/api/v1/guardian/rules/tracker/",
                                                     &(url_encode(&id_del)),
                                                 ),
-                                                None,
-                                                None,
-                                                "Delete rule failed",
-                                                Box::new(move |_| {
-                                                    app.toast("ok", "Tracker rule deleted");
-                                                    app.trigger_refresh();
-                                                }),
+                                                "Tracker rule deleted",
                                             );
                                         }),
                                     ),
@@ -2163,6 +2164,7 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                     let cleanup = b_field(&r, &["cleanup"]);
                     let enabled = b_field(&r, &["enabled"]);
                     let id_del = id;
+                    let name_del = name.clone();
 
                     d::tr_cells(vec![
                         d::td_v("", d::strong_cls("sensitive-text", name)),
@@ -2196,20 +2198,16 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
-                                    spawn_req_cb(
-                                        app,
-                                        "DELETE",
+                                    app.confirm_delete(
+                                        "Delete Share Limit Rule?",
+                                        name_del.clone(),
+                                        "Deletes this share limit rule and stops enforcing its ratio and seed-time cleanup limits.".to_string(),
+                                        "Delete Rule",
                                         crate::api::fmt_pre(
                                             "/api/v1/guardian/rules/share_limit/",
                                             &(url_encode(&id_del)),
                                         ),
-                                        None,
-                                        None,
-                                        "Delete share limit failed",
-                                        Box::new(move |_| {
-                                            app.toast("ok", "Share limit rule deleted");
-                                            app.trigger_refresh();
-                                        }),
+                                        "Share limit rule deleted",
                                     );
                                 }),
                             ),
@@ -2276,6 +2274,7 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                     };
                     let enabled = b_field(&r, &["enabled"]);
                     let id_del = id;
+                    let name_del = name.clone();
 
                     d::tr_cells(vec![
                         d::td_v("", d::strong_t(name)),
@@ -2298,20 +2297,16 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                 "btn xs danger",
                                 "Delete",
                                 Box::new(move || {
-                                    spawn_req_cb(
-                                        app,
-                                        "DELETE",
+                                    app.confirm_delete(
+                                        "Delete Tag Automation Rule?",
+                                        name_del.clone(),
+                                        "Deletes this tag automation rule. Existing tags and categories on transfers are kept.".to_string(),
+                                        "Delete Rule",
                                         crate::api::fmt_pre(
                                             "/api/v1/guardian/rules/automation/",
                                             &(url_encode(&id_del)),
                                         ),
-                                        None,
-                                        None,
-                                        "Delete automation rule failed",
-                                        Box::new(move |_| {
-                                            app.toast("ok", "Automation rule deleted");
-                                            app.trigger_refresh();
-                                        }),
+                                        "Automation rule deleted",
                                     );
                                 }),
                             ),

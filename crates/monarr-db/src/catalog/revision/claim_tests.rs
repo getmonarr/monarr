@@ -92,9 +92,11 @@ async fn save_verified_mediainfo_fenced_prior_owner_and_cancelled_do_not_overwri
 
     insert_running_job(&db, "job-1", "movie-1", &file.id, "boot-2#claim-2", false).await?;
 
-    let mut current_info = MediaInfoSummary::default();
-    current_info.probe_source = "ffprobe".into();
-    current_info.video_codec = Some("hevc".into());
+    let current_info = MediaInfoSummary {
+        probe_source: "ffprobe".into(),
+        video_codec: Some("hevc".into()),
+        ..Default::default()
+    };
     db.save_verified_mediainfo_fenced(
         &file.id,
         &current_info,
@@ -105,9 +107,11 @@ async fn save_verified_mediainfo_fenced_prior_owner_and_cancelled_do_not_overwri
     )
     .await?;
 
-    let mut stale_info = MediaInfoSummary::default();
-    stale_info.probe_source = "ffprobe".into();
-    stale_info.video_codec = Some("h264".into());
+    let stale_info = MediaInfoSummary {
+        probe_source: "ffprobe".into(),
+        video_codec: Some("h264".into()),
+        ..Default::default()
+    };
 
     let prior_owner_err = db
         .save_verified_mediainfo_fenced(
@@ -203,8 +207,10 @@ async fn save_verified_mediainfo_fenced_rejects_dry_run_and_blank_identity() -> 
     )
     .await?;
 
-    let mut info = MediaInfoSummary::default();
-    info.probe_source = "ffprobe".into();
+    let info = MediaInfoSummary {
+        probe_source: "ffprobe".into(),
+        ..Default::default()
+    };
 
     let blank_job_err = db
         .save_verified_mediainfo_fenced(

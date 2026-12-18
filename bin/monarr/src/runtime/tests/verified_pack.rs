@@ -827,7 +827,7 @@ async fn native_queue_verified_pack_recovers_with_peer_offline() -> Result<()> {
         assert_eq!(manager.reconcile_pending_imports(None).await?, 0);
         let grabs = db.list_grab_history_for_item(&item.id).await?;
         assert_eq!(grabs.len(), 1);
-        assert_eq!(grabs[0].id, format!("usenet:{}", binding_id));
+        assert_eq!(grabs[0].id, format!("usenet:{binding_id}"));
         assert_eq!(grabs[0].outcome, "snatched");
         assert_eq!(grabs[0].info_hash.as_ref(), Some(&hash));
         let imported = db.find_transfer_bindings_by_hash(&hash).await?;
@@ -2295,22 +2295,20 @@ async fn torrent_verified_pack_mirrored_hash_paused_sibling_and_obsolete_attempt
         );
     }
 
-    let gen1_binding_id = gen1_binding.id.clone();
-    let (gen1_receipts, other_pack_receipts): (
-        Vec<(
-            usize,
-            String,
-            Option<String>,
-            Option<u64>,
-            Option<u64>,
-            Option<String>,
-            String,
-            i64,
-            String,
-            Option<String>,
-        )>,
+    type Gen1ReceiptRow = (
+        usize,
+        String,
+        Option<String>,
+        Option<u64>,
+        Option<u64>,
+        Option<String>,
+        String,
         i64,
-    ) = db
+        String,
+        Option<String>,
+    );
+    let gen1_binding_id = gen1_binding.id.clone();
+    let (gen1_receipts, other_pack_receipts): (Vec<Gen1ReceiptRow>, i64) = db
         .with_conn(move |conn| {
             let err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
             let mut stmt = conn

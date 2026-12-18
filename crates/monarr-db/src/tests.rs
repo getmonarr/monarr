@@ -6778,14 +6778,19 @@ async fn migration_0063_to_0064_local_playback_stops_no_backfill_cascade_and_reo
             .query_row("SELECT COUNT(*) FROM watch_events", [], |r| r.get(0))
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let stops_count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         assert_eq!(we_count, 2);
         assert_eq!(stops_count, 0);
 
         // NOT NULL and foreign key constraints enforced.
         assert!(conn
-            .execute("INSERT INTO local_playback_stops (event_id) VALUES (NULL)", [])
+            .execute(
+                "INSERT INTO local_playback_stops (event_id) VALUES (NULL)",
+                []
+            )
             .is_err());
         assert!(conn
             .execute(
@@ -6815,7 +6820,9 @@ async fn migration_0063_to_0064_local_playback_stops_no_backfill_cascade_and_reo
         conn.execute("DELETE FROM watch_events WHERE id = 'we-local-1'", [])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let stops_after_we_del: i64 = conn
-            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let we_after_del: i64 = conn
             .query_row("SELECT COUNT(*) FROM watch_events", [], |r| r.get(0))
@@ -6833,7 +6840,9 @@ async fn migration_0063_to_0064_local_playback_stops_no_backfill_cascade_and_reo
         conn.execute("DELETE FROM catalog_items WHERE id = 'cat-1'", [])
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let stops_after_cat_del: i64 = conn
-            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM local_playback_stops", [], |r| {
+                r.get(0)
+            })
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let we_after_cat_del: i64 = conn
             .query_row("SELECT COUNT(*) FROM watch_events", [], |r| r.get(0))
@@ -6896,7 +6905,13 @@ async fn migration_0064_to_0065_seerr_user_ids_and_lidarr_history() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("seerr_user_ids.db");
 
-    fn insert_user(conn: &Connection, id: &str, username: &str, enabled: i64, ts: &str) -> Result<()> {
+    fn insert_user(
+        conn: &Connection,
+        id: &str,
+        username: &str,
+        enabled: i64,
+        ts: &str,
+    ) -> Result<()> {
         conn.execute(
             "INSERT INTO users (id, username, enabled, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?4)",
@@ -6906,7 +6921,13 @@ async fn migration_0064_to_0065_seerr_user_ids_and_lidarr_history() {
         Ok(())
     }
 
-    fn insert_request(conn: &Connection, id: &str, kind: &str, title: &str, ts: &str) -> Result<()> {
+    fn insert_request(
+        conn: &Connection,
+        id: &str,
+        kind: &str,
+        title: &str,
+        ts: &str,
+    ) -> Result<()> {
         conn.execute(
             "INSERT INTO media_requests (
                 id, kind, title, external_id, requested_by, status,
@@ -6956,7 +6977,14 @@ async fn migration_0064_to_0065_seerr_user_ids_and_lidarr_history() {
         }
 
         // Preexisting Seerr requests populated before 0065.
-        insert_request(&conn, "req-movie-1", "movie", "Movie 1", "2026-12-01T00:00:01Z").unwrap();
+        insert_request(
+            &conn,
+            "req-movie-1",
+            "movie",
+            "Movie 1",
+            "2026-12-01T00:00:01Z",
+        )
+        .unwrap();
         insert_request(&conn, "req-tv-1", "tv", "TV 1", "2026-12-01T00:00:02Z").unwrap();
 
         // Seed users out of order with tie-breaker and one blank key.

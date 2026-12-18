@@ -152,7 +152,10 @@ fn geo_tables_math_and_satellites_match_globe_contracts() {
         let lon = fields.next().unwrap().parse::<f64>().unwrap();
         assert!(fields.next().is_none() && !name.trim().is_empty());
         assert!((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon));
-        assert!(cities.insert(name, (lat, lon)).is_none(), "duplicate {name}");
+        assert!(
+            cities.insert(name, (lat, lon)).is_none(),
+            "duplicate {name}"
+        );
     }
     assert_eq!(cities.len(), 115);
     assert_eq!(cities["Medellín, CO"], (6.24, -75.58));

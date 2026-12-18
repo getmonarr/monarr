@@ -243,13 +243,12 @@ mod tests {
         db: &Database,
         root: &Path,
         kind: MediaKind,
-        item_id: &str,
-        file_id: &str,
-        dest_name: &str,
+        ids: (&str, &str, &str),
         bytes: &[u8],
-        effect_state: &'static str,
-        effect_reason: Option<&'static str>,
+        effect: (&'static str, Option<&'static str>),
     ) -> Result<CommittedFixture> {
+        let (item_id, file_id, dest_name) = ids;
+        let (effect_state, effect_reason) = effect;
         let item_root = root.join(item_id);
         std::fs::create_dir_all(&item_root)?;
         let dest_path = item_root.join(dest_name);
@@ -333,7 +332,12 @@ mod tests {
         bytes: &[u8],
     ) -> Result<CommittedFixture> {
         publish_committed_fixture_with_effect(
-            db, root, kind, item_id, file_id, dest_name, bytes, "done", None,
+            db,
+            root,
+            kind,
+            (item_id, file_id, dest_name),
+            bytes,
+            ("done", None),
         )
         .await
     }
@@ -904,12 +908,9 @@ mod tests {
             &db,
             dir.path(),
             MediaKind::Comic,
-            "comic-email-off",
-            "mf-comic-email-off",
-            "issue1.cbz",
+            ("comic-email-off", "mf-comic-email-off", "issue1.cbz"),
             b"comic-email-disabled-bytes",
-            "suppressed",
-            Some("email_disabled"),
+            ("suppressed", Some("email_disabled")),
         )
         .await?;
         assert_eq!(
@@ -954,12 +955,13 @@ mod tests {
                 &db,
                 dir.path(),
                 MediaKind::Comic,
-                &format!("comic-rej-{idx}"),
-                &format!("mf-comic-rej-{idx}"),
-                &format!("rej-{idx}.cbz"),
+                (
+                    &format!("comic-rej-{idx}"),
+                    &format!("mf-comic-rej-{idx}"),
+                    &format!("rej-{idx}.cbz"),
+                ),
                 format!("rejected-payload-{idx}").as_bytes(),
-                state,
-                reason,
+                (state, reason),
             )
             .await?;
             assert!(matches!(
@@ -978,12 +980,9 @@ mod tests {
             &db,
             dir.path(),
             MediaKind::Comic,
-            "comic-pending",
-            "mf-comic-pending",
-            "pending.cbz",
+            ("comic-pending", "mf-comic-pending", "pending.cbz"),
             b"pending-bytes",
-            "suppressed",
-            Some("email_disabled"),
+            ("suppressed", Some("email_disabled")),
         )
         .await?;
         let fid = pending.file.id.clone();
@@ -1012,12 +1011,9 @@ mod tests {
             &db,
             dir.path(),
             MediaKind::Comic,
-            "comic-rev-chg",
-            "mf-comic-rev-chg",
-            "rev.cbz",
+            ("comic-rev-chg", "mf-comic-rev-chg", "rev.cbz"),
             b"rev-chg-bytes",
-            "suppressed",
-            Some("email_disabled"),
+            ("suppressed", Some("email_disabled")),
         )
         .await?;
         assert_eq!(
@@ -1052,12 +1048,9 @@ mod tests {
             &db,
             dir.path(),
             MediaKind::Comic,
-            "comic-owner-chg",
-            "mf-comic-owner-chg",
-            "owner.cbz",
+            ("comic-owner-chg", "mf-comic-owner-chg", "owner.cbz"),
             b"owner-chg-bytes",
-            "suppressed",
-            Some("email_disabled"),
+            ("suppressed", Some("email_disabled")),
         )
         .await?;
         let other_item = CatalogItem {
@@ -1106,12 +1099,9 @@ mod tests {
             &db,
             dir.path(),
             MediaKind::Comic,
-            "comic-held-after",
-            "mf-comic-held-after",
-            "held.cbz",
+            ("comic-held-after", "mf-comic-held-after", "held.cbz"),
             b"held-after-bytes",
-            "suppressed",
-            Some("email_disabled"),
+            ("suppressed", Some("email_disabled")),
         )
         .await?;
         let fid = held.file.id.clone();

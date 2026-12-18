@@ -2754,14 +2754,14 @@ mod tests {
         );
         let persisted_other_ed = nodes.iter().find(|n| n.id == "ed-es").unwrap();
         assert_eq!(persisted_other_ed.status, other_edition_node.status);
-        assert_eq!(persisted_other_ed.monitored, false);
+        assert!(!persisted_other_ed.monitored);
         assert_eq!(
             persisted_other_ed.domain_meta,
             other_edition_node.domain_meta
         );
         let persisted_other_part = nodes.iter().find(|n| n.id == "ab-es-1").unwrap();
         assert_eq!(persisted_other_part.status, other_edition_part.status);
-        assert_eq!(persisted_other_part.monitored, false);
+        assert!(!persisted_other_part.monitored);
         assert_eq!(
             persisted_other_part.domain_meta,
             other_edition_part.domain_meta
@@ -6785,8 +6785,10 @@ mod tests {
         let router = TransferRouter::new(ExternalClientsConfig::default());
         router.register_backend(backend.clone()).await;
 
-        let mut cfg = MediaConfig::default();
-        cfg.book_root = book_root.clone();
+        let cfg = MediaConfig {
+            book_root: book_root.clone(),
+            ..Default::default()
+        };
         let mgr = MediaManager::new(
             cfg,
             ImportMode::Hardlink,
@@ -6900,8 +6902,10 @@ mod tests {
         assert_eq!(backend.submission_count(), 0);
 
         // 3. Enable live non-dry-run canary with matching category -> automated retry succeeds.
-        let mut live_cfg = MediaConfig::default();
-        live_cfg.book_root = book_root;
+        let mut live_cfg = MediaConfig {
+            book_root,
+            ..Default::default()
+        };
         live_cfg.reader_automation.book.enabled = true;
         live_cfg.reader_automation.book.dry_run = false;
         live_cfg.reader_automation.book.canary_item_ids = vec![book.id.clone()];
@@ -6949,8 +6953,10 @@ mod tests {
         let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
         let router = TransferRouter::new(ExternalClientsConfig::default());
 
-        let mut cfg = MediaConfig::default();
-        cfg.book_root = book_root.clone();
+        let mut cfg = MediaConfig {
+            book_root: book_root.clone(),
+            ..Default::default()
+        };
         cfg.reader_automation.book.enabled = true;
         cfg.reader_automation.book.dry_run = false;
         cfg.reader_automation.book.download_category = "books".to_string();

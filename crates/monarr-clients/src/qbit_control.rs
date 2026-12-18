@@ -2149,7 +2149,8 @@ impl QbittorrentBackend {
         category: &str,
         opts: &QbitCategoryOptions,
     ) -> Result<()> {
-        self.check_retained_labels(&[category.to_owned()], false).await?;
+        self.check_retained_labels(&[category.to_owned()], false)
+            .await?;
         if monarr_core::movie_owner::current()?.is_some_and(|o| {
             o.reserved(category)
                 || o.overlaps(Path::new(opts.save_path.trim()))
@@ -2271,7 +2272,8 @@ impl QbittorrentBackend {
     }
 
     pub async fn edit_category(&self, category: &str, save_path: &str) -> Result<()> {
-        self.check_retained_labels(&[category.to_owned()], false).await?;
+        self.check_retained_labels(&[category.to_owned()], false)
+            .await?;
         if !save_path.is_empty() {
             validate_no_traversal(save_path, "category save_path")?;
         }

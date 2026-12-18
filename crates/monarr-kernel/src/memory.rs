@@ -149,14 +149,27 @@ pub fn cgroup_diagnostics() -> serde_json::Value {
             if counters.is_some() {
                 continue;
             }
-            let Some(bytes) = std::fs::read_to_string(path.join(usage)).ok()
-                .and_then(|s| s.trim().parse::<u64>().ok()) else { continue };
-            let key = if v2 { "inactive_file" } else { "total_inactive_file" };
-            let inactive = std::fs::read_to_string(path.join("memory.stat")).ok()
-                .and_then(|raw| raw.lines().find_map(|line| {
-                    let (field, value) = line.split_once(' ')?;
-                    (field == key).then(|| value.trim().parse::<u64>().ok()).flatten()
-                }));
+            let Some(bytes) = std::fs::read_to_string(path.join(usage))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let key = if v2 {
+                "inactive_file"
+            } else {
+                "total_inactive_file"
+            };
+            let inactive = std::fs::read_to_string(path.join("memory.stat"))
+                .ok()
+                .and_then(|raw| {
+                    raw.lines().find_map(|line| {
+                        let (field, value) = line.split_once(' ')?;
+                        (field == key)
+                            .then(|| value.trim().parse::<u64>().ok())
+                            .flatten()
+                    })
+                });
             counters = Some(json!({
                 "source": usage, "usage_bytes": bytes,
                 "working_set_bytes": inactive.map(|v| bytes.saturating_sub(v))

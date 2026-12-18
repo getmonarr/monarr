@@ -940,13 +940,21 @@ pub fn parse_calendar_event(v: &Value, today: CalDate, force_radar: bool) -> Cal
         opt_str(v, &["air_date_utc", "release_time_utc"])
             .or_else(|| first_ms.and_then(|m| opt_str(m, &["release_time_utc"])))
     };
-    let local_hm=exact_time.as_deref().and_then(format_utc_to_local_hm);
+    let local_hm = exact_time.as_deref().and_then(format_utc_to_local_hm);
     // Only instants have a timezone. A release date without an air time stays on that day.
     #[cfg(target_arch = "wasm32")]
-    let date=exact_time.as_deref().filter(|_|local_hm.is_some()).and_then(|ts|{
-        let d=js_sys::Date::new(&wasm_bindgen::JsValue::from_str(ts));
-        CalDate::new(d.get_full_year() as i32,(d.get_month()+1) as u8,d.get_date() as u8)
-    }).or(date);
+    let date = exact_time
+        .as_deref()
+        .filter(|_| local_hm.is_some())
+        .and_then(|ts| {
+            let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_str(ts));
+            CalDate::new(
+                d.get_full_year() as i32,
+                (d.get_month() + 1) as u8,
+                d.get_date() as u8,
+            )
+        })
+        .or(date);
 
     let network = strip_html_noise(s_field(v, &["network", "studio"]));
     let quality_profile = s_field(v, &["quality_profile"]).trim().to_string();

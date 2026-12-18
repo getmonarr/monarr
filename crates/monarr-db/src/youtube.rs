@@ -3929,13 +3929,14 @@ impl Database {
                 ));
             }
 
-            let row: Option<(
+            type FeedClaimRow = (
                 String,
                 Option<String>,
                 Option<String>,
                 Option<String>,
                 Option<i64>,
-            )> = tx
+            );
+            let row: Option<FeedClaimRow> = tx
                 .query_row(
                     "SELECT i.status, i.media_file_id, i.file_path, i.downloaded_at, f.enabled
                      FROM rss_feed_items i

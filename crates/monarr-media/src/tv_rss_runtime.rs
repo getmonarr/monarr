@@ -724,8 +724,10 @@ mod tests {
 
     #[test]
     fn catalog_search_interval_clamps_to_at_least_60s() {
-        let mut cfg = MediaConfig::default();
-        cfg.music_search_interval_secs = 0;
+        let mut cfg = MediaConfig {
+            music_search_interval_secs: 0,
+            ..Default::default()
+        };
         cfg.reader_automation.book.search_interval_secs = 15;
         cfg.reader_automation.audiobook.search_interval_secs = 60;
         cfg.reader_automation.comic.search_interval_secs = 5;
@@ -755,8 +757,10 @@ mod tests {
 
     #[test]
     fn catalog_automation_enabled_requires_enabled_and_non_blank_canary() {
-        let mut cfg = MediaConfig::default();
-        cfg.music_automation_enabled = true;
+        let mut cfg = MediaConfig {
+            music_automation_enabled: true,
+            ..Default::default()
+        };
         assert!(!catalog_automation_enabled(&cfg, MediaKind::Music));
 
         cfg.music_canary_item_ids = vec!["  ".to_string()];

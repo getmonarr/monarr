@@ -398,10 +398,7 @@ mod tests {
         let cfg_path = dir.0.join("private.toml");
         fs::write(
             &cfg_path,
-            format!(
-                "[general]\ndb_path = {:?}\n[modules]\nmediaserver = true\n",
-                missing_db
-            ),
+            format!("[general]\ndb_path = {missing_db:?}\n[modules]\nmediaserver = true\n"),
         )
         .unwrap();
 
@@ -459,8 +456,7 @@ mod tests {
         fs::write(
             &cfg_path,
             format!(
-                "[general]\ndb_path = {:?}\nlock_runtime_mutations = true\n[modules]\nmediaserver = true\n",
-                db_path
+                "[general]\ndb_path = {db_path:?}\nlock_runtime_mutations = true\n[modules]\nmediaserver = true\n"
             ),
         )
         .unwrap();
@@ -689,8 +685,7 @@ mod tests {
         fs::write(
             &cfg_path,
             format!(
-                "[general]\ndb_path = {:?}\nlock_runtime_mutations = true\n[modules]\nmediaserver = true\n",
-                db_path
+                "[general]\ndb_path = {db_path:?}\nlock_runtime_mutations = true\n[modules]\nmediaserver = true\n"
             ),
         )
         .unwrap();

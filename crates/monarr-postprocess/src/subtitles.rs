@@ -1229,10 +1229,10 @@ pub async fn probe_embedded_tracks_cached(
     media_file_id: &str,
     video_path: &Path,
 ) -> Result<EmbeddedProbeResult> {
-    if !db
+    if db
         .verified_media_file(media_file_id)
         .await?
-        .is_some_and(|f| f.path == video_path)
+        .is_none_or(|f| f.path != video_path)
     {
         return Err(MonarrError::NotFound("media file".into()));
     }

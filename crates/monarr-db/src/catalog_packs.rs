@@ -27,7 +27,7 @@ fn meta_scalar(node: &CatalogNode, key: &str, case_insensitive: bool) -> Option<
     }
 }
 
-fn node_index<'a>(nodes: &'a [CatalogNode]) -> Result<HashMap<&'a str, &'a CatalogNode>> {
+fn node_index(nodes: &[CatalogNode]) -> Result<HashMap<&str, &CatalogNode>> {
     let mut by_id = HashMap::with_capacity(nodes.len());
     for node in nodes {
         if node.id.trim().is_empty() {
@@ -366,7 +366,8 @@ fn validate_manga_edition_pack(
                 }
             }
             None => {
-                if let Some(ch_ed_id) = optional_meta_string_for("manga", child, "edition_id", false)?
+                if let Some(ch_ed_id) =
+                    optional_meta_string_for("manga", child, "edition_id", false)?
                 {
                     if ch_ed_id != edition.id {
                         return Err(MonarrError::Policy(format!(
@@ -418,16 +419,16 @@ fn validate_manga_edition_pack(
     order_illustrated_pack_children(&edition.id, children)
 }
 
-fn homogeneity_key(
-    node: &CatalogNode,
-) -> (
+type HomogeneityKey = (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
-) {
+);
+
+fn homogeneity_key(node: &CatalogNode) -> HomogeneityKey {
     (
         meta_scalar(node, "edition_id", false),
         meta_scalar(node, "edition", false),
@@ -578,12 +579,12 @@ impl CatalogCoverage {
             }
             MediaKind::Audiobook => validate_audiobook_pack(selected, &children)?,
             MediaKind::Comic | MediaKind::Manga => {
-                let ordered = if item.kind == MediaKind::Manga && selected.node_kind == Node::Edition
-                {
-                    validate_manga_edition_pack(selected, &children, nodes, &item.id)?
-                } else {
-                    order_illustrated_pack_children(&selected.id, &children)?
-                };
+                let ordered =
+                    if item.kind == MediaKind::Manga && selected.node_kind == Node::Edition {
+                        validate_manga_edition_pack(selected, &children, nodes, &item.id)?
+                    } else {
+                        order_illustrated_pack_children(&selected.id, &children)?
+                    };
                 Self::validate_targets(item, nodes, &ordered)?;
                 ordered
             }
@@ -706,11 +707,11 @@ mod tests {
         item_id: &str,
         parent: Option<&str>,
         kind: Node,
-        index_number: Option<i32>,
-        secondary_index: Option<i32>,
+        indices: (Option<i32>, Option<i32>),
         monitored: bool,
         domain_meta: serde_json::Value,
     ) -> CatalogNode {
+        let (index_number, secondary_index) = indices;
         let now = Utc::now();
         CatalogNode {
             id: id.into(),
@@ -738,8 +739,7 @@ mod tests {
             &item.id,
             None,
             Node::Edition,
-            None,
-            None,
+            (None, None),
             true,
             json!({}),
         );
@@ -748,8 +748,7 @@ mod tests {
             &item.id,
             Some("ed-1"),
             Node::Track,
-            Some(1),
-            Some(1),
+            (Some(1), Some(1)),
             true,
             json!({}),
         );
@@ -779,8 +778,7 @@ mod tests {
             &item.id,
             None,
             Node::Album,
-            None,
-            None,
+            (None, None),
             true,
             json!({}),
         );
@@ -789,8 +787,7 @@ mod tests {
             &item.id,
             Some("alb-1"),
             Node::Edition,
-            None,
-            None,
+            (None, None),
             true,
             json!({}),
         );
@@ -800,8 +797,7 @@ mod tests {
             &item.id,
             Some("ed-1"),
             Node::Track,
-            Some(2),
-            Some(2),
+            (Some(2), Some(2)),
             true,
             json!({"edition_id": "ed-1", "recording_id": "rec-4"}),
         );
@@ -810,8 +806,7 @@ mod tests {
             &item.id,
             Some("ed-1"),
             Node::Track,
-            Some(2),
-            None, // absent secondary_index defaults to disc 1
+            (Some(2), None), // absent secondary_index defaults to disc 1
             true,
             json!({"edition_id": "ed-1", "recording_id": "rec-2"}),
         );
@@ -820,8 +815,7 @@ mod tests {
             &item.id,
             Some("ed-1"),
             Node::Track,
-            Some(1),
-            Some(2),
+            (Some(1), Some(2)),
             true,
             json!({"edition_id": "ed-1", "recording_id": "rec-shared"}),
         );
@@ -830,8 +824,7 @@ mod tests {
             &item.id,
             Some("ed-1"),
             Node::Track,
-            Some(1),
-            Some(1),
+            (Some(1), Some(1)),
             true,
             json!({"edition_id": "ed-1", "recording_id": "rec-shared"}),
         );
@@ -879,8 +872,7 @@ mod tests {
             &item.id,
             None,
             Node::Collection,
-            None,
-            None,
+            (None, None),
             true,
             json!({}),
         );
@@ -891,8 +883,7 @@ mod tests {
                 &item.id,
                 Some("col-1"),
                 Node::Issue,
-                Some(i),
-                None,
+                (Some(i), None),
                 true,
                 json!({
                     "edition_id": "tpb-1",
@@ -954,8 +945,7 @@ mod tests {
             &manga.id,
             None,
             Node::Collection,
-            None,
-            None,
+            (None, None),
             true,
             json!({}),
         );
@@ -964,8 +954,7 @@ mod tests {
             &manga.id,
             Some("vol-1"),
             Node::Chapter,
-            Some(10),
-            Some(5),
+            (Some(10), Some(5)),
             true,
             json!({"language": "en"}),
         );
@@ -974,8 +963,7 @@ mod tests {
             &manga.id,
             Some("vol-1"),
             Node::Chapter,
-            Some(10),
-            None,
+            (Some(10), None),
             true,
             json!({"language": "en"}),
         );
@@ -997,8 +985,7 @@ mod tests {
                 &manga.id,
                 Some("vol-1"),
                 Node::Chapter,
-                Some(i),
-                None,
+                (Some(i), None),
                 true,
                 json!({"language": "en"}),
             ));
@@ -1016,8 +1003,7 @@ mod tests {
             &manga.id,
             Some("vol-1"),
             Node::Chapter,
-            Some(257),
-            None,
+            (Some(257), None),
             true,
             json!({"language": "en"}),
         ));
@@ -1035,8 +1021,7 @@ mod tests {
             &item.id,
             None,
             Node::Edition,
-            None,
-            None,
+            (None, None),
             true,
             json!({
                 "language": "en",
@@ -1054,8 +1039,7 @@ mod tests {
                 &item.id,
                 Some("ed-en"),
                 Node::Chapter,
-                Some(i),
-                None,
+                (Some(i), None),
                 true,
                 json!({
                     "edition_id": "ed-en",
@@ -1157,8 +1141,7 @@ mod tests {
             &item.id,
             None,
             Node::Edition,
-            Some(1),
-            None,
+            (Some(1), None),
             true,
             json!({"language": "en", "edition_id": "ed-en"}),
         );
@@ -1167,8 +1150,7 @@ mod tests {
             &item.id,
             Some("ed-en"),
             Node::Chapter,
-            Some(2),
-            None,
+            (Some(2), None),
             true,
             json!({"language": "en", "edition_id": "ed-en"}),
         );
@@ -1177,8 +1159,7 @@ mod tests {
             &item.id,
             Some("ed-en"),
             Node::Chapter,
-            Some(1),
-            None,
+            (Some(1), None),
             true,
             json!({"language": "en", "edition_id": "ed-en"}),
         );
@@ -1187,8 +1168,7 @@ mod tests {
             &item.id,
             None,
             Node::Edition,
-            Some(2),
-            None,
+            (Some(2), None),
             true,
             json!({"language": "es", "edition_id": "ed-es"}),
         );
@@ -1197,8 +1177,7 @@ mod tests {
             &item.id,
             Some("ed-es"),
             Node::Chapter,
-            Some(1),
-            None,
+            (Some(1), None),
             true,
             json!({"language": "es", "edition_id": "ed-es"}),
         );
@@ -1226,8 +1205,7 @@ mod tests {
                 &item.id,
                 None,
                 Node::Edition,
-                Some(1),
-                None,
+                (Some(1), None),
                 true,
                 json!({"language": "en", "edition": "Viz"}),
             ),
@@ -1236,8 +1214,7 @@ mod tests {
                 &item.id,
                 Some("ed-viz"),
                 Node::Chapter,
-                Some(1),
-                None,
+                (Some(1), None),
                 true,
                 json!({"language": "en", "edition": "Viz"}),
             ),
@@ -1246,8 +1223,7 @@ mod tests {
                 &item.id,
                 Some("ed-viz"),
                 Node::Chapter,
-                Some(2),
-                None,
+                (Some(2), None),
                 true,
                 json!({"language": "en", "edition": "Viz"}),
             ),
@@ -1272,14 +1248,12 @@ mod tests {
 
         let reversed = vec!["ch-2-en".to_string(), "ch-1-en".to_string()];
         assert!(CatalogCoverage::acquisition_selector(&item, &nodes, &reversed).is_err());
-        assert!(
-            CatalogCoverage::acquisition_selector(
-                &item,
-                &nodes,
-                &["ch-1-en".into(), "ch-1-es".into()]
-            )
-            .is_err()
-        );
+        assert!(CatalogCoverage::acquisition_selector(
+            &item,
+            &nodes,
+            &["ch-1-en".into(), "ch-1-es".into()]
+        )
+        .is_err());
 
         // Reject contradictory child language, edition_id, or alias.
         let mut bad_lang = nodes.clone();
@@ -1305,16 +1279,13 @@ mod tests {
         let mut different_parent_member = nodes.clone();
         different_parent_member[4].domain_meta = json!({"language": "en", "edition_id": "ed-en"});
         assert!(
-            CatalogCoverage::acquisition_targets(&item, &different_parent_member, "ed-en")
-                .is_err()
+            CatalogCoverage::acquisition_targets(&item, &different_parent_member, "ed-en").is_err()
         );
 
         // Reject unsupported parent and child Node types.
         let mut unsupported_parent = nodes.clone();
         unsupported_parent[0].node_kind = Node::Album;
-        assert!(
-            CatalogCoverage::acquisition_targets(&item, &unsupported_parent, "ed-en").is_err()
-        );
+        assert!(CatalogCoverage::acquisition_targets(&item, &unsupported_parent, "ed-en").is_err());
 
         let mut unsupported_child = nodes.clone();
         unsupported_child[1].node_kind = Node::Issue;

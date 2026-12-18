@@ -74,9 +74,14 @@ fn validate_music_pack_targets<'a>(
         }
     }
 
+    type TrackGroupIdentity<'a> = (
+        Option<&'a str>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
     let by_id: HashMap<&str, &CatalogNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut first_group: Option<(Option<&str>, Option<String>, Option<String>, Option<String>)> =
-        None;
+    let mut first_group: Option<TrackGroupIdentity<'_>> = None;
     let mut slot_by_pos: HashMap<(u32, u32), &'a CatalogNode> = HashMap::with_capacity(ids.len());
 
     for id in ids {

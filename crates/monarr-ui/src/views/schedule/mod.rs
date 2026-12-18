@@ -1,7 +1,7 @@
 pub mod kit;
 pub mod model;
-mod views;
 mod overview;
+mod views;
 pub use overview::overview_calendar;
 
 use self::model::{
@@ -315,31 +315,44 @@ pub fn schedule_view() -> AnyView {
         normalize_card_size(&get_stored("monarr_premieres_card_size").unwrap_or_default())
             .to_string();
     let initial_legend_open = get_stored("monarr_cal_legend_open").as_deref() == Some("1");
-    let initial_day = get_stored("monarr_cal_day").as_deref().and_then(CalDate::parse_iso).unwrap_or(initial_today);
+    let initial_day = get_stored("monarr_cal_day")
+        .as_deref()
+        .and_then(CalDate::parse_iso)
+        .unwrap_or(initial_today);
     let day_panel = RwSignal::new(true);
 
     let anchor = RwSignal::new(initial_day);
     let selected_day = RwSignal::new(initial_day);
     let week_start = RwSignal::new(initial_ws);
 
-    let view_mode = RwSignal::new(get_stored("monarr_cal_mode").unwrap_or_else(||"month".to_string()));
-    let kind_filter = RwSignal::new(get_stored("monarr_cal_kind").unwrap_or_else(||"all".to_string()));
-    let status_filter = RwSignal::new(get_stored("monarr_cal_status").unwrap_or_else(||"All".to_string()));
-    let premiere_filter = RwSignal::new(get_stored("monarr_cal_premiere").unwrap_or_else(||"all".to_string()));
+    let view_mode =
+        RwSignal::new(get_stored("monarr_cal_mode").unwrap_or_else(|| "month".to_string()));
+    let kind_filter =
+        RwSignal::new(get_stored("monarr_cal_kind").unwrap_or_else(|| "all".to_string()));
+    let status_filter =
+        RwSignal::new(get_stored("monarr_cal_status").unwrap_or_else(|| "All".to_string()));
+    let premiere_filter =
+        RwSignal::new(get_stored("monarr_cal_premiere").unwrap_or_else(|| "all".to_string()));
     let premieres_card_size = RwSignal::new(initial_card_size);
     let legend_open = RwSignal::new(initial_legend_open);
-    let include_unmonitored = RwSignal::new(get_stored("monarr_cal_unmonitored").as_deref()==Some("1"));
-    let horizon_mode = RwSignal::new(get_stored("monarr_cal_horizon").unwrap_or_else(||"off".to_string()));
+    let include_unmonitored =
+        RwSignal::new(get_stored("monarr_cal_unmonitored").as_deref() == Some("1"));
+    let horizon_mode =
+        RwSignal::new(get_stored("monarr_cal_horizon").unwrap_or_else(|| "off".to_string()));
     let search = RwSignal::new(get_stored("monarr_cal_filter").unwrap_or_default());
     Effect::new(move |_| {
-        set_stored("monarr_cal_day",&selected_day.get().format_iso(),false);
-        set_stored("monarr_cal_mode",&view_mode.get(),false);
-        set_stored("monarr_cal_kind",&kind_filter.get(),false);
-        set_stored("monarr_cal_status",&status_filter.get(),false);
-        set_stored("monarr_cal_premiere",&premiere_filter.get(),false);
-        set_stored("monarr_cal_horizon",&horizon_mode.get(),false);
-        set_stored("monarr_cal_unmonitored",if include_unmonitored.get() {"1"} else {"0"},false);
-        set_stored("monarr_cal_filter",&search.get(),false);
+        set_stored("monarr_cal_day", &selected_day.get().format_iso(), false);
+        set_stored("monarr_cal_mode", &view_mode.get(), false);
+        set_stored("monarr_cal_kind", &kind_filter.get(), false);
+        set_stored("monarr_cal_status", &status_filter.get(), false);
+        set_stored("monarr_cal_premiere", &premiere_filter.get(), false);
+        set_stored("monarr_cal_horizon", &horizon_mode.get(), false);
+        set_stored(
+            "monarr_cal_unmonitored",
+            if include_unmonitored.get() { "1" } else { "0" },
+            false,
+        );
+        set_stored("monarr_cal_filter", &search.get(), false);
     });
 
     let events = RwSignal::new(Vec::<CalendarEvent>::new());
@@ -736,7 +749,7 @@ pub fn schedule_view() -> AnyView {
                 )}
             </div>
 
-            <button type="button" class="btn sm" hidden=move || !matches!(view_mode.get().as_str(),"month"|"week") aria-expanded=move || day_panel.get().to_string() on:click=move |_|day_panel.update(|v| *v=!*v)>
+            <button type="button" class="btn sm" hidden=move || !matches!(view_mode.get().as_str(),"month"|"week") aria-expanded=move || day_panel.get().to_string() on:click=move |_| day_panel.update(|v| *v = !*v)>
                 {move || if day_panel.get() {"Hide day agenda"} else {"Show day agenda"}}
             </button>
             <details class="work-disclosure">

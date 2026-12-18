@@ -886,6 +886,29 @@ impl AppState {
         self.refresh_tick.update(|n| *n += 1);
     }
 
+    #[inline(never)]
+    pub fn confirm_delete(
+        &self,
+        title: &'static str,
+        subtitle: String,
+        blast_summary: String,
+        confirm_label: &'static str,
+        endpoint: String,
+        on_done_msg: &'static str,
+    ) {
+        self.danger_confirm.set(Some(DangerConfirmReq {
+            title: title.to_string(),
+            subtitle,
+            blast_summary,
+            confirm_label: confirm_label.to_string(),
+            ack_label: None,
+            endpoint,
+            method: "DELETE".to_string(),
+            payload: Value::Null,
+            on_done_msg: on_done_msg.to_string(),
+        }));
+    }
+
     pub fn open_find_add(&self, initial_query: impl Into<String>) {
         self.find_add_open.set(Some(initial_query.into()));
     }

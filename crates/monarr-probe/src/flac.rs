@@ -355,7 +355,7 @@ fn verify_stream(
     // zero-filled or corrupted interiors never pass header+tail probing.
     if len > WINDOW && frames >= 3 {
         let mid = audio_start + bytes / 2;
-        let win_half = stream.max_frame.max(8192).min(WINDOW / 2);
+        let win_half = stream.max_frame.clamp(8192, WINDOW / 2);
         let win_start = mid.saturating_sub(win_half).max(audio_start);
         let win_end = mid.saturating_add(win_half).min(len);
         let win_len = (win_end - win_start) as usize;

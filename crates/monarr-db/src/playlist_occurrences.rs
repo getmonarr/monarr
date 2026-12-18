@@ -91,11 +91,7 @@ fn load_page_state_tx(tx: &Transaction<'_>, kv_key: &str) -> Result<Option<Playl
     }
 }
 
-fn save_page_state_tx(
-    tx: &Transaction<'_>,
-    kv_key: &str,
-    state: &PlaylistPageState,
-) -> Result<()> {
+fn save_page_state_tx(tx: &Transaction<'_>, kv_key: &str, state: &PlaylistPageState) -> Result<()> {
     let json = serde_json::to_string(state).map_err(db_error)?;
     let now = Utc::now().to_rfc3339();
     tx.execute(
@@ -183,9 +179,7 @@ fn apply_entries_tx(
         for ((occurrence, video), active) in entries.iter().zip(active) {
             if !active {
                 upsert
-                    .execute(params![
-                        account, provider, source, occurrence, video, next
-                    ])
+                    .execute(params![account, provider, source, occurrence, video, next])
                     .map_err(db_error)?;
                 next += 1;
             }
@@ -311,7 +305,8 @@ impl Database {
                         if let Some(existing_vid) = staged_by_occ.get(occ) {
                             if existing_vid != vid {
                                 return Err(MonarrError::Policy(
-                                    "playlist occurrence ID already belongs to another video".into(),
+                                    "playlist occurrence ID already belongs to another video"
+                                        .into(),
                                 ));
                             }
                         } else {
@@ -505,7 +500,8 @@ mod tests {
     }
 
     #[test]
-    fn migration_0055_legacy_approval_retains_zero_receipts_and_enforces_constraints() -> Result<()> {
+    fn migration_0055_legacy_approval_retains_zero_receipts_and_enforces_constraints() -> Result<()>
+    {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("receipts_upgrade.db");
         let hash = "0".repeat(64);
@@ -986,15 +982,8 @@ mod tests {
             ("p2-02", "v_dup"),
         ]);
         assert_eq!(
-            db.observe_playlist_page(
-                Some("acct-a"),
-                YT,
-                PL,
-                Some("tok-1"),
-                Some("tok-2"),
-                &page2,
-            )
-            .await?,
+            db.observe_playlist_page(Some("acct-a"), YT, PL, Some("tok-1"), Some("tok-2"), &page2,)
+                .await?,
             PlaylistPageOutcome::Partial
         );
 

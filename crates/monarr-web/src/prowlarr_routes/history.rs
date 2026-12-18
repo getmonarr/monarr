@@ -228,8 +228,10 @@ mod tests {
     }
 
     fn test_app(control: Arc<MockHistoryControl>) -> Router {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new("test-prowlarr-key"));
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new("test-prowlarr-key")),
+            ..Default::default()
+        };
         let state = WebAppState {
             cfg: cfg.clone(),
             control,

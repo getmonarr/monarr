@@ -2458,8 +2458,8 @@ impl MediaManager {
             }
         }
 
-        let mut normalized: Vec<(i32, i32, &Value, Option<&str>, Option<u64>)> =
-            Vec::with_capacity(parsed_eps.len());
+        type NormalizedMazeEp<'a> = (i32, i32, &'a Value, Option<&'a str>, Option<u64>);
+        let mut normalized: Vec<NormalizedMazeEp<'_>> = Vec::with_capacity(parsed_eps.len());
         let mut unnumbered_specials: Vec<ParsedMazeEp<'_>> = Vec::new();
         for p in parsed_eps {
             if p.is_special {
@@ -9243,7 +9243,13 @@ impl MediaManager {
                     at: now,
                 });
 
-                if list.search_on_add && searched_count < 5 && self.ensure_search_released(&item_id, None, None).await.is_ok() {
+                if list.search_on_add
+                    && searched_count < 5
+                    && self
+                        .ensure_search_released(&item_id, None, None)
+                        .await
+                        .is_ok()
+                {
                     searched_count += 1;
                     let _ = self
                         .backlog_search(
@@ -10847,16 +10853,26 @@ impl MediaManager {
         &self,
         item_id: &str,
     ) -> Result<HashMap<String, Vec<String>>> {
-        let files = self.db.list_media_files(Some(item_id.to_string())).await?
-            .into_iter().map(|file| (file.id.clone(), file)).collect();
+        let files = self
+            .db
+            .list_media_files(Some(item_id.to_string()))
+            .await?
+            .into_iter()
+            .map(|file| (file.id.clone(), file))
+            .collect();
         let details = self.db.list_media_file_details_for_item(item_id).await?;
         let links = index_node_to_file_ids(
-            details.iter().map(|d| (d.media_file_id.as_str(), d.node_ids.as_slice())),
+            details
+                .iter()
+                .map(|d| (d.media_file_id.as_str(), d.node_ids.as_slice())),
             &files,
         );
         let mut nodes = HashMap::<String, Vec<String>>::new();
         for (node_id, file_id) in links {
-            nodes.entry(file_id.to_owned()).or_default().push(node_id.to_owned());
+            nodes
+                .entry(file_id.to_owned())
+                .or_default()
+                .push(node_id.to_owned());
         }
         for ids in nodes.values_mut() {
             ids.sort();
@@ -10950,7 +10966,6 @@ impl MediaManager {
         }
         Ok(item)
     }
-
 }
 
 #[cfg(any(feature = "tv", feature = "movies"))]
@@ -10968,19 +10983,29 @@ impl MediaManager {
     }
 
     async fn bulk_edit_video(
-        &self, kind: MediaKind, req: VideoBulkEditRequest,
+        &self,
+        kind: MediaKind,
+        req: VideoBulkEditRequest,
     ) -> Result<BulkEditReport> {
         let has_tags = !req.add_tags.is_empty() || !req.remove_tags.is_empty();
-        let has_fields = req.monitored.is_some() || req.quality_profile.is_some()
-            || req.root_path.is_some() || req.series_type.is_some() || req.season_folder.is_some();
+        let has_fields = req.monitored.is_some()
+            || req.quality_profile.is_some()
+            || req.root_path.is_some()
+            || req.series_type.is_some()
+            || req.season_folder.is_some();
         if kind == MediaKind::Movie && has_fields {
-            return Err(MonarrError::Parse("Choose only tags to add or remove for movies.".into()));
+            return Err(MonarrError::Parse(
+                "Choose only tags to add or remove for movies.".into(),
+            ));
         }
-        if req.item_ids.is_empty() || req.item_ids.iter().any(|id| id.trim().is_empty())
+        if req.item_ids.is_empty()
+            || req.item_ids.iter().any(|id| id.trim().is_empty())
             || req.item_ids.iter().collect::<HashSet<_>>().len() != req.item_ids.len()
             || !(has_tags || has_fields)
         {
-            return Err(MonarrError::Parse("Select distinct item_ids and an edit to apply".into()));
+            return Err(MonarrError::Parse(
+                "Select distinct item_ids and an edit to apply".into(),
+            ));
         }
         if req.item_ids.len() > MAX_BULK_ITEMS {
             return Err(MonarrError::Parse(format!(
@@ -11006,13 +11031,21 @@ impl MediaManager {
                     self.update_tv_series(id, patch).await?;
                 }
                 if has_tags {
-                    let labels = self.db.edit_video_tags(
-                        kind, id, &req.add_tags, &req.remove_tags, req.expected_tags.get(id),
-                    ).await?;
+                    let labels = self
+                        .db
+                        .edit_video_tags(
+                            kind,
+                            id,
+                            &req.add_tags,
+                            &req.remove_tags,
+                            req.expected_tags.get(id),
+                        )
+                        .await?;
                     tag_sets.insert(id.clone(), labels);
                 }
                 Ok(())
-            }.await;
+            }
+            .await;
             match result {
                 Ok(_) => updated_count += 1,
                 Err(e) => {
@@ -16171,14 +16204,27 @@ mod tests {
     async fn library_bulk_edits_check_selection_and_preserve_concurrent_tags() -> Result<()> {
         let dir = tempdir()?;
         let (db, mgr) = build_test_tv_manager(dir.path().to_owned());
-        for (id, kind) in [("alpha", MediaKind::Tv), ("beta", MediaKind::Tv), ("film", MediaKind::Movie)] {
+        for (id, kind) in [
+            ("alpha", MediaKind::Tv),
+            ("beta", MediaKind::Tv),
+            ("film", MediaKind::Movie),
+        ] {
             let now = Utc::now();
             db.upsert_catalog_item(&CatalogItem {
-                id: id.into(), kind, title: id.into(), year: None, external_id: None,
-                monitored: false, quality_profile: "Default".into(),
-                root_path: dir.path().join(id), status: "wanted".into(), metadata_json: json!({}),
-                created_at: now, updated_at: now,
-            }).await?;
+                id: id.into(),
+                kind,
+                title: id.into(),
+                year: None,
+                external_id: None,
+                monitored: false,
+                quality_profile: "Default".into(),
+                root_path: dir.path().join(id),
+                status: "wanted".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await?;
         }
         for bad in [
             json!({"ids":["alpha"],"monitored":true}),
@@ -16187,30 +16233,47 @@ mod tests {
             json!({"item_ids":["alpha"],"unknown":true}),
             json!({"item_ids":(0..201).map(|v|v.to_string()).collect::<Vec<_>>(),"monitored":true}),
         ] {
-            assert!(mgr.bulk_edit_tv_series(serde_json::from_value(bad).unwrap()).await.is_err());
+            assert!(mgr
+                .bulk_edit_tv_series(serde_json::from_value(bad).unwrap())
+                .await
+                .is_err());
         }
-        let result = mgr.bulk_edit_tv_series(TvBulkEditRequest {
-            item_ids: vec!["alpha".into(), "beta".into(), "film".into(), "gone".into()],
-            monitored: Some(true), ..Default::default()
-        }).await?;
-        assert_eq!((result.requested, result.updated_count, result.failed_count), (4,2,2));
+        let result = mgr
+            .bulk_edit_tv_series(TvBulkEditRequest {
+                item_ids: vec!["alpha".into(), "beta".into(), "film".into(), "gone".into()],
+                monitored: Some(true),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(
+            (result.requested, result.updated_count, result.failed_count),
+            (4, 2, 2)
+        );
         assert!(db.get_catalog_item("alpha").await?.unwrap().monitored);
         assert!(db.get_catalog_item("beta").await?.unwrap().monitored);
         assert!(!db.get_catalog_item("film").await?.unwrap().monitored);
         db.set_item_tags("alpha", &["First".into()]).await?;
         let add = TvBulkEditRequest {
-            item_ids: vec!["alpha".into()], add_tags: vec!["Second".into(), "second".into()],
+            item_ids: vec!["alpha".into()],
+            add_tags: vec!["Second".into(), "second".into()],
             expected_tags: BTreeMap::from([("alpha".into(), vec!["First".into()])]),
             ..Default::default()
         };
         let report = mgr.bulk_edit_tv_series(add.clone()).await?;
         assert_eq!(report.tag_sets["alpha"], ["First", "Second"]);
         assert_eq!(mgr.bulk_edit_tv_series(add).await?.failed_count, 1);
-        let report = mgr.bulk_edit_tv_series(TvBulkEditRequest {
-            item_ids: vec!["alpha".into()], remove_tags: vec!["first".into()], ..Default::default()
-        }).await?;
+        let report = mgr
+            .bulk_edit_tv_series(TvBulkEditRequest {
+                item_ids: vec!["alpha".into()],
+                remove_tags: vec!["first".into()],
+                ..Default::default()
+            })
+            .await?;
         assert_eq!(report.tag_sets["alpha"], ["Second"]);
-        assert_eq!(db.list_item_tags_by_kind(Some(MediaKind::Tv)).await?["alpha"], ["Second"]);
+        assert_eq!(
+            db.list_item_tags_by_kind(Some(MediaKind::Tv)).await?["alpha"],
+            ["Second"]
+        );
         #[cfg(feature = "movies")]
         {
             let delta = VideoBulkEditRequest {
@@ -16223,16 +16286,30 @@ mod tests {
             assert_eq!(report.tag_sets["film"], ["Movie night", "Second"]);
             assert!(report.errors.contains_key("alpha"));
             assert_eq!(db.list_item_tags("alpha").await?, ["Second"]);
-            assert_eq!(mgr.bulk_edit_movie_tags(delta.clone()).await?.failed_count, 2);
-            assert!(mgr.bulk_edit_movie_tags(VideoBulkEditRequest {
-                monitored: Some(true), ..delta
-            }).await.is_err());
-            let removed = mgr.bulk_edit_movie_tags(VideoBulkEditRequest {
-                item_ids: vec!["film".into()], remove_tags: vec!["second".into()],
-                expected_tags: report.tag_sets, ..Default::default()
-            }).await?;
+            assert_eq!(
+                mgr.bulk_edit_movie_tags(delta.clone()).await?.failed_count,
+                2
+            );
+            assert!(mgr
+                .bulk_edit_movie_tags(VideoBulkEditRequest {
+                    monitored: Some(true),
+                    ..delta
+                })
+                .await
+                .is_err());
+            let removed = mgr
+                .bulk_edit_movie_tags(VideoBulkEditRequest {
+                    item_ids: vec!["film".into()],
+                    remove_tags: vec!["second".into()],
+                    expected_tags: report.tag_sets,
+                    ..Default::default()
+                })
+                .await?;
             assert_eq!(removed.tag_sets["film"], ["Movie night"]);
-            assert_eq!(db.list_item_tags_by_kind(Some(MediaKind::Movie)).await?["film"], ["Movie night"]);
+            assert_eq!(
+                db.list_item_tags_by_kind(Some(MediaKind::Movie)).await?["film"],
+                ["Movie night"]
+            );
             let film = db.get_catalog_item("film").await?.unwrap();
             assert_eq!(film.metadata_json["tags"], json!(["Movie night"]));
             assert!(!film.monitored);
@@ -17349,7 +17426,9 @@ mod tests {
 
         // 6. episode_files (series_id = None, Some(3001), Some(3002), and file_ids)
         let dom_files_all = mgr.sonarr_compat_episode_files(None, None).await.unwrap();
-        assert!(dom_files_all.iter().all(|f| f["monarrVerified"].is_boolean()));
+        assert!(dom_files_all
+            .iter()
+            .all(|f| f["monarrVerified"].is_boolean()));
         #[cfg(unix)]
         assert!(dom_files_all.iter().any(|f| f["monarrVerified"] == true));
         let (stream_files_all, chunks_files) = collect_stream_json_array(

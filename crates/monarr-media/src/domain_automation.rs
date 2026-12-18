@@ -1423,6 +1423,29 @@ fn probe_movie_mediainfo_lightweight(
     })
 }
 
+fn is_forbidden_system_scan_path(path: &Path) -> bool {
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "/etc",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/lib",
+        "/boot",
+        "/root",
+        "/System",
+        "/Library",
+        "/private/etc",
+    ];
+    let path_str = path.to_string_lossy();
+    path == Path::new("/")
+        || FORBIDDEN_PREFIXES
+            .iter()
+            .any(|p| path_str.as_ref() == *p || path_str.starts_with(&format!("{p}/")))
+}
+
 fn collect_movie_manual_import_candidates(folder: &Path, max_count: usize) -> Vec<PathBuf> {
     let mut out = collect_importable_media_files(folder);
     let mut seen: HashSet<PathBuf> = out.iter().cloned().collect();
@@ -1475,17 +1498,34 @@ fn collect_movie_manual_import_candidates(folder: &Path, max_count: usize) -> Ve
                 if name_l == "bdmv" {
                     let stream_dir = p.join("STREAM");
                     let mut best_m2ts: Option<(u64, PathBuf)> = None;
-                    if let Ok(srd) = std::fs::read_dir(&stream_dir) {
-                        for se in srd.flatten() {
-                            let sp = se.path();
-                            if sp
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("m2ts"))
-                            {
-                                let sz = std::fs::metadata(&sp).map(|m| m.len()).unwrap_or(0);
-                                if best_m2ts.as_ref().is_none_or(|(b, _)| sz > *b) {
-                                    best_m2ts = Some((sz, sp));
+                    if std::fs::symlink_metadata(&stream_dir)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                    {
+                        if let Ok(srd) = std::fs::read_dir(&stream_dir) {
+                            for se in srd.flatten() {
+                                let sp = se.path();
+                                if se
+                                    .file_name()
+                                    .to_str()
+                                    .is_some_and(crate::is_restricted_catalog_component)
+                                {
+                                    continue;
+                                }
+                                let Ok(meta) = std::fs::symlink_metadata(&sp) else {
+                                    continue;
+                                };
+                                if meta.file_type().is_symlink() || !meta.is_file() {
+                                    continue;
+                                }
+                                if sp
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("m2ts"))
+                                {
+                                    let sz = meta.len();
+                                    if best_m2ts.as_ref().is_none_or(|(b, _)| sz > *b) {
+                                        best_m2ts = Some((sz, sp));
+                                    }
                                 }
                             }
                         }
@@ -1496,7 +1536,10 @@ fn collect_movie_manual_import_candidates(folder: &Path, max_count: usize) -> Ve
                         }
                     } else {
                         let idx = p.join("index.bdmv");
-                        if idx.is_file() && seen.insert(idx.clone()) {
+                        if std::fs::symlink_metadata(&idx)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                            && seen.insert(idx.clone())
+                        {
                             out.push(idx);
                         }
                     }
@@ -2885,27 +2928,81 @@ impl MediaManager {
         if let Some(kind) = kind_hint {
             kind.ensure_public_catalog()?;
         }
-        if crate::is_restricted_catalog_path(folder) {
+        let raw_folder = folder.to_string_lossy();
+        let trimmed = raw_folder.trim();
+        if trimmed.is_empty()
+            || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+            || trimmed.contains('\\')
+        {
+            return Err(MonarrError::Policy(
+                "manual_import folder must be a canonical POSIX path".into(),
+            ));
+        }
+        let folder_clean = PathBuf::from(trimmed);
+        if !folder_clean.is_absolute() || crate::has_parent_dir_component(&folder_clean) {
+            return Err(MonarrError::Policy(
+                "manual_import folder must be an absolute path without '..'".into(),
+            ));
+        }
+        if is_forbidden_system_scan_path(&folder_clean) {
+            return Err(MonarrError::Policy(format!(
+                "manual_import rejected restricted path '{}'",
+                folder_clean.display()
+            )));
+        }
+        if crate::is_restricted_catalog_path(&folder_clean) {
             return Err(MonarrError::Policy("catalog scope unavailable".into()));
         }
-        let folder_owned = folder.to_path_buf();
-        let files_with_sizes: Vec<(PathBuf, u64)> = tokio::task::spawn_blocking(move || {
-            let paths = if kind_hint == Some(MediaKind::Movie) {
-                collect_movie_manual_import_candidates(&folder_owned, 64)
-            } else {
-                collect_importable_media_files(&folder_owned)
-            };
-            paths
-                .into_iter()
-                .filter(|p| !crate::is_restricted_catalog_path(p))
-                .map(|p| {
-                    let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    (p, size)
-                })
-                .collect()
-        })
-        .await
-        .map_err(|e| MonarrError::Internal(format!("manual_import_preview fs task failed: {e}")))?;
+        let dl_roots = self.storage_download_roots();
+        let media_roots = self.storage_media_roots();
+        let discovery_roots = {
+            let mut roots = self.discovery_roots.clone();
+            roots.extend(self.media_cfg().discovery_roots);
+            roots
+        };
+        let files_with_sizes: Vec<(PathBuf, u64)> =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                if std::fs::symlink_metadata(&folder_clean)
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(MonarrError::Policy(
+                        "manual_import folder must not be a symlink".into(),
+                    ));
+                }
+                if !dl_roots.is_empty() || !media_roots.is_empty() {
+                    let mut allowed_roots = dl_roots;
+                    allowed_roots.extend(media_roots);
+                    allowed_roots.extend(discovery_roots);
+                    allowed_roots.retain(|r| {
+                        !r.as_os_str().is_empty()
+                            && !crate::has_parent_dir_component(r)
+                            && !crate::is_restricted_catalog_path(r)
+                    });
+                    crate::ensure_path_within_roots_sync(&folder_clean, &allowed_roots, "folder")?;
+                }
+                let paths = if kind_hint == Some(MediaKind::Movie) {
+                    collect_movie_manual_import_candidates(&folder_clean, 64)
+                } else {
+                    collect_importable_media_files(&folder_clean)
+                };
+                Ok(paths
+                    .into_iter()
+                    .filter_map(|p| {
+                        if crate::is_restricted_catalog_path(&p) {
+                            return None;
+                        }
+                        let meta = std::fs::symlink_metadata(&p).ok()?;
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return None;
+                        }
+                        Some((p, meta.len()))
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(|e| {
+                MonarrError::Internal(format!("manual_import_preview fs task failed: {e}"))
+            })??;
         if files_with_sizes.is_empty() {
             return Ok(Value::Array(Vec::new()));
         }
@@ -3902,11 +3999,8 @@ impl MediaManager {
             .and_then(Value::as_str)
             .ok_or_else(|| MonarrError::Parse("missing command 'name'".into()))?
             .to_string();
-        let supports_backup = match domain {
-            "sonarr" => cfg!(feature = "tv"),
-            "radarr" => cfg!(feature = "movies"),
-            _ => false,
-        };
+        let supports_backup = (domain == "sonarr" && cfg!(feature = "tv"))
+            || (domain == "radarr" && cfg!(feature = "movies"));
         let is_backup = cmd_name.trim().eq_ignore_ascii_case("backup");
         if is_backup && !supports_backup {
             return Err(MonarrError::ModuleUnavailable(domain.to_string()));
@@ -6829,27 +6923,7 @@ impl MediaManager {
                 "{name} requires an absolute path without '..'"
             )));
         }
-        let path_str = path.to_string_lossy();
-        const FORBIDDEN_PREFIXES: &[&str] = &[
-            "/etc",
-            "/proc",
-            "/sys",
-            "/dev",
-            "/bin",
-            "/sbin",
-            "/usr",
-            "/lib",
-            "/boot",
-            "/root",
-            "/System",
-            "/Library",
-            "/private/etc",
-        ];
-        if path == Path::new("/")
-            || FORBIDDEN_PREFIXES
-                .iter()
-                .any(|p| path_str.as_ref() == *p || path_str.starts_with(&format!("{p}/")))
-        {
+        if is_forbidden_system_scan_path(&path) {
             return Err(MonarrError::Policy(format!(
                 "{name} rejected restricted path '{}'",
                 path.display()
@@ -7552,10 +7626,8 @@ impl MediaManager {
             Some("auto_retry_disabled".into())
         } else if !item.monitored {
             Some("movie_unmonitored".into())
-        } else if !RadarrDomain::can_search_missing(
-            &RadarrMovieMeta::from_catalog_item(&item),
-            now,
-        ) {
+        } else if !RadarrDomain::can_search_missing(&RadarrMovieMeta::from_catalog_item(&item), now)
+        {
             Some("movie_not_available".into())
         } else if !self.torrent_repair_enabled(&item) {
             Some("automation_disabled_or_out_of_scope".into())
@@ -9836,6 +9908,105 @@ mod tests {
             .unwrap();
         assert_eq!(exec["imported"].as_array().unwrap().len(), 1);
         assert!(exec["failed"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn manual_import_preview_enforces_root_confinement_and_rejects_bdmv_symlinks() {
+        let dir = tempdir().unwrap();
+        let dl_root = dir.path().join("downloads");
+        let movie_root = dir.path().join("Library/movies");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&dl_root).unwrap();
+        std::fs::create_dir_all(&movie_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_file = outside.join("secret.m2ts");
+        std::fs::write(&outside_file, b"0123456789abcdef").unwrap();
+
+        let bdmv_dir = dl_root.join("DiscMovie (2025)/BDMV");
+        let stream_dir = bdmv_dir.join("STREAM");
+        std::fs::create_dir_all(&stream_dir).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, stream_dir.join("00001.m2ts")).unwrap();
+            std::os::unix::fs::symlink(&outside_file, bdmv_dir.join("index.bdmv")).unwrap();
+        }
+        let real_m2ts = stream_dir.join("00002.m2ts");
+        std::fs::write(&real_m2ts, b"real").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                movie_root: movie_root.clone(),
+                ..Default::default()
+            },
+            ImportMode::Copy,
+            db,
+            storage,
+            indexers,
+            router,
+            events,
+        );
+        mgr.set_storage_download_roots(vec![dl_root.clone()]);
+        mgr.set_storage_media_roots(vec![movie_root]);
+
+        // Outside configured roots, traversal, relative, and forbidden paths must fail closed.
+        for bad in [
+            outside.as_path(),
+            Path::new("relative/inbox"),
+            Path::new("/downloads/../etc"),
+            Path::new("/etc"),
+        ] {
+            assert!(
+                matches!(
+                    mgr.manual_import_preview(bad, Some(MediaKind::Movie)).await,
+                    Err(MonarrError::Policy(_))
+                ),
+                "expected Policy error for {}",
+                bad.display()
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let sym_inbox = dir.path().join("sym-inbox");
+            std::os::unix::fs::symlink(&dl_root, &sym_inbox).unwrap();
+            assert!(matches!(
+                mgr.manual_import_preview(&sym_inbox, Some(MediaKind::Movie))
+                    .await,
+                Err(MonarrError::Policy(_))
+            ));
+        }
+
+        // BDMV/STREAM walk skips symlinked .m2ts and picks only real files inside dl_root.
+        let preview = mgr
+            .manual_import_preview(&dl_root, Some(MediaKind::Movie))
+            .await
+            .unwrap();
+        let arr = preview.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["path"], real_m2ts.to_string_lossy().as_ref());
+
+        // Symlinked STREAM directory itself must be skipped cleanly.
+        #[cfg(unix)]
+        {
+            let sym_bdmv = dl_root.join("SymDisc (2025)/BDMV");
+            std::fs::create_dir_all(&sym_bdmv).unwrap();
+            let outside_stream = outside.join("STREAM");
+            std::fs::create_dir_all(&outside_stream).unwrap();
+            std::fs::write(outside_stream.join("99999.m2ts"), b"escaped-stream").unwrap();
+            std::os::unix::fs::symlink(&outside_stream, sym_bdmv.join("STREAM")).unwrap();
+
+            let preview2 = mgr
+                .manual_import_preview(&dl_root.join("SymDisc (2025)"), Some(MediaKind::Movie))
+                .await
+                .unwrap();
+            assert!(preview2.as_array().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -12926,14 +13097,8 @@ mod tests {
             events,
         );
 
-        assert_eq!(
-            command_preview(&json!({ "dryRun": true }), "rescanseries").unwrap(),
-            true
-        );
-        assert_eq!(
-            command_preview(&json!({ "preview": true }), "rescanmovie").unwrap(),
-            true
-        );
+        assert!(command_preview(&json!({ "dryRun": true }), "rescanseries").unwrap());
+        assert!(command_preview(&json!({ "preview": true }), "rescanmovie").unwrap());
         assert_eq!(
             classify_arr_command_outcome(&json!({
                 "preview": true,

@@ -2,12 +2,12 @@
 //! from a client tag, a media server label or an API request.
 use super::*;
 
+#[cfg(all(feature = "bt-external", feature = "media-library"))]
+mod library_links;
 #[cfg(feature = "plex")]
 mod plex;
 #[cfg(all(feature = "bt-external", feature = "media-library"))]
 mod qbit;
-#[cfg(all(feature = "bt-external", feature = "media-library"))]
-mod library_links;
 #[cfg(all(feature = "bt-external", feature = "media-library"))]
 pub(super) use library_links::{annotate_rows, link_episode_torrents};
 

@@ -830,7 +830,12 @@ fn normalize_api_v1_route(segs: &[&str]) -> Option<String> {
             5 if segs[3] == "exclusions" => Some("/api/v1/movies/exclusions/:id".to_string()),
             4 if !matches!(
                 segs[3],
-                "discover" | "rss-sync" | "refresh-metadata" | "collections" | "exclusions" | "bulk-edit"
+                "discover"
+                    | "rss-sync"
+                    | "refresh-metadata"
+                    | "collections"
+                    | "exclusions"
+                    | "bulk-edit"
             ) =>
             {
                 Some("/api/v1/movies/:id".to_string())

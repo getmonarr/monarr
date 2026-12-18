@@ -1,7 +1,7 @@
 use crate::api::{
-    api_delete, api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, fmt_bytes,
-    fmt_duration, fmt_fixed0, fmt_fixed2, format_local_time_parts, i_field, item_completion_pct,
-    item_poster_url, s_field, spawn_req_cb, url_encode, window,
+    api_get, api_post, api_put, arr_field, b_field, copy_to_clipboard, fmt_bytes, fmt_duration,
+    fmt_fixed0, fmt_fixed2, format_local_time_parts, i_field, item_completion_pct, item_poster_url,
+    s_field, spawn_req_cb, url_encode, window,
 };
 use crate::components::dom::*;
 use crate::components::verification;
@@ -139,7 +139,12 @@ fn time_cell_view(raw: &str) -> AnyView {
 
 fn redact_preview_json(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
-        for key in ["jpeg_base64", "image_base64", "bytes_base64", "clean_image_base64"] {
+        for key in [
+            "jpeg_base64",
+            "image_base64",
+            "bytes_base64",
+            "clean_image_base64",
+        ] {
             if obj.get(key).is_some_and(Value::is_string) {
                 obj.insert(key.to_string(), json!("[base64 image omitted]"));
             }
@@ -368,7 +373,9 @@ fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String)
         "Assign bucket",
         Box::new(move || cur.get()),
         Box::new(move |next| {
-            if saving.get_untracked() { return; }
+            if saving.get_untracked() {
+                return;
+            }
             let previous = cur.get_untracked();
             saving.set(true);
             cur.set(next.clone());
@@ -408,7 +415,8 @@ fn bucket_select_inline(app: AppState, current_bucket: String, patch_ep: String)
     );
     view! {
         <fieldset class="inline-bucket-field" disabled=move || saving.get()>{selector}</fieldset>
-    }.into_any()
+    }
+    .into_any()
 }
 
 #[inline(never)]
@@ -477,6 +485,7 @@ fn bucket_bar(app: AppState) -> AnyView {
                     let is_act = cur == bid;
                     let bid_sel = bid.clone();
                     let bid_del = bid.clone();
+                    let name_del = name.clone();
                     let pill_cls = if is_act {
                         "chip bucket-pill active"
                     } else {
@@ -504,20 +513,13 @@ fn bucket_bar(app: AppState) -> AnyView {
                             "btn xs ghost bucket-del-btn",
                             "Delete Bucket".to_string(),
                             move || {
-                                let del_id = bid_del.clone();
-                                spawn_req_cb(
-                                    app,
-                                    "DELETE",
-                                    crate::api::fmt_pre("/api/v1/buckets/", &(url_encode(&del_id))),
-                                    None,
-                                    None,
-                                    "Failed to delete bucket",
-                                    Box::new(move |_| {
-                                        app.active_bucket.set(String::new());
-                                        app.refresh_buckets();
-                                        app.trigger_refresh();
-                                        app.toast("ok", "Bucket deleted (items kept)");
-                                    }),
+                                app.confirm_delete(
+                                    "Delete Library Bucket?",
+                                    name_del.clone(),
+                                    "Deletes this bucket grouping only. Media items and files remain in your library.".to_string(),
+                                    "Delete Bucket",
+                                    crate::api::fmt_pre("/api/v1/buckets/", &(url_encode(&bid_del))),
+                                    "Bucket deleted (items kept)",
                                 );
                             },
                         ));
@@ -579,7 +581,7 @@ fn bucket_bar(app: AppState) -> AnyView {
     )
 }
 
-fn downloaded_media_file_id<'a>(item: &'a Value) -> Option<&'a str> {
+fn downloaded_media_file_id(item: &Value) -> Option<&str> {
     if s_field(item, &["status"]) != "downloaded" {
         return None;
     }
@@ -635,31 +637,43 @@ pub(crate) fn play_button(app: AppState, item: &Value) -> AnyView {
 }
 
 fn catalog_initial(title: &str) -> char {
-    match title.trim_start().chars().next().and_then(|ch| ch.to_uppercase().next()) {
+    match title
+        .trim_start()
+        .chars()
+        .next()
+        .and_then(|ch| ch.to_uppercase().next())
+    {
         Some(letter @ 'A'..='Z') => letter,
-        Some('À'|'Á'|'Â'|'Ã'|'Ä'|'Å'|'Æ') => 'A',
-        Some('Ç'|'Č'|'Ć') => 'C',
-        Some('É'|'È'|'Ê'|'Ë'|'Ė'|'Ę') => 'E',
-        Some('Í'|'Ì'|'Î'|'Ï') => 'I',
-        Some('Ñ'|'Ń') => 'N',
-        Some('Ó'|'Ò'|'Ô'|'Õ'|'Ö'|'Ø'|'Œ') => 'O',
-        Some('Š'|'Ś') => 'S',
-        Some('Ú'|'Ù'|'Ü'|'Û') => 'U',
-        Some('Ý'|'Ÿ') => 'Y',
-        Some('Ž'|'Ź'|'Ż') => 'Z',
+        Some('À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Æ') => 'A',
+        Some('Ç' | 'Č' | 'Ć') => 'C',
+        Some('É' | 'È' | 'Ê' | 'Ë' | 'Ė' | 'Ę') => 'E',
+        Some('Í' | 'Ì' | 'Î' | 'Ï') => 'I',
+        Some('Ñ' | 'Ń') => 'N',
+        Some('Ó' | 'Ò' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Œ') => 'O',
+        Some('Š' | 'Ś') => 'S',
+        Some('Ú' | 'Ù' | 'Ü' | 'Û') => 'U',
+        Some('Ý' | 'Ÿ') => 'Y',
+        Some('Ž' | 'Ź' | 'Ż') => 'Z',
         _ => '#',
     }
 }
 
 fn library_title(cls: &'static str, title: String) -> AnyView {
     let initial = catalog_initial(&title).to_string();
-    view!{<button type="button" class=cls data-title-initial=initial>{title}</button>}.into_any()
+    view! {<button type="button" class=cls data-title-initial=initial>{title}</button>}.into_any()
 }
 
-fn library_bucket(app:AppState,item:&Value)->AnyView{
-    let id=s_field(item,&["id"]);
-    let bucket=s_field(item,&["bucket_id"]).to_string();
-    div_stop_prop("library-bucket",vec![bucket_select_inline(app,bucket,format!("/api/v1/library/{}",url_encode(id)))])
+fn library_bucket(app: AppState, item: &Value) -> AnyView {
+    let id = s_field(item, &["id"]);
+    let bucket = s_field(item, &["bucket_id"]).to_string();
+    div_stop_prop(
+        "library-bucket",
+        vec![bucket_select_inline(
+            app,
+            bucket,
+            format!("/api/v1/library/{}", url_encode(id)),
+        )],
+    )
 }
 
 #[inline(never)]
@@ -714,8 +728,17 @@ fn poster_card_view(
     let is_show = canonical_item_kind(&it) == "tv";
     let meta = &it["metadata_json"];
     let episodes = i_field(meta, &["episode_count"]);
-    let available = if is_show && episodes > 0 && meta.get("episode_file_count").and_then(Value::as_i64).is_some() {
-        format!("{} of {episodes} episodes available", i_field(meta, &["episode_file_count"]))
+    let available = if is_show
+        && episodes > 0
+        && meta
+            .get("episode_file_count")
+            .and_then(Value::as_i64)
+            .is_some()
+    {
+        format!(
+            "{} of {episodes} episodes available",
+            i_field(meta, &["episode_file_count"])
+        )
     } else if pct >= 100.0 || s_field(&it, &["status"]) == "available" {
         "Available".to_string()
     } else if pct > 0.0 {
@@ -726,9 +749,14 @@ fn poster_card_view(
             "wanted" | "missing" => "Waiting for media",
             "downloading" => "Downloading",
             _ => "Availability unknown",
-        }.to_string()
+        }
+        .to_string()
     };
-    let sub_txt = if yr > 0 { format!("{yr} · {available}") } else { available };
+    let sub_txt = if yr > 0 {
+        format!("{yr} · {available}")
+    } else {
+        available
+    };
     let mut meta = vec![
         library_title("poster-title sensitive-text", title),
         div_t("poster-sub", sub_txt),
@@ -737,7 +765,7 @@ fn poster_card_view(
         meta.push(tag_index.row_editor(app, &it));
     }
     if is_show && !mass_edit.get() {
-        meta.push(library_bucket(app,&it));
+        meta.push(library_bucket(app, &it));
     } else {
         meta.extend(bucket_badge_view(app, s_field(&it, &["bucket_id"])));
     }
@@ -745,7 +773,9 @@ fn poster_card_view(
     el_click(
         card_cls,
         Box::new(move || {
-            if batch_busy.get_untracked() { return; }
+            if batch_busy.get_untracked() {
+                return;
+            }
             if mass_edit.get_untracked() {
                 selected.update(|s| {
                     if s.contains(&id_chk) {
@@ -762,14 +792,7 @@ fn poster_card_view(
             }
         }),
         vec![
-            el(
-                "poster-art",
-                vec![
-                    art,
-                    el("poster-corner", corner),
-
-                ],
-            ),
+            el("poster-art", vec![art, el("poster-corner", corner)]),
             el("poster-meta", meta),
         ],
     )
@@ -919,7 +942,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
         let mf = mon_filter.get();
         let kf = kind_filter.get();
         let bf = app.active_bucket.get();
-        let let_f = if letter_filter {active_letter.get()} else {String::new()};
+        let let_f = if letter_filter {
+            active_letter.get()
+        } else {
+            String::new()
+        };
         items.with(|list| {
             list.iter()
                 .filter(|it| {
@@ -1114,20 +1141,33 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     ("unmonitored", "Unmonitored"),
                 ],
             ),
-            select_ex("", "input-sm", "Filter by tag",
+            select_ex(
+                "",
+                "input-sm",
+                "Filter by tag",
                 Box::new(move || tag_filter.get()),
                 Box::new(move |name| tag_filter.set(name)),
                 Box::new(move || tag_index.options(kind, &tag_filter.get())),
             ),
-            select_ex("", "input-sm", "Filter by first letter",
-                Box::new(move ||active_letter.get()),
-                Box::new(move|letter|active_letter.set(letter)),
-                Box::new(move||{
-                    let mut options=vec![(String::new(),"All initials".to_owned())];
-                    let initials=filtered(false).iter().map(|i|catalog_initial(s_field(i,&["title"]))).collect::<BTreeSet<_>>();
-                    options.extend(initials.into_iter().map(|c|(c.to_string(),format!("Only {c}"))));
+            select_ex(
+                "",
+                "input-sm",
+                "Filter by first letter",
+                Box::new(move || active_letter.get()),
+                Box::new(move |letter| active_letter.set(letter)),
+                Box::new(move || {
+                    let mut options = vec![(String::new(), "All initials".to_owned())];
+                    let initials = filtered(false)
+                        .iter()
+                        .map(|i| catalog_initial(s_field(i, &["title"])))
+                        .collect::<BTreeSet<_>>();
+                    options.extend(
+                        initials
+                            .into_iter()
+                            .map(|c| (c.to_string(), format!("Only {c}"))),
+                    );
                     options
-                })
+                }),
             ),
             show_if(
                 move || !mass_edit.get(),
@@ -1245,7 +1285,7 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
             }
             let mut list = filtered(true);
             list.sort_by_cached_key(|it| {
-                let title=s_field(it,&["title"]).trim();
+                let title = s_field(it, &["title"]).trim();
                 (catalog_initial(title), title.to_lowercase())
             });
             let clear = move || btn("btn", "Clear filters", clear_filters);
@@ -1296,7 +1336,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 );
             }
             let count = list.len();
-            let letters = list.iter().map(|it|catalog_initial(s_field(it,&["title"]))).collect::<BTreeSet<_>>();
+            let letters = list
+                .iter()
+                .map(|it| catalog_initial(s_field(it, &["title"])))
+                .collect::<BTreeSet<_>>();
             let main_view = if view_mode.get() == "table" {
                 let rows: Vec<AnyView> = list
                     .into_iter()
@@ -1308,8 +1351,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         let mon = b_field(&it, &["monitored"]);
                         let qp = s_field(&it, &["quality_profile"]).to_string();
                         let pct = item_completion_pct(&it);
-                        let show = canonical_item_kind(&it)=="tv";
-                        let b_cell = if show { library_bucket(app,&it) } else {
+                        let show = canonical_item_kind(&it) == "tv";
+                        let b_cell = if show {
+                            library_bucket(app, &it)
+                        } else {
                             bucket_badge_view(app, s_field(&it, &["bucket_id"]))
                                 .unwrap_or_else(|| span_t("field-hint", "—".to_string()))
                         };
@@ -1321,7 +1366,10 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                                     el(
                                         "flex wrap",
                                         vec![
-                                            library_title("library-table-title sensitive-text",title),
+                                            library_title(
+                                                "library-table-title sensitive-text",
+                                                title,
+                                            ),
                                             tag_cell,
                                             play_button(app, &it),
                                             verification::item_badge(
@@ -1377,7 +1425,11 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                 let show_kb = kind == "all";
                 let cards: Vec<AnyView> = list
                     .into_iter()
-                    .map(|it| poster_card_view(it, app, mass_edit, selected, show_kb, tag_index, batch_busy))
+                    .map(|it| {
+                        poster_card_view(
+                            it, app, mass_edit, selected, show_kb, tag_index, batch_busy,
+                        )
+                    })
                     .collect();
                 el("poster-grid", cards)
             };
@@ -1387,9 +1439,12 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                     on:click=move |_|if !active_letter.get_untracked().is_empty(){active_letter.set(String::new());}>"All"</button>
             }.into_any()];
             for ch in letters {
-                let label=ch.to_string();
-                alpha_btns.push(view!{<button type="button" class="alpha-btn" data-jump=label.clone()
-                    aria-label=format!("Jump to {label}")>{label.clone()}</button>}.into_any());
+                let label = ch.to_string();
+                alpha_btns.push(
+                    view! {<button type="button" class="alpha-btn" data-jump=label.clone()
+                    aria-label=format!("Jump to {label}")>{label.clone()}</button>}
+                    .into_any(),
+                );
             }
             let index = alpha_btns.len() > 2 || !active_letter.get().is_empty();
             let mut body = vec![el("", vec![main_view])];
@@ -1443,9 +1498,18 @@ fn catalog_workspace(kind: &'static str, app: AppState) -> AnyView {
                         el(
                             "flex wrap",
                             vec![
-                                crate::components::show_tags::batch(app,selected,items,tag_index,batch_busy,batch_message),
+                                crate::components::show_tags::batch(
+                                    app,
+                                    selected,
+                                    items,
+                                    tag_index,
+                                    batch_busy,
+                                    batch_message,
+                                ),
                                 btn("btn sm danger", "Delete Selected", move || {
-                                    if batch_busy.get_untracked() {return;}
+                                    if batch_busy.get_untracked() {
+                                        return;
+                                    }
                                     let ids: Vec<String> =
                                         selected.get_untracked().into_iter().collect();
                                     let cnt = ids.len();
@@ -1727,6 +1791,7 @@ fn youtube_workspace(app: AppState) -> AnyView {
     let cookies_text = RwSignal::new(String::new());
     let cookies_file_lbl = RwSignal::new(String::new());
     let cookies_busy = RwSignal::new(false);
+    let prev_cookies_cfg = RwSignal::new(false);
 
     let ytdl_yaml_open = RwSignal::new(false);
     let ytdl_yaml_txt = RwSignal::new(String::new());
@@ -1783,6 +1848,14 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         let _ = oauth_cid_seeded.try_set(true);
                     }
                 }
+                let has_cookies = v
+                    .get("config")
+                    .is_some_and(|c| b_field(c, &["cookies_configured"]));
+                if prev_cookies_cfg.try_get_untracked() == Some(true) && !has_cookies {
+                    let _ = cookies_text.try_set(String::new());
+                    let _ = cookies_file_lbl.try_set(String::new());
+                }
+                let _ = prev_cookies_cfg.try_set(has_cookies);
                 let _ = yt_status.try_set(v);
             }
             let mut all = Vec::new();
@@ -2724,23 +2797,23 @@ fn youtube_workspace(app: AppState) -> AnyView {
                             el(
                                 "flex wrap g-8",
                                 vec![
-                                    show_test_users
-                                        .then(|| {
-                                            ext_link(
-                                                "btn xs",
-                                                test_users_url.clone(),
-                                                "Add Test User ↗",
-                                            )
+                                    if show_test_users {
+                                        ext_link(
+                                            "btn xs",
+                                            test_users_url.clone(),
+                                            "Add Test User ↗",
+                                        )
+                                    } else {
+                                        empty()
+                                    },
+                                    if show_retry {
+                                        btn("btn xs primary", "Start New Code", move || {
+                                            let popup = open_google_popup_sync();
+                                            launch_device_flow(popup);
                                         })
-                                        .unwrap_or_else(empty),
-                                    show_retry
-                                        .then(|| {
-                                            btn("btn xs primary", "Start New Code", move || {
-                                                let popup = open_google_popup_sync();
-                                                launch_device_flow(popup);
-                                            })
-                                        })
-                                        .unwrap_or_else(empty),
+                                    } else {
+                                        empty()
+                                    },
                                 ],
                             ),
                         ],
@@ -2895,11 +2968,11 @@ fn youtube_workspace(app: AppState) -> AnyView {
                         client_type_badge
                             .map(|t| status_badge("info", t.to_string()))
                             .unwrap_or_else(empty),
-                        sec_configured
-                            .then(|| {
-                                status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint)))
-                            })
-                            .unwrap_or_else(empty),
+                        if sec_configured {
+                            status_badge("info", crate::api::fmt_pre("Secret: ", &(sec_hint)))
+                        } else {
+                            empty()
+                        },
                     ],
                 );
                 let custom_oauth_body = el(
@@ -2917,32 +2990,32 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                 ext_link("btn xs ghost", test_users_url, "Test Users ↗"),
                             ],
                         ),
-                        browser_oauth_ok
-                            .then(|| {
-                                el(
-                                    "subbox row",
-                                    vec![
-                                        el(
-                                            "mw-0 f-1",
-                                            vec![
-                                                div_t(
-                                                    "field-label",
-                                                    "Authorized Redirect URI (Web Application client only)".to_string(),
-                                                ),
-                                                div_t("mono trunc fs-12", redir_disp),
-                                            ],
-                                        ),
-                                        btn("btn xs", "Copy URI", move || {
-                                            copy_to_clipboard(
-                                                app,
-                                                redir_copy.clone(),
-                                                "Redirect URI copied",
-                                            );
-                                        }),
-                                    ],
-                                )
-                            })
-                            .unwrap_or_else(empty),
+                        if browser_oauth_ok {
+                            el(
+                                "subbox row",
+                                vec![
+                                    el(
+                                        "mw-0 f-1",
+                                        vec![
+                                            div_t(
+                                                "field-label",
+                                                "Authorized Redirect URI (Web Application client only)".to_string(),
+                                            ),
+                                            div_t("mono trunc fs-12", redir_disp),
+                                        ],
+                                    ),
+                                    btn("btn xs", "Copy URI", move || {
+                                        copy_to_clipboard(
+                                            app,
+                                            redir_copy.clone(),
+                                            "Redirect URI copied",
+                                        );
+                                    }),
+                                ],
+                            )
+                        } else {
+                            empty()
+                        },
                         el(
                             "file-drop-row subbox",
                             vec![el(
@@ -3270,34 +3343,28 @@ fn youtube_workspace(app: AppState) -> AnyView {
                                         });
                                     },
                                 ),
-                                cookies_configured
-                                    .then(|| {
-                                        btn_dyn(
-                                            || "btn sm danger",
-                                            move || cookies_busy.get(),
-                                            || "Clear Vault Cookies".to_string(),
-                                            move || {
-                                                if cookies_busy.get_untracked() {
-                                                    return;
-                                                }
-                                                cookies_busy.set(true);
-                                                spawn_local(async move {
-                                                    let res = api_delete("/api/v1/youtube/cookies").await;
-                                                    let _ = cookies_busy.try_set(false);
-                                                    match res {
-                                                        Ok(_) => {
-                                                            let _ = cookies_text.try_set(String::new());
-                                                            let _ = cookies_file_lbl.try_set(String::new());
-                                                            app.toast("info", "Cleared sealed YouTube cookies");
-                                                            app.trigger_refresh();
-                                                        }
-                                                        Err(e) => app.toast("danger", e.to_string()),
-                                                    }
-                                                });
-                                            },
-                                        )
-                                    })
-                                    .unwrap_or_else(empty),
+                                if cookies_configured {
+                                    btn_dyn(
+                                        || "btn sm danger",
+                                        move || cookies_busy.get(),
+                                        || "Clear Vault Cookies".to_string(),
+                                        move || {
+                                            if cookies_busy.get_untracked() {
+                                                return;
+                                            }
+                                            app.confirm_delete(
+                                                "Clear Vault YouTube Cookies?",
+                                                "cookies.txt".to_string(),
+                                                "Removes the sealed YouTube cookies from the AES-256-GCM Vault. Members-only and age-restricted cookie sync will stop until uploaded again.".to_string(),
+                                                "Clear Cookies",
+                                                "/api/v1/youtube/cookies".to_string(),
+                                                "Cleared sealed YouTube cookies",
+                                            );
+                                        },
+                                    )
+                                } else {
+                                    empty()
+                                },
                             ],
                         ),
                     ],
@@ -4116,11 +4183,7 @@ fn format_item_label(it: &Value) -> String {
 
 mod collections;
 
-fn render_overlay_studio_body(
-    prev: Value,
-    diff: Value,
-    lib_items: Vec<Value>,
-) -> AnyView {
+fn render_overlay_studio_body(prev: Value, diff: Value, lib_items: Vec<Value>) -> AnyView {
     if !prev.is_null() {
         let item_id = s_field(&prev, &["item_id"]).to_string();
         let rk = s_field(&prev, &["rating_key"]).to_string();
@@ -4155,7 +4218,7 @@ fn render_overlay_studio_body(
             .iter()
             .find(|it| s_field(it, &["id"]) == item_id)
             .map(format_item_label)
-            .unwrap_or_else(|| s_field(&prev,&["title","item_id"]).into());
+            .unwrap_or_else(|| s_field(&prev, &["title", "item_id"]).into());
 
         let mut kids = vec![el(
             "row",
@@ -4308,17 +4371,43 @@ fn render_overlay_studio_body(
                 ),
             ));
         }
-        let labels=diff.get("title_labels").unwrap_or(&Value::Null);
+        let labels = diff.get("title_labels").unwrap_or(&Value::Null);
         for d in diffs {
-            for (key,action) in [("to_add","Add"),("to_remove","Remove"),("unchanged","Keep"),("unmatched_in_plex","Unmatched")] {
-                if local_only && key=="unmatched_in_plex"{continue;}
-                let titles=arr_field(d,&[key]).iter().filter_map(Value::as_str).map(|id|{
-                    let label=labels.get(id).and_then(Value::as_str).unwrap_or("Title unavailable");
-                    div_t("sensitive-text",format!("{label} · {id}"))
-                }).collect::<Vec<_>>();
-                if !titles.is_empty(){
-                    let label=if local_only {"Local matches"}else{action};
-                    kids.push(details_box("work-disclosure","",span_t("sensitive-text",format!("{} · {label} ({})",s_field(d,&["collection_name"]),titles.len())),titles));
+            for (key, action) in [
+                ("to_add", "Add"),
+                ("to_remove", "Remove"),
+                ("unchanged", "Keep"),
+                ("unmatched_in_plex", "Unmatched"),
+            ] {
+                if local_only && key == "unmatched_in_plex" {
+                    continue;
+                }
+                let titles = arr_field(d, &[key])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|id| {
+                        let label = labels
+                            .get(id)
+                            .and_then(Value::as_str)
+                            .unwrap_or("Title unavailable");
+                        div_t("sensitive-text", format!("{label} · {id}"))
+                    })
+                    .collect::<Vec<_>>();
+                if !titles.is_empty() {
+                    let label = if local_only { "Local matches" } else { action };
+                    kids.push(details_box(
+                        "work-disclosure",
+                        "",
+                        span_t(
+                            "sensitive-text",
+                            format!(
+                                "{} · {label} ({})",
+                                s_field(d, &["collection_name"]),
+                                titles.len()
+                            ),
+                        ),
+                        titles,
+                    ));
                 }
             }
         }
@@ -4347,7 +4436,9 @@ fn collections_workspace(app: AppState) -> AnyView {
             app.toast("warn", "Paste or upload Kometa YAML first.");
             return;
         }
-        if !dry_run && validated.get_untracked()!=y {return app.toast("warn","Validate the current text before importing.");}
+        if !dry_run && validated.get_untracked() != y {
+            return app.toast("warn", "Validate the current text before importing.");
+        }
         yaml_busy.set(true);
         yaml_err.set(None);
         spawn_local(async move {
@@ -4538,7 +4629,7 @@ overlays:
         .into_any()
     });
 
-    collections::workspace(app,yaml_open,yaml_modal)
+    collections::workspace(app, yaml_open, yaml_modal)
 }
 
 #[cfg(test)]

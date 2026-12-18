@@ -316,7 +316,8 @@
   .queue-workspace { flex-direction:column; }
   .queue-sidebar { flex:auto; max-height:38dvh; border-right:0; border-bottom:1px solid var(--border); }
   .queue-filter, .queue-sidebar summary, .queue-actions .btn, .queue-tools summary,
-  .queue-filters .btn, .pipeline-transfers :is(.queue-sort,.batch-bar,.drawer-body,.vscroll-table) .btn { min-height:44px; }
+  .queue-filters .btn, .vscroll-table .queue-header, .queue-option label,
+  .pipeline-transfers :is(.queue-sort,.batch-bar,.drawer-body,.vscroll-table) .btn { min-height:44px; height:auto; }
   .queue-filters select.input-sm, .queue-filters .queue-search {
     min-height:44px !important;
     font-size:1rem !important;

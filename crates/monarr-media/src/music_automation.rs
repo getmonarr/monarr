@@ -32,12 +32,14 @@ struct PersistedTargetCooldown {
     searched_at_rfc3339: String,
 }
 
+type AutomationClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct CatalogAutomationState {
     cycle_lock: tokio::sync::Mutex<()>,
     item_rotation_cursor: Mutex<Option<String>>,
     node_rotation_cursor: Mutex<Option<(String, String)>>,
-    clock: Mutex<Option<Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>>>,
+    clock: Mutex<Option<AutomationClock>>,
 }
 
 #[derive(Clone, Default)]
@@ -2364,9 +2366,11 @@ mod tests {
         let router = TransferRouter::new(ExternalClientsConfig::default());
         router.register_backend(backend.clone()).await;
 
-        let mut cfg = MediaConfig::default();
-        cfg.book_root = book_root.clone();
-        cfg.music_root = music_root.clone();
+        let cfg = MediaConfig {
+            book_root: book_root.clone(),
+            music_root: music_root.clone(),
+            ..Default::default()
+        };
         let mgr = MediaManager::new(
             cfg,
             ImportMode::Hardlink,
@@ -2476,9 +2480,11 @@ mod tests {
         }
 
         // Enable only Book (dry-run), with cross-kind IDs injected into book.canary_item_ids.
-        let mut updated = MediaConfig::default();
-        updated.book_root = book_root;
-        updated.music_root = music_root;
+        let mut updated = MediaConfig {
+            book_root,
+            music_root,
+            ..Default::default()
+        };
         updated.reader_automation.book.enabled = true;
         updated.reader_automation.book.dry_run = true;
         updated.reader_automation.book.canary_item_ids =
@@ -2557,8 +2563,10 @@ mod tests {
         let router = TransferRouter::new(ExternalClientsConfig::default());
         router.register_backend(backend.clone()).await;
 
-        let mut cfg = MediaConfig::default();
-        cfg.book_root = book_root.clone();
+        let cfg = MediaConfig {
+            book_root: book_root.clone(),
+            ..Default::default()
+        };
         let mgr = MediaManager::new(
             cfg,
             ImportMode::Hardlink,
@@ -2600,8 +2608,10 @@ mod tests {
         })
         .await?;
 
-        let mut live_cfg = MediaConfig::default();
-        live_cfg.book_root = book_root;
+        let mut live_cfg = MediaConfig {
+            book_root,
+            ..Default::default()
+        };
         live_cfg.reader_automation.book.enabled = true;
         live_cfg.reader_automation.book.dry_run = false;
         live_cfg.reader_automation.book.canary_item_ids = vec![book.id.clone()];
@@ -2676,8 +2686,10 @@ mod tests {
         let router = TransferRouter::new(ExternalClientsConfig::default());
         router.register_backend(backend.clone()).await;
 
-        let mut cfg = MediaConfig::default();
-        cfg.book_root = book_root.clone();
+        let cfg = MediaConfig {
+            book_root: book_root.clone(),
+            ..Default::default()
+        };
         let mgr = MediaManager::new(
             cfg,
             ImportMode::Hardlink,
@@ -2719,8 +2731,10 @@ mod tests {
         })
         .await?;
 
-        let mut live_cfg = MediaConfig::default();
-        live_cfg.book_root = book_root;
+        let mut live_cfg = MediaConfig {
+            book_root,
+            ..Default::default()
+        };
         live_cfg.reader_automation.book.enabled = true;
         live_cfg.reader_automation.book.dry_run = false;
         live_cfg.reader_automation.book.canary_item_ids = vec![book.id.clone()];

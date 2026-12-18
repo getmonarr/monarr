@@ -214,9 +214,21 @@ pub fn cmd_palette() -> AnyView {
                     "g r · Browse and request titles",
                     Route::Requests(RequestsTab::Discover),
                 ),
-                ("Activity · Requests", "Review requests and track media", Route::Requests(RequestsTab::Requests)),
-                ("Activity · Issues", "Playback and subtitle reports", Route::Requests(RequestsTab::Issues)),
-                ("Manage · Users & invites", "Accounts and invitations", Route::Requests(RequestsTab::Users)),
+                (
+                    "Activity · Requests",
+                    "Review requests and track media",
+                    Route::Requests(RequestsTab::Requests),
+                ),
+                (
+                    "Activity · Issues",
+                    "Playback and subtitle reports",
+                    Route::Requests(RequestsTab::Issues),
+                ),
+                (
+                    "Manage · Users & invites",
+                    "Accounts and invitations",
+                    Route::Requests(RequestsTab::Users),
+                ),
                 (
                     "Activity · Transfers",
                     "g p · Pipeline, downloads and seeding",

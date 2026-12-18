@@ -603,9 +603,11 @@ mod tests {
     }
 
     fn test_app(ctrl: Arc<MockHistoryControl>) -> axum::Router {
-        let mut cfg = WebConfig::default();
-        cfg.enable_lidarr_compat = true;
-        cfg.lidarr_compat_api_key = Some(SecretString::new("lidarr-key".to_string()));
+        let cfg = WebConfig {
+            enable_lidarr_compat: true,
+            lidarr_compat_api_key: Some(SecretString::new("lidarr-key".to_string())),
+            ..Default::default()
+        };
         build_router(
             WebAppState {
                 cfg,

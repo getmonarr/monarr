@@ -6664,6 +6664,7 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                         );
                         let p_for_edit = p;
                         let id_del = id;
+                        let name_del = name.clone();
                         let mut tags = vec![sk::strong_t(name)];
                         if is_def {
                             tags.push(sk::span_t("badge accent", "Default".to_string()));
@@ -6696,16 +6697,16 @@ fn render_subtitles_profiles_panel(app: AppState) -> AnyView {
                                     Box::new(move || !app.is_module_running("media-subtitles")),
                                     "",
                                     Box::new(move || {
-                                        spawn_mutation(
-                                            app,
-                                            "DELETE",
+                                        app.confirm_delete(
+                                            "Delete Subtitle Profile?",
+                                            name_del.clone(),
+                                            "Removes this subtitle language profile. Existing downloaded subtitles are kept, but media assigned to this profile will need a replacement.".to_string(),
+                                            "Delete Profile",
                                             crate::api::fmt_pre(
                                                 "/api/v1/subtitles/profiles/",
                                                 &(url_encode(&id_del)),
                                             ),
-                                            None,
                                             "Subtitle profile deleted",
-                                            Some(local_tick),
                                         );
                                     }),
                                 ),

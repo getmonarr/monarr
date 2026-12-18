@@ -14,7 +14,8 @@ impl MonarrRuntime {
         self.gate_catalog_item(item_id).await?;
         let prov = self.media.provenance_for_item(item_id).await?;
         let kind = prov.item.kind;
-        let mut val = serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
+        let mut val =
+            serde_json::to_value(prov).map_err(|e| MonarrError::Internal(e.to_string()))?;
         checked::annotate_files(&self.db, &mut val, "files", Some(item_id)).await?;
         if let Ok(enrichment) = self.library_artwork_enrichment().await {
             if let Some(entry) = enrichment.get("items").and_then(|items| items.get(item_id)) {
@@ -38,7 +39,11 @@ impl MonarrRuntime {
             }
         }
         if matches!(kind, MediaKind::Tv | MediaKind::Movie) {
-            let field = if kind == MediaKind::Tv { "tv_tags" } else { "movie_tags" };
+            let field = if kind == MediaKind::Tv {
+                "tv_tags"
+            } else {
+                "movie_tags"
+            };
             val[field] = self
                 .catalog_video_tags(kind, Some(item_id))
                 .await
@@ -206,17 +211,32 @@ impl MonarrRuntime {
             .transpose()
             .map_err(|_| MonarrError::Parse("node_ids must be an array of strings".into()))?
             .unwrap_or_default();
-        if let Some(scope)=req.get("search_node_id").and_then(Value::as_str).filter(|_|item.kind==MediaKind::Tv) {
-            let nodes=self.db.list_catalog_nodes(item_id).await?;
-            let selected=nodes.iter().find(|n|n.id==scope).ok_or_else(||MonarrError::NotFound("Search target no longer exists".into()))?;
-            let valid=match selected.node_kind {
-                monarr_core::CatalogNodeKind::Season|monarr_core::CatalogNodeKind::Special =>
-                    requested_nodes.iter().all(|id|nodes.iter().any(|n|n.id==*id && n.index_number==selected.index_number
-                        && n.node_kind==monarr_core::CatalogNodeKind::Episode)),
-                _=>requested_nodes.iter().any(|id|id==scope),
+        if let Some(scope) = req
+            .get("search_node_id")
+            .and_then(Value::as_str)
+            .filter(|_| item.kind == MediaKind::Tv)
+        {
+            let nodes = self.db.list_catalog_nodes(item_id).await?;
+            let selected = nodes
+                .iter()
+                .find(|n| n.id == scope)
+                .ok_or_else(|| MonarrError::NotFound("Search target no longer exists".into()))?;
+            let valid = match selected.node_kind {
+                monarr_core::CatalogNodeKind::Season | monarr_core::CatalogNodeKind::Special => {
+                    requested_nodes.iter().all(|id| {
+                        nodes.iter().any(|n| {
+                            n.id == *id
+                                && n.index_number == selected.index_number
+                                && n.node_kind == monarr_core::CatalogNodeKind::Episode
+                        })
+                    })
+                }
+                _ => requested_nodes.iter().any(|id| id == scope),
             };
             if !valid || requested_nodes.is_empty() {
-                return Err(MonarrError::Policy("This release does not match the selected episode or season.".into()));
+                return Err(MonarrError::Policy(
+                    "This release does not match the selected episode or season.".into(),
+                ));
             }
         }
         let force = req.get("force").and_then(Value::as_bool).unwrap_or(false);
@@ -1582,18 +1602,20 @@ impl MonarrRuntime {
         }
         let restricted = self.is_restricted_catalog_item(item_id).await?;
         let (binding, profile, item_opt, files) = if restricted {
-            let default_profile = monarr_postprocess::providers::resolve_effective_profile_for_item(
-                &self.db,
-                "__monarr_missing__",
-            )
-            .await?;
+            let default_profile =
+                monarr_postprocess::providers::resolve_effective_profile_for_item(
+                    &self.db,
+                    "__monarr_missing__",
+                )
+                .await?;
             (None, default_profile, None, Vec::new())
         } else {
             let binding =
                 monarr_postprocess::providers::get_item_subtitle_profile(&self.db, item_id).await?;
-            let profile =
-                monarr_postprocess::providers::resolve_effective_profile_for_item(&self.db, item_id)
-                    .await?;
+            let profile = monarr_postprocess::providers::resolve_effective_profile_for_item(
+                &self.db, item_id,
+            )
+            .await?;
             let item_opt = self.db.get_catalog_item(item_id).await?;
             let files =
                 monarr_postprocess::subtitle_module::list_item_tracks(&self.db, item_id).await?;
@@ -1719,25 +1741,25 @@ impl MonarrRuntime {
         file_id: Option<&str>,
     ) -> Result<Value> {
         self.gate(ModuleId::MediaSubtitles)?;
-        let mut item_opt = if item_id.trim().is_empty() || file_id.is_some_and(|fid| fid == item_id) {
+        let mut item_opt = if item_id.trim().is_empty() || file_id.is_some_and(|fid| fid == item_id)
+        {
             None
         } else {
             self.db.get_catalog_item(item_id).await?
         };
         let mf = if let Some(fid) = file_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let found = self
-                .db
-                .get_media_file(fid)
-                .await?
-                .ok_or_else(|| MonarrError::NotFound(format!("media file '{fid}' not found")))?;
+            let found =
+                self.db.get_media_file(fid).await?.ok_or_else(|| {
+                    MonarrError::NotFound(format!("media file '{fid}' not found"))
+                })?;
             if !item_id.trim().is_empty() && item_id != fid && item_id != found.catalog_item_id {
                 return Err(MonarrError::NotFound(format!(
                     "media file '{fid}' not found"
                 )));
             }
-            if !item_opt
+            if item_opt
                 .as_ref()
-                .is_some_and(|it| it.id == found.catalog_item_id)
+                .is_none_or(|it| it.id != found.catalog_item_id)
             {
                 item_opt = self.db.get_catalog_item(&found.catalog_item_id).await?;
             }
@@ -1748,9 +1770,9 @@ impl MonarrRuntime {
             }
             found
         } else {
-            let item_ref = item_opt
-                .as_ref()
-                .ok_or_else(|| MonarrError::NotFound(format!("catalog item '{item_id}' not found")))?;
+            let item_ref = item_opt.as_ref().ok_or_else(|| {
+                MonarrError::NotFound(format!("catalog item '{item_id}' not found"))
+            })?;
             let mut files = self.db.list_media_files(Some(item_ref.id.clone())).await?;
             if files.len() > 1 {
                 return Err(MonarrError::Parse(
@@ -1831,7 +1853,8 @@ impl MonarrRuntime {
                 .with_credentials(os_key, os_user, os_pass),
             ),
             Arc::new(
-                monarr_postprocess::SubdlProvider::new(self.http_pool.clone()).with_api_key(subdl_key),
+                monarr_postprocess::SubdlProvider::new(self.http_pool.clone())
+                    .with_api_key(subdl_key),
             ),
             Arc::new(monarr_postprocess::PodnapisiProvider::new(
                 self.http_pool.clone(),
@@ -1950,11 +1973,15 @@ impl MonarrRuntime {
             self.ensure_mutations_allowed("subtitles_download").await?;
         }
         if action.as_deref() == Some("transcribe_show") {
-            let cid = item_id.as_deref().ok_or_else(|| MonarrError::Parse("Select a show.".into()))?;
+            let cid = item_id
+                .as_deref()
+                .ok_or_else(|| MonarrError::Parse("Select a show.".into()))?;
             if self.is_restricted_catalog_item(cid).await? {
                 return Err(MonarrError::NotFound("Show not found.".into()));
             }
-            let summary = monarr_postprocess::postprocess::captions::transcribe_show(&self.db, cid, &req).await?;
+            let summary =
+                monarr_postprocess::postprocess::captions::transcribe_show(&self.db, cid, &req)
+                    .await?;
             if summary["queued"].as_u64().unwrap_or(0) != 0 {
                 self.postprocess_worker.notify_wakeup();
                 self.wanted_subtitles_cache.invalidate();
@@ -1997,7 +2024,8 @@ impl MonarrRuntime {
                 .await;
             }
             let detail =
-                monarr_postprocess::postprocess::captions::prepare(&self.db, cid, fid, &req).await?;
+                monarr_postprocess::postprocess::captions::prepare(&self.db, cid, fid, &req)
+                    .await?;
             let rev = format!("{fid}:{}", detail["file_revision"]);
             let identity = detail.to_string();
             spec.detail_json = detail;

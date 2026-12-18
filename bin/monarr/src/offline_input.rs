@@ -214,7 +214,7 @@ mod tests {
         let traversal_db = dir.0.join("..").join("monarr.db");
         assert!(ensure_existing_db_file(&traversal_db).is_err());
 
-        fs::write(&cfg_path, format!("[general]\ndb_path = {:?}\n", db_path)).unwrap();
+        fs::write(&cfg_path, format!("[general]\ndb_path = {db_path:?}\n")).unwrap();
         fs::write(&db_path, b"").unwrap();
 
         let loaded = load_existing_config(&cfg_path).expect("valid regular config should load");

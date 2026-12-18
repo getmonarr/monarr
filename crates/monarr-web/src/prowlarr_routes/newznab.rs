@@ -366,11 +366,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
+    type NewznabTorznabCall = (Option<String>, BTreeMap<String, String>, Option<String>);
+
     #[derive(Default)]
     struct MockNewznabControl {
         list_calls: AtomicUsize,
         indexers: Mutex<Value>,
-        torznab_calls: Mutex<Vec<(Option<String>, BTreeMap<String, String>, Option<String>)>>,
+        torznab_calls: Mutex<Vec<NewznabTorznabCall>>,
         torznab_result: Mutex<Option<Result<Value>>>,
     }
 

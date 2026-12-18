@@ -1169,9 +1169,11 @@ async fn feed_mediainfo_e2e_expired_recovery_claim_refuses_rss_and_youtube_resto
     .await
     .unwrap();
 
-    let mut feeds_cfg = monarr_core::config::FeedsDomainConfig::default();
-    feeds_cfg.root_path = root.clone();
-    feeds_cfg.allowed_output_roots = vec![root];
+    let feeds_cfg = monarr_core::config::FeedsDomainConfig {
+        root_path: root.clone(),
+        allowed_output_roots: vec![root],
+        ..Default::default()
+    };
     let rss_unscoped = monarr_arr::domains::feeds::RssFeedEngine::new(
         feeds_cfg.clone(),
         db.clone(),

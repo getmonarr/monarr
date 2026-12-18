@@ -650,7 +650,13 @@ pub trait ControlPlane: Send + Sync {
     async fn activity_queue(&self) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
-    async fn activity_records(&self, _blocked: bool, _offset: u32, _search: &str, _indexer: &str) -> Result<Value> {
+    async fn activity_records(
+        &self,
+        _blocked: bool,
+        _offset: u32,
+        _search: &str,
+        _indexer: &str,
+    ) -> Result<Value> {
         Err(MonarrError::ModuleNotCompiled(ModuleId::MediaTv))
     }
     async fn activity_history(&self, _item_id: Option<&str>, _limit: usize) -> Result<Value> {

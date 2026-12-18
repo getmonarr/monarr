@@ -923,7 +923,8 @@ impl SonarrDomain {
                         .rejections
                         .push(monarr_scoring::DownloadRejection::permanent(
                             monarr_scoring::DownloadRejectionReason::TitleMismatch,
-                            "This release could not be matched to the selected episodes.".to_owned(),
+                            "This release could not be matched to the selected episodes."
+                                .to_owned(),
                         ));
                 }
                 if !title_matched {

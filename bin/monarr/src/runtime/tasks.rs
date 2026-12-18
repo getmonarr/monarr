@@ -7,9 +7,7 @@ impl MonarrRuntime {
         cfg: &MonarrConfig,
         #[allow(unused_variables)] serving: bool,
         local_secrets: bool,
-        triage_events: EventBus,
-        email_events: EventBus,
-        #[allow(unused_variables)] defer_events: EventBus,
+        (triage_events, email_events, defer_events): (EventBus, EventBus, EventBus),
         #[allow(unused_variables)] stream_defer_flag: Arc<std::sync::atomic::AtomicBool>,
         core_tasks: &mut Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     ) {

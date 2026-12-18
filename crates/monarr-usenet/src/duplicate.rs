@@ -32,9 +32,7 @@ fn job_route(rec: &JobRecord) -> Option<Option<&str>> {
     }
     match rec.consumer.as_ref() {
         None => Some(None),
-        Some(ticket)
-            if ticket.is_ordinary() && super::consumer::protocol_matches(rec, false) =>
-        {
+        Some(ticket) if ticket.is_ordinary() && super::consumer::protocol_matches(rec, false) => {
             ticket.ordinary_route().filter(|r| valid_route(r)).map(Some)
         }
         Some(_) => None,
@@ -522,7 +520,12 @@ mod tests {
         let policy = sample_policy("Release.1080p", "series=42", 25, Some(5));
         let ticket = consumer::Ticket::new_ordinary(&export, b"nzb-1", "tv", &policy).unwrap();
 
-        let base = sample_record("job1", Some("tv"), Some(policy.clone()), Some(ticket.clone()));
+        let base = sample_record(
+            "job1",
+            Some("tv"),
+            Some(policy.clone()),
+            Some(ticket.clone()),
+        );
         assert!(valid_record(&base));
 
         let mut missing_policy = sample_record("job2", Some("tv"), None, Some(ticket.clone()));
@@ -530,15 +533,30 @@ mod tests {
         missing_policy.duplicate = Some(sample_policy("Release.1080p", "series=42", 25, Some(1)));
         assert!(!valid_record(&missing_policy));
 
-        let mut with_handoff = sample_record("job3", Some("tv"), Some(policy.clone()), Some(ticket.clone()));
+        let mut with_handoff = sample_record(
+            "job3",
+            Some("tv"),
+            Some(policy.clone()),
+            Some(ticket.clone()),
+        );
         with_handoff.verified_handoff = true;
         assert!(!valid_record(&with_handoff));
 
-        let mut with_zero_gen = sample_record("job4", Some("tv"), Some(policy.clone()), Some(ticket.clone()));
+        let mut with_zero_gen = sample_record(
+            "job4",
+            Some("tv"),
+            Some(policy.clone()),
+            Some(ticket.clone()),
+        );
         with_zero_gen.generation = 0;
         assert!(!valid_record(&with_zero_gen));
 
-        let mut with_mark = sample_record("job5", Some("tv"), Some(policy.clone()), Some(ticket.clone()));
+        let mut with_mark = sample_record(
+            "job5",
+            Some("tv"),
+            Some(policy.clone()),
+            Some(ticket.clone()),
+        );
         with_mark.history_mark = Some(UsenetHistoryMark::Good);
         assert!(!valid_record(&with_mark));
 

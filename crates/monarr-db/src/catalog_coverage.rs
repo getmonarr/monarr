@@ -188,13 +188,14 @@ impl CatalogCoverage {
             }
         }
 
+        type CoverageGroup<'a> = (
+            Option<&'a str>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let by_id: HashMap<&str, &CatalogNode> = nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-        let mut first_group: Option<(
-            Option<&str>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = None;
+        let mut first_group: Option<CoverageGroup<'_>> = None;
 
         for id in ids {
             let node = by_id

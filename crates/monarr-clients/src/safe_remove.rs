@@ -1093,18 +1093,31 @@ impl TransferRouter {
             if policy == DeletePolicy::TorrentOnly
                 && target.info.tracker_domain.is_none()
                 && target.info.backend == monarr_core::TransferBackendKind::Qbittorrent
-                && target_facts.and_then(|m| m.get(key))
+                && target_facts
+                    .and_then(|m| m.get(key))
                     .and_then(|f| f.tracker_rule.as_ref())
                     .is_some_and(|r| r.rule_verified && r.tracker_domain.is_some())
             {
                 let detail = target.backend.inspect_transfer(key).await?;
                 let live = &detail.info;
-                let domain = detail.trackers.first().and_then(|r| super::extract_tracker_host(&r.url));
-                if live.instance_id == target.info.instance_id && live.id == target.info.id
-                    && live.info_hash.eq_ignore_ascii_case(key) && live.added_at == target.info.added_at
+                let domain = detail
+                    .trackers
+                    .first()
+                    .and_then(|r| super::extract_tracker_host(&r.url));
+                if live.instance_id == target.info.instance_id
+                    && live.id == target.info.id
+                    && live.info_hash.eq_ignore_ascii_case(key)
+                    && live.added_at == target.info.added_at
                     && live.is_private == target.info.is_private
-                    && domain.is_some() && live.tracker_domain.as_ref().is_none_or(|d| Some(d)==domain.as_ref())
-                    && detail.trackers.iter().all(|r| super::extract_tracker_host(&r.url)==domain)
+                    && domain.is_some()
+                    && live
+                        .tracker_domain
+                        .as_ref()
+                        .is_none_or(|d| Some(d) == domain.as_ref())
+                    && detail
+                        .trackers
+                        .iter()
+                        .all(|r| super::extract_tracker_host(&r.url) == domain)
                 {
                     target.info.tracker_domain = domain;
                 }
@@ -1245,10 +1258,10 @@ impl TransferRouter {
                     || (check_files && !facts.file_list_present)
                     || facts.total_bytes != row.total_bytes
                     || facts.is_private_metainfo != Some(row.is_private)
-                    || !facts
+                    || facts
                         .tracker_rule
                         .as_ref()
-                        .is_some_and(|rule| rule.tracker_domain == row.tracker_domain)
+                        .is_none_or(|rule| rule.tracker_domain != row.tracker_domain)
                     || !facts.active_readers.check_available
                 {
                     return Err(MonarrError::Policy(format!(

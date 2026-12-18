@@ -118,10 +118,11 @@ use crate::handlers_transfers::{
     api_indexers_delete, api_indexers_list, api_indexers_presets, api_indexers_sync,
     api_indexers_upsert, api_library_node_priority, api_racer_filter_delete,
     api_racer_filter_upsert, api_racer_filters_list, api_racer_status, api_search,
-    api_transfer_add, api_transfer_badges, api_transfer_ban_peers, api_transfer_bindings, api_transfer_blocklist,
-    api_transfer_control, api_transfer_diagnose, api_transfer_file_priority, api_transfer_inspect,
-    api_transfer_limits_get, api_transfer_limits_set, api_transfer_location, api_transfer_migrate,
-    api_transfer_routing_get, api_transfer_routing_set, api_transfer_staging_receipt_restore,
+    api_transfer_add, api_transfer_badges, api_transfer_ban_peers, api_transfer_bindings,
+    api_transfer_blocklist, api_transfer_control, api_transfer_diagnose,
+    api_transfer_file_priority, api_transfer_inspect, api_transfer_limits_get,
+    api_transfer_limits_set, api_transfer_location, api_transfer_migrate, api_transfer_routing_get,
+    api_transfer_routing_set, api_transfer_staging_receipt_restore,
     api_transfer_staging_receipts_list, api_transfer_trackers, api_transfer_tune,
     api_transfers_list,
 };
@@ -313,7 +314,10 @@ fn build_router_with_telemetry_live_config_and_livetv(
         .route("/assets/monarr-ui.css", get(asset_monarr_ui_css))
         .route("/assets/monarr-ui.js", get(asset_monarr_ui_js))
         .route("/assets/monarr-ui.wasm", get(asset_monarr_ui_wasm))
-        .route("/assets/monarr-admin.wasm", get(handlers_core::asset_monarr_admin_wasm))
+        .route(
+            "/assets/monarr-admin.wasm",
+            get(handlers_core::asset_monarr_admin_wasm),
+        )
         .route("/assets/monarr-boot.js", get(asset_monarr_boot_js))
         .route("/assets/monarr-player.js", get(assets::player_js))
         .route("/assets/monarr-reader.js", get(assets::reader_js))

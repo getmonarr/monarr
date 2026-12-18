@@ -299,7 +299,7 @@
   .guard-actions > *, .guard-ledger .chip, .guard-ledger .guard-search input[type=search] { min-height: 44px; }
   .guard-ledger { grid-template-columns: minmax(0,1fr); gap: .55rem; }
   .guard-results { grid-area: 2 / 1; justify-content: flex-start; padding-left: var(--pad-card); }
-  .guard-results .btn { min-height: 2rem; }
+  .guard-results .btn { min-height: 44px; min-width: 44px; }
   .guard-ledger .chip { flex-grow: 1; }
   .guardian-page .guard-actions .btn { min-height: 44px !important; padding-inline: .325rem; }
   .guard-policy { padding-inline: .4rem; }
@@ -339,6 +339,9 @@
 .indexer-page .indexer-list .field-hint { font-size: .88rem; }
 .indexer-page .indexer-list .btn { min-height: 2.25rem; font-size: .875rem; }
 .indexer-page .work-disclosure { border-top: 1px solid var(--border); }
+@media (max-width: 900px), (pointer: coarse) {
+  .indexer-page .indexer-list .btn, .guard-ledger .chip { min-height: 44px; min-width: 44px; }
+}
 
 /* The weekly overview and full agenda share the same local dates. */
 .overview-calendar, .readiness-report, .calendar-page { min-width: 0; overflow-wrap: anywhere; }

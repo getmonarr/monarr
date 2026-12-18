@@ -444,13 +444,25 @@
   .cal-nav-btn,
   .cal-today-btn,
   .cal-weekstart-toggle,
+  .cal-legend-toggle,
   .cal-legend-item.clickable,
+  .cmd-item,
+  .queue-option label,
+  .library-catalog button.poster-title,
+  .library-table-title,
+  .request-discovery .poster-details,
   .radar-ext-link {
     min-height: 44px;
     height: auto;
   }
   .brand-btn,
-  .check-row {
+  .check-row,
+  .subnav-tab,
+  .cal-legend-toggle,
+  .cal-legend-item.clickable,
+  .library-catalog button.poster-title,
+  .library-table-title,
+  .request-discovery .poster-details {
     min-width: 44px;
   }
   .btn,

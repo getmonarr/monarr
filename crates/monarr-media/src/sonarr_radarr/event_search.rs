@@ -27,11 +27,10 @@ fn build_event_search_query(
         let base = item.title.trim();
         let node_title = event_node.title.trim();
         if !node_title.is_empty() && !node_title.eq_ignore_ascii_case(base) {
-            if base.is_empty() {
-                node_title.to_string()
-            } else if node_title
-                .to_ascii_lowercase()
-                .contains(&base.to_ascii_lowercase())
+            if base.is_empty()
+                || node_title
+                    .to_ascii_lowercase()
+                    .contains(&base.to_ascii_lowercase())
             {
                 node_title.to_string()
             } else {

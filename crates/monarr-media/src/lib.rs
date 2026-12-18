@@ -277,11 +277,7 @@ pub struct MediaManager {
     item_dispatch_locks:
         Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
     pending_vault: Arc<std::sync::OnceLock<monarr_core::SecretVault>>,
-    reader_validator: Arc<
-        std::sync::OnceLock<
-            Arc<dyn Fn(&Path) -> Result<monarr_core::ReaderValidationProof> + Send + Sync>,
-        >,
-    >,
+    reader_validator: Arc<std::sync::OnceLock<Arc<ReaderProofValidatorFn>>>,
     torrent_archive_processor: Arc<std::sync::OnceLock<Arc<dyn TorrentArchiveProcessor>>>,
     audio_validation_tools: Arc<std::sync::OnceLock<(PathBuf, PathBuf, CancellationToken)>>,
     rss_locks: [Arc<tokio::sync::Mutex<()>>; 2],
@@ -310,6 +306,10 @@ pub struct MediaManager {
     pub(crate) tvmaze_test_base: Option<String>,
 }
 
+pub(crate) type ReaderProofValidatorFn =
+    dyn Fn(&Path) -> Result<monarr_core::ReaderValidationProof> + Send + Sync;
+type LegacyReaderValidatorFn = dyn Fn(&Path) -> Result<String> + Send + Sync;
+
 #[derive(Clone, Copy)]
 enum GrabTarget<'a> {
     Default,
@@ -322,23 +322,11 @@ impl MediaManager {
         let _ = self.pending_vault.set(vault);
     }
 
-    pub fn set_reader_proof_validator(
-        &self,
-        validator: std::sync::Arc<
-            dyn Fn(&std::path::Path) -> monarr_core::Result<monarr_core::ReaderValidationProof>
-                + Send
-                + Sync,
-        >,
-    ) {
+    pub fn set_reader_proof_validator(&self, validator: std::sync::Arc<ReaderProofValidatorFn>) {
         let _ = self.reader_validator.set(validator);
     }
 
-    pub fn set_reader_validator(
-        &self,
-        validator: std::sync::Arc<
-            dyn Fn(&std::path::Path) -> monarr_core::Result<String> + Send + Sync,
-        >,
-    ) {
+    pub fn set_reader_validator(&self, validator: std::sync::Arc<LegacyReaderValidatorFn>) {
         self.set_reader_proof_validator(Arc::new(move |path: &Path| {
             let source_sha256 = validator(path)?;
             let proof = monarr_core::ReaderValidationProof {
@@ -351,10 +339,7 @@ impl MediaManager {
         }));
     }
 
-    pub(crate) fn reader_validator(
-        &self,
-    ) -> Option<Arc<dyn Fn(&Path) -> Result<monarr_core::ReaderValidationProof> + Send + Sync>>
-    {
+    pub(crate) fn reader_validator(&self) -> Option<Arc<ReaderProofValidatorFn>> {
         self.reader_validator.get().cloned()
     }
 
@@ -593,7 +578,7 @@ impl MediaManager {
         let canary_allowed = if canary_ids.is_empty() {
             matches!(guard.kind, MediaKind::Tv | MediaKind::Movie)
         } else {
-            canary_ids.iter().any(|&id| id == item_id)
+            canary_ids.contains(&item_id)
         };
         if !canary_allowed {
             return Err(MonarrError::Policy(format!(
@@ -12348,7 +12333,6 @@ mod tests {
                             } else {
                                 TransferFilePriority::DoNotDownload
                             },
-                            ..Default::default()
                         },
                         TransferFile {
                             index: 1,
@@ -12357,7 +12341,6 @@ mod tests {
                             verified_bytes: sz1,
                             progress: 1.0,
                             priority: TransferFilePriority::Normal,
-                            ..Default::default()
                         },
                         TransferFile {
                             index: 2,
@@ -12366,7 +12349,6 @@ mod tests {
                             verified_bytes: 0,
                             progress: 0.0,
                             priority: TransferFilePriority::DoNotDownload,
-                            ..Default::default()
                         },
                     ],
                     ..TransferInfo::default()
@@ -12737,7 +12719,6 @@ mod tests {
                             verified_bytes: sz0,
                             progress: 1.0,
                             priority: TransferFilePriority::Normal,
-                            ..Default::default()
                         },
                         TransferFile {
                             index: 1,
@@ -12746,7 +12727,6 @@ mod tests {
                             verified_bytes: sz1,
                             progress: 1.0,
                             priority: TransferFilePriority::Normal,
-                            ..Default::default()
                         },
                         TransferFile {
                             index: 2,
@@ -12759,7 +12739,6 @@ mod tests {
                             } else {
                                 TransferFilePriority::DoNotDownload
                             },
-                            ..Default::default()
                         },
                     ],
                     ..TransferInfo::default()
@@ -14643,7 +14622,6 @@ mod tests {
                     verified_bytes: trade_bytes.len() as u64,
                     progress: 1.0,
                     priority: TransferFilePriority::Normal,
-                    ..Default::default()
                 },
                 TransferFile {
                     index: 1,
@@ -14652,7 +14630,6 @@ mod tests {
                     verified_bytes: 12,
                     progress: 1.0,
                     priority: TransferFilePriority::Normal,
-                    ..Default::default()
                 },
                 TransferFile {
                     index: 2,
@@ -14661,7 +14638,6 @@ mod tests {
                     verified_bytes: 10,
                     progress: 1.0,
                     priority: TransferFilePriority::Normal,
-                    ..Default::default()
                 },
                 TransferFile {
                     index: 3,
@@ -14670,7 +14646,6 @@ mod tests {
                     verified_bytes: 0,
                     progress: 0.0,
                     priority: TransferFilePriority::DoNotDownload,
-                    ..Default::default()
                 },
             ],
             ..TransferInfo::default()
@@ -14962,7 +14937,6 @@ mod tests {
                         verified_bytes: 22,
                         progress: 1.0,
                         priority: TransferFilePriority::Normal,
-                        ..Default::default()
                     }],
                     ..TransferInfo::default()
                 },
@@ -14988,7 +14962,6 @@ mod tests {
                         verified_bytes: 18,
                         progress: 1.0,
                         priority: TransferFilePriority::Normal,
-                        ..Default::default()
                     }],
                     ..TransferInfo::default()
                 },

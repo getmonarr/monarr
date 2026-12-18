@@ -393,25 +393,26 @@ mod tests {
         }
     }
 
-    async fn insert_grab_history_row(
-        db: &Database,
-        id: &str,
-        artist_id: &str,
-        node_id: Option<&str>,
-        info_hash: Option<&str>,
-        release_title: &str,
-        outcome: &str,
-        reason: Option<&str>,
+    struct GrabHistorySeed<'a> {
+        id: &'a str,
+        artist_id: &'a str,
+        node_id: Option<&'a str>,
+        info_hash: Option<&'a str>,
+        release_title: &'a str,
+        outcome: &'a str,
+        reason: Option<&'a str>,
         created_at: chrono::DateTime<Utc>,
-    ) -> Result<()> {
-        let id = id.to_string();
-        let artist_id = artist_id.to_string();
-        let node_id = node_id.map(str::to_string);
-        let info_hash = info_hash.map(str::to_string);
-        let release_title = release_title.to_string();
-        let outcome = outcome.to_string();
-        let reason = reason.map(str::to_string);
-        let created_at = created_at.to_rfc3339();
+    }
+
+    async fn insert_grab_history_row(db: &Database, seed: GrabHistorySeed<'_>) -> Result<()> {
+        let id = seed.id.to_string();
+        let artist_id = seed.artist_id.to_string();
+        let node_id = seed.node_id.map(str::to_string);
+        let info_hash = seed.info_hash.map(str::to_string);
+        let release_title = seed.release_title.to_string();
+        let outcome = seed.outcome.to_string();
+        let reason = seed.reason.map(str::to_string);
+        let created_at = seed.created_at.to_rfc3339();
         db.with_conn(move |conn| {
             conn.execute(
                 "INSERT INTO grab_history (id, indexer_id, catalog_item_id, node_id, info_hash, release_title, score, outcome, reason, created_at)
@@ -465,38 +466,44 @@ mod tests {
         let base = Utc::now() - Duration::hours(3);
         insert_grab_history_row(
             &db,
-            "hist-uuid-1",
-            &artist.id,
-            Some(&album.id),
-            Some("0123456789abcdef0123456789abcdef01234567"),
-            "Artist - Album One [FLAC]",
-            "snatched",
-            Some("internal-reason-must-not-leak"),
-            base,
+            GrabHistorySeed {
+                id: "hist-uuid-1",
+                artist_id: &artist.id,
+                node_id: Some(&album.id),
+                info_hash: Some("0123456789abcdef0123456789abcdef01234567"),
+                release_title: "Artist - Album One [FLAC]",
+                outcome: "snatched",
+                reason: Some("internal-reason-must-not-leak"),
+                created_at: base,
+            },
         )
         .await?;
         insert_grab_history_row(
             &db,
-            "hist-uuid-2",
-            &artist.id,
-            Some(&track.id),
-            Some("https://user:secret@tracker.test/dl?passkey=xyz"),
-            "Artist - Track 1 [FLAC]",
-            "imported",
-            Some("/secret/path/must/not/leak"),
-            base + Duration::minutes(10),
+            GrabHistorySeed {
+                id: "hist-uuid-2",
+                artist_id: &artist.id,
+                node_id: Some(&track.id),
+                info_hash: Some("https://user:secret@tracker.test/dl?passkey=xyz"),
+                release_title: "Artist - Track 1 [FLAC]",
+                outcome: "imported",
+                reason: Some("/secret/path/must/not/leak"),
+                created_at: base + Duration::minutes(10),
+            },
         )
         .await?;
         insert_grab_history_row(
             &db,
-            "hist-uuid-3",
-            &artist.id,
-            None,
-            Some("dummy"),
-            "Artist - Album One [MP3]",
-            "failed",
-            None,
-            base + Duration::minutes(20),
+            GrabHistorySeed {
+                id: "hist-uuid-3",
+                artist_id: &artist.id,
+                node_id: None,
+                info_hash: Some("dummy"),
+                release_title: "Artist - Album One [MP3]",
+                outcome: "failed",
+                reason: None,
+                created_at: base + Duration::minutes(20),
+            },
         )
         .await?;
 
@@ -595,14 +602,16 @@ mod tests {
 
         insert_grab_history_row(
             &db,
-            "hist-1",
-            &artist1.id,
-            Some(&track1.id),
-            Some("abcdef0123456789abcdef0123456789abcdef01"),
-            "Artist 1 - Track 1",
-            "snatched",
-            None,
-            Utc::now(),
+            GrabHistorySeed {
+                id: "hist-1",
+                artist_id: &artist1.id,
+                node_id: Some(&track1.id),
+                info_hash: Some("abcdef0123456789abcdef0123456789abcdef01"),
+                release_title: "Artist 1 - Track 1",
+                outcome: "snatched",
+                reason: None,
+                created_at: Utc::now(),
+            },
         )
         .await?;
 
@@ -711,26 +720,30 @@ mod tests {
         let now = Utc::now();
         insert_grab_history_row(
             &db,
-            "hist-1",
-            &artist1.id,
-            Some(&album1.id),
-            None,
-            "Artist 1 - Album 1",
-            "snatched",
-            None,
-            now,
+            GrabHistorySeed {
+                id: "hist-1",
+                artist_id: &artist1.id,
+                node_id: Some(&album1.id),
+                info_hash: None,
+                release_title: "Artist 1 - Album 1",
+                outcome: "snatched",
+                reason: None,
+                created_at: now,
+            },
         )
         .await?;
         insert_grab_history_row(
             &db,
-            "hist-2",
-            &artist2.id,
-            Some(&album2.id),
-            None,
-            "Artist 2 - Album 2",
-            "snatched",
-            None,
-            now + Duration::minutes(1),
+            GrabHistorySeed {
+                id: "hist-2",
+                artist_id: &artist2.id,
+                node_id: Some(&album2.id),
+                info_hash: None,
+                release_title: "Artist 2 - Album 2",
+                outcome: "snatched",
+                reason: None,
+                created_at: now + Duration::minutes(1),
+            },
         )
         .await?;
 

@@ -4931,11 +4931,10 @@ mod inode_stats_visibility_tests {
         id: &str,
         item_id: &str,
         path: &str,
-        dev: i64,
-        ino: i64,
-        size_bytes: i64,
+        stat: (i64, i64, i64),
         superseded: i64,
     ) {
+        let (dev, ino, size_bytes) = stat;
         let id = id.to_owned();
         let item_id = item_id.to_owned();
         let path = path.to_owned();
@@ -4967,9 +4966,7 @@ mod inode_stats_visibility_tests {
             "mf-held",
             "res-blank",
             "/media/held/secret.mkv",
-            10,
-            200,
-            700,
+            (10, 200, 700),
             IDENTITY_HOLD,
         )
         .await;
@@ -4978,9 +4975,7 @@ mod inode_stats_visibility_tests {
             "mf-stale",
             "res-root",
             "/media/stale/old.mkv",
-            11,
-            201,
-            800,
+            (11, 201, 800),
             1,
         )
         .await;
@@ -4989,9 +4984,7 @@ mod inode_stats_visibility_tests {
             "mf-zero",
             "res-blank",
             "/media/held/unstat.mkv",
-            0,
-            0,
-            900,
+            (0, 0, 900),
             0,
         )
         .await;
@@ -5000,9 +4993,7 @@ mod inode_stats_visibility_tests {
             "mf-pub",
             "pub-item",
             "/media/vault-2/public.mkv",
-            12,
-            202,
-            400,
+            (12, 202, 400),
             0,
         )
         .await;
@@ -5242,9 +5233,7 @@ mod inode_stats_visibility_tests {
             "mf-res-ord",
             "res-root",
             "/media/ordinary-looking/secret.mkv",
-            10,
-            200,
-            500,
+            (10, 200, 500),
             0,
         )
         .await;
@@ -5253,9 +5242,7 @@ mod inode_stats_visibility_tests {
             "mf-res-bs",
             "res-bs",
             "C:\\Restricted\\Vault\\hidden.mkv",
-            11,
-            201,
-            500,
+            (11, 201, 500),
             0,
         )
         .await;
@@ -5264,9 +5251,7 @@ mod inode_stats_visibility_tests {
             "mf-res-zero",
             "res-blank",
             "/media/held/unstat.mkv",
-            0,
-            0,
-            500,
+            (0, 0, 500),
             0,
         )
         .await;
@@ -5277,9 +5262,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-padded",
             "pub-mixed",
             "  /media/vault/00-padded.mkv  ",
-            30,
-            300,
-            100,
+            (30, 300, 100),
             0,
         )
         .await;
@@ -5288,9 +5271,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-bs",
             "pub-mixed",
             "C:\\Restricted\\Vault\\01-bs.mkv",
-            30,
-            301,
-            100,
+            (30, 301, 100),
             0,
         )
         .await;
@@ -5299,9 +5280,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-adult",
             "pub-mixed",
             "/media/adult/02-comp.mkv",
-            30,
-            302,
-            100,
+            (30, 302, 100),
             0,
         )
         .await;
@@ -5310,9 +5289,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-sameino-bs",
             "pub-mixed",
             "/media/public/02b-alias.mkv",
-            11,
-            201,
-            100,
+            (11, 201, 100),
             0,
         )
         .await;
@@ -5321,9 +5298,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-sameino",
             "pub-mixed",
             "/media/public/03-alias.mkv",
-            10,
-            200,
-            100,
+            (10, 200, 100),
             0,
         )
         .await;
@@ -5332,9 +5307,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-superseded",
             "pub-mixed",
             "/media/public/04-old.mkv",
-            30,
-            304,
-            100,
+            (30, 304, 100),
             1,
         )
         .await;
@@ -5343,9 +5316,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-held",
             "pub-mixed",
             "/media/public/05-held.mkv",
-            30,
-            305,
-            100,
+            (30, 305, 100),
             IDENTITY_HOLD,
         )
         .await;
@@ -5354,9 +5325,7 @@ mod inode_stats_visibility_tests {
             "mf-mix-ok",
             "pub-mixed",
             "/media/public/99-ok.mkv",
-            30,
-            306,
-            100,
+            (30, 306, 100),
             0,
         )
         .await;
@@ -5367,9 +5336,7 @@ mod inode_stats_visibility_tests {
             "mf-ho-1",
             "pub-hidden-only",
             " /media/vault/only.mkv ",
-            40,
-            400,
-            100,
+            (40, 400, 100),
             0,
         )
         .await;
@@ -5378,9 +5345,7 @@ mod inode_stats_visibility_tests {
             "mf-ho-2",
             "pub-hidden-only",
             "/media/public/alias.mkv",
-            10,
-            200,
-            100,
+            (10, 200, 100),
             0,
         )
         .await;
@@ -5391,9 +5356,7 @@ mod inode_stats_visibility_tests {
             "mf-neighbor",
             "pub-neighbor",
             "/media/vault-2/ep1.mkv",
-            50,
-            500,
-            100,
+            (50, 500, 100),
             0,
         )
         .await;
@@ -5402,9 +5365,7 @@ mod inode_stats_visibility_tests {
             "mf-bs-neighbor",
             "pub-bs-neighbor",
             "C:\\Restricted\\Vault-2\\ep1.mkv",
-            51,
-            501,
-            100,
+            (51, 501, 100),
             0,
         )
         .await;
@@ -5413,9 +5374,7 @@ mod inode_stats_visibility_tests {
             "mf-pub-zero",
             "pub-zero",
             "/media/zero/ok.mkv",
-            0,
-            0,
-            100,
+            (0, 0, 100),
             0,
         )
         .await;
@@ -5424,9 +5383,7 @@ mod inode_stats_visibility_tests {
             "mf-padded-ok",
             "pub-padded-ok",
             "  /media/padded-ok/clip.mkv  ",
-            52,
-            502,
-            100,
+            (52, 502, 100),
             0,
         )
         .await;
@@ -5525,9 +5482,7 @@ mod inode_stats_visibility_tests {
             "mf-disallowed-child",
             "pub-fallback",
             "/media/restricted-parent/00-disallowed.mkv",
-            70,
-            700,
-            100,
+            (70, 700, 100),
             0,
         )
         .await;
@@ -5536,9 +5491,7 @@ mod inode_stats_visibility_tests {
             "mf-alt-ok",
             "pub-fallback",
             "/media/public-alt/99-ok.mkv",
-            70,
-            701,
-            100,
+            (70, 701, 100),
             0,
         )
         .await;
@@ -5549,9 +5502,7 @@ mod inode_stats_visibility_tests {
             "mf-disallowed-nested",
             "pub-only-disallowed",
             "/media/restricted-parent/nested/only.mkv",
-            71,
-            702,
-            100,
+            (71, 702, 100),
             0,
         )
         .await;
@@ -5562,9 +5513,7 @@ mod inode_stats_visibility_tests {
             "mf-prefix-neighbor",
             "pub-prefix-neighbor",
             "/media/restricted-parent-2/ok.mkv",
-            72,
-            703,
-            100,
+            (72, 703, 100),
             0,
         )
         .await;

@@ -306,8 +306,82 @@ pub fn is_restricted_catalog_component(name: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("whisparr")
 }
 
-/// Lexically checks whether any `/` or `\` path component is a restricted catalog alias.
+fn is_valid_os_home_user_component(part: &str) -> bool {
+    !part.is_empty()
+        && part == part.trim()
+        && part != "."
+        && part != ".."
+        && !part.chars().any(char::is_control)
+}
+
+fn is_windows_drive_segment(part: &str) -> bool {
+    let bytes = part.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_os_user_home_prefix<'a>(raw: &str, parts: &'a [&'a str]) -> &'a [&'a str] {
+    if raw.contains('\0')
+        || raw.starts_with(char::is_whitespace)
+        || parts.iter().any(|p| p.trim() == "..")
+    {
+        return parts;
+    }
+    // Canonical OS user-home prefixes where the username directory is strictly an
+    // ancestor above at least one remaining non-empty child component.
+    let tail = if raw.starts_with('/') {
+        match parts {
+            ["", dir, user, rest @ ..] if dir.eq_ignore_ascii_case("users") || *dir == "home" => {
+                is_valid_os_home_user_component(user).then_some(rest)
+            }
+            ["", "var", "home", user, rest @ ..] | ["", "export", "home", user, rest @ ..] => {
+                is_valid_os_home_user_component(user).then_some(rest)
+            }
+            ["", "System", "Volumes", "Data", "Users", user, rest @ ..] => {
+                is_valid_os_home_user_component(user).then_some(rest)
+            }
+            _ => None,
+        }
+    } else {
+        match parts {
+            [drive, dir, user, rest @ ..]
+                if is_windows_drive_segment(drive) && dir.eq_ignore_ascii_case("users") =>
+            {
+                is_valid_os_home_user_component(user).then_some(rest)
+            }
+            ["", "", "?", drive, dir, user, rest @ ..]
+                if is_windows_drive_segment(drive) && dir.eq_ignore_ascii_case("users") =>
+            {
+                is_valid_os_home_user_component(user).then_some(rest)
+            }
+            _ => None,
+        }
+    };
+    match tail {
+        Some(rest) if rest.iter().any(|s| !s.trim().is_empty() && *s != ".") => rest,
+        _ => parts,
+    }
+}
+
+/// Lexically checks whether any `/` or `\` component below an OS user-home ancestor
+/// is a restricted catalog alias (`adult`, `xxx`, `whisparr`).
+///
+/// Paths such as `/home/adult/media/movies` (or equivalent macOS user-home roots whose
+/// account name matches a restricted keyword) are allowed because `adult` is the OS user
+/// home directory ancestor above the configured root, while `<root>/xxx`,
+/// `/home/adult/adult/movies`, `/home/adult` alone, or paths containing `..` remain blocked.
 pub fn is_restricted_catalog_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let parts: Vec<&str> = raw.split(['/', '\\']).collect();
+    let effective = strip_os_user_home_prefix(&raw, &parts);
+    effective
+        .iter()
+        .copied()
+        .any(is_restricted_catalog_component)
+}
+
+/// Strictly checks every `/` or `\` path component (without OS user-home prefix
+/// exemption), suitable for relative subpaths evaluated beneath a configured root.
+pub fn is_restricted_catalog_relative_path(path: &Path) -> bool {
     path.to_string_lossy()
         .split(['/', '\\'])
         .any(is_restricted_catalog_component)
@@ -493,7 +567,11 @@ pub struct TransferInfo {
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub monarr_verified: Option<bool>,
     /// Display only. An owned download is complete but its library import is outstanding.
-    #[serde(default, skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        skip_deserializing,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub monarr_import_pending: bool,
     pub id: String,
     pub info_hash: String,
@@ -1926,6 +2004,13 @@ mod tests {
             );
         }
 
+        let mac_path = |tail: &str| ["/", "Users", tail].concat();
+        let restricted_home_user = ["x"; 3].concat();
+        let mac_xxx_movies = mac_path(&format!("/{restricted_home_user}/media/movies"));
+        let mac_xxx_file = mac_path(&format!(
+            "/{restricted_home_user}/media/movies/Inception (2010)/Inception.mkv"
+        ));
+
         for normal in [
             "",
             "/data/tv/Severance",
@@ -1933,12 +2018,51 @@ mod tests {
             "/data/tv/Adulthood",
             "C:\\media\\xxx2\\movies",
             "/data/whisparr-backup/tv",
+            "/home/adult/media/tv",
+            "/var/home/whisparr/downloads/Show.mkv",
+            "C:\\Users\\adult\\Videos\\Movies",
+            mac_path("/adult/media/movies").as_str(),
+            mac_path("/adult/media/movies/Inception (2010)/Inception.mkv").as_str(),
+            mac_xxx_movies.as_str(),
+            mac_xxx_file.as_str(),
         ] {
             assert!(
                 !is_restricted_catalog_path(Path::new(normal)),
                 "expected non-restricted path for {normal:?}"
             );
         }
+
+        let nested_users_home =
+            mac_path(&format!("/adult/media/movies/{}/adult/secret.mkv", "Users"));
+        let leading_ws_home = format!("  {}", mac_path("/adult/media/movies"));
+        let padded_user_home = ["/", "Users", "/ adult /media/movies"].concat();
+        for restricted_under_home in [
+            "/home/adult",
+            "/home/adult/",
+            "/home/adult/adult",
+            "/home/adult/adult/movies",
+            mac_path("/adult").as_str(),
+            mac_path("/adult/").as_str(),
+            mac_path("/adult/xxx").as_str(),
+            mac_path("/adult/media/movies/xxx").as_str(),
+            mac_path("/adult/media/movies/adult/clip.mkv").as_str(),
+            mac_path("/adult/adult/movies").as_str(),
+            mac_path("/adult/media/movies/whisparr/item.mkv").as_str(),
+            nested_users_home.as_str(),
+            mac_path("/adult/../adult/movies").as_str(),
+            leading_ws_home.as_str(),
+            padded_user_home.as_str(),
+            "C:\\Users\\whisparr\\media\\movies\\xxx",
+        ] {
+            assert!(
+                is_restricted_catalog_path(Path::new(restricted_under_home)),
+                "expected restricted path for {restricted_under_home:?}"
+            );
+        }
+        assert!(
+            is_restricted_catalog_relative_path(Path::new("Users/adult/media/movies")),
+            "relative path check must still block every restricted component"
+        );
     }
 
     #[test]

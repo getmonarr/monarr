@@ -303,7 +303,6 @@ fn historical_badges_require_every_selected_video_and_never_grant_a_manifest() {
             progress: 1.0,
             verified_bytes: 4,
             priority: TransferFilePriority::Normal,
-            ..Default::default()
         });
     }
     let roots = std::slice::from_ref(&root);

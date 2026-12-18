@@ -24,7 +24,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const DOMAIN: ArrCompatDomain = ArrCompatDomain::Sonarr;
@@ -1240,8 +1240,17 @@ async fn command_post(
 async fn manual_import_get(
     State(st): State<WebAppState>,
     headers: HeaderMap,
-    Query(q): Query<ManualImportQuery>,
+    Query(mut q): Query<ManualImportQuery>,
 ) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    if let Some(raw_folder) = q.folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match validate_canonical_abs_path(raw_folder, "folder") {
+            Ok(clean) => q.folder = Some(clean),
+            Err(resp) => return resp,
+        }
+    }
     arr_compat::manual_import_get(st, DOMAIN, headers, q).await
 }
 
@@ -1252,6 +1261,30 @@ async fn manual_import_post(
     Query(q): Query<ApiKeyQuery>,
     Json(body): Json<Value>,
 ) -> Response {
+    if !check_sonarr_auth(&st.cfg, &headers, q.apikey.as_deref()) {
+        return unauth_response();
+    }
+    let items_to_check: Vec<&Value> = if let Some(arr) = body.as_array() {
+        arr.iter().collect()
+    } else if let Some(arr) = body.get("files").and_then(Value::as_array) {
+        arr.iter().collect()
+    } else {
+        vec![&body]
+    };
+    for item in items_to_check {
+        for key in ["path", "folder", "folderName"] {
+            if let Some(raw) = item
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Err(resp) = validate_canonical_abs_path(raw, key) {
+                    return resp;
+                }
+            }
+        }
+    }
     let resp = arr_compat::manual_import_post(st, DOMAIN, headers, q, body).await;
     if resp.status().is_success() {
         cache.invalidate_library_and_wanted().await;
@@ -1310,10 +1343,10 @@ fn normalize_queue_hold_visibility(mut val: Value) -> Value {
                 || state.eq_ignore_ascii_case("importPending")
                 || status.eq_ignore_ascii_case("warning")
                 || status.eq_ignore_ascii_case("error");
-            let needs_messages = !obj
+            let needs_messages = obj
                 .get("statusMessages")
                 .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
+                .is_none_or(|a| a.is_empty());
             if is_held && needs_messages {
                 let title = obj
                     .get("title")
@@ -3610,48 +3643,7 @@ fn extract_bounded_distinct_u64_ids(
 }
 
 fn validate_canonical_abs_path(raw: &str, label: &str) -> std::result::Result<String, Response> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("{label} must not be empty"),
-        ));
-    }
-    if trimmed.contains('\0') {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("{label} contains forbidden NUL byte"),
-        ));
-    }
-    let p = Path::new(trimmed);
-    if !p.is_absolute() {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("{label} must be an absolute path"),
-        ));
-    }
-    for comp in p.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(json_err(
-                StatusCode::BAD_REQUEST,
-                format!("{label} must not contain '..' traversal segments"),
-            ));
-        }
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(p) {
-        if meta.file_type().is_symlink() {
-            return Err(json_err(
-                StatusCode::BAD_REQUEST,
-                format!("{label} must not be a symlink"),
-            ));
-        }
-    }
-    let normalized = trimmed.trim_end_matches('/');
-    Ok(if normalized.is_empty() {
-        "/".to_string()
-    } else {
-        normalized.to_string()
-    })
+    arr_compat::validate_canonical_abs_path(raw, label)
 }
 
 fn normalize_match_title(raw: &str) -> String {
@@ -12887,11 +12879,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dp_reorder.status(), StatusCode::OK);
-        let delays = ctrl.upserted_delays.lock().unwrap();
-        assert_eq!(delays.len(), 2);
-        assert_eq!(delays[0]["id"], "sonarr:dp:2");
-        assert_eq!(delays[0]["order_index"], 1);
-        drop(delays);
+        {
+            let delays = ctrl.upserted_delays.lock().unwrap();
+            assert_eq!(delays.len(), 2);
+            assert_eq!(delays[0]["id"], "sonarr:dp:2");
+            assert_eq!(delays[0]["order_index"], 1);
+        }
 
         // Languages + Tag details
         let lang_ok = app
@@ -14075,5 +14068,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(api_v["current"], "v3");
+    }
+
+    #[tokio::test]
+    async fn sonarr_manualimport_rejects_traversal_relative_and_symlink_paths() {
+        let ctrl = Arc::new(MockSonarrControl::new());
+        let app = test_app(ctrl);
+        let dir = std::env::temp_dir().join(format!("monarr-sonarr-mi-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sym_dir = dir.join("link-inbox");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
+
+        let mut bad_queries = vec![
+            "/api/v3/manualimport?folder=/downloads/../etc".to_string(),
+            "/api/v3/manualimport?folder=relative/inbox".to_string(),
+            "/api/v3/manualimport?folder=C:%5Cdownloads%5Cinbox".to_string(),
+        ];
+        #[cfg(unix)]
+        bad_queries.push(format!(
+            "/api/v3/manualimport?folder={}",
+            sym_dir.to_string_lossy()
+        ));
+
+        for uri in bad_queries {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(&uri)
+                        .header("X-Api-Key", "sonarr-test-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "GET {uri}");
+        }
+
+        for body in [
+            json!([{ "path": "/downloads/../etc/passwd" }]),
+            json!([{ "path": "relative/ep.mkv" }]),
+            json!([{ "folder": "/downloads/../secret" }]),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v3/manualimport")
+                        .header("X-Api-Key", "sonarr-test-key")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "POST {body}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

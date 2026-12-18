@@ -2032,6 +2032,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
 
+    type BulkTorznabCall = (Option<String>, BTreeMap<String, String>);
+
     #[derive(Default)]
     struct BulkMockControl {
         indexers: Mutex<Vec<Value>>,
@@ -2045,7 +2047,7 @@ mod tests {
         reset_circuits: Mutex<Vec<String>>,
         tested_notifications: Mutex<Vec<String>>,
         prowlarr_downloads: Mutex<Vec<(String, String, String)>>,
-        torznab_calls: Mutex<Vec<(Option<String>, BTreeMap<String, String>)>>,
+        torznab_calls: Mutex<Vec<BulkTorznabCall>>,
         prowlarr_commands: Mutex<(u64, Vec<Value>)>,
         prowlarr_custom_filters: Mutex<(i64, HashMap<String, Vec<Value>>)>,
     }
@@ -2257,8 +2259,10 @@ mod tests {
     }
 
     fn app_with_token(ctrl: Arc<BulkMockControl>, token: &str) -> Router {
-        let mut cfg = WebConfig::default();
-        cfg.auth_token = Some(SecretString::new(token));
+        let cfg = WebConfig {
+            auth_token: Some(SecretString::new(token)),
+            ..Default::default()
+        };
         let state = WebAppState {
             cfg: cfg.clone(),
             control: ctrl,
@@ -2271,8 +2275,10 @@ mod tests {
     }
 
     fn torznab_app(ctrl: Arc<BulkMockControl>) -> Router {
-        let mut cfg = WebConfig::default();
-        cfg.torznab_api_key = Some(SecretString::new("tz-secret"));
+        let cfg = WebConfig {
+            torznab_api_key: Some(SecretString::new("tz-secret")),
+            ..Default::default()
+        };
         let state = WebAppState {
             cfg,
             control: ctrl,
@@ -2782,12 +2788,14 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
         }
-        let calls = ctrl.torznab_calls.lock().unwrap();
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls[0].0.as_deref(), Some("all"));
-        assert_eq!(calls[1].0.as_deref(), Some("idx1,idx2"));
-        assert_eq!(calls[2].0.as_deref(), Some("tag:hd+type:private"));
-        assert_eq!(calls[3].0.as_deref(), Some("idx1,tag:tv"));
+        {
+            let calls = ctrl.torznab_calls.lock().unwrap();
+            assert_eq!(calls.len(), 4);
+            assert_eq!(calls[0].0.as_deref(), Some("all"));
+            assert_eq!(calls[1].0.as_deref(), Some("idx1,idx2"));
+            assert_eq!(calls[2].0.as_deref(), Some("tag:hd+type:private"));
+            assert_eq!(calls[3].0.as_deref(), Some("idx1,tag:tv"));
+        }
 
         // Unauthenticated Jackett combinator route fails closed with 401 XML error.
         let unauth = torznab_app(Arc::clone(&ctrl))

@@ -911,39 +911,35 @@ impl Database {
         } else {
             self.byte_verify_admission_arc()
         };
-        let checked = run_byte_verify_blocking(
-            gate,
-            interactive,
-            move |cancelled| {
-                let mut checked = Vec::with_capacity(rows.len());
-                for (raw, expected) in rows {
-                    if cancelled.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let file = build_media_file(raw);
-                    let check = match mode {
-                        PageMode::Open => Check::Full,
-                        PageMode::Playback | PageMode::Single | PageMode::Bulk => {
-                            Check::Verified(&expected)
-                        }
-                        PageMode::Inventory => Check::Inventory(&expected),
-                        PageMode::Badge => Check::Badge(&expected),
-                    };
-                    let proof = match observe_cancellable(&file, cancelled, check, Some(&recent)) {
-                        None => continue,
-                        Some(Observation::Present(actual, handle))
-                            if actual.digest == expected.digest =>
-                        {
-                            Some((actual, keep_handle.then_some(handle)))
-                        }
-                        Some(_) if matches!(mode, PageMode::Badge) => continue,
-                        Some(_) => None,
-                    };
-                    checked.push((file, expected, proof));
+        let checked = run_byte_verify_blocking(gate, interactive, move |cancelled| {
+            let mut checked = Vec::with_capacity(rows.len());
+            for (raw, expected) in rows {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
                 }
-                checked
-            },
-        )
+                let file = build_media_file(raw);
+                let check = match mode {
+                    PageMode::Open => Check::Full,
+                    PageMode::Playback | PageMode::Single | PageMode::Bulk => {
+                        Check::Verified(&expected)
+                    }
+                    PageMode::Inventory => Check::Inventory(&expected),
+                    PageMode::Badge => Check::Badge(&expected),
+                };
+                let proof = match observe_cancellable(&file, cancelled, check, Some(&recent)) {
+                    None => continue,
+                    Some(Observation::Present(actual, handle))
+                        if actual.digest == expected.digest =>
+                    {
+                        Some((actual, keep_handle.then_some(handle)))
+                    }
+                    Some(_) if matches!(mode, PageMode::Badge) => continue,
+                    Some(_) => None,
+                };
+                checked.push((file, expected, proof));
+            }
+            checked
+        })
         .await?;
         if checked.is_empty() {
             return Ok(Vec::new());
@@ -1732,7 +1728,9 @@ mod tests {
         .await?;
         // Even with every hashing permit held, the metadata-only page
         // can report the current badge without granting a verified open.
-        let badges = db.monarr_verified_files(std::slice::from_ref(&file.id)).await?;
+        let badges = db
+            .monarr_verified_files(std::slice::from_ref(&file.id))
+            .await?;
         assert!(file.is_monarr_verified(&badges));
         assert!(matches!(
             db.open_verified_media_file(&file.id).await,

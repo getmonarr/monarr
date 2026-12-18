@@ -2961,14 +2961,27 @@ async fn sonarr_radarr_fidelity_endpoints_and_ui_smoke() {
 
     assert_eq!(exp_v["simulation"]["kind"], "tv");
     for (query, code) in [
-        ("title=Example.2024.720p&kind=movie&item_id=never-search", StatusCode::OK),
-        ("title=Example.S02E01&profile=unknown-profile", StatusCode::BAD_REQUEST),
+        (
+            "title=Example.2024.720p&kind=movie&item_id=never-search",
+            StatusCode::OK,
+        ),
+        (
+            "title=Example.S02E01&profile=unknown-profile",
+            StatusCode::BAD_REQUEST,
+        ),
         ("title=%20", StatusCode::BAD_REQUEST),
     ] {
-        let res = app.clone().oneshot(Request::builder()
-            .uri(format!("/api/v1/scoring/explain?{query}"))
-            .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
-            .body(Body::empty()).unwrap()).await.unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/scoring/explain?{query}"))
+                    .header(header::AUTHORIZATION, "Bearer arr-fid-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(res.status(), code);
     }
 
@@ -4921,7 +4934,10 @@ async fn native_indexers_routes_enforce_auth_lock_and_never_echo_credentials() {
         .await
         .unwrap();
     assert_eq!(settings.status(), StatusCode::OK);
-    assert_eq!(settings.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(
+        settings.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
 
     // Authenticated GET /api/v1/indexers/presets returns groups and presets.
     let presets_resp = app
@@ -10572,14 +10588,26 @@ async fn transfer_badge_key_tracks_ownership_and_generation_but_not_telemetry() 
     row.tags = vec!["✓ Monarr Verified".into()];
     let legacy = key(row.clone()).await;
     assert!(legacy.as_str().is_some_and(|k| k.starts_with("lib-")));
-    let owned = cache.get_transfer_badges_json(&st, Some(crate::cache::BadgeScope::Owned)).await.unwrap();
-    assert_eq!(serde_json::from_slice::<Value>(&owned).unwrap()["badges"], json!([]));
-    let historical = cache.get_transfer_badges_json(&st, Some(crate::cache::BadgeScope::Library)).await.unwrap();
+    let owned = cache
+        .get_transfer_badges_json(&st, Some(crate::cache::BadgeScope::Owned))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&owned).unwrap()["badges"],
+        json!([])
+    );
+    let historical = cache
+        .get_transfer_badges_json(&st, Some(crate::cache::BadgeScope::Library))
+        .await
+        .unwrap();
     let projected = serde_json::from_slice::<Value>(&historical).unwrap();
     assert_eq!(projected["badges"][0]["badge_key"], legacy);
     assert_ne!(projected["badges"][0]["monarr_verified"], true);
     row.tags.clear();
-    assert!(key(row.clone()).await.as_str().is_some_and(|k| k.starts_with("lib-")));
+    assert!(key(row.clone())
+        .await
+        .as_str()
+        .is_some_and(|k| k.starts_with("lib-")));
     row.progress = 0.5;
     assert!(key(row).await.is_null());
 }

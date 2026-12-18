@@ -1093,10 +1093,20 @@ pub(super) async fn fetch_channel_uploads_page(
     let page = post_innertube_browse(http, &body).await?;
     parse_channel_uploads_page(&page, channel_id, &playlist_id).map_err(|err| {
         // Never include response contents, video IDs or continuation tokens in diagnostics.
-        tracing::warn!(first=continuation.is_none(), has_contents=page.get("contents").is_some(),
-            has_alert=page.get("alerts").is_some(), "YouTube uploads response could not be read");
-        let note=if continuation.is_none() {" No videos were queued. You can still choose individual videos."} else {""};
-        MonarrError::Network(format!("Could not read this channel’s uploads. {err}.{note}"))
+        tracing::warn!(
+            first = continuation.is_none(),
+            has_contents = page.get("contents").is_some(),
+            has_alert = page.get("alerts").is_some(),
+            "YouTube uploads response could not be read"
+        );
+        let note = if continuation.is_none() {
+            " No videos were queued. You can still choose individual videos."
+        } else {
+            ""
+        };
+        MonarrError::Network(format!(
+            "Could not read this channel’s uploads. {err}.{note}"
+        ))
     })
 }
 

@@ -4850,17 +4850,22 @@ mod tests {
         assert_eq!(std::fs::read(&t.files[0].path).unwrap(), b"movie");
         assert!(removal_custody::capture(&g, &t).await.is_none());
         g.db.with_conn(|c| {
-            let count: i64 = c.query_row(
-                "SELECT count(*) FROM transfer_bindings b
+            let count: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM transfer_bindings b
                  JOIN transfer_resolution_holds h ON h.row_key=b.id AND h.source='binding'
                  JOIN guardian_audit_log a ON a.info_hash=b.info_hash AND instr(h.reason,a.id)>0
                  WHERE b.state='held' AND b.hnr_protected=1 AND b.catalog_item_id='legacy-movie'
                    AND a.classification='Unregistered' AND a.action='pruned' AND a.dry_run=0",
-                [], |r| r.get(0)
-            ).unwrap();
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert_eq!(count, 1);
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -4876,19 +4881,27 @@ mod tests {
         assert!(candidate.confirm(&g, &t, "test").await.is_err());
         backend.transfers.write().unwrap().clear();
         g.db.with_conn(|c| {
-            c.execute("UPDATE transfer_bindings SET updated_at='changed'", []).unwrap();
+            c.execute("UPDATE transfer_bindings SET updated_at='changed'", [])
+                .unwrap();
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         assert!(candidate.confirm(&g, &t, "test").await.is_err());
         g.db.with_conn(|c| {
-            let count: i64 = c.query_row(
-                "SELECT count(*) FROM transfer_bindings WHERE state='seeding'
+            let count: i64 = c
+                .query_row(
+                    "SELECT count(*) FROM transfer_bindings WHERE state='seeding'
                    AND NOT EXISTS(SELECT 1 FROM transfer_resolution_holds)",
-                [], |r| r.get(0)
-            ).unwrap();
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
             assert_eq!(count, 1);
             Ok(())
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

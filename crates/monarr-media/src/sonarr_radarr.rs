@@ -488,7 +488,7 @@ pub(crate) fn select_unmet_cutoff_movie_rows(
         };
 
         if !dual {
-            if let Some((row, qm)) = parsed_rows.into_iter().max_by_key(|entry| rank_key(entry)) {
+            if let Some((row, qm)) = parsed_rows.into_iter().max_by_key(rank_key) {
                 if UpgradableSpecification::quality_cutoff_not_met(&profile, &qm, None) {
                     out.push((row, qm));
                 }
@@ -767,10 +767,9 @@ impl MediaManager {
         node: Option<&str>,
         season: Option<i32>,
     ) -> Result<()> {
-        let item =
-            self.db.get_catalog_item(id).await?.ok_or_else(|| {
-                MonarrError::NotFound("This title is no longer in the library".into())
-            })?;
+        let item = self.db.get_catalog_item(id).await?.ok_or_else(|| {
+            MonarrError::NotFound("This title is no longer in the library".into())
+        })?;
         let nodes = self.db.list_catalog_nodes(id).await?;
         Self::check_search_date(&item, &nodes, node, season, Utc::now())
     }
@@ -788,7 +787,9 @@ impl MediaManager {
                     "Search is available after {}. No providers contacted.",
                     d.to_rfc3339()
                 ),
-                Some(_) => "Waiting for the configured release delay. No providers contacted.".into(),
+                Some(_) => {
+                    "Waiting for the configured release delay. No providers contacted.".into()
+                }
                 None => "Waiting for a confirmed release date. No providers contacted.".into(),
             })
         };
@@ -1074,7 +1075,13 @@ impl MediaManager {
         #[cfg_attr(not(feature = "tv"), allow(unused_variables))]
         let nodes = self.db.list_catalog_nodes(item_id).await?;
         if supplied.is_none() {
-            Self::check_search_date(&item, &nodes, req.node_id.as_deref(), req.season, Utc::now())?;
+            Self::check_search_date(
+                &item,
+                &nodes,
+                req.node_id.as_deref(),
+                req.season,
+                Utc::now(),
+            )?;
         }
         #[cfg(any(feature = "tv", feature = "movies"))]
         let item_tags = self.db.list_item_tags(item_id).await.unwrap_or_default();
@@ -1186,7 +1193,9 @@ impl MediaManager {
                     .unwrap_or_default();
 
                 if (req.node_id.is_some() || req.season.is_some()) && target_node.is_none() {
-                    return Err(MonarrError::NotFound("The selected season or episode no longer exists".into()));
+                    return Err(MonarrError::NotFound(
+                        "The selected season or episode no longer exists".into(),
+                    ));
                 }
                 let mut queries = SonarrDomain::build_sonarr_search_queries(
                     &item,
@@ -1194,14 +1203,22 @@ impl MediaManager {
                     &ids,
                     &scene_mappings,
                 );
-                if let Some(cq) = custom_query.as_deref().filter(|q| !q.eq_ignore_ascii_case(&item.title)
-                    && !target_node.is_some_and(|n| n.title.eq_ignore_ascii_case(q))) {
+                if let Some(cq) = custom_query.as_deref().filter(|q| {
+                    !q.eq_ignore_ascii_case(&item.title)
+                        && !target_node.is_some_and(|n| n.title.eq_ignore_ascii_case(q))
+                }) {
                     // An explicit refinement replaces the broad search. Do not silently
                     // spend a second lookup or treat an episode label as another show.
                     let text = if cq.to_lowercase().starts_with(&item.title.to_lowercase()) {
                         cq.to_owned()
-                    } else { format!("{} {cq}",item.title) };
-                    queries = vec![SearchQuery {text:Some(text),kind:Some(MediaKind::Tv),..Default::default()}];
+                    } else {
+                        format!("{} {cq}", item.title)
+                    };
+                    queries = vec![SearchQuery {
+                        text: Some(text),
+                        kind: Some(MediaKind::Tv),
+                        ..Default::default()
+                    }];
                 }
                 let (all_candidates, errors, queried_indexers) = self
                     .collect_interactive_search_candidates(&queries, supplied, intent)

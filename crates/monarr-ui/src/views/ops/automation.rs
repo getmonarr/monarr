@@ -3690,9 +3690,15 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                     crate::api::fmt_wrap("Notification Channels (", &(nlist_len), ")"),
                 ),
                 notif_body,
-                d::btn("btn xs", "Manage notifications", Box::new(move || {
-                    app.navigate(crate::state::Route::Settings(crate::state::SettingsTab::Notifications))
-                })),
+                d::btn(
+                    "btn xs",
+                    "Manage notifications",
+                    Box::new(move || {
+                        app.navigate(crate::state::Route::Settings(
+                            crate::state::SettingsTab::Notifications,
+                        ))
+                    }),
+                ),
             ],
         ));
 

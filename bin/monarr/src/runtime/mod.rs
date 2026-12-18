@@ -133,10 +133,10 @@ mod lidarr;
 mod retained;
 mod shutdown;
 mod subtitle_checks;
-mod vault_checks;
 mod tasks;
 #[cfg(all(test, feature = "indexers"))]
 mod tests;
+mod vault_checks;
 #[cfg(test)]
 mod w03_capability_tests;
 #[cfg(all(

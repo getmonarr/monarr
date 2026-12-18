@@ -386,7 +386,10 @@ impl RequestsEngine {
                         "override rule '{rule_id}' not found"
                     )));
                 };
-                if clean.expected_revision.is_some_and(|rev| rev != rule.updated_at) {
+                if clean
+                    .expected_revision
+                    .is_some_and(|rev| rev != rule.updated_at)
+                {
                     return Err(MonarrError::Policy(
                         "Override rule changed since review. Reload and try again.".into(),
                     ));
@@ -1287,8 +1290,14 @@ mod tests {
         }
         assert!(eng.remove_blocklist_entry(77, None).await.is_err());
         assert!(eng.remove_user_watchlist_item("a", 77, None).await.is_err());
-        assert!(eng.remove_blocklist_entry(77, Some(MediaKind::Movie)).await.unwrap());
-        assert!(eng.remove_user_watchlist_item("a", 77, Some(MediaKind::Tv)).await.unwrap());
+        assert!(eng
+            .remove_blocklist_entry(77, Some(MediaKind::Movie))
+            .await
+            .unwrap());
+        assert!(eng
+            .remove_user_watchlist_item("a", 77, Some(MediaKind::Tv))
+            .await
+            .unwrap());
         let remaining = eng.list_blocklist().await.unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].media_type, "tv");
@@ -1296,17 +1305,25 @@ mod tests {
         let watched = eng.list_user_watchlist("a").await.unwrap();
         assert_eq!(watched.len(), 1);
         assert_eq!(watched[0].media_type, "movie");
-        let rule = eng.create_override_rule(OverrideRuleInput {
-            language: Some("pt".into()),
-            ..Default::default()
-        }).await.unwrap();
+        let rule = eng
+            .create_override_rule(OverrideRuleInput {
+                language: Some("pt".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let stale = OverrideRuleInput {
             expected_revision: Some(rule.updated_at - chrono::TimeDelta::seconds(1)),
             language: Some("en".into()),
             ..Default::default()
         };
         assert!(eng.update_override_rule(rule.id, stale).await.is_err());
-        assert_eq!(eng.list_override_rules().await.unwrap()[0].language.as_deref(), Some("pt"));
+        assert_eq!(
+            eng.list_override_rules().await.unwrap()[0]
+                .language
+                .as_deref(),
+            Some("pt")
+        );
     }
 
     #[tokio::test]

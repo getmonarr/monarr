@@ -360,7 +360,7 @@ pub fn editor(
         <div class="show-tags" on:click=move|e|e.stop_propagation() on:keydown=move|e|e.stop_propagation()>
             {chips}
             <button class="btn xs" type="button" disabled=move||edit.busy.get() aria-expanded=move||edit.open.get()
-                on:click=move |_|edit.open.update(|open|*open=!*open)>
+                on:click=move |_| edit.open.update(|open| *open = !*open)>
                 {move|| if edit.busy.get() {"Saving…"} else if edit.open.get() {"Close tags"}else{"+ Add tag"}}
             </button>
             {undo}{picker}

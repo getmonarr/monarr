@@ -674,11 +674,14 @@ pub async fn list_due_crossseed_search_targets(
 }
 
 pub(crate) async fn mark_preview(
-    db: &Database, subject_key: &str, status: &str, advance: bool,
+    db: &Database,
+    subject_key: &str,
+    status: &str,
+    advance: bool,
 ) -> Result<()> {
     let key = subject_key.to_owned();
     let status = status.to_owned();
-    let checked = advance.then(||Utc::now().to_rfc3339());
+    let checked = advance.then(|| Utc::now().to_rfc3339());
     db.with_conn(move |conn| {
         conn.execute(
             "INSERT INTO crossseed_preview_state (subject_key, checked_at, last_status) VALUES (?1, ?2, ?3)
@@ -740,39 +743,59 @@ pub async fn search_eligibility(
     max_age: Option<u64>,
     cooldown: u64,
 ) -> Result<serde_json::Value> {
-    let cutoff = max_age.and_then(|s| chrono::Duration::try_seconds(i64::try_from(s).ok()?))
-        .and_then(|d|now.checked_sub_signed(d)).map(|d|d.to_rfc3339());
+    let cutoff = max_age
+        .and_then(|s| chrono::Duration::try_seconds(i64::try_from(s).ok()?))
+        .and_then(|d| now.checked_sub_signed(d))
+        .map(|d| d.to_rfc3339());
     db.with_conn(move |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT first_seen_at, last_searched_at, checked_at, p.last_status
-             FROM crossseed_search_state LEFT JOIN crossseed_preview_state p USING(subject_key)"
-        ).map_err(|e| MonarrError::Database(e.to_string()))?;
-        let mut rows=stmt.query([]).map_err(|e| MonarrError::Database(e.to_string()))?;
-        let mut due=[0usize;2];
-        let mut next=[None,None];
-        let mut aged_out=0usize;
-        let mut preview_held=0usize;
-        while let Some(row)=rows.next().map_err(|e| MonarrError::Database(e.to_string()))? {
-            let first:String=row.get(0).map_err(|e| MonarrError::Database(e.to_string()))?;
-            if cutoff.as_ref().is_some_and(|oldest|first<*oldest) {
-                aged_out+=1;
+        let mut stmt = conn
+            .prepare(
+                "SELECT first_seen_at, last_searched_at, checked_at, p.last_status
+             FROM crossseed_search_state LEFT JOIN crossseed_preview_state p USING(subject_key)",
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let mut due = [0usize; 2];
+        let mut next = [None, None];
+        let mut aged_out = 0usize;
+        let mut preview_held = 0usize;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| MonarrError::Database(e.to_string()))?
+        {
+            let first: String = row
+                .get(0)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            if cutoff.as_ref().is_some_and(|oldest| first < *oldest) {
+                aged_out += 1;
                 continue;
             }
-            let live=parse_opt_rfc3339_utc(row.get(1).ok());
-            let preview=parse_opt_rfc3339_utc(row.get(2).ok()).max(live);
-            if row.get::<_,String>(3).ok().as_deref()==Some("quota_deferred") {preview_held+=1;}
-            for (i,at) in [live,preview].into_iter().enumerate() {
-                let ready=at.and_then(|t|t.checked_add_signed(chrono::Duration::try_seconds(cooldown as i64)?));
-                if let Some(when)=ready.filter(|d| *d>now) {
-                    if next[i].is_none_or(|n|n>when) {next[i]=Some(when);}
+            let live = parse_opt_rfc3339_utc(row.get(1).ok());
+            let preview = parse_opt_rfc3339_utc(row.get(2).ok()).max(live);
+            if row.get::<_, String>(3).ok().as_deref() == Some("quota_deferred") {
+                preview_held += 1;
+            }
+            for (i, at) in [live, preview].into_iter().enumerate() {
+                let ready = at.and_then(|t| {
+                    t.checked_add_signed(chrono::Duration::try_seconds(cooldown as i64)?)
+                });
+                if let Some(when) = ready.filter(|d| *d > now) {
+                    if next[i].is_none_or(|n| n > when) {
+                        next[i] = Some(when);
+                    }
                 } else {
-                    due[i]+=1;
+                    due[i] += 1;
                 }
             }
         }
-        Ok(serde_json::json!({"due_live":due[0],"due_preview":due[1],"age_excluded":aged_out,
-            "next_live":next[0],"next_preview":next[1],"preview_deferred":preview_held}))
-    }).await
+        Ok(
+            serde_json::json!({"due_live":due[0],"due_preview":due[1],"age_excluded":aged_out,
+            "next_live":next[0],"next_preview":next[1],"preview_deferred":preview_held}),
+        )
+    })
+    .await
 }
 
 pub async fn get_search_cursor_stats(db: &Database) -> Result<CrossSeedSearchCursorStats> {

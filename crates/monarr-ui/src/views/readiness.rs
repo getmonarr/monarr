@@ -4,8 +4,8 @@ use crate::json_lite::Value;
 use crate::state::{AppState, OpsTab, PipelineTab, Route, SettingsTab};
 use leptos::prelude::*;
 
-pub(super) fn resident(bytes:u64)->String{
-    format!("{:.1} MiB",(bytes as f64 / 1_048_576. * 10.).floor()/10.)
+pub(super) fn resident(bytes: u64) -> String {
+    format!("{:.1} MiB", (bytes as f64 / 1_048_576. * 10.).floor() / 10.)
 }
 
 fn bytes(v: &Value, field: &str) -> String {
@@ -74,7 +74,14 @@ fn memory(report: &Value, history: &[u64]) -> AnyView {
         bytes(c, "limit_bytes")
     };
     let mut rows = vec![
-        ("Process RSS",m.get("rss_bytes").and_then(Value::as_u64).map(resident).unwrap_or_else(||"Unavailable".into()),"kv-val"),
+        (
+            "Process RSS",
+            m.get("rss_bytes")
+                .and_then(Value::as_u64)
+                .map(resident)
+                .unwrap_or_else(|| "Unavailable".into()),
+            "kv-val",
+        ),
         ("Peak RSS", bytes(m, "peak_rss_bytes"), "kv-val"),
         (
             "Cgroup working set",
@@ -184,7 +191,8 @@ pub fn panel(app: AppState, system: bool, snapshot: RwSignal<Value>) -> AnyView 
                 let blocks = checks
                     .iter()
                     .filter(|c| matches!(s_field(c, &["status"]), "block" | "error" | "fail"))
-                    .count() - protected;
+                    .count()
+                    - protected;
                 let warnings = checks.len() - passed - blocks - protected;
                 let mut rows = vec![div_t(
                     "field-hint",
@@ -208,10 +216,16 @@ pub fn panel(app: AppState, system: bool, snapshot: RwSignal<Value>) -> AnyView 
                                 summary.push_str(" · Ownership protected");
                             }
                             if blocks > 0 {
-                                summary.push_str(&format!(" · {blocks} handoff block{}", if blocks == 1 { "" } else { "s" }));
+                                summary.push_str(&format!(
+                                    " · {blocks} handoff block{}",
+                                    if blocks == 1 { "" } else { "s" }
+                                ));
                             }
                             if warnings > 0 {
-                                summary.push_str(&format!(" · {warnings} warning{}", if warnings == 1 { "" } else { "s" }));
+                                summary.push_str(&format!(
+                                    " · {warnings} warning{}",
+                                    if warnings == 1 { "" } else { "s" }
+                                ));
                             }
                             summary
                         },
@@ -267,7 +281,9 @@ pub fn panel(app: AppState, system: bool, snapshot: RwSignal<Value>) -> AnyView 
                     };
                     let mut actions = vec![];
                     if !system && (tone != "ok" || key == "memory_headroom" || completed(check)) {
-                        actions.push(btn("btn sm", action, move || super::overview::open_workspace(app,route.clone())));
+                        actions.push(btn("btn sm", action, move || {
+                            super::overview::open_workspace(app, route.clone())
+                        }));
                     }
                     if tone != "ok" {
                         let id = key.to_owned();

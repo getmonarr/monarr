@@ -193,10 +193,8 @@ mod tests {
         cat_id: &str,
         prelinked_cat_id: Option<&str>,
         kind: &str,
-        req_status: &str,
-        approval_state: &str,
-        provision: &str,
     ) {
+        let (req_status, approval_state, provision) = ("approved", "dispatched", "pending");
         conn.execute(
             "INSERT INTO catalog_items (id, kind, title, root_path, created_at, updated_at)
              VALUES (?1, ?2, 'Test Title', '/movies/test', ?3, ?3)",
@@ -229,28 +227,26 @@ mod tests {
         cat_id: &str,
         binding_id: &str,
         hash: &str,
-        session_id: &str,
-        ended_at: Option<&str>,
+        timing: (&str, Option<&str>),
         target_json_override: Option<&str>,
     ) {
-        let target_json = target_json_override
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                serde_json::json!({
-                    "id": binding_id,
-                    "info_hash": hash,
-                    "catalog_item_id": cat_id,
-                    "node_ids": [],
-                    "release_title": "Test.Release",
-                    "grab_explanation": {},
-                    "state": "snatched",
-                    "hnr_protected": false,
-                    "blocklisted": false,
-                    "created_at": REV,
-                    "updated_at": REV,
-                })
-                .to_string()
-            });
+        let (session_id, ended_at) = timing;
+        let target_json = target_json_override.map(str::to_string).unwrap_or_else(|| {
+            serde_json::json!({
+                "id": binding_id,
+                "info_hash": hash,
+                "catalog_item_id": cat_id,
+                "node_ids": [],
+                "release_title": "Test.Release",
+                "grab_explanation": {},
+                "state": "snatched",
+                "hnr_protected": false,
+                "blocklisted": false,
+                "created_at": REV,
+                "updated_at": REV,
+            })
+            .to_string()
+        });
         let remote_id = format!("remote-{hash}");
         conn.execute(
             "INSERT INTO torrent_attempts (job_id, driver, instance_id, info_hash, target_json, remote_id, created_at, accepted_at, generation, ended_at)
@@ -277,11 +273,11 @@ mod tests {
         let db = Database::open_in_memory()?;
         db.with_conn(|conn| {
             // 1. Valid previous-session torrent with NULL prelinked catalog_item_id (first-time provisioning)
-            seed_request_base(conn, "req-tor", "cat-tor", None, "movie", "approved", "dispatched", "pending");
-            seed_torrent_job(conn, "req-tor", "cat-tor", "bind-tor", "hash-tor", PREV_SESSION, None, None);
+            seed_request_base(conn, "req-tor", "cat-tor", None, "movie");
+            seed_torrent_job(conn, "req-tor", "cat-tor", "bind-tor", "hash-tor", (PREV_SESSION, None), None);
 
             // 2. Valid previous-session native usenet with prelinked catalog_item_id
-            seed_request_base(conn, "req-nzb-nat", "cat-nzb-nat", Some("cat-nzb-nat"), "movie", "approved", "dispatched", "pending");
+            seed_request_base(conn, "req-nzb-nat", "cat-nzb-nat", Some("cat-nzb-nat"), "movie");
             conn.execute(
                 "INSERT INTO transfer_bindings (id, info_hash, catalog_item_id, release_title, state, blocklisted, created_at, updated_at, attempt_id)
                  VALUES ('bind-nzb-nat', 'hash-nzb-nat', 'cat-nzb-nat', 'Nzb.Native', 'downloading', 0, ?1, ?1, '')",
@@ -308,7 +304,7 @@ mod tests {
             .unwrap();
 
             // 3. Valid previous-session external accepted usenet with NULL prelinked catalog_item_id
-            seed_request_base(conn, "req-nzb-ext", "cat-nzb-ext", None, "movie", "approved", "dispatched", "pending");
+            seed_request_base(conn, "req-nzb-ext", "cat-nzb-ext", None, "movie");
             conn.execute(
                 "INSERT INTO transfer_bindings (id, info_hash, catalog_item_id, release_title, state, blocklisted, created_at, updated_at, attempt_id)
                  VALUES ('bind-nzb-ext', 'hash-nzb-ext', 'cat-nzb-ext', 'Nzb.Ext', 'snatched', 0, ?1, ?1, '')",
@@ -373,9 +369,27 @@ mod tests {
             assert_eq!(
                 rows,
                 vec![
-                    ("req-nzb-ext".into(), REV.into(), TARGET_HASH.into(), "cat-nzb-ext".into(), CAT_CREATED.into()),
-                    ("req-nzb-nat".into(), REV.into(), TARGET_HASH.into(), "cat-nzb-nat".into(), CAT_CREATED.into()),
-                    ("req-tor".into(), REV.into(), TARGET_HASH.into(), "cat-tor".into(), CAT_CREATED.into()),
+                    (
+                        "req-nzb-ext".into(),
+                        REV.into(),
+                        TARGET_HASH.into(),
+                        "cat-nzb-ext".into(),
+                        CAT_CREATED.into()
+                    ),
+                    (
+                        "req-nzb-nat".into(),
+                        REV.into(),
+                        TARGET_HASH.into(),
+                        "cat-nzb-nat".into(),
+                        CAT_CREATED.into()
+                    ),
+                    (
+                        "req-tor".into(),
+                        REV.into(),
+                        TARGET_HASH.into(),
+                        "cat-tor".into(),
+                        CAT_CREATED.into()
+                    ),
                 ]
             );
             Ok(())
@@ -390,29 +404,91 @@ mod tests {
         let cur_session = db.provision_session.to_string();
         db.with_conn(move |conn| {
             // Current session must be skipped
-            seed_request_base(conn, "req-cur", "cat-cur", None, "movie", "approved", "dispatched", "pending");
-            seed_torrent_job(conn, "req-cur", "cat-cur", "bind-cur", "hash-cur", &cur_session, None, None);
+            seed_request_base(conn, "req-cur", "cat-cur", None, "movie");
+            seed_torrent_job(
+                conn,
+                "req-cur",
+                "cat-cur",
+                "bind-cur",
+                "hash-cur",
+                (&cur_session, None),
+                None,
+            );
 
             // Ended torrent must be skipped
-            seed_request_base(conn, "req-end", "cat-end", None, "movie", "approved", "dispatched", "pending");
-            seed_torrent_job(conn, "req-end", "cat-end", "bind-end", "hash-end", PREV_SESSION, Some(REV), None);
+            seed_request_base(conn, "req-end", "cat-end", None, "movie");
+            seed_torrent_job(
+                conn,
+                "req-end",
+                "cat-end",
+                "bind-end",
+                "hash-end",
+                (PREV_SESSION, Some(REV)),
+                None,
+            );
 
             // Malformed target_json must be skipped without SQL error
-            seed_request_base(conn, "req-bad-json", "cat-bad-json", None, "movie", "approved", "dispatched", "pending");
-            seed_torrent_job(conn, "req-bad-json", "cat-bad-json", "bind-bad-json", "hash-bad-json", PREV_SESSION, None, Some("{not-json"));
+            seed_request_base(conn, "req-bad-json", "cat-bad-json", None, "movie");
+            seed_torrent_job(
+                conn,
+                "req-bad-json",
+                "cat-bad-json",
+                "bind-bad-json",
+                "hash-bad-json",
+                (PREV_SESSION, None),
+                Some("{not-json"),
+            );
 
             // Multi-job revision where one job is ended must be skipped
-            seed_request_base(conn, "req-multi", "cat-multi", None, "series", "approved", "dispatched", "pending");
-            seed_torrent_job(conn, "req-multi", "cat-multi", "bind-m1", "hash-m1", PREV_SESSION, None, None);
-            seed_torrent_job(conn, "req-multi", "cat-multi", "bind-m2", "hash-m2", PREV_SESSION, Some(REV), None);
+            seed_request_base(conn, "req-multi", "cat-multi", None, "series");
+            seed_torrent_job(
+                conn,
+                "req-multi",
+                "cat-multi",
+                "bind-m1",
+                "hash-m1",
+                (PREV_SESSION, None),
+                None,
+            );
+            seed_torrent_job(
+                conn,
+                "req-multi",
+                "cat-multi",
+                "bind-m2",
+                "hash-m2",
+                (PREV_SESSION, Some(REV)),
+                None,
+            );
 
             // Non-public kind must be skipped
-            seed_request_base(conn, "req-adult", "cat-adult", None, "adult", "approved", "dispatched", "pending");
-            seed_torrent_job(conn, "req-adult", "cat-adult", "bind-adult", "hash-adult", PREV_SESSION, None, None);
+            seed_request_base(conn, "req-adult", "cat-adult", None, "adult");
+            seed_torrent_job(
+                conn,
+                "req-adult",
+                "cat-adult",
+                "bind-adult",
+                "hash-adult",
+                (PREV_SESSION, None),
+                None,
+            );
 
             // Prelinked catalog_item_id mismatch must be skipped
-            seed_request_base(conn, "req-mismatch", "cat-mismatch", Some("cat-other"), "movie", "approved", "dispatched", "pending");
-            seed_torrent_job(conn, "req-mismatch", "cat-mismatch", "bind-mismatch", "hash-mismatch", PREV_SESSION, None, None);
+            seed_request_base(
+                conn,
+                "req-mismatch",
+                "cat-mismatch",
+                Some("cat-other"),
+                "movie",
+            );
+            seed_torrent_job(
+                conn,
+                "req-mismatch",
+                "cat-mismatch",
+                "bind-mismatch",
+                "hash-mismatch",
+                (PREV_SESSION, None),
+                None,
+            );
             Ok(())
         })
         .await?;

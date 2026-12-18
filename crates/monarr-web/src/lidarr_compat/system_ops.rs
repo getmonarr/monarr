@@ -3925,10 +3925,11 @@ mod tests {
         assert!(!dc_body.contains(CANARY));
 
         // Verify persisted payload passed to ControlPlane::upsert_policy_config also contains zero canary.
-        let persisted_upserts = ctrl.policy_upserts.lock().unwrap();
-        assert_eq!(persisted_upserts.len(), 1);
-        assert!(!persisted_upserts[0].to_string().contains(CANARY));
-        drop(persisted_upserts);
+        {
+            let persisted_upserts = ctrl.policy_upserts.lock().unwrap();
+            assert_eq!(persisted_upserts.len(), 1);
+            assert!(!persisted_upserts[0].to_string().contains(CANARY));
+        }
 
         // Also verify arr_compat_custom_filters scrubs nested secret descriptors before persisting.
         let cf_payload = json!({

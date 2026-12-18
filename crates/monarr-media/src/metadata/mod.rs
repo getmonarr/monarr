@@ -2054,7 +2054,12 @@ impl MediaManager {
 
         if let Some(ref cur) = current_row {
             let preview = if cur.source == "sidecar" {
-                store.sign_url_full(item_id, kind.as_str(), -1, Some(&sidecar_selector(&cur.source_ref)))
+                store.sign_url_full(
+                    item_id,
+                    kind.as_str(),
+                    -1,
+                    Some(&sidecar_selector(&cur.source_ref)),
+                )
             } else if cur.source == "plex" {
                 store.sign_url_full(item_id, kind.as_str(), -1, Some(&cur.source))
             } else {
@@ -2087,12 +2092,12 @@ impl MediaManager {
                         out.push(ArtworkCandidateInfo {
                             source: "sidecar".to_string(),
                             kind: kind.as_str().to_string(),
-                        source_ref: sref.clone(),
+                            source_ref: sref.clone(),
                             preview_url: store.sign_url_full(
                                 item_id,
                                 kind.as_str(),
                                 -1,
-                            Some(&sidecar_selector(&sref)),
+                                Some(&sidecar_selector(&sref)),
                             ),
                             width: None,
                             height: None,
@@ -2239,7 +2244,9 @@ impl MediaManager {
             "sidecar" => {
                 let cfg = self.media_cfg();
                 if !cfg.artwork_sidecar_read {
-                    return Err(MonarrError::Policy("local sidecar artwork reading is disabled".into()));
+                    return Err(MonarrError::Policy(
+                        "local sidecar artwork reading is disabled".into(),
+                    ));
                 }
                 let files = self
                     .db
@@ -2254,13 +2261,17 @@ impl MediaManager {
             }
             "plex" => {
                 let current = self.db.get_plex_item_for_catalog(item_id).await?;
-                let path = current.as_ref().and_then(|px| if kind == ArtworkKind::Fanart {
-                    px.art_path.as_deref()
-                } else {
-                    px.thumb_path.as_deref()
+                let path = current.as_ref().and_then(|px| {
+                    if kind == ArtworkKind::Fanart {
+                        px.art_path.as_deref()
+                    } else {
+                        px.thumb_path.as_deref()
+                    }
                 });
                 if path != Some(sref) {
-                    return Err(MonarrError::Policy("Plex artwork changed. Reload the choices.".into()));
+                    return Err(MonarrError::Policy(
+                        "Plex artwork changed. Reload the choices.".into(),
+                    ));
                 }
             }
             other => {
@@ -2352,7 +2363,10 @@ impl MediaManager {
             return plex_fetcher().await;
         }
 
-        if let Some(selector) = src_ov.as_deref().filter(|src| *src == "sidecar" || src.starts_with("sidecar-")) {
+        if let Some(selector) = src_ov
+            .as_deref()
+            .filter(|src| *src == "sidecar" || src.starts_with("sidecar-"))
+        {
             if !self.media_cfg().artwork_sidecar_read {
                 return Err(MonarrError::Policy(
                     "local sidecar artwork reading is disabled".into(),
@@ -2365,7 +2379,8 @@ impl MediaManager {
                 .unwrap_or_default();
             for dir in item_media_dirs(&item, &files) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
-                    if selector != "sidecar" && selector != sidecar_selector(&sc.to_string_lossy()) {
+                    if selector != "sidecar" && selector != sidecar_selector(&sc.to_string_lossy())
+                    {
                         continue;
                     }
                     validate_path_within_roots(&sc, &[dir])?;
@@ -4271,13 +4286,11 @@ mod tests {
             assert_eq!(res["kind"], kind.as_str());
             assert!(
                 res["candidates"].as_array().unwrap().is_empty(),
-                "expected no TV/movie provider candidates for {:?}",
-                kind
+                "expected no TV/movie provider candidates for {kind:?}"
             );
             assert!(
                 res["note"].as_str().is_some_and(|s| !s.is_empty()),
-                "expected explanatory note for {:?}",
-                kind
+                "expected explanatory note for {kind:?}"
             );
         }
 

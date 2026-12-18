@@ -655,12 +655,10 @@ pub fn score_breakdown(value: Value) -> AnyView {
         }
     };
 
-    let mut left_badges = vec![
-        status_badge(
-            if accepted { "ok" } else { "danger" },
-            if accepted { "Accepted" } else { "Rejected" }.to_string(),
-        ),
-    ];
+    let mut left_badges = vec![status_badge(
+        if accepted { "ok" } else { "danger" },
+        if accepted { "Accepted" } else { "Rejected" }.to_string(),
+    )];
     if accepted {
         left_badges.push(if meets_cutoff {
             badge_icon("ok", "Meets upgrade cutoff".to_string(), IconKind::Check)
@@ -697,11 +695,32 @@ pub fn score_breakdown(value: Value) -> AnyView {
     if let Some(sim) = value.get("simulation") {
         let name = s_field(sim, &["profile"]);
         let kind = s_field(sim, &["kind"]).to_uppercase();
-        let action = if accepted {"accepts"} else {"skips"};
-        let quality = value.get("parsed").map(|v|s_field(v,&["resolution","quality"])).unwrap_or("");
-        let size = i_field(sim,&["size_bytes"]);
-        let size = if size>0 {format!("{:.2} GiB",size as f64/1_073_741_824.)} else {"size unknown".to_string()};
-        sections.insert(0, dom::div_t("sensitive-text",format!("{kind} profile {name} ({}) {action} {}.",s_field(sim,&["source"]),if quality.is_empty() {"this release"} else {quality})));
+        let action = if accepted { "accepts" } else { "skips" };
+        let quality = value
+            .get("parsed")
+            .map(|v| s_field(v, &["resolution", "quality"]))
+            .unwrap_or("");
+        let size = i_field(sim, &["size_bytes"]);
+        let size = if size > 0 {
+            format!("{:.2} GiB", size as f64 / 1_073_741_824.)
+        } else {
+            "size unknown".to_string()
+        };
+        sections.insert(
+            0,
+            dom::div_t(
+                "sensitive-text",
+                format!(
+                    "{kind} profile {name} ({}) {action} {}.",
+                    s_field(sim, &["source"]),
+                    if quality.is_empty() {
+                        "this release"
+                    } else {
+                        quality
+                    }
+                ),
+            ),
+        );
         sections.push(dom::div_t("overview-detail",format!("Simulation · {} min · {size} · 10 seeders and 10 peers · assumed available with no library or queue conflicts. No search or download.", i_field(sim,&["runtime_minutes"]))));
     }
 

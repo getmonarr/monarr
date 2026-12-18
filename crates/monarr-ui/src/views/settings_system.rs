@@ -1,6 +1,6 @@
 use crate::api::{
-    api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, f_field,
-    fmt_fixed1, i_field, s_field, short_iso_time, url_encode, window,
+    api_get, api_patch, api_post, arr_field, b_field, copy_to_clipboard, f_field, fmt_fixed1,
+    i_field, s_field, short_iso_time, url_encode, window,
 };
 use crate::components::dom::{self as d, IconKind};
 use crate::json_lite::{json, Value};
@@ -200,7 +200,7 @@ fn cfg_url_field(
     )
 }
 
-fn render_health_kpis(tel: &Value, readiness:&Value) -> AnyView {
+fn render_health_kpis(tel: &Value, readiness: &Value) -> AnyView {
     let loaded = !tel.is_null();
     let uptime = if loaded {
         fmt_uptime(i_field(tel, &["uptime_secs"]))
@@ -214,14 +214,21 @@ fn render_health_kpis(tel: &Value, readiness:&Value) -> AnyView {
         crate::api::fmt_pre("Since ", &(started))
     };
 
-    let sample=readiness.pointer("/memory/rss_bytes").and_then(Value::as_u64);
-    let rss_opt = sample.or_else(||tel.get("process_rss_bytes").and_then(Value::as_u64));
-    let rss_val=match rss_opt {
-        Some(b)=>super::readiness::resident(b),
-        None if loaded=>"Unavailable".into(),
-        None=>"—".into(),
+    let sample = readiness
+        .pointer("/memory/rss_bytes")
+        .and_then(Value::as_u64);
+    let rss_opt = sample.or_else(|| tel.get("process_rss_bytes").and_then(Value::as_u64));
+    let rss_val = match rss_opt {
+        Some(b) => super::readiness::resident(b),
+        None if loaded => "Unavailable".into(),
+        None => "—".into(),
     };
-    let rss_detail=if sample.is_some() {"Latest readiness reading"}else{"Process resident memory"}.to_string();
+    let rss_detail = if sample.is_some() {
+        "Latest readiness reading"
+    } else {
+        "Process resident memory"
+    }
+    .to_string();
 
     let http = tel.get("http").unwrap_or(&Value::Null);
     let total_req = i_field(http, &["total_requests"]);
@@ -1248,8 +1255,10 @@ pub fn system_workspace() -> AnyView {
     d::el(
         "page-wrap",
         vec![
-            d::dyn_v_boxed(Box::new(move || render_health_kpis(&tel.get(),&readiness.get()))),
-            super::readiness::panel(app,true,readiness),
+            d::dyn_v_boxed(Box::new(move || {
+                render_health_kpis(&tel.get(), &readiness.get())
+            })),
+            super::readiness::panel(app, true, readiness),
             super::overview::event_viewer(app),
             render_mcp_card(app, cfg, mcp_tab, mcp_audit, audit_unavail),
             render_config_editor_card(app, cfg, form, cfg_saving, cfg_error),

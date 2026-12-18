@@ -465,10 +465,6 @@ pub async fn api_put(path: &str, body: Value) -> Result<Value, ApiError> {
     api_req("PUT", path, Some(body)).await
 }
 
-pub async fn api_delete(path: &str) -> Result<Value, ApiError> {
-    api_req("DELETE", path, None).await
-}
-
 #[inline(never)]
 pub fn spawn_mutation(
     app: crate::state::AppState,

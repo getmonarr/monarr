@@ -969,12 +969,15 @@ pub struct McpAgent {
 
 impl McpAgent {
     pub fn matches_token(&self, token: &str) -> bool {
-        let Some(raw) = token.strip_prefix("cap1.") else { return false };
+        let Some(raw) = token.strip_prefix("cap1.") else {
+            return false;
+        };
         if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
             return false;
         }
         let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
-        SecretString::new(hex::encode(digest.as_ref())) == SecretString::new(self.token_sha256.clone())
+        SecretString::new(hex::encode(digest.as_ref()))
+            == SecretString::new(self.token_sha256.clone())
     }
 }
 
@@ -2066,9 +2069,13 @@ impl GuardianConfig {
     }
 
     pub fn effective_withdrawal_repair(&self) -> bool {
-        self.auto_replace_unregistered && !self.auto_prune && self.prune_unregistered
-            && self.exhaustive_client_audit && self.enforce_hnr
-            && !self.dry_run && !self.lock_dry_run
+        self.auto_replace_unregistered
+            && !self.auto_prune
+            && self.prune_unregistered
+            && self.exhaustive_client_audit
+            && self.enforce_hnr
+            && !self.dry_run
+            && !self.lock_dry_run
             && self.max_unregistered_per_pass > 0
             && self.unregistered_grace_secs >= 900
             && self.default_delete_policy == DeletePolicy::SafeHardlink
@@ -5562,8 +5569,10 @@ movie_root = "/mnt/fast/movies"
         assert!(!patch_err.to_string().contains("secret-nzbget-pw"));
 
         for bad_default in ["", "   ", "sabnzbd", "nzbget", "sab-main"] {
-            let mut cfg = UsenetConfig::default();
-            cfg.default_instance = Some(bad_default.to_string());
+            let cfg = UsenetConfig {
+                default_instance: Some(bad_default.to_string()),
+                ..Default::default()
+            };
             let err = cfg
                 .validate_native_only()
                 .expect_err("non-native or empty default_instance must be rejected");

@@ -221,14 +221,24 @@ pub fn render_whitelist_badges(caps: &Value) -> Vec<AnyView> {
     let btn_ok = b_field(caps, &["btn_whitelisted"]);
     out.push(d::badge_icon(
         if btn_ok { "ok" } else { "warn" },
-        if btn_ok { "BTN version compatible" } else { "BTN Check" }.to_string(),
+        if btn_ok {
+            "BTN version compatible"
+        } else {
+            "BTN Check"
+        }
+        .to_string(),
         IconKind::Shield,
     ));
     if caps.get("ptp_whitelisted").is_some() {
         let ptp_ok = b_field(caps, &["ptp_whitelisted"]);
         out.push(d::badge_icon(
             if ptp_ok { "ok" } else { "warn" },
-            if ptp_ok { "PTP version compatible" } else { "PTP Check" }.to_string(),
+            if ptp_ok {
+                "PTP version compatible"
+            } else {
+                "PTP Check"
+            }
+            .to_string(),
             IconKind::Shield,
         ));
     }
@@ -951,8 +961,10 @@ pub fn render_path_verify_report(rep: &Value) -> AnyView {
         return d::empty();
     }
     let all_ok = b_field(rep, &["all_ok"]);
-    let tested = !arr_field(rep,&["items"]).is_empty()
-        && arr_field(rep,&["items"]).iter().all(|i| i["hardlink_ok"].as_bool() == Some(true));
+    let tested = !arr_field(rep, &["items"]).is_empty()
+        && arr_field(rep, &["items"])
+            .iter()
+            .all(|i| i["hardlink_ok"].as_bool() == Some(true));
     let def_sp = s_field(rep, &["default_save_path"]).to_string();
     let items = arr_field(rep, &["items"]);
     let mut kids = vec![d::el(
@@ -1161,36 +1173,46 @@ fn reload_cats_tags(
     );
 }
 
-#[inline(never)]
-fn armed_delete_item(
+#[derive(Clone, Copy)]
+struct ArmedCatsCtx {
     app: AppState,
-    armed: RwSignal<Option<String>>,
     busy: RwSignal<bool>,
     cats_cache: RwSignal<Vec<Value>>,
     tags: RwSignal<Vec<Value>>,
-    cid: &str,
+}
+
+struct ArmedDelSpec<'a> {
     prefix: &'static str,
-    name: &str,
+    name: &'a str,
     err_ctx: &'static str,
     ok_msg: &'static str,
+}
+
+#[inline(never)]
+fn armed_delete_item(
+    ctx: ArmedCatsCtx,
+    armed: RwSignal<Option<String>>,
+    cid: &str,
+    spec: ArmedDelSpec<'_>,
 ) {
-    if armed.get_untracked().as_deref() != Some(name) {
-        armed.set(Some(name.to_string()));
+    if armed.get_untracked().as_deref() != Some(spec.name) {
+        armed.set(Some(spec.name.to_string()));
         return;
     }
     armed.set(None);
-    let ep = crate::api::sbuf!(prefix, url_encode(name), inst_query(cid));
+    let ep = crate::api::sbuf!(spec.prefix, url_encode(spec.name), inst_query(cid));
     let id_r = cid.to_string();
+    let ok_msg = spec.ok_msg;
     spawn_req_cb(
-        app,
+        ctx.app,
         "DELETE",
         ep,
         None,
-        Some(busy),
-        err_ctx,
+        Some(ctx.busy),
+        spec.err_ctx,
         Box::new(move |_| {
-            app.toast("ok", ok_msg);
-            reload_cats_tags(app, &id_r, cats_cache, tags);
+            ctx.app.toast("ok", ok_msg);
+            reload_cats_tags(ctx.app, &id_r, ctx.cats_cache, ctx.tags);
         }),
     );
 }
@@ -1341,16 +1363,20 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                                         },
                                         move || {
                                             armed_delete_item(
-                                                app,
+                                                ArmedCatsCtx {
+                                                    app,
+                                                    busy,
+                                                    cats_cache,
+                                                    tags,
+                                                },
                                                 armed_del_cat,
-                                                busy,
-                                                cats_cache,
-                                                tags,
                                                 &cid_d,
-                                                "/api/v1/transfers/categories/",
-                                                &nm_d,
-                                                "Delete category failed",
-                                                "Category removed",
+                                                ArmedDelSpec {
+                                                    prefix: "/api/v1/transfers/categories/",
+                                                    name: &nm_d,
+                                                    err_ctx: "Delete category failed",
+                                                    ok_msg: "Category removed",
+                                                },
                                             );
                                         },
                                     ),
@@ -1387,16 +1413,20 @@ pub fn render_qbit_cats_drawer(app: AppState, cats_cache: RwSignal<Vec<Value>>) 
                         },
                         move || {
                             armed_delete_item(
-                                app,
+                                ArmedCatsCtx {
+                                    app,
+                                    busy,
+                                    cats_cache,
+                                    tags,
+                                },
                                 armed_del_tag,
-                                busy,
-                                cats_cache,
-                                tags,
                                 &cid_d,
-                                "/api/v1/transfers/tags/",
-                                &tg_d,
-                                "Delete tag failed",
-                                "Tag deleted",
+                                ArmedDelSpec {
+                                    prefix: "/api/v1/transfers/tags/",
+                                    name: &tg_d,
+                                    err_ctx: "Delete tag failed",
+                                    ok_msg: "Tag deleted",
+                                },
                             );
                         },
                     )
@@ -1845,17 +1875,15 @@ fn tuner_post(
         }
         payload["expected_patch"] = patch;
         payload["expected_current"] = preview["proposal"]["rollback_snapshot"].clone();
-    } else if matches!(action, "enable" | "rollback")
-        || (action == "set_dry_run" && dry_opt == Some(false))
-    {
-        if !crate::api::window()
+    } else if (matches!(action, "enable" | "rollback")
+        || (action == "set_dry_run" && dry_opt == Some(false)))
+        && !crate::api::window()
             .confirm_with_message(
                 "Change the tuner for this client? Live mode can change speed and resource limits.",
             )
             .unwrap_or(false)
-        {
-            return;
-        }
+    {
+        return;
     }
     sigs.disarm();
     let client = id.to_string();
@@ -1927,16 +1955,25 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                             "Running...",
                             sigs.busy,
                             Box::new(move || {
-                                if sigs.busy.get_untracked() || !sigs.current(&id_exec)
-                                    || sigs.review.get_untracked() != sigs.context(&id_exec, &act_exec)
-                                    || sigs.ops_armed.get_untracked().as_deref() != Some(act_exec.as_str()) {
+                                if sigs.busy.get_untracked()
+                                    || !sigs.current(&id_exec)
+                                    || sigs.review.get_untracked()
+                                        != sigs.context(&id_exec, &act_exec)
+                                    || sigs.ops_armed.get_untracked().as_deref()
+                                        != Some(act_exec.as_str())
+                                {
                                     sigs.disarm();
-                                    app.toast("warn", "Maintenance settings changed. Preview again.");
+                                    app.toast(
+                                        "warn",
+                                        "Maintenance settings changed. Preview again.",
+                                    );
                                     return;
                                 }
                                 let id_re = id_exec.clone();
                                 sigs.ops_armed.set(None);
-                                if act_exec != "tuner_apply" { sigs.disarm(); }
+                                if act_exec != "tuner_apply" {
+                                    sigs.disarm();
+                                }
                                 match act_exec.as_str() {
                                     "stop" | "upgrade" | "rollback" => managed_post(
                                         app,
@@ -1978,7 +2015,9 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
                                             Some(sigs.busy),
                                             "API key rotation failed",
                                             Box::new(move |v| {
-                                                if !sigs.current(&id_re) { return; }
+                                                if !sigs.current(&id_re) {
+                                                    return;
+                                                }
                                                 let _ = sigs.rotate_rep.try_set(v);
                                                 app.toast(
                                                     "ok",
@@ -2231,7 +2270,7 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
             ),
         ],
     ));
-    let local = matches!(mode_s,"managed" | "embedded");
+    let local = matches!(mode_s, "managed" | "embedded");
     if local {
         out.push(d::el("subbox stack g-8", mg_kids));
     } else {
@@ -2434,105 +2473,112 @@ fn render_qbit_ops_tab(app: AppState, id: String, sigs: OpsSignals) -> Vec<AnyVi
     };
     let id_ta = id.clone();
     if tv.is_null() || tv.get("load_error").is_some() {
-        out.push(d::div_t("field-hint", if tv.is_null() { "Checking tuner…" } else { "Tuner unavailable" }.into()));
+        out.push(d::div_t(
+            "field-hint",
+            if tv.is_null() {
+                "Checking tuner…"
+            } else {
+                "Tuner unavailable"
+            }
+            .into(),
+        ));
     } else {
-    out.push(d::el(
-        "subbox stack g-8",
-        vec![
-            d::el(
-                "row",
-                vec![
-                    d::strong_t("Adaptive speed tuner".to_string()),
-                    d::el(
-                        "flex g-4",
-                        vec![
-                            d::status_badge(
-                                if t_en { "ok" } else { "info" },
-                                if t_en { "Enabled" } else { "Disabled" }.to_string(),
-                            ),
-                            d::status_badge(
-                                if t_dry { "accent" } else { "warn" },
-                                if t_dry {
-                                    "Dry-Run Advisory"
-                                } else {
-                                    "Live Apply"
-                                }
-                                .to_string(),
-                            ),
-                        ],
-                    ),
-                ],
-            ),
-            d::kv_grid(vec![
-                (
-                    "Trials (Kept / Rollback)",
-                    crate::api::sbuf!(tot_tr, " (", kept_tr, " / ", rb_tr, ")"),
-                    "kv-val mono",
-                ),
-                ("Active Trial", active_summary, "kv-val mono"),
-                ("Last Evaluation", last_summary, "kv-val mono"),
-            ]),
-            d::el(
-                "flex wrap g-6",
-                vec![
-                    busy_btn(
-                        if t_en { "btn xs" } else { "btn xs primary" },
-                        if t_en { "Disable" } else { "Enable" },
-                        "...",
-                        sigs.busy,
-                        fire_tuner(
-                            if t_en { "disable" } else { "enable" },
-                            None,
-                            "Tuner state updated",
+        out.push(d::el(
+            "subbox stack g-8",
+            vec![
+                d::el(
+                    "row",
+                    vec![
+                        d::strong_t("Adaptive speed tuner".to_string()),
+                        d::el(
+                            "flex g-4",
+                            vec![
+                                d::status_badge(
+                                    if t_en { "ok" } else { "info" },
+                                    if t_en { "Enabled" } else { "Disabled" }.to_string(),
+                                ),
+                                d::status_badge(
+                                    if t_dry { "accent" } else { "warn" },
+                                    if t_dry {
+                                        "Dry-Run Advisory"
+                                    } else {
+                                        "Live Apply"
+                                    }
+                                    .to_string(),
+                                ),
+                            ],
                         ),
+                    ],
+                ),
+                d::kv_grid(vec![
+                    (
+                        "Trials (Kept / Rollback)",
+                        crate::api::sbuf!(tot_tr, " (", kept_tr, " / ", rb_tr, ")"),
+                        "kv-val mono",
                     ),
-                    busy_btn(
-                        "btn xs",
-                        if t_dry {
-                            "Switch to Live Mode"
-                        } else {
-                            "Switch to Dry-Run"
-                        },
-                        "...",
-                        sigs.busy,
-                        fire_tuner("set_dry_run", Some(!t_dry), "Tuner dry-run mode updated"),
-                    ),
-                    busy_btn(
-                        "btn xs",
-                        "Step Proposal",
-                        "...",
-                        sigs.busy,
-                        fire_tuner("step", Some(true), "Tuner stepped"),
-                    ),
-                    busy_btn(
-                        "btn xs warning",
-                        "Apply (2-Phase)",
-                        "...",
-                        sigs.busy,
-                        Box::new(move || {
-                            post_ops_dry_run(
-                                app,
-                                &id_ta,
-                                "/tuner",
-                                json!({ "action": "apply", "dry_run": true }),
-                                "Tuner preview failed",
-                                "tuner_apply",
-                                sigs,
-                            );
-                        }),
-                    ),
-                    busy_btn(
-                        "btn xs danger",
-                        "Rollback",
-                        "...",
-                        sigs.busy,
-                        fire_tuner("rollback", None, "Tuner rolled back"),
-                    ),
-                ],
-            ),
-        ],
-    ));
-
+                    ("Active Trial", active_summary, "kv-val mono"),
+                    ("Last Evaluation", last_summary, "kv-val mono"),
+                ]),
+                d::el(
+                    "flex wrap g-6",
+                    vec![
+                        busy_btn(
+                            if t_en { "btn xs" } else { "btn xs primary" },
+                            if t_en { "Disable" } else { "Enable" },
+                            "...",
+                            sigs.busy,
+                            fire_tuner(
+                                if t_en { "disable" } else { "enable" },
+                                None,
+                                "Tuner state updated",
+                            ),
+                        ),
+                        busy_btn(
+                            "btn xs",
+                            if t_dry {
+                                "Switch to Live Mode"
+                            } else {
+                                "Switch to Dry-Run"
+                            },
+                            "...",
+                            sigs.busy,
+                            fire_tuner("set_dry_run", Some(!t_dry), "Tuner dry-run mode updated"),
+                        ),
+                        busy_btn(
+                            "btn xs",
+                            "Step Proposal",
+                            "...",
+                            sigs.busy,
+                            fire_tuner("step", Some(true), "Tuner stepped"),
+                        ),
+                        busy_btn(
+                            "btn xs warning",
+                            "Apply (2-Phase)",
+                            "...",
+                            sigs.busy,
+                            Box::new(move || {
+                                post_ops_dry_run(
+                                    app,
+                                    &id_ta,
+                                    "/tuner",
+                                    json!({ "action": "apply", "dry_run": true }),
+                                    "Tuner preview failed",
+                                    "tuner_apply",
+                                    sigs,
+                                );
+                            }),
+                        ),
+                        busy_btn(
+                            "btn xs danger",
+                            "Rollback",
+                            "...",
+                            sigs.busy,
+                            fire_tuner("rollback", None, "Tuner rolled back"),
+                        ),
+                    ],
+                ),
+            ],
+        ));
     }
     // 4. Write-Only WebUI API Key Rotation (2-phase)
     let id_rk = id;
@@ -3708,12 +3754,16 @@ mod tests {
         let patch = json!({"listen_port": 4999});
         let review = json!({"ok":true,"dry_run":true,"instance_id":"primary",
             "expected_current":{"listen_port":4200},"patch":patch.clone()});
-        assert!(super::reviewed_patch(&review,"primary",&patch));
-        assert!(!super::reviewed_patch(&review,"secondary",&patch));
-        assert!(!super::reviewed_patch(&review,"primary",&json!({"listen_port":5200})));
+        assert!(super::reviewed_patch(&review, "primary", &patch));
+        assert!(!super::reviewed_patch(&review, "secondary", &patch));
+        assert!(!super::reviewed_patch(
+            &review,
+            "primary",
+            &json!({"listen_port":5200})
+        ));
         let mut stale = review;
         stale["expected_current"] = json!({});
-        assert!(!super::reviewed_patch(&stale,"primary",&patch));
+        assert!(!super::reviewed_patch(&stale, "primary", &patch));
     }
 
     #[test]

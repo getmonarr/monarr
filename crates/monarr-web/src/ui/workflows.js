@@ -2385,6 +2385,9 @@ export async function openWorkflow(dataset = {}) {
     .workflow-modal .row { flex-wrap:wrap }
     .workflow-modal .field, .workflow-modal .field > *, .workflow-modal .badge,
     .workflow-modal .btn, .workflow-modal .seg-btn { min-width:0; max-width:100%; white-space:normal }
+    @media (max-width:900px), (pointer:coarse) {
+      .workflow-modal .btn, .workflow-modal .seg-btn { min-width:44px; min-height:44px }
+    }
     .workflow-modal .row.wrap > .field { flex:1 1 10rem }
     .workflow-modal .row.wrap > .field > :is(input,select) { width:100%; white-space:nowrap; text-overflow:ellipsis }
     .workflow-modal .modal-head button { flex:none }

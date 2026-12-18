@@ -1146,7 +1146,9 @@ impl UsenetEngine {
         expected: Option<Vec<compat::ProviderQuotaPolicy>>,
     ) -> Result<()> {
         self.ensure_jobs_loaded().await?;
-        self.inner.provider_quotas.replace_policies(policies, expected)?;
+        self.inner
+            .provider_quotas
+            .replace_policies(policies, expected)?;
         if let Some(db) = self.inner.db.read().await.clone() {
             self.inner.provider_quotas.save_policies(&db).await?;
         }

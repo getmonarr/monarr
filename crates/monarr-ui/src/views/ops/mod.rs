@@ -59,19 +59,21 @@ pub(super) fn manage_nav(app: AppState) -> AnyView {
         "Users & invites",
         Box::new(move || app.navigate(Route::Requests(crate::state::RequestsTab::Users))),
     ));
-    tab_btns.extend([
-        (OpsTab::Guardian, "Seeding protection"),
-        (OpsTab::Automation, "Automation"),
-        (OpsTab::Plex, "Plex"),
-    ]
-    .into_iter()
-    .map(|(t, lbl)| {
-        dom::subnav_tab(
-            Box::new(move || app.route.get() == Route::Ops(t)),
-            lbl,
-            Box::new(move || app.navigate(Route::Ops(t))),
-        )
-    }));
+    tab_btns.extend(
+        [
+            (OpsTab::Guardian, "Seeding protection"),
+            (OpsTab::Automation, "Automation"),
+            (OpsTab::Plex, "Plex"),
+        ]
+        .into_iter()
+        .map(|(t, lbl)| {
+            dom::subnav_tab(
+                Box::new(move || app.route.get() == Route::Ops(t)),
+                lbl,
+                Box::new(move || app.navigate(Route::Ops(t))),
+            )
+        }),
+    );
 
     tab_btns.push(k::show_if(
         Box::new(move || app.is_module_compiled("live-tv")),
@@ -153,11 +155,5 @@ pub fn OpsView(tab: Signal<OpsTab>) -> impl IntoView {
         }
     }));
 
-    k::div(
-        "",
-        vec![
-            manage_nav(app),
-            body,
-        ],
-    )
+    k::div("", vec![manage_nav(app), body])
 }

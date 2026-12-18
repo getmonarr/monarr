@@ -983,8 +983,7 @@ fn check_dependencies_conn(
                 | super::PostProcessJobStatus::Running
                 | super::PostProcessJobStatus::RetryWait => {
                     deferred_reasons.push(format!(
-                        "waiting on prerequisite job '{dep_id}' (status={})",
-                        raw_status
+                        "waiting on prerequisite job '{dep_id}' (status={raw_status})"
                     ));
                 }
                 super::PostProcessJobStatus::DeadLetter
@@ -1307,7 +1306,8 @@ pub(super) async fn preflight(
             ));
         }
 
-        let job_row: Option<(String, Option<String>, Option<String>, String, String)> = tx
+        type ClaimedJobRow = (String, Option<String>, Option<String>, String, String);
+        let job_row: Option<ClaimedJobRow> = tx
             .query_row(
                 "SELECT module_id, catalog_item_id, media_file_id, job_kind, detail_json
                  FROM postprocess_jobs

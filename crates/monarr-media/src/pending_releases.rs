@@ -1137,9 +1137,7 @@ mod tests {
     #[cfg(any(feature = "movies", feature = "tv"))]
     async fn apply_imported_profile_revision(
         db: &Database,
-        source: &'static str,
-        instance: &str,
-        revision: &str,
+        (source, instance, revision): (&'static str, &str, &str),
         kind: MediaKind,
         profile_name: &str,
         min_format_score: i32,
@@ -1340,9 +1338,7 @@ mod tests {
         .await?;
         apply_imported_profile_revision(
             &db,
-            "profilarr",
-            "movies",
-            "v1",
+            ("profilarr", "movies", "v1"),
             MediaKind::Movie,
             "Imported Films",
             0,
@@ -1409,9 +1405,7 @@ mod tests {
         *feed.lock().unwrap() = "<rss><channel></channel></rss>".into();
         apply_imported_profile_revision(
             &db,
-            "profilarr",
-            "movies",
-            "v2",
+            ("profilarr", "movies", "v2"),
             MediaKind::Movie,
             "Imported Films",
             0,
@@ -1703,9 +1697,7 @@ mod tests {
         *feed.lock().unwrap() = "<rss><channel></channel></rss>".into();
         apply_imported_profile_revision(
             &db,
-            "profilarr",
-            "movies",
-            "v3",
+            ("profilarr", "movies", "v3"),
             MediaKind::Movie,
             "Imported Films",
             500,
@@ -1896,9 +1888,7 @@ mod tests {
         .await?;
         apply_imported_profile_revision(
             &db,
-            "configarr",
-            "shows",
-            "v1",
+            ("configarr", "shows", "v1"),
             MediaKind::Tv,
             "Imported Series",
             0,
@@ -1990,9 +1980,7 @@ mod tests {
         *feed.lock().unwrap() = "<rss><channel></channel></rss>".into();
         apply_imported_profile_revision(
             &db,
-            "configarr",
-            "shows",
-            "v2",
+            ("configarr", "shows", "v2"),
             MediaKind::Tv,
             "Imported Series",
             0,
@@ -2320,9 +2308,7 @@ mod tests {
         .await?;
         apply_imported_profile_revision(
             &db,
-            "profilarr",
-            "movies",
-            "v1",
+            ("profilarr", "movies", "v1"),
             MediaKind::Movie,
             "Reval Films",
             0,
@@ -2383,9 +2369,7 @@ mod tests {
         *feed.lock().unwrap() = "<rss><channel></channel></rss>".into();
         apply_imported_profile_revision(
             &db,
-            "profilarr",
-            "movies",
-            "v2",
+            ("profilarr", "movies", "v2"),
             MediaKind::Movie,
             "Reval Films",
             0,
@@ -2447,9 +2431,7 @@ mod tests {
         // Rule change between preview and submission: raise IMAX score to +350 (v3).
         apply_imported_profile_revision(
             &db,
-            "profilarr",
-            "movies",
-            "v3",
+            ("profilarr", "movies", "v3"),
             MediaKind::Movie,
             "Reval Films",
             0,

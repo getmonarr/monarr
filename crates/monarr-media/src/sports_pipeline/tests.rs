@@ -104,7 +104,6 @@ impl TransferBackend for SportsReplayBackend {
                 verified_bytes: size,
                 progress: 1.0,
                 priority: TransferFilePriority::Normal,
-                ..Default::default()
             }],
             ..Default::default()
         };

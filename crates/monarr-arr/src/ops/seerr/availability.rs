@@ -226,7 +226,17 @@ mod tests {
         let updated_req = eng.get_request("req-approved").await.unwrap().unwrap();
         assert_eq!(updated_req.status, "available");
 
-        let rows: Vec<(String, String, String, String, String, i64, Option<String>, String)> = db
+        type AvailabilityEffectRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            String,
+        );
+        let rows: Vec<AvailabilityEffectRow> = db
             .with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(

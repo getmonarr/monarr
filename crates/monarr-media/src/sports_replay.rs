@@ -989,8 +989,7 @@ mod tests {
         // Held event (conflicting equal revision).
         let mut held_cal = cal.clone();
         let mut conflict = sample_event(&ev_id, "cat-2", "node-2", 1, SportsEventStatus::Completed);
-        conflict.revision.schedule.start_utc =
-            conflict.revision.schedule.start_utc + Duration::hours(1);
+        conflict.revision.schedule.start_utc += Duration::hours(1);
         let hold_plan = held_cal.plan_apply(&conflict, Utc::now()).unwrap();
         held_cal.apply_planned(hold_plan).unwrap();
         persist_calendar(&db, held_cal).await;

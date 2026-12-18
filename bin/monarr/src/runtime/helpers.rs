@@ -526,7 +526,9 @@ fn memory_kib(raw: &str, field: &str) -> Option<u64> {
     raw.lines().find_map(|line| {
         let mut words = line.strip_prefix(field)?.split_whitespace();
         let kib = words.next()?.parse::<u64>().ok()?;
-        (words.next()? == "kB").then(|| kib.checked_mul(1024)).flatten()
+        (words.next()? == "kB")
+            .then(|| kib.checked_mul(1024))
+            .flatten()
     })
 }
 
@@ -546,9 +548,18 @@ pub(super) fn readiness_memory() -> Value {
 
 pub(super) fn rss_check(rss_mib: Option<f64>) -> (&'static str, String) {
     let Some(v) = rss_mib.filter(|v| v.is_finite() && *v > 0.0) else {
-        return ("warn", "Process RSS unavailable. Check Linux /proc/self/status before handoff.".into());
+        return (
+            "warn",
+            "Process RSS unavailable. Check Linux /proc/self/status before handoff.".into(),
+        );
     };
-    let level = if v >= 180.0 { "block" } else if v >= 140.0 { "warn" } else { "ok" };
+    let level = if v >= 180.0 {
+        "block"
+    } else if v >= 140.0 {
+        "warn"
+    } else {
+        "ok"
+    };
     // Round down to avoid displaying the next threshold while the result is still below it.
     (level, format!("{:.1} MiB resident. Warning at 140 MiB, handoff blocked at 180 MiB. These are process targets, not container limits.", (v * 10.0).floor() / 10.0))
 }
@@ -558,7 +569,14 @@ fn readiness_memory_boundaries_and_missing_readings() {
     assert_eq!(memory_kib("VmRSS:  121 kB", "VmRSS:"), Some(121 * 1024));
     assert_eq!(memory_kib("VmRSS: 121 pages", "VmRSS:"), None);
     assert_eq!(rss_check(None).0, "warn");
-    for (v, level) in [(139.999,"ok"),(140.0,"warn"),(140.01,"warn"),(179.999,"warn"),(180.0,"block"),(180.01,"block")] {
+    for (v, level) in [
+        (139.999, "ok"),
+        (140.0, "warn"),
+        (140.01, "warn"),
+        (179.999, "warn"),
+        (180.0, "block"),
+        (180.01, "block"),
+    ] {
         assert_eq!(rss_check(Some(v)).0, level);
     }
     assert!(rss_check(Some(179.999)).1.starts_with("179.9"));
@@ -1611,7 +1629,9 @@ pub(super) fn runtime_secret_fallback(cfg: &MonarrConfig, key: &str) -> Option<S
             .iter()
             .find_map(|n| non_template_secret(n.nickserv_password.as_ref())),
         "email.password" => non_template_secret(cfg.email.password.as_ref()),
-        "email.muddlemail_provision_token" => non_template_secret(cfg.email.muddlemail_provision_token.as_ref()),
+        "email.muddlemail_provision_token" => {
+            non_template_secret(cfg.email.muddlemail_provision_token.as_ref())
+        }
         "racer.irc_bridge.password" => non_template_secret(cfg.racer.irc_bridge.password.as_ref()),
         "web.auth_token" => non_template_secret(cfg.web.auth_token.as_ref()),
         "web.usenet_compat.api_key" => non_template_secret(cfg.web.usenet_compat.api_key.as_ref()),

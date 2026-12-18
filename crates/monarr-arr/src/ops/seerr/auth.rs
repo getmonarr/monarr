@@ -4284,11 +4284,9 @@ mod tests {
         }
         let mut wins = 0usize;
         let mut winner_id = String::new();
-        for res in results {
-            if let Ok(Ok((u, _, _))) = res {
-                wins += 1;
-                winner_id = u.id;
-            }
+        for (u, _, _) in results.into_iter().flatten().flatten() {
+            wins += 1;
+            winner_id = u.id;
         }
         assert_eq!(
             wins, 1,

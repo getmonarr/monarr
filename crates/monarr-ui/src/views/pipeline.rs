@@ -35,9 +35,9 @@ mod grid;
 mod metrics;
 use metrics::{TransferRow, Verification};
 
+mod crossseed;
 pub(crate) mod inspection;
 mod usenet_retry;
-mod crossseed;
 
 // The JSON route allows 12 MiB including base64 expansion and metadata.
 const MAX_TORRENT_FILE_BYTES: usize = 9 * 1024 * 1024 - 64 * 1024;
@@ -721,7 +721,8 @@ fn fetch_transfers(app: AppState, feed: TransferFeed, force: bool) {
             // A speed-only refresh must not flash or discard a current badge.
             // The server changes the key when identity or eligibility changes.
             feed.rows.with_untracked(|old| {
-                let proofs: HashMap<_, _> = old.iter()
+                let proofs: HashMap<_, _> = old
+                    .iter()
                     .filter(|r| !r.badge_key.is_empty())
                     .map(|r| (r.badge_key.as_str(), r.verification))
                     .collect();
@@ -781,7 +782,12 @@ fn fetch_badges(feed: TransferFeed, scope: BadgeScope, force: bool) {
         path.into(),
         None,
         Box::new(move |res| {
-            if feed.badges.try_get_untracked().and_then(|s| s.pending[index]) != Some(seq) {
+            if feed
+                .badges
+                .try_get_untracked()
+                .and_then(|s| s.pending[index])
+                != Some(seq)
+            {
                 return;
             }
             if matches!(&res, Err(e) if matches!(e.status, 401 | 403)) {
@@ -838,7 +844,8 @@ fn refresh_inspector(
         None,
         Box::new(move |res| {
             if inspected_hash.try_get_untracked().flatten().as_deref() == Some(hash.as_str()) {
-                let _ = inspect_diag.try_set(res.unwrap_or_else(|_| json!({"cause":"unavailable"})));
+                let _ =
+                    inspect_diag.try_set(res.unwrap_or_else(|_| json!({"cause":"unavailable"})));
             }
         }),
     );
@@ -1381,33 +1388,38 @@ fn spawn_inspect_ep(
     );
 }
 
-#[inline(never)]
-fn batch_tag_btn(
+#[derive(Clone, Copy)]
+struct BatchTagCtx {
     app: AppState,
-    label: &'static str,
-    action: &'static str,
-    ok_msg: &'static str,
     batch_tag_in: RwSignal<String>,
     selected_hashes: Memo<Vec<String>>,
     batch_busy: RwSignal<bool>,
     instance_filter: RwSignal<String>,
+}
+
+#[inline(never)]
+fn batch_tag_btn(
+    ctx: BatchTagCtx,
+    label: &'static str,
+    action: &'static str,
+    ok_msg: &'static str,
 ) -> AnyView {
     k::btn_dis(
         "btn xs",
         label,
-        Box::new(move || batch_busy.get()),
+        Box::new(move || ctx.batch_busy.get()),
         "",
         Box::new(move || {
-            let tgs = split_csv(&batch_tag_in.get_untracked());
+            let tgs = split_csv(&ctx.batch_tag_in.get_untracked());
             if tgs.is_empty() {
-                app.toast("warn", "Enter tag(s)");
+                ctx.app.toast("warn", "Enter tag(s)");
                 return;
             }
             run_batch_action(
-                app,
-                selected_hashes,
-                batch_busy,
-                instance_filter,
+                ctx.app,
+                ctx.selected_hashes,
+                ctx.batch_busy,
+                ctx.instance_filter,
                 json!({ "action": action, "tags": tgs }),
                 ok_msg,
             );
@@ -1706,7 +1718,10 @@ fn render_transfer_state_cell(r: &TransferRow) -> AnyView {
 
 #[inline(never)]
 fn render_transfer_progress_cell(r: &TransferRow) -> AnyView {
-    let eta = r.eta().map(|secs| crate::api::sbuf!(" · ETA ", fmt_duration(secs))).unwrap_or_default();
+    let eta = r
+        .eta()
+        .map(|secs| crate::api::sbuf!(" · ETA ", fmt_duration(secs)))
+        .unwrap_or_default();
     let fill_cls = match transfer_bucket(&r.state, &r.client_state) {
         TransferBucket::Error => "progress-fill danger",
         TransferBucket::StalledDl => "progress-fill warn",
@@ -2241,8 +2256,16 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let batch_share_mode = hk::sig_str("");
     let viewport = || {
         let w = window();
-        let width = w.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(1024.);
-        let height = w.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(720.);
+        let width = w
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1024.);
+        let height = w
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(720.);
         (width <= 900., height)
     };
     let (small, height) = viewport();
@@ -2250,7 +2273,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
     let viewport_height = RwSignal::new(height);
     let resize = window_event_listener(leptos::ev::resize, move |_| {
         let (small, height) = viewport();
-        if small != cards.get_untracked() { cards.set(small); }
+        if small != cards.get_untracked() {
+            cards.set(small);
+        }
         viewport_height.set(height);
     });
     on_cleanup(move || resize.remove());
@@ -2427,7 +2452,10 @@ fn transfers_workspace(app: AppState) -> AnyView {
             if !ws_live || n % 6 == 0 {
                 fetch_transfers(app, feed, false);
             } else if transfers.with_untracked(|rows| {
-                rows.iter().any(|r| r.verification == Verification::Loading && BadgeScope::Owned.matches(&r.badge_key))
+                rows.iter().any(|r| {
+                    r.verification == Verification::Loading
+                        && BadgeScope::Owned.matches(&r.badge_key)
+                })
             }) {
                 // Coalesce newly completed live transfers on the visible poll.
                 fetch_badges(feed, BadgeScope::Owned, false);
@@ -2438,7 +2466,9 @@ fn transfers_workspace(app: AppState) -> AnyView {
             if n % 30 == 0 {
                 load_clients();
             }
-            if let Some(h) = inspected.filter(|_| inspect_data.with_untracked(|v| v.get("inspect_error").is_none())) {
+            if let Some(h) = inspected
+                .filter(|_| inspect_data.with_untracked(|v| v.get("inspect_error").is_none()))
+            {
                 refresh_inspector(h, inspected_hash, inspect_data, inspect_diag);
             }
         });
@@ -2541,14 +2571,20 @@ fn transfers_workspace(app: AppState) -> AnyView {
         calc_virtual_window(total, scroll_top.get(), table_vp, row_height(), 6)
     });
 
-    let queue_element = || window().document().and_then(|doc| {
-        doc.query_selector(".pipeline-transfers .vscroll-table").ok().flatten()
-    });
+    let queue_element = || {
+        window().document().and_then(|doc| {
+            doc.query_selector(".pipeline-transfers .vscroll-table")
+                .ok()
+                .flatten()
+        })
+    };
     // Filtering or sorting must rewind the DOM as well as the virtual window.
     k::effect(Box::new(move || {
         if scroll_top.get() == 0.0 {
             if let Some(table) = queue_element() {
-                if table.scroll_top() != 0 { table.set_scroll_top(0); }
+                if table.scroll_top() != 0 {
+                    table.set_scroll_top(0);
+                }
             }
         }
     }));
@@ -2556,7 +2592,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
     // Live speed changes can move a row between two keystrokes.
     let position = Memo::new(move |_| {
         focused_key.with(|key| {
-            key.as_ref().and_then(|k| filtered_rows.with(|rows| focused_position(rows, k)))
+            key.as_ref()
+                .and_then(|k| filtered_rows.with(|rows| focused_position(rows, k)))
         })
     });
     k::effect(Box::new(move || {
@@ -2570,7 +2607,11 @@ fn transfers_workspace(app: AppState) -> AnyView {
         let _ = viewport_height.get();
         let height = row_height() as i32;
         let top = (index as i32) * height;
-        let header = table.query_selector("thead").ok().flatten().map_or(0, |h| h.client_height());
+        let header = table
+            .query_selector("thead")
+            .ok()
+            .flatten()
+            .map_or(0, |h| h.client_height());
         let min = top + height + header - table.client_height();
         let offset = table.scroll_top().clamp(min.min(top), top);
         if table.scroll_top() != offset {
@@ -2730,7 +2771,8 @@ fn transfers_workspace(app: AppState) -> AnyView {
                             on:click=move |_| layout.filters().update(|v| *v = !*v)>
                             {sk::icon(IconKind::Menu, 16)} "Filters"
                         </button>
-                    }.into_any(),
+                    }
+                    .into_any(),
                     d::input_aria(
                         "search",
                         "queue-search",
@@ -2839,23 +2881,39 @@ fn transfers_workspace(app: AppState) -> AnyView {
         ),
     );
 
-    let fleet_summary = d::show_if(move || populated.get(), move || {
-        d::dyn_v(move || {
-            let (size, dl, ul) = transfers.with(|rows| {
-                rows.iter().fold((0u64, 0u64, 0u64), |(size, dl, ul), t| {
-                    (size.saturating_add(t.total_bytes), dl.saturating_add(t.dl), ul.saturating_add(t.ul))
-                })
-            });
-            d::el("queue-totals", vec![
-                d::span_t("queue-count", crate::api::sbuf!(
-                    filtered_rows.with(Vec::len), " of ", transfers.with(Vec::len), " shown"
-                )),
-                d::span_t("", crate::api::sbuf!(fmt_bytes(size), " total")),
-                d::span_t("queue-down", crate::api::sbuf!("↓ ", fmt_speed(dl))),
-                d::span_t("queue-up", crate::api::sbuf!("↑ ", fmt_speed(ul))),
-            ])
-        })
-    });
+    let fleet_summary = d::show_if(
+        move || populated.get(),
+        move || {
+            d::dyn_v(move || {
+                let (size, dl, ul) = transfers.with(|rows| {
+                    rows.iter().fold((0u64, 0u64, 0u64), |(size, dl, ul), t| {
+                        (
+                            size.saturating_add(t.total_bytes),
+                            dl.saturating_add(t.dl),
+                            ul.saturating_add(t.ul),
+                        )
+                    })
+                });
+                d::el(
+                    "queue-totals",
+                    vec![
+                        d::span_t(
+                            "queue-count",
+                            crate::api::sbuf!(
+                                filtered_rows.with(Vec::len),
+                                " of ",
+                                transfers.with(Vec::len),
+                                " shown"
+                            ),
+                        ),
+                        d::span_t("", crate::api::sbuf!(fmt_bytes(size), " total")),
+                        d::span_t("queue-down", crate::api::sbuf!("↓ ", fmt_speed(dl))),
+                        d::span_t("queue-up", crate::api::sbuf!("↑ ", fmt_speed(ul))),
+                    ],
+                )
+            })
+        },
+    );
     let sidebar = d::show_if(
         move || populated.get() && layout.filters().get(),
         move || filters.sidebar(transfers, scroll_top),
@@ -2869,30 +2927,57 @@ fn transfers_workspace(app: AppState) -> AnyView {
             }
         });
     }));
-    let visible = Memo::new(move |_| selection.with(|keys| {
-        if keys.is_empty() {
-            return Vec::new();
-        }
-        filtered_rows.with(|rows| visible_targets(rows, keys))
-    }));
-    let hidden = Memo::new(move |_| selection.with(BTreeSet::len).saturating_sub(visible.with(Vec::len)));
+    let visible = Memo::new(move |_| {
+        selection.with(|keys| {
+            if keys.is_empty() {
+                return Vec::new();
+            }
+            filtered_rows.with(|rows| visible_targets(rows, keys))
+        })
+    });
+    let hidden = Memo::new(move |_| {
+        selection
+            .with(BTreeSet::len)
+            .saturating_sub(visible.with(Vec::len))
+    });
     let selected_hashes = Memo::new(move |_| {
-        if hidden.get() == 0 { visible.get() } else { Vec::new() }
+        if hidden.get() == 0 {
+            visible.get()
+        } else {
+            Vec::new()
+        }
     });
     let review_selection = d::show_if(
         move || populated.get() && hidden.get() > 0,
-        move || d::el("batch-bar", vec![
-            d::dyn_v(move || d::span_t("queue-count", crate::api::sbuf!(
-                selection.with(BTreeSet::len), " selected · ", hidden.get(), " hidden by filters"
-            ))),
-            d::btn("btn", "Show all", clear_filters),
-            d::btn("btn", "Deselect hidden", move || {
-                filtered_rows.with_untracked(|rows| selection.update(|keys| {
-                    keys.retain(|key| focused_position(rows, key).is_some());
-                }));
-            }),
-            d::btn("btn", "Clear selection", move || selection.set(BTreeSet::new())),
-        ]),
+        move || {
+            d::el(
+                "batch-bar",
+                vec![
+                    d::dyn_v(move || {
+                        d::span_t(
+                            "queue-count",
+                            crate::api::sbuf!(
+                                selection.with(BTreeSet::len),
+                                " selected · ",
+                                hidden.get(),
+                                " hidden by filters"
+                            ),
+                        )
+                    }),
+                    d::btn("btn", "Show all", clear_filters),
+                    d::btn("btn", "Deselect hidden", move || {
+                        filtered_rows.with_untracked(|rows| {
+                            selection.update(|keys| {
+                                keys.retain(|key| focused_position(rows, key).is_some());
+                            })
+                        });
+                    }),
+                    d::btn("btn", "Clear selection", move || {
+                        selection.set(BTreeSet::new())
+                    }),
+                ],
+            )
+        },
     );
     let batch_bar = k::show_if(
         Box::new(move || populated.get() && !selected_hashes.with(|s| s.is_empty())),
@@ -2995,12 +3080,14 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                     "",
                                     Box::new(move || {
                                         let hashes = selected_hashes.get_untracked();
-                                        if hashes.is_empty() { return; }
+                                        if hashes.is_empty() {
+                                            return;
+                                        }
                                         let keys = selection.get_untracked();
                                         let map = row_by_key.get_untracked();
-                                        let any_priv = keys.iter().any(|key| {
-                                            map.get(key).is_some_and(|r| r.is_private)
-                                        });
+                                        let any_priv = keys
+                                            .iter()
+                                            .any(|key| map.get(key).is_some_and(|r| r.is_private));
                                         let single = keys.first().and_then(|key| map.get(key));
                                         let label = if hashes.len() == 1 {
                                             single
@@ -3013,9 +3100,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                             )
                                         };
                                         let tracker = if hashes.len() == 1 {
-                                            single
-                                                .map(|r| r.tracker.clone())
-                                                .unwrap_or_default()
+                                            single.map(|r| r.tracker.clone()).unwrap_or_default()
                                         } else {
                                             "Multiple trackers".to_string()
                                         };
@@ -3071,24 +3156,28 @@ fn transfers_workspace(app: AppState) -> AnyView {
                                 ),
                                 d::input_sig("text", "input-sm", "Tag(s) comma-sep", batch_tag_in),
                                 batch_tag_btn(
-                                    app,
+                                    BatchTagCtx {
+                                        app,
+                                        batch_tag_in,
+                                        selected_hashes,
+                                        batch_busy,
+                                        instance_filter,
+                                    },
                                     "+Tag",
                                     "add_tags",
                                     "Tags added",
-                                    batch_tag_in,
-                                    selected_hashes,
-                                    batch_busy,
-                                    instance_filter,
                                 ),
                                 batch_tag_btn(
-                                    app,
+                                    BatchTagCtx {
+                                        app,
+                                        batch_tag_in,
+                                        selected_hashes,
+                                        batch_busy,
+                                        instance_filter,
+                                    },
                                     "-Tag",
                                     "remove_tags",
                                     "Tags removed",
-                                    batch_tag_in,
-                                    selected_hashes,
-                                    batch_busy,
-                                    instance_filter,
                                 ),
                             ],
                         ),
@@ -3372,10 +3461,16 @@ fn transfers_workspace(app: AppState) -> AnyView {
             toolbar,
             review_selection,
             batch_bar,
-            d::el("queue-workspace", vec![
-                sidebar,
-                d::el("queue-main", vec![table_section, queue.details(), fleet_summary]),
-            ]),
+            d::el(
+                "queue-workspace",
+                vec![
+                    sidebar,
+                    d::el(
+                        "queue-main",
+                        vec![table_section, queue.details(), fleet_summary],
+                    ),
+                ],
+            ),
             inspector_drawer,
             render_qbit_cats_drawer(app, qbit_categories),
             render_qbit_fleet_drawer(app),
@@ -3444,7 +3539,9 @@ fn transfer_inspector_drawer(
     {
         let h_fetch = hash.clone();
         k::effect(Box::new(move || {
-            if inspect_data.with(|v| v.get("info").is_none()) { return; }
+            if inspect_data.with(|v| v.get("info").is_none()) {
+                return;
+            }
             spawn_req_res(
                 "GET",
                 transfer_ep(&h_fetch, "/pieces"),
@@ -3603,12 +3700,31 @@ fn transfer_inspector_drawer(
         let cause = s_field(&diag, &["cause", "stall_cause"]);
         let (tone, hint, tab) = match cause {
             "" => ("banner info", "Checking transfer…", None),
-            "unavailable" => ("banner warn", "Diagnosis unavailable. Retrying automatically.", None),
-            "disk_full_auto_paused" => ("banner danger", "Check free space and write access before resuming.", Some(("Check save path", "limits"))),
-            "tracker_rejected" => ("banner danger", "Check the tracker response before retrying.", Some(("View trackers", "trackers"))),
-            "vpn_kill_switch_blocked" => ("banner danger", "Check VPN connectivity in the fleet console.", None),
-            "zero_peers" | "all_peers_choked" | "no_needed_pieces_available" =>
-                ("banner warn", "Check peer availability.", Some(("View peers", "peers"))),
+            "unavailable" => (
+                "banner warn",
+                "Diagnosis unavailable. Retrying automatically.",
+                None,
+            ),
+            "disk_full_auto_paused" => (
+                "banner danger",
+                "Check free space and write access before resuming.",
+                Some(("Check save path", "limits")),
+            ),
+            "tracker_rejected" => (
+                "banner danger",
+                "Check the tracker response before retrying.",
+                Some(("View trackers", "trackers")),
+            ),
+            "vpn_kill_switch_blocked" => (
+                "banner danger",
+                "Check VPN connectivity in the fleet console.",
+                None,
+            ),
+            "zero_peers" | "all_peers_choked" | "no_needed_pieces_available" => (
+                "banner warn",
+                "Check peer availability.",
+                Some(("View peers", "peers")),
+            ),
             "rate_limited" => ("banner info", "", Some(("Review limits", "limits"))),
             "healthy" => ("banner ok", "", None),
             "paused" | "queued" => ("banner info", "", None),
@@ -3629,7 +3745,13 @@ fn transfer_inspector_drawer(
         if let Some((label, target)) = tab {
             body.push(d::btn("btn", label, move || inspect_tab.set(target.into())));
         }
-        hk::div_role(tone, "", "status", "", vec![d::el("stack g-6 sensitive-text", body)])
+        hk::div_role(
+            tone,
+            "",
+            "status",
+            "",
+            vec![d::el("stack g-6 sensitive-text", body)],
+        )
     });
     let action_row = k::div(
         "flex wrap",
@@ -3657,11 +3779,22 @@ fn transfer_inspector_drawer(
             ),
             d::btn("btn sm", "Reannounce", move || {
                 spawn_inspect_ep(
-                    app, false, "/reannounce", json!({}), "Reannounce sent", "Reannounce failed",
-                    false, reannounce_hash.clone(), inspected_hash, inspect_data, inspect_diag,
+                    app,
+                    false,
+                    "/reannounce",
+                    json!({}),
+                    "Reannounce sent",
+                    "Reannounce failed",
+                    false,
+                    reannounce_hash.clone(),
+                    inspected_hash,
+                    inspect_data,
+                    inspect_diag,
                 );
             }),
-            d::btn("btn sm", "Fleet & VPN Console", move || app.qbit_drawer_open.set(true)),
+            d::btn("btn sm", "Fleet & VPN Console", move || {
+                app.qbit_drawer_open.set(true)
+            }),
             prio_btn("Top", "top"),
             prio_btn("▲", "increase"),
             prio_btn("▼", "decrease"),
@@ -4913,7 +5046,10 @@ fn transfer_inspector_drawer(
                 stack.push(k::div("kv-grid", kv_items));
                 let row = TransferRow::from_value(inf);
                 if !row.verification.description().is_empty() {
-                    stack.push(d::div_t("field-hint", row.verification.description().into()));
+                    stack.push(d::div_t(
+                        "field-hint",
+                        row.verification.description().into(),
+                    ));
                 }
                 let mut paths = vec![pk::kv_line(
                     "Save Path: ",
@@ -4966,13 +5102,7 @@ fn transfer_inspector_drawer(
                         crate::api::sbuf!(fmt_bytes(piece_sz), " / ", fmt_bytes(wasted)),
                     ));
                 }
-                push_kv_if(
-                    &mut paths,
-                    "Created By: ",
-                    "sensitive-text",
-                    "",
-                    created_by,
-                );
+                push_kv_if(&mut paths, "Created By: ", "sensitive-text", "", created_by);
                 push_kv_if(&mut paths, "Comment: ", "sensitive-text", "", comment);
                 stack.push(sk::el_s("subbox stack", "gap:6px;", paths));
                 stack.push(inline_action_bar(
@@ -5382,7 +5512,10 @@ fn run_yt_search(
     );
 }
 
-fn wanted_preview_search_attrs(cur_sub: &str, missing_kind: &str) -> Option<(&'static str, String)> {
+fn wanted_preview_search_attrs(
+    cur_sub: &str,
+    missing_kind: &str,
+) -> Option<(&'static str, String)> {
     match cur_sub {
         "missing" if missing_kind != "youtube" => {
             let kind = if missing_kind.is_empty() {
@@ -5425,9 +5558,9 @@ fn wanted_workspace(app: AppState) -> AnyView {
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
         let cur = sub.get();
-        let seq=wanted_seq.get_untracked().wrapping_add(1);
+        let seq = wanted_seq.get_untracked().wrapping_add(1);
         wanted_seq.set(seq);
-        if last_wanted.get_untracked()!=cur {
+        if last_wanted.get_untracked() != cur {
             rows.set(Vec::new());
             yt_target.set(None);
             last_wanted.set(cur.clone());
@@ -5446,7 +5579,11 @@ fn wanted_workspace(app: AppState) -> AnyView {
             ep.to_string(),
             None,
             Box::new(move |res| {
-                if wanted_seq.try_get_untracked()!=Some(seq) || sub.try_get_untracked()!=Some(cur) {return;}
+                if wanted_seq.try_get_untracked() != Some(seq)
+                    || sub.try_get_untracked() != Some(cur)
+                {
+                    return;
+                }
                 if let Ok(v) = res {
                     let list = if let Some(a) = v.as_array() {
                         a.clone()
@@ -5580,7 +5717,7 @@ fn wanted_workspace(app: AppState) -> AnyView {
         }
         let all_list = rows.get();
         let is_missing = cur_sub == "missing";
-        let can_search = is_missing || cur_sub=="cutoff";
+        let can_search = is_missing || cur_sub == "cutoff";
         let kind_f = missing_kind.get();
         let mut c_tv = 0usize;
         let mut c_mov = 0usize;
@@ -5691,7 +5828,11 @@ fn wanted_workspace(app: AppState) -> AnyView {
                     let mut act_kids = Vec::new();
                     if can_search && !id.is_empty() {
                         let id_s = id.clone();
-                        let t_s = if nid.is_some() && !det_base.is_empty() {format!("{title} › {det_base}")} else {title.clone()};
+                        let t_s = if nid.is_some() && !det_base.is_empty() {
+                            format!("{title} › {det_base}")
+                        } else {
+                            title.clone()
+                        };
                         let nid_s = nid.clone();
                         act_kids.push(k::btn(
                             if is_yt { "btn xs" } else { "btn xs primary" },
@@ -6443,7 +6584,15 @@ fn crossseed_outcome_badge(o: &Value) -> (&'static str, String) {
     if injected {
         ("ok", "Injected".to_string())
     } else if reason_lc.starts_with("dry_run:") {
-        ("info", if partial {"Partial preview"} else {"Preview"}.into())
+        (
+            "info",
+            if partial {
+                "Partial preview"
+            } else {
+                "Preview"
+            }
+            .into(),
+        )
     } else if verified {
         ("accent", "Verified".to_string())
     } else if matched_files > 0 && partial {
@@ -6475,7 +6624,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
     let upload_busy = hk::sig_bool(false);
     let upload_result = RwSignal::new(Option::<Value>::None);
     let explainer_open = hk::sig_bool(false);
-    crossseed::watch(app,status,cs_config,diag,search_busy);
+    crossseed::watch(app, status, cs_config, diag, search_busy);
 
     k::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
@@ -6493,9 +6642,16 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                 "toolbar-group",
                 vec![
                     d::btn_dyn(
-                        ||"btn sm",
-                        move || crossseed::disabled(status,cs_config,search_busy,false),
-                        move || if search_busy.get() {"Preview running…"} else {"Preview matches"}.into(),
+                        || "btn sm",
+                        move || crossseed::disabled(status, cs_config, search_busy, false),
+                        move || {
+                            if search_busy.get() {
+                                "Preview running…"
+                            } else {
+                                "Preview matches"
+                            }
+                            .into()
+                        },
                         move || {
                             if search_busy.get_untracked() {
                                 return;
@@ -6527,9 +6683,9 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                         },
                     ),
                     d::btn_dyn(
-                        ||"btn sm primary",
-                        move ||crossseed::disabled(status,cs_config,search_busy,true),
-                        ||"Search and add verified matches".into(),
+                        || "btn sm primary",
+                        move || crossseed::disabled(status, cs_config, search_busy, true),
+                        || "Search and add verified matches".into(),
                         move || {
                             app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
                                 title: "Search and add verified matches".to_string(),
@@ -6610,7 +6766,10 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                         k::div(
                             "row",
                             vec![
-                                k::span("explainer-banner-title", "How Cross-Seed Works".to_string()),
+                                k::span(
+                                    "explainer-banner-title",
+                                    "How Cross-Seed Works".to_string(),
+                                ),
                                 k::span(
                                     "explainer-banner-text",
                                     "Reuse verified files for other trackers".to_string(),
@@ -6627,7 +6786,9 @@ fn crossseed_workspace(app: AppState) -> AnyView {
     let kpi_section = k::dyn_v(Box::new(move || {
         let st = status.get();
         let d = diag.get();
-        if st.get("counts").is_none(){return d::empty();}
+        if st.get("counts").is_none() {
+            return d::empty();
+        }
         let counts = st.get("counts");
         let total_matched = counts
             .map(|c| i_field(c, &["total_matched"]))
@@ -6680,10 +6841,14 @@ fn crossseed_workspace(app: AppState) -> AnyView {
         let quota_deferred = cursor
             .map(|c| i_field(c, &["quota_deferred_targets"]).max(0) as u64)
             .unwrap_or(0);
-        let due=st.get("eligibility").unwrap_or(&Value::Null);
-        let next=|key:&str| {
-            let t=s_field(due,&[key]);
-            if t.is_empty() {"none cooling down".into()}else{format!("next cooldown ends {}",format_local_time_parts(t).1)}
+        let due = st.get("eligibility").unwrap_or(&Value::Null);
+        let next = |key: &str| {
+            let t = s_field(due, &[key]);
+            if t.is_empty() {
+                "none cooling down".into()
+            } else {
+                format!("next cooldown ends {}", format_local_time_parts(t).1)
+            }
         };
         let last_searched_raw = cursor
             .map(|c| s_field(c, &["last_searched_at"]))
@@ -6900,7 +7065,7 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                     } else {
                         "warn"
                     };
-                    let lbl = if verified && b_field(&res,&["partial_match"]) {
+                    let lbl = if verified && b_field(&res, &["partial_match"]) {
                         "Partial · readable pieces verified only".to_string()
                     } else if verified {
                         "Full match · pieces verified".to_string()
@@ -6934,15 +7099,49 @@ fn crossseed_workspace(app: AppState) -> AnyView {
             }),
         );
 
-        let rules = if cfg.get("dry_run").is_none() { d::div_t("banner warn","Automatic rules unavailable. Retry the settings load.".into()) } else {
-            let partial=if b_field(&cfg,&["allow_partial_match"]){
+        let rules = if cfg.get("dry_run").is_none() {
+            d::div_t(
+                "banner warn",
+                "Automatic rules unavailable. Retry the settings load.".into(),
+            )
+        } else {
+            let partial = if b_field(&cfg, &["allow_partial_match"]) {
                 format!("For unpadded v1 torrents, partial matches may miss up to {}. Strict trackers have additional limits. Only complete readable pieces can be verified. Partial additions remain paused.",fmt_bytes(i_field(&cfg,&["max_size_diff_bytes"]).max(0) as u64))
-            }else{"Partial matches are disabled.".into()};
-            d::el("card stack",vec![
-                sk::card_head("How automatic matches are handled",if cfg_dry {"Preview only · no links or client changes"} else {"Live · eligible matches can be linked and added to the client"},vec![]),
-                d::div_t("overview-detail",format!("{} · {} · {}. {partial}",if verify {"Verify pieces during preview and live checks"}else{"Verify pieces before live addition"},format_token_label(link_type),if paused {"Add paused"}else{"Client can resume after checks"})),
-                k::div("chip-bar",policy_chips),
-            ])
+            } else {
+                "Partial matches are disabled.".into()
+            };
+            d::el(
+                "card stack",
+                vec![
+                    sk::card_head(
+                        "How automatic matches are handled",
+                        if cfg_dry {
+                            "Preview only · no links or client changes"
+                        } else {
+                            "Live · eligible matches can be linked and added to the client"
+                        },
+                        vec![],
+                    ),
+                    d::div_t(
+                        "overview-detail",
+                        format!(
+                            "{} · {} · {}. {partial}",
+                            if verify {
+                                "Verify pieces during preview and live checks"
+                            } else {
+                                "Verify pieces before live addition"
+                            },
+                            format_token_label(link_type),
+                            if paused {
+                                "Add paused"
+                            } else {
+                                "Client can resume after checks"
+                            }
+                        ),
+                    ),
+                    k::div("chip-bar", policy_chips),
+                ],
+            )
         };
         d::el("stack",vec![rules,k::div(
             "card",
@@ -7200,13 +7399,13 @@ fn crossseed_workspace(app: AppState) -> AnyView {
                 "Find matching releases and review links before sharing existing files.",
                 d::empty(),
             ),
-            crossseed::cost(app,cs_config,status),
+            crossseed::cost(app, cs_config, status),
             toolbar,
-            crossseed::run_status(app,cs_config,status,search_busy),
+            crossseed::run_status(app, cs_config, status, search_busy),
             explainer,
             kpi_section,
             report_card,
-            crossseed::sources(status,cs_config),
+            crossseed::sources(status, cs_config),
             policy_card,
             recent_card,
             matches_card,

@@ -2069,7 +2069,7 @@ impl MonarrRuntime {
     #[cfg(all(feature = "collections", feature = "plex"))]
     pub(super) async fn cp_kometa_dry_run(&self, rule_ids: Option<Vec<String>>) -> Result<Value> {
         self.gate(ModuleId::Collections)?;
-        let mut preview=match self.plex.build_client() {
+        let mut preview = match self.plex.build_client() {
             Ok(_) => {
                 let tx = RuntimePlexCollectionTransport {
                     plex: self.plex.clone(),
@@ -2105,26 +2105,49 @@ impl MonarrRuntime {
             }
             Err(e) => return Err(e),
         };
-        let mut labels=std::collections::BTreeMap::new();
-        let plex=preview["plex_configured"]==true;
-        let items=self.db.list_catalog_items(None).await?;
-        let titles:std::collections::HashMap<_,_>=items.into_iter().filter(|i| !i.kind.is_restricted()).map(|i|(i.id,i.title)).collect();
-        let links:std::collections::HashMap<_,_>=self.db.list_plex_items(None).await?.into_iter()
-            .filter_map(|p|Some((p.rating_key,p.catalog_item_id?))).collect();
+        let mut labels = std::collections::BTreeMap::new();
+        let plex = preview["plex_configured"] == true;
+        let items = self.db.list_catalog_items(None).await?;
+        let titles: std::collections::HashMap<_, _> = items
+            .into_iter()
+            .filter(|i| !i.kind.is_restricted())
+            .map(|i| (i.id, i.title))
+            .collect();
+        let links: std::collections::HashMap<_, _> = self
+            .db
+            .list_plex_items(None)
+            .await?
+            .into_iter()
+            .filter_map(|p| Some((p.rating_key, p.catalog_item_id?)))
+            .collect();
         for diff in preview["diffs"].as_array().into_iter().flatten() {
-            for key in ["to_add","to_remove","unchanged","unmatched_in_plex"] {
-                for id in diff[key].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    let cid=if plex && key!="unmatched_in_plex" {links.get(id).map(String::as_str)}else{Some(id)};
-                    if let Some(title)=cid.and_then(|c|titles.get(c)){labels.insert(id.to_owned(),title.clone());}
+            for key in ["to_add", "to_remove", "unchanged", "unmatched_in_plex"] {
+                for id in diff[key]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let cid = if plex && key != "unmatched_in_plex" {
+                        links.get(id).map(String::as_str)
+                    } else {
+                        Some(id)
+                    };
+                    if let Some(title) = cid.and_then(|c| titles.get(c)) {
+                        labels.insert(id.to_owned(), title.clone());
+                    }
                 }
             }
         }
-        preview["title_labels"]=json!(labels);
-        if let Some([id])=rule_ids.as_deref() {
-            let rule=monarr_arr::postops::kometa::db::get_kometa_rule(&self.db,id).await?
-                .ok_or_else(||MonarrError::NotFound("Collection rule not found".into()))?;
-            let scope=json!([rule,preview["diffs"],preview["missing_candidates"]]);
-            preview["review_hash"]=json!(monarr_arr::postops::kometa::overlays::sha256_hex(scope.to_string().as_bytes()));
+        preview["title_labels"] = json!(labels);
+        if let Some([id]) = rule_ids.as_deref() {
+            let rule = monarr_arr::postops::kometa::db::get_kometa_rule(&self.db, id)
+                .await?
+                .ok_or_else(|| MonarrError::NotFound("Collection rule not found".into()))?;
+            let scope = json!([rule, preview["diffs"], preview["missing_candidates"]]);
+            preview["review_hash"] = json!(monarr_arr::postops::kometa::overlays::sha256_hex(
+                scope.to_string().as_bytes()
+            ));
         }
         Ok(preview)
     }
@@ -2132,29 +2155,50 @@ impl MonarrRuntime {
     #[cfg(all(feature = "collections", feature = "plex"))]
     pub(super) async fn cp_kometa_sync_plex(&self, req: Value) -> Result<Value> {
         self.gate(ModuleId::Collections)?;
-        let ids=req.get("rule_ids").cloned().map(serde_json::from_value::<Vec<String>>).transpose()
-            .map_err(|_|MonarrError::Parse("Invalid collection selection".into()))?;
-        if req.get("dry_run").and_then(Value::as_bool)!=Some(false) {
+        let ids = req
+            .get("rule_ids")
+            .cloned()
+            .map(serde_json::from_value::<Vec<String>>)
+            .transpose()
+            .map_err(|_| MonarrError::Parse("Invalid collection selection".into()))?;
+        if req.get("dry_run").and_then(Value::as_bool) != Some(false) {
             return self.cp_kometa_dry_run(ids).await;
         }
         self.ensure_mutations_allowed("kometa_sync_plex").await?;
-        let Some([id])=ids.as_deref() else {return Err(MonarrError::Policy("Review one collection rule before syncing.".into()));};
-        if req.get("section_key").is_some() || req.get("force_during_streams")==Some(&Value::Bool(true)) {
+        let Some([id]) = ids.as_deref() else {
+            return Err(MonarrError::Policy(
+                "Review one collection rule before syncing.".into(),
+            ));
+        };
+        if req.get("section_key").is_some()
+            || req.get("force_during_streams") == Some(&Value::Bool(true))
+        {
             return Err(MonarrError::Policy("Only the reviewed rule's sections can be synced. Playback protections remain active.".into()));
         }
-        let rule=monarr_arr::postops::kometa::db::get_kometa_rule(&self.db,id).await?
-            .filter(|r|r.enabled && r.rule_kind=="collection")
-            .ok_or_else(||MonarrError::Policy("Enable this collection before syncing.".into()))?;
+        let rule = monarr_arr::postops::kometa::db::get_kometa_rule(&self.db, id)
+            .await?
+            .filter(|r| r.enabled && r.rule_kind == "collection")
+            .ok_or_else(|| MonarrError::Policy("Enable this collection before syncing.".into()))?;
         monarr_arr::postops::kometa::rules::validate_rule(&rule)?;
-        let current=self.cp_kometa_dry_run(ids.clone()).await?;
-        if current["plex_configured"]!=true || current["diffs"].as_array().is_none_or(Vec::is_empty)
-            || current["review_hash"].as_str().is_none() || req["review_hash"]!=current["review_hash"]
-            || current["missing_candidates"].as_array().is_some_and(|a| !a.is_empty()) {
+        let current = self.cp_kometa_dry_run(ids.clone()).await?;
+        if current["plex_configured"] != true
+            || current["diffs"].as_array().is_none_or(Vec::is_empty)
+            || current["review_hash"].as_str().is_none()
+            || req["review_hash"] != current["review_hash"]
+            || current["missing_candidates"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
             return Err(MonarrError::Policy("No current Plex preview, the membership changed or this rule requests additional titles. Review it again before syncing.".into()));
         }
-        let tx = RuntimePlexCollectionTransport { plex: self.plex.clone() };
-        let rep = self.kometa.reconcile_rules_with_plex(&tx,ids.as_deref(),None,Some(false),false).await?;
-        serde_json::to_value(rep).map_err(|e|MonarrError::Internal(e.to_string()))
+        let tx = RuntimePlexCollectionTransport {
+            plex: self.plex.clone(),
+        };
+        let rep = self
+            .kometa
+            .reconcile_rules_with_plex(&tx, ids.as_deref(), None, Some(false), false)
+            .await?;
+        serde_json::to_value(rep).map_err(|e| MonarrError::Internal(e.to_string()))
     }
 
     #[cfg(all(feature = "collections", feature = "plex"))]
@@ -2164,110 +2208,256 @@ impl MonarrRuntime {
         req: Value,
     ) -> Result<Value> {
         self.gate(ModuleId::Collections)?;
-        use monarr_arr::postops::kometa::{db,overlays};
         use base64::Engine;
-        let original=req.get("__fetch_original").and_then(Value::as_bool)==Some(true);
-        let mut linked=self.db.list_plex_items(None).await?.into_iter().filter(|p|
-            p.catalog_item_id.as_deref()==Some(item_id) || (original && p.rating_key==item_id));
-        let pitem=linked.next().ok_or_else(||MonarrError::NotFound("No linked poster in Plex".into()))?;
-        if linked.next().is_some(){return Err(MonarrError::Policy("Multiple Plex links. Resolve the duplicate before changing artwork.".into()));}
-        let cid=pitem.catalog_item_id.as_deref().ok_or_else(||MonarrError::NotFound("No linked catalog title".into()))?;
-        let cat=self.db.get_catalog_item(cid).await?.filter(|c|!c.kind.is_restricted() && c.kind!=MediaKind::ChannelFeed)
-            .ok_or_else(||MonarrError::NotFound("No eligible poster".into()))?;
-        let backup=db::get_public_kometa_overlay_state(&self.db,&pitem.rating_key).await?;
-        let clean=if let Some(st)=&backup {
-            if st.catalog_item_id.as_deref()!=Some(cid) || st.plex_section_key!=pitem.section_key {
+        use monarr_arr::postops::kometa::{db, overlays};
+        let original = req.get("__fetch_original").and_then(Value::as_bool) == Some(true);
+        let mut linked = self
+            .db
+            .list_plex_items(None)
+            .await?
+            .into_iter()
+            .filter(|p| {
+                p.catalog_item_id.as_deref() == Some(item_id)
+                    || (original && p.rating_key == item_id)
+            });
+        let pitem = linked
+            .next()
+            .ok_or_else(|| MonarrError::NotFound("No linked poster in Plex".into()))?;
+        if linked.next().is_some() {
+            return Err(MonarrError::Policy(
+                "Multiple Plex links. Resolve the duplicate before changing artwork.".into(),
+            ));
+        }
+        let cid = pitem
+            .catalog_item_id
+            .as_deref()
+            .ok_or_else(|| MonarrError::NotFound("No linked catalog title".into()))?;
+        let cat = self
+            .db
+            .get_catalog_item(cid)
+            .await?
+            .filter(|c| !c.kind.is_restricted() && c.kind != MediaKind::ChannelFeed)
+            .ok_or_else(|| MonarrError::NotFound("No eligible poster".into()))?;
+        let backup = db::get_public_kometa_overlay_state(&self.db, &pitem.rating_key).await?;
+        let clean = if let Some(st) = &backup {
+            if st.catalog_item_id.as_deref() != Some(cid)
+                || st.plex_section_key != pitem.section_key
+            {
                 return Err(MonarrError::Policy("Backup identity changed".into()));
             }
-            let bytes=self.kometa.compositor().verified_original(st)?;
+            let bytes = self.kometa.compositor().verified_original(st)?;
             Some(bytes)
-        }else{None};
+        } else {
+            None
+        };
         if original {
-            let bytes=clean.ok_or_else(||MonarrError::NotFound("No verified backup".into()))?;
+            let bytes = clean.ok_or_else(|| MonarrError::NotFound("No verified backup".into()))?;
             return Ok(json!({"item_id":cid,"rating_key":pitem.rating_key,
                 "content_type":monarr_storage::artwork::validate_image_magic(&bytes),
                 "image_base64":base64::engine::general_purpose::STANDARD.encode(bytes)}));
         }
-        let style=overlays::selected_style(req.get("style").unwrap_or(&req))?;
-        let thumb=pitem.thumb_path.as_deref().ok_or_else(||MonarrError::NotFound("No current Plex poster".into()))?;
-        let (current,_)=self.plex.fetch_overlay_source_poster(thumb,style.canvas_width.clamp(400,1200),style.canvas_height.clamp(600,1800)).await?;
-        let before_ct=monarr_storage::artwork::validate_image_magic(&current).ok_or_else(||MonarrError::Parse("Unexpected poster image format".into()))?;
-        let before=base64::engine::general_purpose::STANDARD.encode(&current);
-        let source=clean.unwrap_or(current);
-        let media=db::load_item_mediainfo_map(&self.db).await?;
-        let details=media.get(cid);
-        let signals=overlays::OverlaySignals::from_item_and_mediainfo(&cat,details);
-        let badges:Vec<_>=signals.active_badges(&style).into_iter().map(|b|b.text).collect();
-        if badges.is_empty(){return Err(MonarrError::Policy("No matching metadata. Select other badges.".into()));}
-        let fingerprint=overlays::compute_applied_overlay_hash(&overlays::sha256_hex(&source),&signals,&style,details.and_then(|d|d.mediainfo_fingerprint.as_deref()));
-        let jpeg=self.kometa.compositor().preview_poster(&fingerprint,source,signals,style).await?;
-        Ok(json!({"item_id":cid,"title":cat.title,"rating_key":pitem.rating_key,"badges":badges,"review_hash":fingerprint,
+        let style = overlays::selected_style(req.get("style").unwrap_or(&req))?;
+        let thumb = pitem
+            .thumb_path
+            .as_deref()
+            .ok_or_else(|| MonarrError::NotFound("No current Plex poster".into()))?;
+        let (current, _) = self
+            .plex
+            .fetch_overlay_source_poster(
+                thumb,
+                style.canvas_width.clamp(400, 1200),
+                style.canvas_height.clamp(600, 1800),
+            )
+            .await?;
+        let before_ct = monarr_storage::artwork::validate_image_magic(&current)
+            .ok_or_else(|| MonarrError::Parse("Unexpected poster image format".into()))?;
+        let before = base64::engine::general_purpose::STANDARD.encode(&current);
+        let source = clean.unwrap_or(current);
+        let media = db::load_item_mediainfo_map(&self.db).await?;
+        let details = media.get(cid);
+        let signals = overlays::OverlaySignals::from_item_and_mediainfo(&cat, details);
+        let badges: Vec<_> = signals
+            .active_badges(&style)
+            .into_iter()
+            .map(|b| b.text)
+            .collect();
+        if badges.is_empty() {
+            return Err(MonarrError::Policy(
+                "No matching metadata. Select other badges.".into(),
+            ));
+        }
+        let fingerprint = overlays::compute_applied_overlay_hash(
+            &overlays::sha256_hex(&source),
+            &signals,
+            &style,
+            details.and_then(|d| d.mediainfo_fingerprint.as_deref()),
+        );
+        let jpeg = self
+            .kometa
+            .compositor()
+            .preview_poster(&fingerprint, source, signals, style)
+            .await?;
+        Ok(
+            json!({"item_id":cid,"title":cat.title,"rating_key":pitem.rating_key,"badges":badges,"review_hash":fingerprint,
             "backup_verified":backup.is_some(),"clean_content_type":before_ct,"clean_image_base64":before,
-            "content_type":"image/jpeg","jpeg_base64":base64::engine::general_purpose::STANDARD.encode(jpeg)}))
+            "content_type":"image/jpeg","jpeg_base64":base64::engine::general_purpose::STANDARD.encode(jpeg)}),
+        )
     }
 
     #[cfg(all(feature = "collections", feature = "plex"))]
     pub(super) async fn cp_kometa_overlay_apply(&self, req: Value) -> Result<Value> {
-        use monarr_arr::postops::kometa::{db,overlays};
+        use monarr_arr::postops::kometa::{db, overlays};
         self.gate(ModuleId::Collections)?;
-        let dry_run=req.get("dry_run").and_then(Value::as_bool)!=Some(false);
-        if !dry_run {self.ensure_mutations_allowed("kometa_overlay_apply").await?;}
-        let targets=req.get("reviewed").and_then(Value::as_array).filter(|v|!v.is_empty()&&v.len()<=100)
-            .ok_or_else(||MonarrError::Policy("Select and preview 1 to 100 posters.".into()))?;
-        if targets.len()>1 && req.get("bulk").and_then(Value::as_bool)!=Some(true){
-            return Err(MonarrError::Policy("Confirm bulk poster processing explicitly.".into()));
+        let dry_run = req.get("dry_run").and_then(Value::as_bool) != Some(false);
+        if !dry_run {
+            self.ensure_mutations_allowed("kometa_overlay_apply")
+                .await?;
         }
-        let tx=RuntimePlexCollectionTransport{plex:self.plex.clone()};
-        let media=db::load_item_mediainfo_map(&self.db).await?;
-        let mut seen=std::collections::HashSet::new();
-        let mut planned=Vec::new();
+        let targets = req
+            .get("reviewed")
+            .and_then(Value::as_array)
+            .filter(|v| !v.is_empty() && v.len() <= 100)
+            .ok_or_else(|| MonarrError::Policy("Select and preview 1 to 100 posters.".into()))?;
+        if targets.len() > 1 && req.get("bulk").and_then(Value::as_bool) != Some(true) {
+            return Err(MonarrError::Policy(
+                "Confirm bulk poster processing explicitly.".into(),
+            ));
+        }
+        let tx = RuntimePlexCollectionTransport {
+            plex: self.plex.clone(),
+        };
+        let media = db::load_item_mediainfo_map(&self.db).await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut planned = Vec::new();
         // Preflight the full selection before the first write. Never infer a larger scope.
         for target in targets {
-            let rk=target["rating_key"].as_str().ok_or_else(||MonarrError::Parse("Missing poster identity".into()))?;
-            let cid=target["item_id"].as_str().ok_or_else(||MonarrError::Parse("Missing catalog identity".into()))?;
-            if !seen.insert(rk) || req.get("item_id").is_some_and(|id|id!=cid || targets.len()!=1) || req.get("rating_key").is_some_and(|id|id!=rk || targets.len()!=1){
-                return Err(MonarrError::Policy("Duplicate or conflicting poster selection".into()));
+            let rk = target["rating_key"]
+                .as_str()
+                .ok_or_else(|| MonarrError::Parse("Missing poster identity".into()))?;
+            let cid = target["item_id"]
+                .as_str()
+                .ok_or_else(|| MonarrError::Parse("Missing catalog identity".into()))?;
+            if !seen.insert(rk)
+                || req
+                    .get("item_id")
+                    .is_some_and(|id| id != cid || targets.len() != 1)
+                || req
+                    .get("rating_key")
+                    .is_some_and(|id| id != rk || targets.len() != 1)
+            {
+                return Err(MonarrError::Policy(
+                    "Duplicate or conflicting poster selection".into(),
+                ));
             }
-            let hash=target["review_hash"].as_str().ok_or_else(||MonarrError::Parse("Preview this poster first.".into()))?;
-            let style=overlays::selected_style(&target["style"])?;
-            let item=self.db.get_catalog_item(cid).await?.filter(|c|!c.kind.is_restricted() && c.kind!=MediaKind::ChannelFeed)
-                .ok_or_else(||MonarrError::NotFound("Unknown or ineligible poster.".into()))?;
-            let plex=self.db.get_plex_item_by_rating_key(rk).await?.filter(|p|p.catalog_item_id.as_deref()==Some(cid))
-                .ok_or_else(||MonarrError::Policy("Plex link changed. Preview again.".into()))?;
-            let check=self.kometa.compositor().apply_overlay_for_item(&self.db,&tx,&plex,&item,media.get(cid),&style,true).await?;
-            if check.applied_hash!=hash {return Err(MonarrError::Policy("Poster or badge data changed. Preview again.".into()));}
-            planned.push((plex,item,style,hash,check));
+            let hash = target["review_hash"]
+                .as_str()
+                .ok_or_else(|| MonarrError::Parse("Preview this poster first.".into()))?;
+            let style = overlays::selected_style(&target["style"])?;
+            let item = self
+                .db
+                .get_catalog_item(cid)
+                .await?
+                .filter(|c| !c.kind.is_restricted() && c.kind != MediaKind::ChannelFeed)
+                .ok_or_else(|| MonarrError::NotFound("Unknown or ineligible poster.".into()))?;
+            let plex = self
+                .db
+                .get_plex_item_by_rating_key(rk)
+                .await?
+                .filter(|p| p.catalog_item_id.as_deref() == Some(cid))
+                .ok_or_else(|| MonarrError::Policy("Plex link changed. Preview again.".into()))?;
+            let check = self
+                .kometa
+                .compositor()
+                .apply_overlay_for_item(&self.db, &tx, &plex, &item, media.get(cid), &style, true)
+                .await?;
+            if check.applied_hash != hash {
+                return Err(MonarrError::Policy(
+                    "Poster or badge data changed. Preview again.".into(),
+                ));
+            }
+            planned.push((plex, item, style, hash, check));
         }
-        let mut results=Vec::new();
-        let mut failures=Vec::new();
-        for (plex,item,style,hash,check) in planned {
-            if dry_run {results.push(check);continue;}
-            match self.kometa.compositor().apply_reviewed_overlay(&self.db,&tx,&plex,&item,media.get(&item.id),&style,false,Some(hash)).await {
-                Ok(v)=>results.push(v),
-                Err(e)=>failures.push(json!({"item_id":item.id,"rating_key":plex.rating_key,"error":e.to_string()}))
+        let mut results = Vec::new();
+        let mut failures = Vec::new();
+        for (plex, item, style, hash, check) in planned {
+            if dry_run {
+                results.push(check);
+                continue;
+            }
+            match self
+                .kometa
+                .compositor()
+                .apply_reviewed_overlay(
+                    &self.db,
+                    &tx,
+                    &plex,
+                    &item,
+                    media.get(&item.id),
+                    &style,
+                    false,
+                    Some(hash),
+                )
+                .await
+            {
+                Ok(v) => results.push(v),
+                Err(e) => failures.push(
+                    json!({"item_id":item.id,"rating_key":plex.rating_key,"error":e.to_string()}),
+                ),
             }
         }
-        let applied=results.iter().filter(|r|r.uploaded).count();
-        let skipped=results.iter().filter(|r|r.skipped_unchanged).count();
-        let outcome=if dry_run {"preview"}else if failures.is_empty(){"complete"}else if applied>0 {"partial"}else{"failed"};
-        Ok(json!({"outcome":outcome,"dry_run":dry_run,"count":targets.len(),"applied":applied,"skipped":skipped,"results":results,"failures":failures}))
+        let applied = results.iter().filter(|r| r.uploaded).count();
+        let skipped = results.iter().filter(|r| r.skipped_unchanged).count();
+        let outcome = if dry_run {
+            "preview"
+        } else if failures.is_empty() {
+            "complete"
+        } else if applied > 0 {
+            "partial"
+        } else {
+            "failed"
+        };
+        Ok(
+            json!({"outcome":outcome,"dry_run":dry_run,"count":targets.len(),"applied":applied,"skipped":skipped,"results":results,"failures":failures}),
+        )
     }
 
     #[cfg(all(feature = "collections", feature = "plex"))]
     pub(super) async fn cp_kometa_overlay_reset(&self, item_id: Option<&str>) -> Result<Value> {
         self.gate(ModuleId::Collections)?;
-        self.ensure_mutations_allowed("kometa_overlay_reset").await?;
-        let rk=item_id.filter(|s|!s.is_empty()).ok_or_else(||MonarrError::Policy("Choose one verified backup to restore.".into()))?;
-        let st=monarr_arr::postops::kometa::db::get_public_kometa_overlay_state(&self.db,rk).await?
-            .filter(|st|st.applied_hash.is_some()).ok_or_else(||MonarrError::NotFound("Applied poster unavailable".into()))?;
-        let plex=self.db.get_plex_item_by_rating_key(rk).await?.ok_or_else(||MonarrError::NotFound("Linked poster missing".into()))?;
-        if st.catalog_item_id.is_none() || st.catalog_item_id!=plex.catalog_item_id || st.plex_section_key!=plex.section_key {
-            return Err(MonarrError::Policy("Backup no longer belongs to the selected title".into()));
+        self.ensure_mutations_allowed("kometa_overlay_reset")
+            .await?;
+        let rk = item_id
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| MonarrError::Policy("Choose one verified backup to restore.".into()))?;
+        let st = monarr_arr::postops::kometa::db::get_public_kometa_overlay_state(&self.db, rk)
+            .await?
+            .filter(|st| st.applied_hash.is_some())
+            .ok_or_else(|| MonarrError::NotFound("Applied poster unavailable".into()))?;
+        let plex = self
+            .db
+            .get_plex_item_by_rating_key(rk)
+            .await?
+            .ok_or_else(|| MonarrError::NotFound("Linked poster missing".into()))?;
+        if st.catalog_item_id.is_none()
+            || st.catalog_item_id != plex.catalog_item_id
+            || st.plex_section_key != plex.section_key
+        {
+            return Err(MonarrError::Policy(
+                "Backup no longer belongs to the selected title".into(),
+            ));
         }
         self.kometa.compositor().verified_original(&st)?;
-        let tx=RuntimePlexCollectionTransport{plex:self.plex.clone()};
-        let reverted=self.kometa.compositor().revert_overlay_for_item(&self.db,&tx,rk,false).await?;
-        if !reverted{return Err(MonarrError::Policy("No poster was restored.".into()));}
+        let tx = RuntimePlexCollectionTransport {
+            plex: self.plex.clone(),
+        };
+        let reverted = self
+            .kometa
+            .compositor()
+            .revert_overlay_for_item(&self.db, &tx, rk, false)
+            .await?;
+        if !reverted {
+            return Err(MonarrError::Policy("No poster was restored.".into()));
+        }
         Ok(json!({"rating_key":rk,"reverted":1}))
     }
 }
@@ -2695,7 +2885,10 @@ pub(super) fn build_discover_tmdb_endpoint(
             }
             if let Some(studio) = params.get("studio").and_then(Value::as_str) {
                 // TMDB uses a pipe for the union of production company credits.
-                if !studio.split('|').all(|id| id.parse::<u64>().is_ok_and(|n| n > 0)) {
+                if !studio
+                    .split('|')
+                    .all(|id| id.parse::<u64>().is_ok_and(|n| n > 0))
+                {
                     return Err(MonarrError::Parse("invalid studio id".into()));
                 }
                 q_pairs.push(("with_companies".to_string(), studio.to_string()));
@@ -4122,8 +4315,8 @@ mod plex_library_enrichment_tests {
             assert_eq!(mixed_stable, ordinary_stable);
             match (ordinary_art, mixed_art) {
                 (Some(Value::String(ord_url)), Some(Value::String(mix_url))) => {
-                    assert_valid_signed_artwork_url(&ordinary_cache, cid, &ord_url);
-                    assert_valid_signed_artwork_url(&mixed_cache, cid, &mix_url);
+                    assert_valid_signed_artwork_url(ordinary_cache, cid, &ord_url);
+                    assert_valid_signed_artwork_url(mixed_cache, cid, &mix_url);
                 }
                 (Some(Value::Null), Some(Value::Null)) => {}
                 (ord, mix) => panic!(

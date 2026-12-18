@@ -1608,60 +1608,7 @@ async fn movie_delete(
 /// Validate an absolute, canonical filesystem path (fail-closed):
 /// rejects empty strings, NUL/control bytes, relative paths, and any `..` traversal components.
 fn validate_canonical_abs_path(raw: &str, field: &str) -> std::result::Result<String, Response> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("'{field}' must not be empty"),
-        ));
-    }
-    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("'{field}' contains invalid control characters"),
-        ));
-    }
-    if trimmed.contains('\\') {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("'{field}' must use canonical POSIX path separators"),
-        ));
-    }
-    let path = Path::new(trimmed);
-    if !path.is_absolute() {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("'{field}' must be an absolute path"),
-        ));
-    }
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::ParentDir => {
-                return Err(json_err(
-                    StatusCode::BAD_REQUEST,
-                    format!("'{field}' must not contain parent directory traversal ('..')"),
-                ));
-            }
-            Component::CurDir => {}
-            Component::RootDir => normalized.push("/"),
-            Component::Normal(seg) => normalized.push(seg),
-            Component::Prefix(_) => {
-                return Err(json_err(
-                    StatusCode::BAD_REQUEST,
-                    format!("'{field}' contains unsupported path prefix"),
-                ));
-            }
-        }
-    }
-    let out = normalized.to_string_lossy().into_owned();
-    if out.is_empty() {
-        return Err(json_err(
-            StatusCode::BAD_REQUEST,
-            format!("'{field}' resolved to empty path"),
-        ));
-    }
-    Ok(out)
+    arr_compat::validate_canonical_abs_path(raw, field)
 }
 
 /// Validate a safe relative path (no traversal, no absolute prefix, no control characters).
@@ -11288,10 +11235,8 @@ async fn remote_path_mapping_delete_impl(
             slot.mappings
                 .iter()
                 .enumerate()
-                .filter_map(move |(ei, (r, l))| {
-                    ((si, ei) != (src_slot_idx, src_entry_idx))
-                        .then(|| remote_path_mapping_id(&slot.instance_id, r, l))
-                })
+                .filter(move |&(ei, _)| (si, ei) != (src_slot_idx, src_entry_idx))
+                .map(|(_, (r, l))| remote_path_mapping_id(&slot.instance_id, r, l))
         })
         .collect();
 
@@ -12723,7 +12668,7 @@ mod tests {
                 "name": req.get("name").cloned().unwrap_or_else(|| json!("Indexer")),
                 "kind": req.get("kind").cloned().unwrap_or_else(|| json!("torznab")),
                 "base_url": req.get("base_url").cloned().unwrap_or_else(|| json!("https://idx.example")),
-                "enabled": req.get("enabled").cloned().unwrap_or_else(|| json!(true)),
+                "enabled": req.get("enabled").cloned().unwrap_or(Value::Bool(true)),
                 "priority": req.get("priority").cloned().unwrap_or_else(|| json!(25))
             }))
         }
@@ -12737,7 +12682,7 @@ mod tests {
                 "name": "PTP",
                 "kind": "torznab",
                 "base_url": "https://ptp.example/api",
-                "enabled": patch.get("enabled").cloned().unwrap_or_else(|| json!(true)),
+                "enabled": patch.get("enabled").cloned().unwrap_or(Value::Bool(true)),
                 "priority": patch.get("priority").cloned().unwrap_or_else(|| json!(10))
             }))
         }
@@ -12803,7 +12748,7 @@ mod tests {
                 "monitored": body
                     .get("monitored")
                     .cloned()
-                    .unwrap_or_else(|| json!(true))
+                    .unwrap_or(Value::Bool(true))
             }))
         }
         async fn radarr_compat_exclusions_list(&self) -> Result<Value> {

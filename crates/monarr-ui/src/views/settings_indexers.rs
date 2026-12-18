@@ -2091,12 +2091,12 @@ fn render_indexer_modal(
 }
 
 fn evaluate_scorer_lab(
-    (title,kind,profile,size_gb): (String,String,String,String),
+    (title, kind, profile, size_gb): (String, String, String, String),
     busy: RwSignal<bool>,
     out: RwSignal<Value>,
     revision: RwSignal<u64>,
 ) {
-    revision.update(|n|*n+=1);
+    revision.update(|n| *n += 1);
     let epoch = revision.get_untracked();
     busy.set(false);
     out.set(Value::Null);
@@ -2115,7 +2115,7 @@ fn evaluate_scorer_lab(
         url.push_str(&crate::api::fmt_pre("&kind=", &(kind)));
     }
     if !size_gb.trim().is_empty() {
-        let bytes = (size_gb.trim().parse::<f64>().unwrap_or(0.)*1_073_741_824.).round();
+        let bytes = (size_gb.trim().parse::<f64>().unwrap_or(0.) * 1_073_741_824.).round();
         if !(1.0..u64::MAX as f64).contains(&bytes) {
             out.set(json!({"error":"Enter a positive size in GiB or leave the field blank."}));
             return;
@@ -2128,9 +2128,11 @@ fn evaluate_scorer_lab(
         url,
         None,
         Box::new(move |res| {
-            if revision.try_get_untracked()!=Some(epoch) {return;}
+            if revision.try_get_untracked() != Some(epoch) {
+                return;
+            }
             let _ = busy.try_set(false);
-            let _ = out.try_set(res.unwrap_or_else(|e|json!({"error":e.to_string()})));
+            let _ = out.try_set(res.unwrap_or_else(|e| json!({"error":e.to_string()})));
         }),
     );
 }
@@ -2148,11 +2150,18 @@ fn render_scorer_lab(
 
     let revision = RwSignal::new(0u64);
     let submitted = RwSignal::new(None);
-    let inputs = move || (lab_title.get(), lab_kind.get(), lab_profile.get(), lab_size_gb.get());
+    let inputs = move || {
+        (
+            lab_title.get(),
+            lab_kind.get(),
+            lab_profile.get(),
+            lab_size_gb.get(),
+        )
+    };
     let run_eval = move || {
         let data = untrack(inputs);
         submitted.set(Some(data.clone()));
-        evaluate_scorer_lab(data,lab_busy,lab_out,revision);
+        evaluate_scorer_lab(data, lab_busy, lab_out, revision);
     };
 
     let mut sample_chips = vec![d::span_t("field-hint", "Samples:".to_string())];
