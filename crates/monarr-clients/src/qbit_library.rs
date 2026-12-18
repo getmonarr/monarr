@@ -78,11 +78,11 @@ impl ManifestCache {
         self.slots.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    async fn read(
+    async fn read_once(
         self: &Arc<Self>,
         qb: &QbittorrentBackend,
         hashes: &[String],
-    ) -> Vec<TransferInfo> {
+    ) -> (Vec<TransferInfo>, bool) {
         let hashes: BTreeSet<_> = hashes
             .iter()
             .filter(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -124,22 +124,35 @@ impl ManifestCache {
 
         // Invalidation removes pending work and detaches all in-flight readers.
         // Recheck channel identity before using even a successful response.
+        let mut invalidated = false;
         let current = {
             let slots = self.slots();
             let now = Instant::now();
             readers
                 .into_iter()
                 .filter_map(|(hash, rx)| {
-                    if !slots.readers.get(&hash)?.same_channel(&rx) {
+                    if !slots
+                        .readers
+                        .get(&hash)
+                        .is_some_and(|r| r.same_channel(&rx))
+                    {
+                        invalidated = true;
                         return None;
                     }
                     let value = rx.borrow();
                     let (expires, row) = value.as_ref()?;
-                    (*expires > now).then(|| row.clone())
+                    if *expires <= now {
+                        invalidated = true;
+                        return None;
+                    }
+                    Some(row.clone())
                 })
                 .collect::<Vec<_>>()
         };
-        current.into_iter().map(|row| (*row).clone()).collect()
+        (
+            current.into_iter().map(|row| (*row).clone()).collect(),
+            invalidated,
+        )
     }
 
     async fn drain(self: Arc<Self>, qb: QbittorrentBackend, permit: OwnedSemaphorePermit) {
@@ -158,8 +171,9 @@ impl ManifestCache {
             let hashes = batch.iter().map(|(h, _)| h.clone()).collect::<Vec<_>>();
             // The deadline covers only this page's I/O, never the time spent
             // waiting for earlier pages of a large inventory to finish.
-            let Ok(Ok(rows)) =
-                tokio::time::timeout(Duration::from_secs(12), qb.library_manifests(&hashes)).await
+            // Allow the GET helper's one fresh-connection retry to finish.
+            let budget = super::QBIT_GET_REQUEST_TIMEOUT * 2 + Duration::from_secs(1);
+            let Ok(Ok(rows)) = tokio::time::timeout(budget, qb.library_manifests(&hashes)).await
             else {
                 continue;
             };
@@ -214,14 +228,26 @@ impl QbittorrentBackend {
     /// requests. The caller must still match the current transfer, owner and
     /// physical files. An absent or ambiguous manifest proves nothing.
     pub async fn badge_manifests(&self, hashes: &[String]) -> Vec<TransferInfo> {
-        self.library_inventory.badges.read(self, hashes).await
+        let cache = &self.library_inventory.badges;
+        let (rows, invalidated) = cache.read_once(self, hashes).await;
+        if invalidated {
+            // A new submission can detach the entire pending page. Rejoin
+            // the current channels once, discarding every earlier result.
+            // A malformed or empty reply alone never triggers this retry.
+            return cache.read_once(self, hashes).await.0;
+        }
+        rows
     }
 
     /// Historical transfers use independent capacity and a longer-lived file
     /// list. Check current row identity and physical evidence on every display.
     /// These snapshots cannot grant transfer ownership or authorize edits.
     pub async fn historical_manifests(&self, hashes: &[String]) -> Vec<TransferInfo> {
-        self.library_inventory.historical.read(self, hashes).await
+        self.library_inventory
+            .historical
+            .read_once(self, hashes)
+            .await
+            .0
     }
 
     /// Query all instances concurrently. An unavailable instance means that
@@ -365,6 +391,52 @@ mod tests {
         assert!(rows.iter().all(|r| r.files[0].index == 1));
         assert_eq!(qb.badge_manifests(&hashes).await.len(), 2);
         assert_eq!(*calls.lock().unwrap(), ["a".repeat(40), "b".repeat(64)]);
+    }
+
+    #[tokio::test]
+    async fn badge_page_rejoins_after_submission_without_reusing_revoked_files() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let qb = client(Router::new().route(
+            "/api/v2/torrents/info",
+            get({
+                let calls = calls.clone();
+                let started = started.clone();
+                let resume = resume.clone();
+                move |Query(q): Query<HashMap<String, String>>| {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let started = started.clone();
+                    let resume = resume.clone();
+                    async move {
+                        let mut rows = q["hashes"].split('|').map(manifest).collect::<Vec<_>>();
+                        if n == 0 {
+                            started.notify_one();
+                            resume.notified().await;
+                        } else {
+                            rows.pop();
+                            rows[0]["files"][0]["index"] = json!(5);
+                        }
+                        axum::Json(rows)
+                    }
+                }
+            }),
+        ))
+        .await;
+        let page = tokio::spawn({
+            let qb = qb.clone();
+            async move { qb.badge_manifests(&["a".repeat(40), "b".repeat(40)]).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        qb.invalidate_transfer_caches().await;
+        resume.notify_one();
+        let rows = page.await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].info_hash, "a".repeat(40));
+        assert_eq!(rows[0].files[0].index, 5);
     }
 
     #[tokio::test]
