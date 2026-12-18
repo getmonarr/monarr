@@ -2,6 +2,28 @@ use super::*;
 use columns::Layout;
 use metrics::cell_text;
 
+pub(super) fn sync_scroll_cue(table: &web_sys::Element) {
+    let Some(parent) = table.parent_element() else {
+        return;
+    };
+    let sw = table.scroll_width();
+    let cw = table.client_width();
+    let sl = table.scroll_left();
+    let has_x = sw > cw + 1;
+    let can_right = has_x && sl + cw < sw - 1;
+    let can_left = has_x && sl > 1;
+    let set_flag = |attr: &str, on: bool| {
+        if on {
+            let _ = parent.set_attribute(attr, "1");
+        } else {
+            let _ = parent.remove_attribute(attr);
+        }
+    };
+    set_flag("data-x-overflow", has_x);
+    set_flag("data-x-right", can_right);
+    set_flag("data-x-left", can_left);
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Queue {
     pub(super) app: AppState,
@@ -410,7 +432,15 @@ impl Queue {
         };
         view! {
             <div class="table-wrap vscroll-table" role="region" aria-label="Transfer queue" tabindex="0"
-                on:scroll=on_virtual_scroll(self.scroll)>
+                on:scroll=move |ev| {
+                    on_virtual_scroll(self.scroll)(ev.clone());
+                    if let Some(el) = ev
+                        .current_target()
+                        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                    {
+                        sync_scroll_cue(&el);
+                    }
+                }>
                 <table style:width=move || if layout.cards.get() { "100%".into() } else { layout.table_width() }
                     style:--queue-name-width=move || layout.name_width()
                     style:--queue-row=move || crate::api::sbuf!(vwin.get().row_h as i32, "px")>

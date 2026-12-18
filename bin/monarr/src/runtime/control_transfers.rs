@@ -2264,7 +2264,6 @@ impl MonarrRuntime {
                 "instance_id": qb.instance_id(),
                 "kind": kind_label,
                 "count": 0,
-                "restricted": true,
                 "entries": [],
             })
         };

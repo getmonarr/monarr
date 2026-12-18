@@ -1700,7 +1700,7 @@ fn render_transfer_name_cell(r: &TransferRow, multi_inst: bool) -> AnyView {
         "",
         vec![
             sk::el_s("flex", "gap:6px;min-width:0;", top),
-            k::div("flex transfer-meta", bot),
+            k::div("flex wrap transfer-meta", bot),
         ],
     )
 }
@@ -2266,16 +2266,18 @@ fn transfers_workspace(app: AppState) -> AnyView {
             .ok()
             .and_then(|v| v.as_f64())
             .unwrap_or(720.);
-        (width <= 900., height)
+        (width <= 900., width, height)
     };
-    let (small, height) = viewport();
+    let (small, width, height) = viewport();
     let cards = RwSignal::new(small);
+    let viewport_width = RwSignal::new(width);
     let viewport_height = RwSignal::new(height);
     let resize = window_event_listener(leptos::ev::resize, move |_| {
-        let (small, height) = viewport();
+        let (small, width, height) = viewport();
         if small != cards.get_untracked() {
             cards.set(small);
         }
+        viewport_width.set(width);
         viewport_height.set(height);
     });
     on_cleanup(move || resize.remove());
@@ -2718,6 +2720,23 @@ fn transfers_workspace(app: AppState) -> AnyView {
             && feed.read.get() == QueueRead::Ready
             && transfers.with(|rows| !rows.is_empty())
     });
+    // Keep the horizontal overflow scroll cue aligned with table width & layout changes.
+    k::effect(Box::new(move || {
+        let _w = viewport_width.get();
+        let _cards = cards.get();
+        let _sb = layout.sidebar.get();
+        let _cols = layout.visible.get();
+        let _tw = layout.table_width();
+        let _pop = populated.get();
+        let cb = Closure::once(move || {
+            if let Some(table) = queue_element() {
+                grid::sync_scroll_cue(&table);
+            }
+        });
+        let _ = window()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 0);
+        cb.forget();
+    }));
     let clear_filters = move || {
         search_raw.set(String::new());
         search_debounced.set(String::new());
@@ -2909,6 +2928,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
                         d::span_t("", crate::api::sbuf!(fmt_bytes(size), " total")),
                         d::span_t("queue-down", crate::api::sbuf!("↓ ", fmt_speed(dl))),
                         d::span_t("queue-up", crate::api::sbuf!("↑ ", fmt_speed(ul))),
+                        d::span_t("queue-scroll-hint", "Scroll ↔".to_string()),
                     ],
                 )
             })

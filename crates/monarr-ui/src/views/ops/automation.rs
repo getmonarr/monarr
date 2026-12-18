@@ -628,6 +628,18 @@ fn filter_jobs(all_jobs: &[Value], cur_filter: &str, q: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Returns `(racer_ok, retention_ok, policy_ok)` once `/api/v1/modules` has hydrated.
+fn automation_fetch_gates(modules: &[Value]) -> (bool, bool, bool) {
+    if modules.is_empty() {
+        return (false, false, false);
+    }
+    (
+        crate::state::module_active_in(modules, "racer"),
+        crate::state::module_active_in(modules, "retention"),
+        crate::state::module_active_in(modules, "policy-sync"),
+    )
+}
+
 pub fn automation_workspace() -> AnyView {
     let app = expect_context::<AppState>();
 
@@ -672,10 +684,8 @@ pub fn automation_workspace() -> AnyView {
     // Fetch racer, retention, and policy data
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
-        let mods_empty = app.modules.get().is_empty();
-        let racer_ok = mods_empty || app.module_active("racer");
-        let retention_ok = mods_empty || app.module_active("retention");
-        let policy_ok = mods_empty || app.module_active("policy-sync");
+        let (racer_ok, retention_ok, policy_ok) =
+            app.modules.with(|mods| automation_fetch_gates(mods));
 
         if racer_ok {
             spawn_req_res(
@@ -3713,4 +3723,48 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
             d::el("two-col", vec![left_card, right_card]),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::automation_fetch_gates;
+    use crate::json_lite::json;
+
+    #[test]
+    fn automation_fetch_gates_wait_for_modules_and_respect_active_status() {
+        // Cold load before /api/v1/modules resolves must not fire module-gated GETs.
+        assert_eq!(automation_fetch_gates(&[]), (false, false, false));
+
+        // Disabled modules stay gated off once /api/v1/modules resolves.
+        let all_disabled = vec![
+            json!({"id": "racer", "compiled": true, "state": "disabled"}),
+            json!({"id": "retention", "compiled": true, "state": "disabled"}),
+            json!({"id": "policy-sync", "compiled": true, "state": "disabled"}),
+        ];
+        assert_eq!(automation_fetch_gates(&all_disabled), (false, false, false));
+
+        // Enabled/active modules (including degraded with satisfied deps & snake_case IDs) fire.
+        let active = vec![
+            json!({"id": "racer", "compiled": true, "state": "running"}),
+            json!({"id": "retention", "compiled": true, "state": "degraded", "dependency_satisfied": true}),
+            json!({"id": "policy_sync", "compiled": true, "state": "running"}),
+        ];
+        assert_eq!(automation_fetch_gates(&active), (true, true, true));
+
+        // Unsatisfied dependencies, non-compiled, or failed states remain gated off.
+        let blocked = vec![
+            json!({"id": "racer", "compiled": true, "state": "running", "dependency_satisfied": false}),
+            json!({"id": "retention", "compiled": false, "state": "not_compiled"}),
+            json!({"id": "policy-sync", "compiled": true, "state": "failed"}),
+        ];
+        assert_eq!(automation_fetch_gates(&blocked), (false, false, false));
+
+        // Only racer active -> only racer fetches fire.
+        let racer_only = vec![
+            json!({"id": "racer", "compiled": true, "state": "running"}),
+            json!({"id": "retention", "compiled": true, "state": "disabled"}),
+            json!({"id": "policy-sync", "compiled": true, "state": "disabled"}),
+        ];
+        assert_eq!(automation_fetch_gates(&racer_only), (true, false, false));
+    }
 }

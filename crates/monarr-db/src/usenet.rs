@@ -571,6 +571,61 @@ impl Database {
         }).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn restore_usenet_checkpoint(
+        conn: &rusqlite::Connection,
+        instance: &str,
+        raw: &str,
+        holds: Option<&str>,
+        order: Option<&str>,
+        hash: &str,
+        generation: Option<&str>,
+        slot: Option<&str>,
+    ) -> Result<Value> {
+        let mut state: Value = serde_json::from_str(raw).map_err(db_err)?;
+        if instance == "usenet" {
+            // Keep the outer SELECT active for a consistent snapshot
+            // of the base, article rows and generation-owned controls.
+            article::restore(conn, &mut state, hash, generation)?;
+            let fields = state
+                .as_object_mut()
+                .ok_or_else(|| db_err("invalid Usenet checkpoint"))?;
+            fields.remove("group_slot");
+            if let Some(slot) = slot {
+                let slot = serde_json::from_str::<UsenetGroupSlot>(slot).map_err(db_err)?;
+                fields.insert(
+                    "group_slot".into(),
+                    serde_json::to_value(slot).map_err(db_err)?,
+                );
+            }
+            fields.remove("file_order");
+            if let Some(order) = order {
+                let indices = serde_json::from_str::<Vec<usize>>(order).map_err(db_err)?;
+                let count = fields
+                    .get("file_states")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                check_file_order(&indices, count)?;
+                fields.insert(
+                    "file_order".into(),
+                    serde_json::to_value(indices).map_err(db_err)?,
+                );
+            }
+        }
+        if let Some(holds) = holds {
+            for idx in serde_json::from_str::<Vec<usize>>(holds).map_err(db_err)? {
+                let file = state
+                    .get_mut("file_states")
+                    .and_then(Value::as_array_mut)
+                    .and_then(|files| files.get_mut(idx))
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| db_err("invalid Usenet file hold"))?;
+                file.insert("paused".into(), Value::Bool(true));
+            }
+        }
+        Ok(state)
+    }
+
     /// Native checks include journaled ranges. Counts and completion still
     /// describe the base until the engine has verified the bytes on disk.
     pub async fn usenet_checkpoints(&self, instance: &str) -> Result<Vec<Value>> {
@@ -587,37 +642,31 @@ impl Database {
                 Ok((row.get::<_,String>(0)?, row.get::<_,Option<String>>(1)?, row.get::<_,Option<String>>(2)?,
                     row.get::<_,String>(3)?, row.get::<_,Option<String>>(4)?, row.get::<_,Option<String>>(5)?))
             }).map_err(db_err)?;
-            rows.map(|row| {
+            let mut out = Vec::new();
+            for row in rows {
                 let (raw, holds, order, hash, generation, slot) = row.map_err(db_err)?;
-                let mut state: Value = serde_json::from_str(&raw).map_err(db_err)?;
-                if instance == "usenet" {
-                    // Keep the outer SELECT active for a consistent snapshot
-                    // of the base, article rows and generation-owned controls.
-                    article::restore(conn, &mut state, &hash, generation.as_deref())?;
-                    let fields = state.as_object_mut().ok_or_else(|| db_err("invalid Usenet checkpoint"))?;
-                    fields.remove("group_slot");
-                    if let Some(slot) = slot {
-                        let slot = serde_json::from_str::<UsenetGroupSlot>(&slot).map_err(db_err)?;
-                        fields.insert("group_slot".into(), serde_json::to_value(slot).map_err(db_err)?);
-                    }
-                    fields.remove("file_order");
-                    if let Some(order) = order {
-                        let indices = serde_json::from_str::<Vec<usize>>(&order).map_err(db_err)?;
-                        let count = fields.get("file_states").and_then(Value::as_array).map_or(0, Vec::len);
-                        check_file_order(&indices, count)?;
-                        fields.insert("file_order".into(), serde_json::to_value(indices).map_err(db_err)?);
-                    }
-                }
-                if let Some(holds) = holds {
-                    for idx in serde_json::from_str::<Vec<usize>>(&holds).map_err(db_err)? {
-                        let file = state.get_mut("file_states").and_then(Value::as_array_mut)
-                            .and_then(|files| files.get_mut(idx)).and_then(Value::as_object_mut)
-                            .ok_or_else(||db_err("invalid Usenet file hold"))?;
-                        file.insert("paused".into(),Value::Bool(true));
+                match Self::restore_usenet_checkpoint(
+                    conn,
+                    &instance,
+                    &raw,
+                    holds.as_deref(),
+                    order.as_deref(),
+                    &hash,
+                    generation.as_deref(),
+                    slot.as_deref(),
+                ) {
+                    Ok(state) => out.push(state),
+                    Err(err) => {
+                        tracing::warn!(
+                            instance = %instance,
+                            info_hash = %hash,
+                            error = %err,
+                            "ignoring corrupt Usenet checkpoint"
+                        );
                     }
                 }
-                Ok(state)
-            }).collect()
+            }
+            Ok(out)
         }).await
     }
 
@@ -2854,6 +2903,58 @@ mod tests {
                 .is_err());
         }
         assert_eq!(db.usenet_checkpoints("usenet").await?, before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usenet_checkpoints_skips_corrupt_rows_without_hiding_siblings() -> Result<()> {
+        let db = Database::open_in_memory()?;
+
+        let mut sibling_ext = sample();
+        sibling_ext.instance_id = "sab".into();
+        sibling_ext.id = "hash-sibling".into();
+        sibling_ext.info_hash = "hash-sibling".into();
+        let sibling_cp = json!({"driver":"sabnzbd","info":sibling_ext});
+        assert!(db.reserve_usenet_job(&sibling_ext, &sibling_cp).await?);
+
+        let mut corrupt_ext = sample();
+        corrupt_ext.instance_id = "sab".into();
+        corrupt_ext.id = "hash-corrupt".into();
+        corrupt_ext.info_hash = "hash-corrupt".into();
+        assert!(
+            db.reserve_usenet_job(&corrupt_ext, &json!({"driver":"sabnzbd"}))
+                .await?
+        );
+
+        let mut bad_hold_nat = sample();
+        bad_hold_nat.id = "hash-bad-hold".into();
+        bad_hold_nat.info_hash = "hash-bad-hold".into();
+        let bad_hold_cp = json!({"info":bad_hold_nat,"file_states":[{"finalized":false}]});
+        assert!(db.reserve_usenet_job(&bad_hold_nat, &bad_hold_cp).await?);
+
+        let mut good_nat = sample();
+        good_nat.id = "hash-good-nat".into();
+        good_nat.info_hash = "hash-good-nat".into();
+        let good_nat_cp = json!({"info":good_nat,"file_states":[{"finalized":false}]});
+        assert!(db.reserve_usenet_job(&good_nat, &good_nat_cp).await?);
+
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE usenet_jobs SET checkpoint='{not-json' WHERE info_hash='hash-corrupt'",
+                [],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE usenet_queue_ids SET paused_files='[99]' WHERE info_hash='hash-bad-hold'",
+                [],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await?;
+
+        assert_eq!(db.usenet_checkpoints("sab").await?, vec![sibling_cp]);
+        assert_eq!(db.usenet_checkpoints("usenet").await?, vec![good_nat_cp]);
         Ok(())
     }
 }

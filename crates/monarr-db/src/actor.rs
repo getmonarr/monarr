@@ -582,14 +582,20 @@ impl Database {
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         let receipts = collect_rows(&mut stmt, [], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+            ))
         })?;
         for (hash, root) in receipts {
-            if hash.trim().is_empty() || root.trim().is_empty() {
+            let Some(hash) = hash.filter(|h| !h.trim().is_empty()) else {
+                continue;
+            };
+            let Some(root) = root.filter(|p| !p.trim().is_empty()) else {
                 return Err(MonarrError::Database(
                     "invalid cross-seed protection receipt".into(),
                 ));
-            }
+            };
             raw.crossseed_rows.push((String::new(), hash, root, None));
         }
         Ok(())

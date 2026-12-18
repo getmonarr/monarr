@@ -28,6 +28,7 @@ const ON_DEMAND_ASSETS = [
   '/assets/world-fiber.bin',
 ];
 const PRIMARY_NAV_GLOBE_SELECTOR = 'aside[aria-label="Primary Navigation"] nav';
+const ACTIVITY_SUBNAV_SELECTOR = '.subnav-tabs';
 
 function classifyPath(pathname) {
   if (pathname === '/' || pathname === '/overview' || pathname === '/globe') {
@@ -380,7 +381,7 @@ async function collectFailureDebug(page) {
     debugState.route = classifyRouteFromUrl(page.url());
   } catch (_) {}
   try {
-    const allGlobeBtns = page.getByRole('button', { name: 'Swarm Globe' });
+    const allGlobeBtns = page.getByRole('button', { name: /Swarm [Gg]lobe/ });
     const total = await allGlobeBtns.count();
     let visible = 0;
     for (let i = 0; i < total; i++) {
@@ -393,8 +394,8 @@ async function collectFailureDebug(page) {
   } catch (_) {}
   try {
     debugState.navGlobeBtns = await page
-      .locator(PRIMARY_NAV_GLOBE_SELECTOR)
-      .getByRole('button', { name: 'Swarm Globe' })
+      .locator(ACTIVITY_SUBNAV_SELECTOR)
+      .getByRole('button', { name: 'Swarm globe' })
       .count();
   } catch (_) {}
   try {
@@ -1102,10 +1103,10 @@ if (process.argv.includes('--self-test')) {
       assert.equal(new URL(page.url()).pathname, '/overview', 'expected /overview initial route');
 
       stage = 'boot_overview_nav_ready';
-      const navGlobeBtn = page
+      const activityNavLink = page
         .locator(PRIMARY_NAV_GLOBE_SELECTOR)
-        .getByRole('button', { name: 'Swarm Globe' });
-      await navGlobeBtn.waitFor({ state: 'visible' });
+        .getByRole('link', { name: 'Activity' });
+      await activityNavLink.waitFor({ state: 'visible' });
 
       const missingCapabilities = new Set();
       let cdp = null;
@@ -1124,6 +1125,23 @@ if (process.argv.includes('--self-test')) {
       const postCloseMemories = [];
 
       stage = 'boot_overview_preload_check';
+      for (const asset of ON_DEMAND_ASSETS) {
+        assert.equal(
+          assetHits.has(asset),
+          false,
+          `on-demand asset requested before globe entry: ${asset}`
+        );
+      }
+
+      stage = 'activity_nav_click';
+      await activityNavLink.click();
+      await assertRoute(page, '/pipeline/transfers');
+      const navGlobeBtn = page
+        .locator(ACTIVITY_SUBNAV_SELECTOR)
+        .getByRole('button', { name: 'Swarm globe' });
+      await navGlobeBtn.waitFor({ state: 'visible' });
+
+      stage = 'activity_preload_check';
       for (const asset of ON_DEMAND_ASSETS) {
         assert.equal(
           assetHits.has(asset),
@@ -1263,7 +1281,7 @@ if (process.argv.includes('--self-test')) {
       await page.locator('#globe-exit-btn').click();
       await page.locator('#tab-globe').waitFor({ state: 'detached' });
       await navGlobeBtn.waitFor({ state: 'visible' });
-      await assertRoute(page, '/overview');
+      await assertRoute(page, '/pipeline/transfers');
       const firstExitRafWindow = await settleAndMeasureWindow(page, 2, RAF_MEASURE_WINDOW_MS);
       assert.ok(firstExitRafWindow, 'expected post-exit rAF observation window');
       postCloseRafWindows.push(firstExitRafWindow);
@@ -1300,7 +1318,7 @@ if (process.argv.includes('--self-test')) {
         await page.locator('#globe-exit-btn').click();
         await page.locator('#tab-globe').waitFor({ state: 'detached' });
         await navGlobeBtn.waitFor({ state: 'visible' });
-        await assertRoute(page, '/overview');
+        await assertRoute(page, '/pipeline/transfers');
 
         const closeRafWindow = await settleAndMeasureWindow(page, 2, RAF_MEASURE_WINDOW_MS);
         assert.ok(closeRafWindow, `expected post-close rAF observation window ${cycle + 1}`);

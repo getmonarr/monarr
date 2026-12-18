@@ -37,7 +37,7 @@ async fn operations_validate_each_signature_without_effects_or_claimed_identity(
             }
             input[key] = match field["type"].as_str().unwrap() {
                 "bool" => json!(false),
-                "u64" | "i64" | "i32" | "usize" | "f64" | "u8" => json!(1),
+                "u64" | "i64" | "i32" | "u32" | "usize" | "f64" | "u8" => json!(1),
                 "String" | "&str" => json!("fixture"),
                 "MediaKind" => json!("tv"),
                 "Value"

@@ -156,10 +156,17 @@ use monarr_core::MonarrEvent;
 use monarr_core::Result;
 use monarr_kernel::ControlPlane;
 use monarr_kernel::McpHttpBridge;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
-use tokio_util::sync::CancellationToken;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
+use tower::Layer as _;
 use tracing::info;
 use tracing::warn;
 
@@ -1259,19 +1266,272 @@ impl Module for WebServerModule {
             Some(cancel.child_token()),
         );
         info!(bind = %addr, "monarr web server listening");
-        if let Err(e) = axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            cancel.cancelled().await;
-        })
-        .await
-        {
+        if let Err(e) = serve_with_linger(listener, app, cancel).await {
             warn!(error = %e, "web server exited with error");
         }
         Ok(())
     }
+}
+
+const MAX_LINGER_DRAIN_BYTES: usize = 64 * 1024 * 1024;
+const LINGER_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+const LINGER_MAX_DURATION: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_LINGER_CONNECTIONS: usize = 64;
+const LINGER_SCRATCH_BYTES: usize = 16 * 1024;
+const MAX_LINGER_CHUNKS_PER_POLL: usize = 64;
+
+struct LingerConfig {
+    max_drain_bytes: usize,
+    idle_timeout: Duration,
+    max_duration: Duration,
+}
+
+impl Default for LingerConfig {
+    fn default() -> Self {
+        Self {
+            max_drain_bytes: MAX_LINGER_DRAIN_BYTES,
+            idle_timeout: LINGER_IDLE_TIMEOUT,
+            max_duration: LINGER_MAX_DURATION,
+        }
+    }
+}
+
+struct LingerState {
+    _permit: OwnedSemaphorePermit,
+    drained_bytes: usize,
+    total_deadline: tokio::time::Instant,
+    idle_sleep: Pin<Box<tokio::time::Sleep>>,
+    cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+/// RFC 9112 §9.6 TCP half-close drain wrapper.
+///
+/// After the server writes and flushes an early connection-closing response
+/// (such as `413 Payload Too Large`) and sends `FIN` via `shutdown(Write)`,
+/// lingering reads discard remaining unread request body bytes within strict
+/// byte, idle, time, and concurrency bounds so clients read the HTTP response
+/// cleanly without triggering a kernel TCP `RST`.
+struct LingeringTcpStream {
+    inner: TcpStream,
+    peer_eof: bool,
+    wrote_bytes: bool,
+    write_shut_down: bool,
+    cancel: CancellationToken,
+    linger_slots: Arc<Semaphore>,
+    config: LingerConfig,
+    linger: Option<LingerState>,
+}
+
+impl LingeringTcpStream {
+    fn new(
+        inner: TcpStream,
+        cancel: CancellationToken,
+        linger_slots: Arc<Semaphore>,
+        config: LingerConfig,
+    ) -> Self {
+        Self {
+            inner,
+            peer_eof: false,
+            wrote_bytes: false,
+            write_shut_down: false,
+            cancel,
+            linger_slots,
+            config,
+            linger: None,
+        }
+    }
+}
+
+impl AsyncRead for LingeringTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before_remaining = buf.remaining();
+        let before_filled = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        match &res {
+            Poll::Ready(Ok(())) if before_remaining > 0 && buf.filled().len() == before_filled => {
+                self.peer_eof = true;
+            }
+            Poll::Ready(Err(_)) => {
+                self.peer_eof = true;
+            }
+            _ => {}
+        }
+        res
+    }
+}
+
+impl AsyncWrite for LingeringTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = res {
+            if n > 0 {
+                self.wrote_bytes = true;
+            }
+        }
+        res
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = res {
+            if n > 0 {
+                self.wrote_bytes = true;
+            }
+        }
+        res
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        if !self.write_shut_down {
+            ready!(Pin::new(&mut self.inner).poll_shutdown(cx))?;
+            self.write_shut_down = true;
+        }
+        if self.peer_eof || !self.wrote_bytes || self.cancel.is_cancelled() {
+            return Poll::Ready(Ok(()));
+        }
+        if self.linger.is_none() {
+            let Ok(permit) = self.linger_slots.clone().try_acquire_owned() else {
+                return Poll::Ready(Ok(()));
+            };
+            let now = tokio::time::Instant::now();
+            let total_deadline = now + self.config.max_duration;
+            let first_idle = std::cmp::min(now + self.config.idle_timeout, total_deadline);
+            self.linger = Some(LingerState {
+                _permit: permit,
+                drained_bytes: 0,
+                total_deadline,
+                idle_sleep: Box::pin(tokio::time::sleep_until(first_idle)),
+                cancel_fut: Box::pin(self.cancel.clone().cancelled_owned()),
+            });
+        }
+        let idle_timeout = self.config.idle_timeout;
+        let max_drain_bytes = self.config.max_drain_bytes;
+        let cancel_token = self.cancel.clone();
+        let Self {
+            ref mut inner,
+            ref mut peer_eof,
+            ref mut linger,
+            ..
+        } = *self;
+        let Some(linger_state) = linger.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+
+        if cancel_token.is_cancelled() || linger_state.cancel_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Ok(()));
+        }
+        if tokio::time::Instant::now() >= linger_state.total_deadline {
+            return Poll::Ready(Ok(()));
+        }
+
+        let mut buf = [0u8; LINGER_SCRATCH_BYTES];
+        for _ in 0..MAX_LINGER_CHUNKS_PER_POLL {
+            let mut read_buf = ReadBuf::new(&mut buf);
+            match Pin::new(&mut *inner).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => {
+                    let n = read_buf.filled().len();
+                    if n == 0 {
+                        *peer_eof = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    linger_state.drained_bytes = linger_state.drained_bytes.saturating_add(n);
+                    if linger_state.drained_bytes >= max_drain_bytes {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let now = tokio::time::Instant::now();
+                    if now >= linger_state.total_deadline {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let next_idle = std::cmp::min(now + idle_timeout, linger_state.total_deadline);
+                    linger_state.idle_sleep.as_mut().reset(next_idle);
+                }
+                Poll::Ready(Err(_)) => {
+                    *peer_eof = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending => {
+                    if linger_state.idle_sleep.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+struct LingeringTcpListener {
+    inner: TcpListener,
+    cancel: CancellationToken,
+    linger_slots: Arc<Semaphore>,
+}
+
+impl axum::serve::Listener for LingeringTcpListener {
+    type Io = LingeringTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = <TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
+        (
+            LingeringTcpStream::new(
+                stream,
+                self.cancel.clone(),
+                Arc::clone(&self.linger_slots),
+                LingerConfig::default(),
+            ),
+            addr,
+        )
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+async fn serve_with_linger(
+    listener: TcpListener,
+    app: Router,
+    cancel: CancellationToken,
+) -> std::io::Result<()> {
+    let lingering = LingeringTcpListener {
+        inner: listener,
+        cancel: cancel.clone(),
+        linger_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_LINGER_CONNECTIONS)),
+    };
+    let make_svc = tower::service_fn(
+        move |stream: axum::serve::IncomingStream<'_, LingeringTcpListener>| {
+            let svc = axum::Extension(axum::extract::ConnectInfo(*stream.remote_addr()))
+                .layer(app.clone());
+            std::future::ready(Ok::<_, std::convert::Infallible>(svc))
+        },
+    );
+    axum::serve(lingering, make_svc)
+        .with_graceful_shutdown(async move {
+            cancel.cancelled().await;
+        })
+        .await
 }
 
 #[cfg(test)]

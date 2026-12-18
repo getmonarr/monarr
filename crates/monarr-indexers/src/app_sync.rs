@@ -1716,7 +1716,7 @@ impl IndexerHub {
         }
         if application_mode(app)? == "disabled" {
             return Ok(serde_json::json!({
-                "revision": routes.revision,
+                "revision": app_rev,
                 "disabled": true,
                 "changes": [],
                 "writes": 0
@@ -4108,6 +4108,69 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabled_application_reconcile_returns_app_revision_not_global_revision() -> Result<()>
+    {
+        let db = Database::open_in_memory()?;
+        let vault = SecretVault::from_raw_key([41; 32]);
+        let configs = [IndexerConfig {
+            id: "tv".into(),
+            name: "tv".into(),
+            url: "https://indexer.example/api".into(),
+            kind: IndexerKind::Newznab,
+            categories: vec![5000],
+            ..Default::default()
+        }];
+        let hub = IndexerHub::from_configs(&configs, db, EventBus::default())?;
+        hub.set_torznab_proxy_enabled(true);
+        hub.hydrate_from_db().await?;
+
+        let disabled = hub
+            .indexer_resource(
+                &vault,
+                Kind::Application,
+                Action::Create(serde_json::json!({
+                    "implementation": "Sonarr",
+                    "name": "DisabledSonarr",
+                    "enable": false,
+                    "syncLevel": "disabled",
+                    "fields": [
+                        {"name": "baseUrl", "value": "https://sonarr.example"},
+                        {"name": "apiKey", "value": "disabled-secret"},
+                        {"name": "prowlarrUrl", "value": "https://prowlarr.example"}
+                    ]
+                })),
+            )
+            .await?;
+        let app_rev = disabled["revision"].as_u64().unwrap();
+
+        // Advance the global indexer-resource revision after creating the disabled app.
+        let newer = hub
+            .indexer_resource(
+                &vault,
+                Kind::Tag,
+                Action::Create(serde_json::json!({"label": "bump", "indexerIds": ["tv"]})),
+            )
+            .await?;
+        let global_rev = newer["revision"].as_u64().unwrap();
+        assert!(global_rev > app_rev);
+
+        let res = hub
+            .reconcile_application(
+                &vault,
+                disabled["id"].as_i64().unwrap(),
+                &serde_json::json!({}),
+                None,
+            )
+            .await?;
+        assert_eq!(res["disabled"], serde_json::json!(true));
+        assert_eq!(res["changes"], serde_json::json!([]));
+        assert_eq!(res["writes"], serde_json::json!(0));
+        assert_eq!(res["revision"], serde_json::json!(app_rev));
+        assert_ne!(res["revision"], serde_json::json!(global_rev));
         Ok(())
     }
 }

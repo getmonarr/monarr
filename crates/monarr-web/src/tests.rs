@@ -18088,3 +18088,206 @@ async fn w03_modules_ecosystem_provenance_csp_contract() {
     assert!(!html.contains("unsafe-inline"));
     assert!(!html.contains("<script>"));
 }
+
+#[tokio::test]
+async fn oversized_post_burst_and_paced_chunked_receive_clean_413_without_tcp_reset() {
+    use monarr_core::Module as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_util::sync::CancellationToken;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = WebAppState {
+        cfg: WebConfig {
+            bind_addr: addr.to_string(),
+            auth_token: Some(SecretString::new("f011-tok")),
+            ..Default::default()
+        },
+        control: Arc::new(TestControl::with_cfg(MonarrConfig::default())),
+        mcp: None,
+        events: EventBus::default(),
+    };
+    let module = WebServerModule::new(state, None).with_listener(Some(listener));
+    let cancel = CancellationToken::new();
+    let server_cancel = cancel.clone();
+    let server_task = tokio::spawn(async move {
+        module.run(server_cancel).await.unwrap();
+    });
+
+    // Wait briefly until server task is accepting (listener is already bound).
+    let read_http_response = |mut stream: tokio::net::TcpStream| async move {
+        let mut resp = Vec::new();
+        stream
+            .read_to_end(&mut resp)
+            .await
+            .expect("clean EOF after 413 without ECONNRESET");
+        let text = String::from_utf8_lossy(&resp);
+        let status_line = text.lines().next().unwrap_or_default().to_string();
+        assert!(
+            status_line.starts_with("HTTP/1.1 413"),
+            "expected HTTP/1.1 413, got: {status_line:?} (body_len={})",
+            resp.len()
+        );
+    };
+
+    // 1. Burst >DefaultBodyLimit (3 MiB > 2 MiB default) before reading response.
+    {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let total = 3 * 1024 * 1024;
+        let head = format!(
+            "POST /api/v1/buckets HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer f011-tok\r\nContent-Type: application/json\r\nContent-Length: {total}\r\n\r\n"
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let payload = vec![b' '; total];
+        sock.write_all(&payload)
+            .await
+            .expect("burst oversized body write must not hit BrokenPipe/ECONNRESET");
+        sock.flush().await.unwrap();
+        read_http_response(sock).await;
+    }
+
+    // 2. Paced chunked >DefaultBodyLimit (48 x 64 KiB = 3 MiB > 2 MiB default).
+    {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /api/v1/buckets HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer f011-tok\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+        );
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let chunk_data = vec![b' '; 64 * 1024];
+        let chunk_hdr = format!("{:x}\r\n", chunk_data.len());
+        for i in 0..48 {
+            sock.write_all(chunk_hdr.as_bytes())
+                .await
+                .unwrap_or_else(|e| panic!("chunk {i} header write failed: {e}"));
+            sock.write_all(&chunk_data)
+                .await
+                .unwrap_or_else(|e| panic!("chunk {i} data write failed: {e}"));
+            sock.write_all(b"\r\n")
+                .await
+                .unwrap_or_else(|e| panic!("chunk {i} trailer write failed: {e}"));
+            if i % 8 == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        sock.write_all(b"0\r\n\r\n")
+            .await
+            .expect("terminating chunk write must not hit BrokenPipe/ECONNRESET");
+        sock.flush().await.unwrap();
+        read_http_response(sock).await;
+    }
+
+    // 3. Normal follow-up request still succeeds, and hostile/open socket does not stall shutdown.
+    let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let total = 3 * 1024 * 1024;
+    let head = format!(
+        "POST /api/v1/buckets HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer f011-tok\r\nContent-Type: application/json\r\nContent-Length: {total}\r\n\r\n"
+    );
+    stalled.write_all(head.as_bytes()).await.unwrap();
+    stalled
+        .write_all(&vec![b' '; 2 * 1024 * 1024 + 4096])
+        .await
+        .unwrap();
+    stalled.flush().await.unwrap();
+    // Wait until server sends 413 headers while client intentionally leaves socket open & unfinished.
+    let mut probe_buf = [0u8; 256];
+    let n = tokio::time::timeout(Duration::from_secs(2), stalled.read(&mut probe_buf))
+        .await
+        .expect("413 response arrived promptly")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&probe_buf[..n]).starts_with("HTTP/1.1 413"),
+        "expected early 413 while body incomplete"
+    );
+
+    let mut livez = tokio::net::TcpStream::connect(addr).await.unwrap();
+    livez
+        .write_all(
+            format!("GET /livez HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut livez_resp = Vec::new();
+    livez.read_to_end(&mut livez_resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&livez_resp).starts_with("HTTP/1.1 200"));
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(1), server_task)
+        .await
+        .expect("graceful shutdown must not hang on lingering socket")
+        .unwrap();
+    drop(stalled);
+}
+
+#[tokio::test]
+async fn lingering_tcp_stream_enforces_byte_and_idle_caps() {
+    use crate::{LingerConfig, LingeringTcpStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::Semaphore;
+    use tokio_util::sync::CancellationToken;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let slots = Arc::new(Semaphore::new(4));
+
+    // 1. Byte cap stops draining after max_drain_bytes even if client keeps flooding.
+    let cancel1 = cancel.clone();
+    let slots1 = Arc::clone(&slots);
+    let srv1 = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut lingering = LingeringTcpStream::new(
+            stream,
+            cancel1,
+            slots1,
+            LingerConfig {
+                max_drain_bytes: 128 * 1024,
+                idle_timeout: Duration::from_secs(2),
+                max_duration: Duration::from_secs(2),
+            },
+        );
+        lingering.write_all(b"HTTP/1.1 413\r\n\r\n").await.unwrap();
+        lingering.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), lingering.shutdown())
+            .await
+            .expect("byte cap must bound linger")
+            .unwrap();
+    });
+    let mut cli1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut head = [0u8; 64];
+    let n = cli1.read(&mut head).await.unwrap();
+    assert_eq!(&head[..n], b"HTTP/1.1 413\r\n\r\n");
+    let big = vec![b'x'; 512 * 1024];
+    let _ = cli1.write_all(&big).await;
+    srv1.await.unwrap();
+    drop(cli1);
+
+    // 2. Idle timeout stops lingering when client stops sending without closing.
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let cancel2 = cancel.clone();
+    let slots2 = Arc::clone(&slots);
+    let srv2 = tokio::spawn(async move {
+        let (stream, _) = listener2.accept().await.unwrap();
+        let mut lingering = LingeringTcpStream::new(
+            stream,
+            cancel2,
+            slots2,
+            LingerConfig {
+                max_drain_bytes: 1024 * 1024,
+                idle_timeout: Duration::from_millis(50),
+                max_duration: Duration::from_secs(2),
+            },
+        );
+        lingering.write_all(b"HTTP/1.1 413\r\n\r\n").await.unwrap();
+        lingering.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), lingering.shutdown())
+            .await
+            .expect("idle timeout must bound linger")
+            .unwrap();
+    });
+    let mut cli2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    let mut resp2 = Vec::new();
+    cli2.read_to_end(&mut resp2).await.unwrap();
+    assert_eq!(resp2, b"HTTP/1.1 413\r\n\r\n");
+    srv2.await.unwrap();
+}

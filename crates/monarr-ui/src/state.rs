@@ -122,6 +122,23 @@ pub fn parse_module_status(m: &Value) -> ModuleStatus {
     }
 }
 
+/// Returns whether `id` is running or degraded with satisfied dependencies inside `modules`.
+pub fn module_active_in(modules: &[Value], id: &str) -> bool {
+    let target = canonical_mod_id(id);
+    modules
+        .iter()
+        .find(|m| {
+            let mid = crate::api::s_field(m, &["id", "name"]);
+            canonical_mod_id(mid).eq_ignore_ascii_case(target)
+        })
+        .is_some_and(|m| {
+            matches!(
+                parse_module_status(m),
+                ModuleStatus::Running | ModuleStatus::Degraded
+            ) && m.get("dependency_satisfied").and_then(Value::as_bool) != Some(false)
+        })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
     Overview,
@@ -946,20 +963,7 @@ impl AppState {
     }
 
     pub fn module_active(&self, id: &str) -> bool {
-        let target = canonical_mod_id(id);
-        self.modules
-            .get()
-            .iter()
-            .find(|m| {
-                let mid = crate::api::s_field(m, &["id", "name"]);
-                canonical_mod_id(mid).eq_ignore_ascii_case(target)
-            })
-            .is_some_and(|m| {
-                matches!(
-                    parse_module_status(m),
-                    ModuleStatus::Running | ModuleStatus::Degraded
-                ) && m.get("dependency_satisfied").and_then(Value::as_bool) != Some(false)
-            })
+        self.modules.with(|mods| module_active_in(mods, id))
     }
 
     pub fn is_module_compiled(&self, id: &str) -> bool {

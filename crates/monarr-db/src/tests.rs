@@ -7241,3 +7241,57 @@ async fn migration_0064_to_0065_seerr_user_ids_and_lidarr_history() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn protected_inode_snapshot_skips_crossseed_receipts_without_hash_and_keeps_valid_rows() {
+    let db = Database::open_in_memory().unwrap();
+    db.set_kv(
+        "bt.crossseed.v1.submitting-no-hash",
+        &serde_json::json!({"stage": "submitting"}),
+    )
+    .await
+    .unwrap();
+    db.set_kv(
+        "bt.crossseed.v1.submitting-null-hash",
+        &serde_json::json!({"stage": "submitting", "hash": null, "root": null}),
+    )
+    .await
+    .unwrap();
+    db.set_kv(
+        "bt.crossseed.v1.submitting-blank-hash",
+        &serde_json::json!({"stage": "submitting", "hash": "   "}),
+    )
+    .await
+    .unwrap();
+    db.set_kv(
+        "bt.crossseed.v1.valid-hash",
+        &serde_json::json!({
+            "stage": "rechecking",
+            "hash": "valid-hash",
+            "root": "/tmp/xseed/valid-hash",
+        }),
+    )
+    .await
+    .unwrap();
+
+    let snapshot = db.load_protected_inode_snapshot().await.unwrap();
+    let raw = db.load_protected_inode_raw().await.unwrap();
+    let expected = vec![(
+        String::new(),
+        "valid-hash".to_string(),
+        "/tmp/xseed/valid-hash".to_string(),
+        None,
+    )];
+    assert_eq!(snapshot.crossseed_rows, expected);
+    assert_eq!(raw.crossseed_rows, expected);
+
+    // A receipt with a non-empty hash and missing root still fails closed.
+    db.set_kv(
+        "bt.crossseed.v1.broken",
+        &serde_json::json!({"stage": "linking", "hash": "broken"}),
+    )
+    .await
+    .unwrap();
+    assert!(db.load_protected_inode_snapshot().await.is_err());
+    assert!(db.load_protected_inode_raw().await.is_err());
+}
