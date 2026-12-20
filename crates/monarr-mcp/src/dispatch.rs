@@ -34,6 +34,7 @@ impl McpServer {
                 }))
             }
             "monarr_module_toggle" => {
+                self.require_operator()?;
                 let mod_str = args
                     .get("module")
                     .and_then(|v| v.as_str())
@@ -61,13 +62,12 @@ impl McpServer {
             }
             "monarr_settings" => self.settings(args).await,
             "monarr_config_get" => {
+                self.require_operator()?;
                 crate::settings::redact_config(self.control.get_redacted_config().await?)
             }
             "monarr_config_patch" => {
+                self.require_operator()?;
                 self.check_read_only(name, "config_patch").await?;
-                if self.http_request {
-                    self.require_operator()?;
-                }
                 if args.as_object().is_none_or(|obj| {
                     obj.keys()
                         .any(|k| !matches!(k.as_str(), "patch" | "confirm_token"))
@@ -428,6 +428,7 @@ impl McpServer {
                     .get("info_hash")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
+                self.verify_transfer_hashes_in_roots(&[hash]).await?;
                 let action_s = args
                     .get("action")
                     .and_then(|v| v.as_str())
@@ -555,6 +556,8 @@ impl McpServer {
                         "monarr_transfers_batch requires non-empty 'hashes' string array".into(),
                     ));
                 }
+                let hash_refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+                self.verify_transfer_hashes_in_roots(&hash_refs).await?;
                 let instance_id = opt_str(&args, "instance_id").map(ToOwned::to_owned);
                 let dry_run = parse_opt_bool(&args, "dry_run", true)?;
                 let action_val = match args.get("action") {
@@ -595,11 +598,7 @@ impl McpServer {
                             }
                         }
                         if let Some(a) = share_limit_action.as_deref() {
-                            if !is_valid_share_limit_action(a) {
-                                return Err(MonarrError::Parse(format!(
-                                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
-                                )));
-                            }
+                            validate_safe_share_limit_action(a)?;
                         }
                     }
                     _ => {}
@@ -668,6 +667,7 @@ impl McpServer {
                     .get("info_hash")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
+                self.verify_transfer_hashes_in_roots(&[hash]).await?;
                 let files_limit = opt_usize(&args, "files_limit", 50).min(500);
                 let files_offset = opt_usize(&args, "files_offset", 0);
                 let peers_limit = opt_usize(&args, "peers_limit", 50).min(250);
@@ -681,6 +681,7 @@ impl McpServer {
                     .get("info_hash")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
+                self.verify_transfer_hashes_in_roots(&[hash]).await?;
                 let res = self.control.bind_transfer_files(hash, args.clone()).await?;
                 self.audit(name, hash, false, true, "ok", "bound transfer file slots")
                     .await;
@@ -726,7 +727,11 @@ impl McpServer {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?
                     .to_string();
+                self.verify_transfer_hashes_in_roots(&[&hash]).await?;
                 let location = args.get("location").and_then(|v| v.as_str());
+                if let Some(loc) = location {
+                    validate_mcp_safe_path(loc, "location")?;
+                }
                 let trackers = args.get("trackers").filter(|v| !v.is_null());
                 let parsed_file_prio = if let (Some(ids_v), Some(prio)) = (
                     args.get("file_ids"),
@@ -797,6 +802,7 @@ impl McpServer {
             "monarr_transfer_limits" => self.transfer_settings(name, args).await,
             "monarr_transfer_route" => self.transfer_settings(name, args).await,
             "monarr_transfer_migrate" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let dry_run = args
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
@@ -917,11 +923,9 @@ impl McpServer {
                             None => None,
                         };
                         let share_limit_action = match opt_str(&args, "share_limit_action") {
-                            Some(a) if is_valid_share_limit_action(a) => Some(a.to_string()),
                             Some(a) => {
-                                return Err(MonarrError::Parse(format!(
-                                    "invalid 'share_limit_action' '{a}'; expected Default, Stop, Remove, RemoveWithContent, or EnableSuperSeeding"
-                                )));
+                                validate_safe_share_limit_action(a)?;
+                                Some(a.trim().to_string())
                             }
                             None => None,
                         };
@@ -1095,6 +1099,7 @@ impl McpServer {
             }
             "monarr_qbit_rename" => {
                 let info_hash = req_str(&args, "info_hash")?;
+                self.verify_transfer_hashes_in_roots(&[info_hash]).await?;
                 let kind = req_str(&args, "kind")?;
                 let action_desc = format!("qbit_rename:{kind}:{info_hash}");
                 self.check_read_only(name, &action_desc).await?;
@@ -1190,6 +1195,7 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_db_backup" => {
+                self.require_operator()?;
                 let instance_id = req_str(&args, "instance_id")?;
                 let mut req_obj = serde_json::Map::new();
                 for field in ["output_path", "backup_dir", "dest_path"] {
@@ -1208,6 +1214,7 @@ impl McpServer {
                     .await
             }
             "monarr_qbit_db_compact" => {
+                self.require_operator()?;
                 let instance_id = req_str(&args, "instance_id")?;
                 let dry_run = opt_bool(&args, "dry_run", true);
                 let action_desc = format!("qbit_db_compact:{instance_id}");
@@ -1244,6 +1251,7 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_qbit_managed_action" => {
+                self.require_operator()?;
                 let instance_id = req_str(&args, "instance_id")?;
                 let action = req_str(&args, "action")?.trim().to_ascii_lowercase();
                 if !matches!(
@@ -1415,6 +1423,7 @@ impl McpServer {
             }
             "monarr_transfer_reannounce" => {
                 let hash = req_str(&args, "info_hash")?;
+                self.verify_transfer_hashes_in_roots(&[hash]).await?;
                 let action_desc = format!("reannounce:{hash}");
                 self.check_read_only(name, &action_desc).await?;
                 match self.control.bt_reannounce(hash).await {
@@ -1432,6 +1441,7 @@ impl McpServer {
             }
             "monarr_transfer_pieces" => {
                 let hash = req_str(&args, "info_hash")?;
+                self.verify_transfer_hashes_in_roots(&[hash]).await?;
                 let raw = self.control.bt_piece_states(hash).await?;
                 let pieces: Vec<u8> = raw
                     .get("states")
@@ -1500,6 +1510,7 @@ impl McpServer {
             }
             "monarr_transfer_queue_priority" => {
                 let hash = req_str(&args, "info_hash")?;
+                self.verify_transfer_hashes_in_roots(&[hash]).await?;
                 let action = req_str(&args, "action")?;
                 let parsed = QbitQueuePriorityAction::parse(action)?;
                 let normalized = parsed.as_str();
@@ -1545,6 +1556,7 @@ impl McpServer {
             }
             "monarr_scoring_explain" => self.scoring_explain(&args).await,
             "monarr_guardian_audit" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let res = self.control.guardian_audit().await?;
                 Ok(self.fence_payload_live(res).await)
             }
@@ -1554,6 +1566,17 @@ impl McpServer {
                         MonarrError::Parse("invalid guardian prune arguments".into())
                     })?;
                 request.validate_selection()?;
+                if crate::active_caller_policy()
+                    .is_some_and(|p| !p.allowed_download_roots.is_empty())
+                {
+                    match request.info_hashes.as_deref() {
+                        Some(hashes) if !hashes.is_empty() => {
+                            let hash_refs: Vec<&str> = hashes.iter().map(String::as_str).collect();
+                            self.verify_transfer_hashes_in_roots(&hash_refs).await?;
+                        }
+                        _ => crate::recovery::require_unrestricted_roots()?,
+                    }
+                }
                 let dry_run = request.dry_run.unwrap_or(true);
                 let policy = request.delete_policy;
                 let info_hashes = request.info_hashes;
@@ -1646,8 +1669,22 @@ impl McpServer {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| MonarrError::Parse("missing 'query' string".into()))?;
                 let q = query_orig.to_ascii_lowercase();
-                let transfers = self.control.list_transfers().await?;
-                let audit_val = self.control.guardian_audit().await.ok();
+                let mut transfers = self.control.list_transfers().await?;
+                let caller_restricted = if let Some(policy) = crate::active_caller_policy() {
+                    if !policy.allowed_download_roots.is_empty() {
+                        transfers.retain(|t| policy.is_download_path_allowed(&t.save_path));
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let audit_val = if caller_restricted {
+                    None
+                } else {
+                    self.control.guardian_audit().await.ok()
+                };
                 let audit_entries = audit_val
                     .as_ref()
                     .and_then(|v| v.get("entries"))
@@ -1868,6 +1905,7 @@ impl McpServer {
                 Ok(payload)
             }
             "monarr_secret_extract_passkey" => {
+                self.require_operator()?;
                 self.check_read_only(name, "secrets_extract_passkey")
                     .await?;
                 let payload = json!({
@@ -2055,6 +2093,7 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_transition_cutover" => {
+                self.require_operator()?;
                 let (req, dry) = transition_request(&args)?;
                 if req.as_object().is_none_or(|fields| {
                     fields.keys().any(|field| {
@@ -2154,6 +2193,13 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_library_discover" => {
+                if args
+                    .get("roots")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                {
+                    crate::recovery::require_unrestricted_roots()?;
+                }
                 let dry_run = opt_bool(&args, "dry_run", false);
                 if !dry_run {
                     self.check_read_only(name, "library_discover").await?;
@@ -2181,6 +2227,7 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_queue_hygiene" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let dry = args
                     .get("dry_run")
                     .and_then(|v| v.as_bool())
@@ -2625,6 +2672,7 @@ impl McpServer {
                     .get("info_hash")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| MonarrError::Parse("missing 'info_hash'".into()))?;
+                self.verify_transfer_hashes_in_roots(&[hash]).await?;
                 let reason = args
                     .get("reason")
                     .and_then(|v| v.as_str())
@@ -2726,6 +2774,7 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_queue_list" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let res = self.control.activity_queue().await?;
                 Ok(self.fence_payload_live(res).await)
             }
@@ -2956,6 +3005,15 @@ impl McpServer {
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_email_send" => {
+                self.require_operator()?;
+                if args.as_object().is_none_or(|obj| {
+                    obj.keys()
+                        .any(|k| !matches!(k.as_str(), "subject" | "body" | "confirm_token"))
+                }) {
+                    return Err(MonarrError::Policy(
+                        "monarr_email_send only accepts 'subject', 'body', and optional 'confirm_token' (recipients are restricted to privately configured notify_to; 'to' and 'html' are forbidden)".into(),
+                    ));
+                }
                 let req = strip_confirm_token(&args);
                 let action_desc = format!("email_send:{req}");
                 self.check_read_only(name, &action_desc).await?;
@@ -3102,14 +3160,17 @@ impl McpServer {
                     .await)
             }
             "monarr_guardian_rules" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let res = self.control.guardian_rules_list().await?;
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_guardian_orphans" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let res = self.control.guardian_scan_orphans().await?;
                 Ok(self.fence_payload_live(res).await)
             }
             "monarr_cleanuperr_history" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let limit = opt_usize(&args, "limit", 50);
                 let res = self.control.cleanuperr_history(limit).await?;
                 Ok(self.fence_payload_live(res).await)
@@ -3324,14 +3385,29 @@ impl McpServer {
                 let (mode_val, mode_label) = match args.get("mode") {
                     Some(Value::Object(obj)) => {
                         let m = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("custom");
+                        let has_path = obj.get("path").and_then(Value::as_str);
+                        let has_hash = obj.get("info_hash").and_then(Value::as_str);
+                        if let Some(p) = has_path {
+                            validate_mcp_safe_path(p, "path")?;
+                        }
+                        if let Some(ih) = has_hash {
+                            self.verify_transfer_hashes_in_roots(&[ih]).await?;
+                        }
+                        if has_path.is_none() && has_hash.is_none() {
+                            crate::recovery::require_unrestricted_roots()?;
+                        }
                         (Value::Object(obj.clone()), m.to_string())
                     }
                     _ => {
                         let mode_str = opt_str(&args, "mode").unwrap_or("all_due");
                         match mode_str {
-                            "all_due" => (json!({ "mode": "all_due" }), "all_due".to_string()),
+                            "all_due" => {
+                                crate::recovery::require_unrestricted_roots()?;
+                                (json!({ "mode": "all_due" }), "all_due".to_string())
+                            }
                             "transfer" => {
                                 let ih = req_str(&args, "info_hash")?;
+                                self.verify_transfer_hashes_in_roots(&[ih]).await?;
                                 (
                                     json!({ "mode": "transfer", "info_hash": ih }),
                                     format!("transfer:{ih}"),
@@ -3339,6 +3415,7 @@ impl McpServer {
                             }
                             "data_dir" => {
                                 let p = req_str(&args, "path")?;
+                                validate_mcp_safe_path(p, "path")?;
                                 (
                                     json!({ "mode": "data_dir", "path": p }),
                                     format!("data_dir:{p}"),
@@ -3418,6 +3495,7 @@ impl McpServer {
                     .await
             }
             "monarr_guardian_run_automation" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let dry_run = opt_bool(&args, "dry_run", true);
                 let action_desc = format!("guardian_run_automation:dry_run={dry_run}");
                 if !dry_run {
@@ -3445,6 +3523,7 @@ impl McpServer {
                 .await
             }
             "monarr_cleanuperr_execute" => {
+                crate::recovery::require_unrestricted_roots()?;
                 let dry_run = opt_bool(&args, "dry_run", true);
                 let action_desc = format!("cleanuperr_execute:dry_run={dry_run}");
                 if !dry_run {
@@ -3492,6 +3571,8 @@ impl McpServer {
             "monarr_subtitles_sync" => {
                 let video_path = req_str(&args, "video_path")?.to_string();
                 let sidecar_path = req_str(&args, "sidecar_path")?.to_string();
+                validate_mcp_safe_path(&video_path, "video_path")?;
+                validate_mcp_safe_path(&sidecar_path, "sidecar_path")?;
                 let action_desc = format!(
                     "subtitles_sync:{}:{}",
                     fnv1a64_hex(video_path.as_bytes()),
@@ -3541,6 +3622,11 @@ impl McpServer {
                 let expected_revision = parse_opt_rfc3339(&args, "expected_revision")?;
                 let quality_profile = opt_str(&args, "quality_profile");
                 let root_path = opt_str(&args, "root_path");
+                if let Some(rp) = root_path {
+                    validate_mcp_safe_path(rp, "root_path")?;
+                } else {
+                    crate::recovery::require_unrestricted_roots()?;
+                }
                 let override_exclusion = opt_bool(&args, "override_exclusion", false);
                 let mut opts = json!({
                     "approved_by": "mcp",
@@ -4376,9 +4462,7 @@ impl McpServer {
         request: &Value,
         message: &str,
     ) -> Result<Option<Value>> {
-        if self.http_request {
-            self.require_operator()?;
-        }
+        self.require_operator()?;
         if crate::active_caller_policy().is_some_and(|p| !p.allowed_download_roots.is_empty()) {
             return Err(MonarrError::Policy(
                 "A folder-limited credential cannot authorize a whole-instance transition.".into(),
@@ -4388,6 +4472,40 @@ impl McpServer {
         let digest = monarr_core::compute_policy_digest(&request.to_string(), None);
         self.guard_live_mutation(name, &format!("{name}:{digest}"), args, message)
             .await
+    }
+
+    async fn verify_transfer_hashes_in_roots(&self, hashes: &[&str]) -> Result<()> {
+        let Some(policy) = crate::active_caller_policy() else {
+            return Ok(());
+        };
+        if policy.allowed_download_roots.is_empty() {
+            return Ok(());
+        }
+        let transfers = self.control.list_transfers().await?;
+        for &raw_hash in hashes {
+            let target = raw_hash.trim();
+            if target.is_empty() {
+                return Err(MonarrError::Policy(
+                    "transfer hash is required under allowed_download_roots policy".into(),
+                ));
+            }
+            let mut matched = transfers
+                .iter()
+                .filter(|t| t.info_hash.eq_ignore_ascii_case(target));
+            let Some(first) = matched.next() else {
+                return Err(MonarrError::Policy(format!(
+                    "transfer '{target}' is not visible inside caller allowed_download_roots"
+                )));
+            };
+            if !policy.is_download_path_allowed(&first.save_path)
+                || matched.any(|t| !policy.is_download_path_allowed(&t.save_path))
+            {
+                return Err(MonarrError::Policy(format!(
+                    "transfer '{target}' save_path is outside caller allowed_download_roots"
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn guard_live_mutation(
@@ -4983,13 +5101,33 @@ fn fnv1a64_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+fn validate_safe_share_limit_action(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("Remove") || trimmed.eq_ignore_ascii_case("RemoveWithContent") {
+        return Err(MonarrError::Policy(format!(
+            "share_limit_action '{trimmed}' is forbidden by Monarr safety policy (bypasses Guardian H&R and safe_hardlink protection); expected Default, Stop, or EnableSuperSeeding"
+        )));
+    }
+    if !is_valid_share_limit_action(trimmed) {
+        return Err(MonarrError::Parse(format!(
+            "invalid 'share_limit_action' '{trimmed}'; expected Default, Stop, or EnableSuperSeeding"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_mcp_safe_path(raw: &str, field: &str) -> Result<()> {
     if raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
         return Err(MonarrError::Policy(format!(
             "'{field}' contains forbidden NUL or control characters"
         )));
     }
-    if std::path::Path::new(raw.trim())
+    if raw != raw.trim() {
+        return Err(MonarrError::Policy(format!(
+            "'{field}' must not contain leading or trailing whitespace"
+        )));
+    }
+    if std::path::Path::new(raw)
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
     {
@@ -7331,8 +7469,8 @@ mod parity_tests {
             ),
             (
                 "monarr_email_send",
-                json!({ "to": ["a@b.test"], "subject": "hi", "body": "body-1" }),
-                json!({ "to": ["a@b.test"], "subject": "hi", "body": "body-2" }),
+                json!({ "subject": "hi", "body": "body-1" }),
+                json!({ "subject": "hi", "body": "body-2" }),
                 false,
             ),
             (

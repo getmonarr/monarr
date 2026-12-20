@@ -1164,7 +1164,6 @@ async fn restricted_tool_visibility_and_roles_enforce_viewer_vs_admin() {
         .collect();
     for expected in [
         "monarr_delete_catalog_item",
-        "monarr_config_patch",
         "monarr_search",
         "monarr_library_add",
         "monarr_postprocess_jobs",
@@ -1175,6 +1174,10 @@ async fn restricted_tool_visibility_and_roles_enforce_viewer_vs_admin() {
             "admin tools/list must include {expected}"
         );
     }
+    assert!(
+        !admin_names.contains(&"monarr_config_patch"),
+        "scoped caller policy must never see operator-only monarr_config_patch"
+    );
 
     let admin_res_blocked = mcp
         .handle_jsonrpc_with_policy(

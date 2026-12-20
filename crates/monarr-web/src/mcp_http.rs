@@ -79,7 +79,7 @@ pub(crate) async fn mcp_http_handler(
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     maybe_principal: Option<Extension<Option<auth::AuthPrincipal>>>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: axum::body::Body,
 ) -> Response {
     let eff_cfg = eff_cfg_ext
         .as_ref()
@@ -150,12 +150,6 @@ pub(crate) async fn mcp_http_handler(
     } else {
         return json_err(StatusCode::UNAUTHORIZED, "unauthorized");
     };
-    if let Err(e) = st.control.require_module_enabled(ModuleId::Mcp).await {
-        return mcp_unavailable_response(&e, &body);
-    }
-    let Some(ref mcp) = st.mcp else {
-        return mcp_unavailable_response(&MonarrError::ModuleNotCompiled(ModuleId::Mcp), &body);
-    };
     let is_json_ct = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -168,13 +162,34 @@ pub(crate) async fn mcp_http_handler(
             "Content-Type must be application/json",
         );
     }
-    let max_bytes = mcp.max_message_bytes();
-    if body.len() > max_bytes {
-        return json_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("MCP JSON-RPC payload exceeds {max_bytes} byte limit"),
-        );
+    if let Err(e) = st.control.require_module_enabled(ModuleId::Mcp).await {
+        return mcp_unavailable_response(&e, &[]);
     }
+    let Some(ref mcp) = st.mcp else {
+        return mcp_unavailable_response(&MonarrError::ModuleNotCompiled(ModuleId::Mcp), &[]);
+    };
+    let max_bytes = mcp.max_message_bytes();
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if cl > max_bytes {
+            return json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("MCP JSON-RPC payload exceeds {max_bytes} byte limit"),
+            );
+        }
+    }
+    let body = match axum::body::to_bytes(body, max_bytes).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("MCP JSON-RPC payload exceeds {max_bytes} byte limit"),
+            );
+        }
+    };
     match mcp.handle_jsonrpc_bytes_with_auth(&body, auth_ctx).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
@@ -203,4 +218,221 @@ pub(crate) async fn api_events_recent(
     }
     let limit = params.limit.unwrap_or(40).clamp(1, 64);
     Json(json!({ "events": st.events.recent(limit) })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::Request;
+    use monarr_core::config::WebConfig;
+    use monarr_core::EventBus;
+    use monarr_kernel::{ControlPlane, McpHttpBridge};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::task::Poll;
+
+    struct MinimalControl;
+
+    #[async_trait]
+    impl ControlPlane for MinimalControl {
+        async fn require_module_enabled(&self, _id: ModuleId) -> monarr_core::Result<()> {
+            Ok(())
+        }
+        async fn status_json(&self) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn list_modules(&self) -> Vec<monarr_core::ModuleDescriptor> {
+            Vec::new()
+        }
+        async fn toggle_module(
+            &self,
+            _id: ModuleId,
+            _enabled: bool,
+        ) -> monarr_core::Result<monarr_core::ModuleDescriptor> {
+            Err(MonarrError::Policy("not implemented in test stub".into()))
+        }
+        async fn get_redacted_config(&self) -> monarr_core::Result<Value> {
+            Ok(json!({}))
+        }
+        async fn patch_config(&self, _patch: Value) -> monarr_core::Result<Value> {
+            Err(MonarrError::Policy("not implemented in test stub".into()))
+        }
+    }
+
+    struct StubMcpBridge {
+        max_bytes: usize,
+        auth_token: Option<SecretString>,
+    }
+
+    #[async_trait]
+    impl McpHttpBridge for StubMcpBridge {
+        fn http_path(&self) -> &str {
+            "/mcp"
+        }
+
+        async fn http_enabled(&self) -> bool {
+            true
+        }
+
+        fn auth_token(&self) -> Option<&SecretString> {
+            self.auth_token.as_ref()
+        }
+
+        fn max_message_bytes(&self) -> usize {
+            self.max_bytes
+        }
+
+        async fn handle_jsonrpc_bytes(&self, _body: &[u8]) -> Option<Value> {
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "result": {} }))
+        }
+    }
+
+    fn stalled_counting_body(polled: Arc<AtomicBool>) -> Body {
+        Body::from_stream(futures::stream::poll_fn(move |_cx| {
+            polled.store(true, Ordering::SeqCst);
+            Poll::<Option<Result<axum::body::Bytes, std::io::Error>>>::Pending
+        }))
+    }
+
+    fn chunked_body(chunk_len: usize, chunks: usize, count: Arc<AtomicUsize>) -> Body {
+        let mut remaining = chunks;
+        Body::from_stream(futures::stream::poll_fn(move |_cx| {
+            if remaining == 0 {
+                return Poll::Ready(None);
+            }
+            remaining -= 1;
+            count.fetch_add(chunk_len, Ordering::SeqCst);
+            Poll::Ready(Some(Ok::<axum::body::Bytes, std::io::Error>(
+                axum::body::Bytes::from(vec![b' '; chunk_len]),
+            )))
+        }))
+    }
+
+    fn make_state(enable_mcp_http: bool, max_bytes: usize) -> WebAppState {
+        WebAppState {
+            cfg: WebConfig {
+                auth_token: Some(SecretString::new("web-secret")),
+                enable_ui: false,
+                enable_mcp_http,
+                ..Default::default()
+            },
+            control: Arc::new(MinimalControl),
+            mcp: Some(Arc::new(StubMcpBridge {
+                max_bytes,
+                auth_token: Some(SecretString::new("mcp-secret")),
+            })),
+            events: EventBus::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_http_rejects_disabled_unauth_bad_ct_and_oversize_before_reading_body() {
+        // 1. Disabled -> 404 without polling stalled body.
+        let polled = Arc::new(AtomicBool::new(false));
+        let st_disabled = make_state(false, 1024);
+        let resp = mcp_http_handler(
+            State(st_disabled),
+            None,
+            None,
+            HeaderMap::new(),
+            stalled_counting_body(polled.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        // 2. Unauthenticated -> 401 without polling stalled body.
+        let polled = Arc::new(AtomicBool::new(false));
+        let st = make_state(true, 1024);
+        let resp = mcp_http_handler(
+            State(st.clone()),
+            None,
+            None,
+            HeaderMap::new(),
+            stalled_counting_body(polled.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        // 3. Wrong Content-Type -> 415 without polling stalled body.
+        let polled = Arc::new(AtomicBool::new(false));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer mcp-secret"),
+        );
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let resp = mcp_http_handler(
+            State(st.clone()),
+            None,
+            None,
+            headers,
+            stalled_counting_body(polled.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        // 4. Oversize Content-Length -> 413 without polling stalled body.
+        let polled = Arc::new(AtomicBool::new(false));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer mcp-secret"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("2048"));
+        let resp = mcp_http_handler(
+            State(st.clone()),
+            None,
+            None,
+            headers,
+            stalled_counting_body(polled.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!polled.load(Ordering::SeqCst));
+
+        // 5. Streaming body without Content-Length exceeding max_bytes stops early with 413.
+        let read_bytes = Arc::new(AtomicUsize::new(0));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer mcp-secret"),
+        );
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let resp = mcp_http_handler(
+            State(st.clone()),
+            None,
+            None,
+            headers.clone(),
+            chunked_body(512, 10, read_bytes.clone()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            read_bytes.load(Ordering::SeqCst) <= 1536,
+            "stream cap must stop reading shortly after max_bytes, read={}",
+            read_bytes.load(Ordering::SeqCst)
+        );
+
+        // 6. Valid authenticated JSON request succeeds with 200 OK.
+        let req = Request::builder()
+            .header(header::AUTHORIZATION, "Bearer mcp-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        let (parts, body) = req.into_parts();
+        let ok = mcp_http_handler(State(st), None, None, parts.headers, body).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+    }
 }

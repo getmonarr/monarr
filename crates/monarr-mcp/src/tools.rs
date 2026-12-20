@@ -118,8 +118,8 @@ pub fn toolset_for_tool(name: &str) -> &'static str {
     "ecosystem"
 }
 
-fn annotations_for_tool(name: &str) -> Value {
-    let read_only = matches!(
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
         name,
         "monarr_operations"
             | "monarr_query"
@@ -214,7 +214,24 @@ fn annotations_for_tool(name: &str) -> Value {
             | "monarr_youtube_status"
             | "monarr_youtube_channels"
             | "monarr_youtube_videos"
-    );
+    )
+}
+
+fn is_dry_run_default_true(args: &Value) -> bool {
+    match args.get("dry_run") {
+        None => true,
+        Some(Value::Bool(b)) => *b,
+        // Fail closed on non-boolean dry_run values (e.g. "true").
+        Some(_) => false,
+    }
+}
+
+fn is_dry_run_explicit_true(args: &Value) -> bool {
+    args.get("dry_run") == Some(&Value::Bool(true))
+}
+
+fn annotations_for_tool(name: &str) -> Value {
+    let read_only = is_read_only_tool(name);
     let destructive = matches!(
         name,
         "monarr_action"
@@ -518,24 +535,35 @@ pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
     matches!(
         name,
         "monarr_library_add"
+            | "monarr_library_discover"
+            | "monarr_arr_port"
             | "monarr_transition_discover"
             | "monarr_transition_parity"
             | "monarr_config_patch"
             | "monarr_invite_create"
             | "monarr_request_submit"
+            | "monarr_request_approve"
+            | "monarr_request_approve_rich"
             | "monarr_issue_report"
+            | "monarr_issue_resolve"
             | "monarr_indexer_test"
+            | "monarr_indexers_sync"
             | "monarr_usenet_job_edit"
             | "monarr_module_toggle"
             | "monarr_transfer_blocklist"
+            | "monarr_transfer_reannounce"
             | "monarr_bt_peers_ban"
             | "monarr_qbit_preferences_patch"
             | "monarr_qbit_rename"
+            | "monarr_qbit_session_control"
+            | "monarr_qbit_db_backup"
+            | "monarr_qbit_create_torrent"
             | "monarr_delete_catalog_item"
             | "monarr_transfer_tune"
             | "monarr_transfer_queue_priority"
             | "monarr_transfer_bind"
             | "monarr_collections_overlay_reset"
+            | "monarr_livetv_source_sync"
             | "monarr_livetv_session_control"
             | "monarr_livetv_client_revoke"
             | "monarr_livetv_channel_streams_set"
@@ -543,15 +571,31 @@ pub fn is_unconditionally_destructive_tool(name: &str) -> bool {
             | "monarr_livetv_epg_automatch"
             | "monarr_email_configure"
             | "monarr_email_provision_muddlemail"
+            | "monarr_email_send"
             | "monarr_secret_extract_passkey"
+            | "monarr_subtitles_search"
             | "monarr_subtitles_sync"
+            | "monarr_postprocess_retry"
+            | "monarr_metadata_refresh"
+            | "monarr_artwork_pin"
+            | "monarr_tv_monitor"
+            | "monarr_horizon_sync"
+            | "monarr_horizon_curate"
             | "monarr_horizon_resolve"
+            | "monarr_youtube_sync_subscriptions"
+            | "monarr_youtube_channel_add"
+            | "monarr_youtube_channel_select"
+            | "monarr_youtube_poll"
+            | "monarr_youtube_grab"
             | "monarr_node_priority"
     )
 }
 
 /// Returns `true` when invoking `name` with `args` performs a destructive, deleting,
 /// configuration-mutating, or high-impact control-plane state change.
+///
+/// Fails closed: any unknown tool, non-`readOnlyHint` tool, or unrecognized sub-action
+/// returns `true`.
 pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
     match name {
         // A preview that supplies a URL contacts an external observer.
@@ -567,9 +611,27 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
         | "monarr_transfer_recovery"
         | "monarr_retention_recovery"
         | "monarr_library_update"
-        | "monarr_library_bulk_delete" => {
-            args.get("dry_run").and_then(Value::as_bool) == Some(false)
-        }
+        | "monarr_library_bulk_delete"
+        | "monarr_qbit_db_compact"
+        | "monarr_guardian_prune"
+        | "monarr_retention_evaluate"
+        | "monarr_retention_queue"
+        | "monarr_cleanuperr_execute"
+        | "monarr_queue_hygiene"
+        | "monarr_transfer_migrate"
+        | "monarr_import_recyclarr_yaml"
+        | "monarr_policy_sync"
+        | "monarr_crossseed_plan_season_pack"
+        | "monarr_crossseed_search"
+        | "monarr_subtitles_scan"
+        | "monarr_transcode_plan"
+        | "monarr_guardian_run_automation"
+        | "monarr_collections_sync"
+        | "monarr_collections_overlay_apply"
+        | "monarr_transition_shadow"
+        | "monarr_transition_cutover"
+        | "monarr_transition_rollback"
+        | "monarr_transfers_batch" => !is_dry_run_default_true(args),
         "monarr_usenet_policy" => !args["action"].as_str().is_some_and(|a| {
             matches!(
                 a.trim().to_ascii_lowercase().as_str(),
@@ -582,6 +644,12 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
                 "list" | "verify_audio"
             )
         }),
+        "monarr_requests_manage" => !args["action"].as_str().is_some_and(|a| {
+            matches!(
+                a.trim().to_ascii_lowercase().as_str(),
+                "watchlist_list" | "rules_list" | "blocklist_list"
+            )
+        }),
         "monarr_music_catalog" | "monarr_books_catalog" | "monarr_comics_catalog" => {
             crate::catalog::is_write(args)
         }
@@ -591,87 +659,65 @@ pub fn is_destructive_tool(name: &str, args: &Value) -> bool {
                 "books_preview" | "comics_preview" | "evaluate_variants"
             )
         }),
-        "monarr_delete_catalog_item" | "monarr_qbit_preferences_patch" => {
+        "monarr_delete_catalog_item"
+        | "monarr_qbit_preferences_patch"
+        | "monarr_arr_port"
+        | "monarr_library_discover" => {
             // Live mutation unless explicitly called with dry_run=true.
-            args.get("dry_run").and_then(Value::as_bool) != Some(true)
+            !is_dry_run_explicit_true(args)
         }
-        _ if is_unconditionally_destructive_tool(name) => true,
-        "monarr_transfer_control" => args
+        "monarr_transfer_control" => !args
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
-            .is_some_and(|a| a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")),
-        "monarr_transfers_batch" => {
-            if args.get("dry_run").and_then(Value::as_bool) != Some(false) {
-                return false;
-            }
-            let act_name = args
-                .get("action")
-                .and_then(|v| {
-                    v.as_str()
-                        .or_else(|| v.get("action").and_then(Value::as_str))
-                })
-                .map(str::trim);
-            act_name.is_some_and(|a| {
-                a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")
-            })
-        }
-        "monarr_qbit_categories" => args
+            .is_some_and(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "pause" | "resume" | "recheck"
+                )
+            }),
+        "monarr_qbit_categories" => !args
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
-            .is_some_and(|a| a.eq_ignore_ascii_case("remove") || a.eq_ignore_ascii_case("delete")),
-        "monarr_qbit_tags" => args
+            .is_some_and(|a| a.eq_ignore_ascii_case("list")),
+        "monarr_qbit_tags" => !args
             .get("action")
             .and_then(Value::as_str)
             .map(str::trim)
-            .is_some_and(|a| a.eq_ignore_ascii_case("delete") || a.eq_ignore_ascii_case("remove")),
-        "monarr_qbit_db_compact" => args.get("dry_run").and_then(Value::as_bool) == Some(false),
+            .is_some_and(|a| a.eq_ignore_ascii_case("list")),
         "monarr_qbit_managed_action" => {
-            if args.get("dry_run").and_then(Value::as_bool) == Some(true) {
-                return false;
-            }
-            args.get("action")
+            let is_check_upgrade = args
+                .get("action")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .is_some_and(|a| !a.eq_ignore_ascii_case("check_upgrade"))
+                .is_some_and(|a| a.eq_ignore_ascii_case("check_upgrade"));
+            if is_dry_run_explicit_true(args) {
+                return false;
+            }
+            if is_check_upgrade && matches!(args.get("dry_run"), None | Some(Value::Bool(_))) {
+                return false;
+            }
+            true
         }
         "monarr_qbit_tuner" => {
-            args.get("dry_run").and_then(Value::as_bool) != Some(true)
-                && args
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .is_some_and(|a| a.eq_ignore_ascii_case("apply"))
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(|a| a.trim().to_ascii_lowercase());
+            match action.as_deref() {
+                Some("status") => false,
+                Some("apply" | "step" | "rollback" | "abandon") => !is_dry_run_explicit_true(args),
+                _ => true,
+            }
         }
-        "monarr_transfer_limits" => {
-            args.get("download_limit_bps").is_some()
-                || args.get("upload_limit_bps").is_some()
-                || args.get("alt_speed_enabled").is_some()
-        }
-        "monarr_transfer_route" => {
-            args.get("tracker").is_some()
-                || args.get("remove_tracker").is_some()
-                || args.get("default_backend").is_some()
-        }
-        "monarr_guardian_prune"
-        | "monarr_retention_evaluate"
-        | "monarr_retention_queue"
-        | "monarr_cleanuperr_execute"
-        | "monarr_queue_hygiene"
-        | "monarr_transfer_migrate"
-        | "monarr_import_recyclarr_yaml"
-        | "monarr_policy_sync"
-        | "monarr_crossseed_plan_season_pack"
-        | "monarr_guardian_run_automation"
-        | "monarr_collections_sync"
-        | "monarr_collections_overlay_apply"
-        | "monarr_transition_shadow"
-        | "monarr_transition_cutover"
-        | "monarr_transition_rollback" => {
-            args.get("dry_run").and_then(Value::as_bool) == Some(false)
-        }
-        _ => false,
+        "monarr_transfer_limits" => !args
+            .as_object()
+            .is_some_and(|obj| obj.keys().all(|k| k == "instance_id")),
+        "monarr_transfer_route" => !args.as_object().is_some_and(|obj| obj.is_empty()),
+        _ if is_unconditionally_destructive_tool(name) => true,
+        _ if is_read_only_tool(name) => false,
+        _ => true,
     }
 }
 
@@ -1256,7 +1302,7 @@ pub fn all_tool_definitions() -> Value {
                     "location": { "type": "string" },
                     "op": { "type": "string", "enum": ["top", "bottom", "increase", "decrease"] },
                     "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
-                    "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "Remove", "RemoveWithContent", "EnableSuperSeeding"] },
+                    "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "EnableSuperSeeding"] },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for destructive batch remove operations" }
                 }
             }
@@ -1305,7 +1351,7 @@ pub fn all_tool_definitions() -> Value {
                     "seeding_time_limit": { "type": "integer", "description": "Optional per-category seeding time limit in minutes (WebAPI >= 2.16.2)" },
                     "inactive_seeding_time_limit": { "type": "integer", "description": "Optional per-category inactive seeding time limit in minutes (WebAPI >= 2.16.2)" },
                     "share_limits_mode": { "type": "string", "enum": ["Default", "MatchAny", "MatchAll"] },
-                    "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "Remove", "RemoveWithContent", "EnableSuperSeeding"] },
+                    "share_limit_action": { "type": "string", "enum": ["Default", "Stop", "EnableSuperSeeding"] },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token required for remove" }
                 }
             }
@@ -1982,12 +2028,12 @@ pub fn all_tool_definitions() -> Value {
         }),
         json!({
             "name": "monarr_email_send",
-            "description": "Send an outbound notification email via the configured SMTP server (defaults to configured notify_to recipients).",
+            "description": "Operator-only. Send an outbound notification email via the configured SMTP server to privately configured notify_to recipients.",
             "inputSchema": {
                 "type": "object",
+                "additionalProperties": false,
                 "required": ["subject", "body"],
                 "properties": {
-                    "to": { "type": "array", "items": { "type": "string" } },
                     "subject": { "type": "string" },
                     "body": { "type": "string" },
                     "confirm_token": { "type": "string", "description": "Two-phase confirmation token returned by preview" }

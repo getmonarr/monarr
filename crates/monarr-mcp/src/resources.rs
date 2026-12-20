@@ -52,12 +52,13 @@ pub fn resources_list() -> Value {
 }
 
 pub(crate) fn resources_list_for_sets(toolsets: &[String]) -> Value {
-    resources_list_for_sets_and_policy(toolsets, None)
+    resources_list_for_sets_and_policy(toolsets, None, true)
 }
 
 pub(crate) fn resources_list_for_sets_and_policy(
     toolsets: &[String],
     policy: Option<&McpCallerPolicy>,
+    operator_ok: bool,
 ) -> Value {
     let all = [
         json!({
@@ -112,7 +113,8 @@ pub(crate) fn resources_list_for_sets_and_policy(
             let policy_ok = policy.is_none_or(|p| {
                 required_tool_for_resource(uri).is_none_or(|tool| p.permits_tool(tool))
             });
-            toolset_ok && policy_ok
+            let operator_allowed = uri != "monarr://config" || operator_ok;
+            toolset_ok && policy_ok && operator_allowed
         })
         .collect();
     json!({ "resources": filtered })
@@ -178,7 +180,10 @@ pub async fn read_resource_with_policy(
     let control = &server.control;
     let mut content = match uri {
         "monarr://status" => control.status_json().await?,
-        "monarr://config" => crate::settings::redact_config(control.get_redacted_config().await?)?,
+        "monarr://config" => {
+            server.require_operator()?;
+            crate::settings::redact_config(control.get_redacted_config().await?)?
+        }
         "monarr://qbit/instances" => control.qbit_instances_list().await?,
         "monarr://qbit/health" => {
             let list = control.qbit_instances_list().await?;
