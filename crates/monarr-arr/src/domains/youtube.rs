@@ -376,8 +376,13 @@ impl YouTubeEngine {
             .min(memory_budget.heavy_slot_permits.max(1))
             .clamp(1, 4);
         let http = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(25))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(
+                monarr_kernel::http::SsrfValidatingResolver::public_only(),
+            ))
             .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -412,6 +417,19 @@ impl YouTubeEngine {
     #[cfg(test)]
     pub fn with_test_allow_loopback(mut self, allow: bool) -> Self {
         self.test_allow_loopback = allow;
+        if allow {
+            self.http = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(25))
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::new(
+                    monarr_kernel::http::SsrfValidatingResolver::allow_private_block_metadata(),
+                ))
+                .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new());
+        }
         self
     }
 
@@ -422,9 +440,60 @@ impl YouTubeEngine {
         innertube_base: impl Into<String>,
     ) -> Self {
         self.test_allow_loopback = true;
+        self.http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(25))
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(
+                monarr_kernel::http::SsrfValidatingResolver::allow_private_block_metadata(),
+            ))
+            .user_agent("Monarr/0.1 (+https://github.com/monarr/monarr)")
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         self.test_api_base = Some(api_base.into().trim_end_matches('/').to_string());
         self.test_innertube_base = Some(innertube_base.into().trim_end_matches('/').to_string());
         self
+    }
+
+    async fn ssrf_get(&self, raw_url: &str) -> Result<reqwest::Response> {
+        let policy = if self.allow_loopback_in_tests() {
+            monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata
+        } else {
+            monarr_kernel::http::IpScopePolicy::PublicOnly
+        };
+        let mut current = monarr_kernel::http::validate_http_url_with_policy(raw_url, policy)?;
+        for hop in 0..=5usize {
+            let resp = self
+                .http
+                .get(current.clone())
+                .send()
+                .await
+                .map_err(|e| MonarrError::Network(monarr_kernel::http::redact_error(&e)))?;
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                if hop == 5 {
+                    return Err(MonarrError::Policy(
+                        "youtube outbound request exceeded redirect limit".into(),
+                    ));
+                }
+                let Some(loc) = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                else {
+                    return Ok(resp);
+                };
+                let next = current
+                    .join(loc.trim())
+                    .map_err(|e| MonarrError::Policy(format!("invalid redirect Location: {e}")))?;
+                current =
+                    monarr_kernel::http::validate_http_url_with_policy(next.as_str(), policy)?;
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(MonarrError::Network("redirect loop terminated".into()))
     }
 
     fn allow_loopback_in_tests(&self) -> bool {
@@ -1813,6 +1882,17 @@ impl YouTubeEngine {
             .or_else(|| profile.as_ref().map(|p| format!("yt-{}", p.channel_id)))
             .unwrap_or_else(|| "yt-primary".to_string());
 
+        let effective_refresh = if !refresh_token.is_empty() {
+            refresh_token.clone()
+        } else {
+            self.load_oauth_tokens_from_vault(&account_id)
+                .await
+                .map(|(_, r)| r)
+                .unwrap_or_default()
+        };
+        self.seal_oauth_tokens(&account_id, &access_token, &effective_refresh)
+            .await?;
+
         let row = YouTubeOAuthAccountRow {
             id: account_id,
             account_label: profile
@@ -1822,8 +1902,8 @@ impl YouTubeEngine {
             youtube_channel_id: profile.as_ref().map(|p| p.channel_id.clone()),
             youtube_handle: profile.as_ref().and_then(|p| p.handle.clone()),
             thumbnail_url: profile.as_ref().and_then(|p| p.thumbnail_url.clone()),
-            access_token,
-            refresh_token,
+            access_token: monarr_db::youtube::OAUTH_TOKEN_VAULT_SENTINEL.to_string(),
+            refresh_token: monarr_db::youtube::OAUTH_TOKEN_VAULT_SENTINEL.to_string(),
             token_expires_at: expires_at,
             scope,
             status: "connected".to_string(),
@@ -1834,6 +1914,76 @@ impl YouTubeEngine {
         };
         self.db.upsert_youtube_oauth_account(&row).await?;
         Ok(row)
+    }
+
+    async fn seal_oauth_tokens(
+        &self,
+        account_id: &str,
+        access_token: &str,
+        refresh_token: &str,
+    ) -> Result<()> {
+        let key = monarr_db::youtube::youtube_oauth_vault_key(account_id);
+        let payload = serde_json::to_string(&json!({
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+        }))
+        .map_err(|e| MonarrError::Internal(format!("failed encoding oauth tokens: {e}")))?;
+        let (ct, nonce) = self.vault.seal(&key, &payload)?;
+        self.db
+            .upsert_vault_secret(&key, &ct, &nonce, "YouTube OAuth Tokens", "oauth-tokens")
+            .await
+    }
+
+    async fn load_oauth_tokens_from_vault(&self, account_id: &str) -> Option<(String, String)> {
+        let key = monarr_db::youtube::youtube_oauth_vault_key(account_id);
+        let blob = self.db.get_vault_secret_blob(&key).await.ok()??;
+        let plain = self.vault.open(&key, &blob.ciphertext, &blob.nonce).ok()?;
+        let val: Value = serde_json::from_str(plain.expose_secret()).ok()?;
+        let access = val
+            .get("access_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let refresh = val
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Some((access, refresh))
+    }
+
+    async fn open_or_migrate_oauth_tokens(
+        &self,
+        acct: &YouTubeOAuthAccountRow,
+    ) -> Result<(String, String)> {
+        if let Some(tokens) = self.load_oauth_tokens_from_vault(&acct.id).await {
+            return Ok(tokens);
+        }
+        let sentinel = monarr_db::youtube::OAUTH_TOKEN_VAULT_SENTINEL;
+        let plain_access = if !acct.access_token.is_empty() && acct.access_token != sentinel {
+            acct.access_token.clone()
+        } else {
+            String::new()
+        };
+        let plain_refresh = if !acct.refresh_token.is_empty() && acct.refresh_token != sentinel {
+            acct.refresh_token.clone()
+        } else {
+            String::new()
+        };
+        if !plain_access.is_empty() || !plain_refresh.is_empty() {
+            self.seal_oauth_tokens(&acct.id, &plain_access, &plain_refresh)
+                .await?;
+            let _ = self
+                .db
+                .update_youtube_oauth_tokens(
+                    &acct.id,
+                    sentinel,
+                    Some(sentinel),
+                    acct.token_expires_at,
+                )
+                .await;
+        }
+        Ok((plain_access, plain_refresh))
     }
 
     async fn fetch_mine_channel_profile(
@@ -1958,13 +2108,14 @@ impl YouTubeEngine {
     }
 
     async fn get_valid_access_token(&self, acct: &YouTubeOAuthAccountRow) -> Result<String> {
+        let (stored_access, stored_refresh) = self.open_or_migrate_oauth_tokens(acct).await?;
         let needs_refresh = acct
             .token_expires_at
             .is_none_or(|exp| Utc::now() + ChronoDuration::seconds(120) >= exp);
-        if !needs_refresh && !acct.access_token.is_empty() {
-            return Ok(acct.access_token.clone());
+        if !needs_refresh && !stored_access.is_empty() {
+            return Ok(stored_access);
         }
-        if acct.refresh_token.is_empty() {
+        if stored_refresh.is_empty() {
             let _ = self
                 .db
                 .mark_youtube_oauth_status(
@@ -1992,7 +2143,7 @@ impl YouTubeEngine {
                     .json(&json!({
                         "client_id": tv.client_id,
                         "client_secret": tv.client_secret,
-                        "refresh_token": acct.refresh_token,
+                        "refresh_token": stored_refresh,
                         "grant_type": "refresh_token",
                     }))
                     .send()
@@ -2021,7 +2172,7 @@ impl YouTubeEngine {
             let (target_url, form): (String, Vec<(&str, &str)>) = if !creds.client_id.is_empty() {
                 let mut f: Vec<(&str, &str)> = vec![
                     ("client_id", creds.client_id.as_str()),
-                    ("refresh_token", acct.refresh_token.as_str()),
+                    ("refresh_token", stored_refresh.as_str()),
                     ("grant_type", "refresh_token"),
                 ];
                 if !creds.client_secret.is_empty() {
@@ -2032,7 +2183,7 @@ impl YouTubeEngine {
                 (
                     format!("{broker}/token/refresh"),
                     vec![
-                        ("refresh_token", acct.refresh_token.as_str()),
+                        ("refresh_token", stored_refresh.as_str()),
                         ("grant_type", "refresh_token"),
                     ],
                 )
@@ -2089,13 +2240,19 @@ impl YouTubeEngine {
             })?
             .to_string();
         let new_refresh = body.get("refresh_token").and_then(Value::as_str);
+        let effective_refresh = new_refresh
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stored_refresh.as_str());
         let expires_in = body
             .get("expires_in")
             .and_then(Value::as_i64)
             .unwrap_or(3600);
         let exp = Some(Utc::now() + ChronoDuration::seconds(expires_in.max(60)));
+        self.seal_oauth_tokens(&acct.id, &access_token, effective_refresh)
+            .await?;
+        let sentinel = monarr_db::youtube::OAUTH_TOKEN_VAULT_SENTINEL;
         self.db
-            .update_youtube_oauth_tokens(&acct.id, &access_token, new_refresh, exp)
+            .update_youtube_oauth_tokens(&acct.id, sentinel, Some(sentinel), exp)
             .await?;
         Ok(access_token)
     }
@@ -2113,6 +2270,8 @@ impl YouTubeEngine {
         if let Ok(mut pending) = self.pending_web_oauth.lock() {
             pending.clear();
         }
+        let vault_key = monarr_db::youtube::youtube_oauth_vault_key(&acct.id);
+        let _ = self.db.delete_vault_secret(&vault_key).await;
         let deleted = self.db.delete_youtube_oauth_account(&acct.id).await?;
         Ok(json!({
             "disconnected": deleted,
@@ -2431,6 +2590,10 @@ impl YouTubeEngine {
         if raw.is_empty() {
             return Err(MonarrError::Config("channel input cannot be empty".into()));
         }
+        if let Some(ref root_override) = req.root_path_override {
+            let cfg = self.cfg.read().await.clone();
+            presets::validate_output_root(&cfg, Path::new(root_override), &[])?;
+        }
         let resolved = self.resolve_channel_input(raw).await?;
         let download_enabled = req.download_enabled.unwrap_or(true);
         let download_after = if download_enabled && req.backfill_limit.is_none() {
@@ -2453,8 +2616,7 @@ impl YouTubeEngine {
                 )
                 .await?;
             if req.bucket_id.is_some() || req.root_path_override.is_some() {
-                let _ = self
-                    .db
+                self.db
                     .update_youtube_channel(
                         &pl.channel_id,
                         YouTubeChannelPatch {
@@ -2466,7 +2628,7 @@ impl YouTubeEngine {
                             ..Default::default()
                         },
                     )
-                    .await;
+                    .await?;
             }
             pl
         } else {
@@ -2487,8 +2649,7 @@ impl YouTubeEngine {
                 || req.bucket_id.is_some()
                 || req.root_path_override.is_some()
             {
-                let _ = self
-                    .db
+                self.db
                     .update_youtube_channel(
                         &ch.channel_id,
                         YouTubeChannelPatch {
@@ -2502,7 +2663,7 @@ impl YouTubeEngine {
                             ..Default::default()
                         },
                     )
-                    .await;
+                    .await?;
             }
             ch
         };
@@ -3043,7 +3204,7 @@ impl YouTubeEngine {
     }
 
     async fn fetch_atom_entries(&self, feed_url: &str) -> Result<Vec<YouTubeAtomEntry>> {
-        let resp = self.http.get(feed_url).send().await.map_err(|e| {
+        let resp = self.ssrf_get(feed_url).await.map_err(|e| {
             MonarrError::Network(format!("youtube_rss: failed fetching Atom feed: {e}"))
         })?;
         let status = resp.status();
@@ -3052,11 +3213,12 @@ impl YouTubeEngine {
                 "youtube_rss: Atom feed returned HTTP {status}"
             )));
         }
-        let bytes = resp.bytes().await.map_err(|e| {
-            MonarrError::Network(format!("youtube_rss: failed reading Atom feed body: {e}"))
-        })?;
-        let slice = &bytes[..bytes.len().min(MAX_ATOM_BODY_BYTES)];
-        let xml = String::from_utf8_lossy(slice);
+        let bytes = monarr_kernel::http::read_bounded_bytes(resp, MAX_ATOM_BODY_BYTES)
+            .await
+            .map_err(|e| {
+                MonarrError::Network(format!("youtube_rss: failed reading Atom feed body: {e}"))
+            })?;
+        let xml = String::from_utf8_lossy(&bytes);
         Ok(FeedsDomain::parse_youtube_atom_xml(&xml))
     }
 
@@ -5683,22 +5845,17 @@ impl YouTubeEngine {
     }
 
     async fn download_safe_artwork_file(&self, url: &str, dest: &Path) -> Result<()> {
-        FeedsDomain::validate_safe_feed_url(url)
-            .map_err(|e| MonarrError::Policy(format!("unsafe artwork url: {e}")))?;
         let resp = self
-            .http
-            .get(url)
-            .send()
+            .ssrf_get(url)
             .await
-            .map_err(|e| MonarrError::Network(format!("artwork fetch failed: {e}")))?;
+            .map_err(|e| MonarrError::Policy(format!("unsafe artwork url: {e}")))?;
         if !resp.status().is_success() {
             return Err(MonarrError::Network(format!(
                 "artwork HTTP {}",
                 resp.status()
             )));
         }
-        let bytes = resp
-            .bytes()
+        let bytes = monarr_kernel::http::read_bounded_bytes(resp, MAX_ARTWORK_BYTES)
             .await
             .map_err(|e| MonarrError::Network(format!("artwork read failed: {e}")))?;
         if bytes.is_empty() || bytes.len() > MAX_ARTWORK_BYTES {
@@ -6123,13 +6280,14 @@ impl YouTubeEngine {
     }
 
     async fn lookup_playlist_title_from_html(&self, url: &str) -> Option<String> {
-        let resp = self.http.get(url).send().await.ok()?;
+        let resp = self.ssrf_get(url).await.ok()?;
         if !resp.status().is_success() {
             return None;
         }
-        let bytes = resp.bytes().await.ok()?;
-        let slice = &bytes[..bytes.len().min(MAX_HTML_BODY_BYTES)];
-        let html = String::from_utf8_lossy(slice);
+        let bytes = monarr_kernel::http::read_bounded_bytes(resp, MAX_HTML_BODY_BYTES)
+            .await
+            .ok()?;
+        let html = String::from_utf8_lossy(&bytes);
         Regex::new(r#"<meta\s+property="og:title"\s+content="([^"]+)""#)
             .ok()
             .and_then(|r| r.captures(&html))
@@ -6193,20 +6351,16 @@ impl YouTubeEngine {
 
     async fn lookup_channel_from_html(&self, url: &str) -> Result<Option<ResolvedChannel>> {
         let resp = self
-            .http
-            .get(url)
-            .send()
+            .ssrf_get(url)
             .await
             .map_err(|e| MonarrError::Network(format!("youtube_html: {e}")))?;
         if !resp.status().is_success() {
             return Ok(None);
         }
-        let bytes = resp
-            .bytes()
+        let bytes = monarr_kernel::http::read_bounded_bytes(resp, MAX_HTML_BODY_BYTES)
             .await
             .map_err(|e| MonarrError::Network(format!("youtube_html: {e}")))?;
-        let slice = &bytes[..bytes.len().min(MAX_HTML_BODY_BYTES)];
-        let html = String::from_utf8_lossy(slice);
+        let html = String::from_utf8_lossy(&bytes);
         Ok(extract_channel_from_html(
             &html,
             extract_handle_from_url(url),
@@ -8640,19 +8794,34 @@ fn extract_channel_from_html(html: &str, handle: Option<String>) -> Option<Resol
     })
 }
 
+fn is_valid_youtube_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 pub fn derive_video_id_from_url(raw: &str) -> (String, String) {
     if let Ok(parsed) = url::Url::parse(raw) {
-        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-        if host.contains("youtube.com") || host == "youtu.be" {
+        let host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let is_youtube_host = matches!(
+            host.as_str(),
+            "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
+        );
+        if is_youtube_host {
             if host == "youtu.be" {
                 if let Some(seg) = parsed.path_segments().and_then(|mut s| s.next()) {
-                    if !seg.is_empty() {
+                    if is_valid_youtube_video_id(seg) {
                         return (seg.to_string(), "youtube".to_string());
                     }
                 }
             }
             for (k, v) in parsed.query_pairs() {
-                if k == "v" && !v.is_empty() {
+                if k == "v" && is_valid_youtube_video_id(&v) {
                     return (v.into_owned(), "youtube".to_string());
                 }
             }
@@ -8660,7 +8829,7 @@ pub fn derive_video_id_from_url(raw: &str) -> (String, String) {
                 if let Some(first) = segs.next() {
                     if matches!(first, "shorts" | "live" | "embed") {
                         if let Some(vid) = segs.next() {
-                            if !vid.is_empty() {
+                            if is_valid_youtube_video_id(vid) {
                                 return (vid.to_string(), "youtube".to_string());
                             }
                         }
@@ -10689,9 +10858,17 @@ pub mod ytdl_sub_import {
         Ok(bundle)
     }
 
+    const MAX_ARCHIVE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
     pub fn scan_existing_library_for_uids(root: &Path, max_entries: usize) -> Result<DiskSeedScan> {
         let mut scan = DiskSeedScan::default();
-        if !root.exists() {
+        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+            return Ok(scan);
+        };
+        if root_meta.file_type().is_symlink() {
+            return Err(MonarrError::Policy("scan root cannot be a symlink".into()));
+        }
+        if !root_meta.is_dir() {
             return Ok(scan);
         }
         let uid_re =
@@ -10729,11 +10906,17 @@ pub mod ytdl_sub_import {
                 ) {
                     continue;
                 }
-                if path.is_dir() {
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
                     stack.push(path);
                     continue;
                 }
-                if !path.is_file() {
+                if !meta.is_file() {
                     continue;
                 }
                 let ext = path
@@ -10759,7 +10942,7 @@ pub mod ytdl_sub_import {
                         .captures(&name_str)
                         .map(|c| (c[1].parse::<i32>().ok(), c[2].parse::<i32>().ok()))
                         .unwrap_or((None, None));
-                    let file_size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let file_size_bytes = meta.len();
                     scan.matched_files.push(MatchedDiskFile {
                         video_id: uid,
                         channel_folder,
@@ -10778,28 +10961,55 @@ pub mod ytdl_sub_import {
 
     pub fn parse_ytdl_sub_archive_dir(archive_dir: &Path) -> Vec<String> {
         let mut uids = Vec::new();
+        let Ok(dir_meta) = std::fs::symlink_metadata(archive_dir) else {
+            return uids;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return uids;
+        }
         let Ok(rd) = std::fs::read_dir(archive_dir) else {
             return uids;
         };
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
             if name.starts_with(".ytdl-sub-") && name.ends_with("-download-archive.json") {
-                if let Ok(raw) = std::fs::read_to_string(entry.path()) {
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(obj) = val.as_object() {
-                            for (k, _) in obj {
-                                let uid = k.rsplit_once(' ').map(|(_, u)| u).unwrap_or(k.as_str());
-                                if uid.len() == 11 {
-                                    uids.push(uid.to_string());
-                                }
+                let path = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || meta.len() > MAX_ARCHIVE_FILE_BYTES
+                {
+                    continue;
+                }
+                let Ok(file) = std::fs::File::open(&path) else {
+                    continue;
+                };
+                use std::io::Read;
+                let mut raw = Vec::new();
+                if file
+                    .take(MAX_ARCHIVE_FILE_BYTES + 1)
+                    .read_to_end(&mut raw)
+                    .is_err()
+                    || (raw.len() as u64) > MAX_ARCHIVE_FILE_BYTES
+                {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+                    if let Some(obj) = val.as_object() {
+                        for (k, _) in obj {
+                            let uid = k.rsplit_once(' ').map(|(_, u)| u).unwrap_or(k.as_str());
+                            if is_valid_youtube_video_id(uid) {
+                                uids.push(uid.to_string());
                             }
-                        } else if let Some(arr) = val.as_array() {
-                            for item in arr {
-                                if let Some(s) = item.as_str() {
-                                    let uid = s.rsplit_once(' ').map(|(_, u)| u).unwrap_or(s);
-                                    if uid.len() == 11 {
-                                        uids.push(uid.to_string());
-                                    }
+                        }
+                    } else if let Some(arr) = val.as_array() {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let uid = s.rsplit_once(' ').map(|(_, u)| u).unwrap_or(s);
+                                if is_valid_youtube_video_id(uid) {
+                                    uids.push(uid.to_string());
                                 }
                             }
                         }
@@ -10816,28 +11026,52 @@ pub mod ytdl_sub_import {
         req: YtdlSubImportRequest,
     ) -> Result<YtdlSubImportReport> {
         let bundle = parse_ytdl_sub_yaml_bundle(&req.config_yaml, &req.subscriptions_yaml)?;
-        let mut warnings = bundle.warnings.clone();
+        let warnings = bundle.warnings.clone();
 
         for p in &bundle.presets {
             if let Some(ref root) = p.output_root {
-                if let Err(e) = validate_output_root(cfg, Path::new(root), &[]) {
-                    warnings.push(format!("preset '{}': {e}", p.name));
-                }
+                validate_output_root(cfg, Path::new(root), &[])?;
             }
+            if let Some(ref tpl) = p.folder_template {
+                validate_template_string(tpl)?;
+            }
+            if let Some(ref tpl) = p.season_folder_template {
+                validate_template_string(tpl)?;
+            }
+            if let Some(ref tpl) = p.filename_template {
+                validate_template_string(tpl)?;
+            }
+            if let Some(ref sel) = p.custom_format_selector {
+                validate_custom_format_selector(sel)?;
+            }
+            validate_extra_yt_dlp_args(&p.extra_yt_dlp_args)?;
+        }
+        for ch in &bundle.channels {
+            if let Some(ref root) = ch.output_root {
+                validate_output_root(cfg, Path::new(root), &[])?;
+            }
+            validate_http_url_with_loopback(&ch.source_input, false)?;
         }
 
         let disk_scan = if let Some(ref root) = req.scan_existing_root {
             validate_output_root(cfg, root, &[])?;
-            scan_existing_library_for_uids(root, 50_000)?
+            let root_owned = root.clone();
+            tokio::task::spawn_blocking(move || scan_existing_library_for_uids(&root_owned, 50_000))
+                .await
+                .map_err(|e| MonarrError::Internal(format!("scan task failed: {e}")))??
         } else {
             DiskSeedScan::default()
         };
 
-        let archive_uids = req
-            .archive_dir
-            .as_deref()
-            .map(parse_ytdl_sub_archive_dir)
-            .unwrap_or_default();
+        let archive_uids = if let Some(ref dir) = req.archive_dir {
+            validate_output_root(cfg, dir, &[])?;
+            let dir_owned = dir.clone();
+            tokio::task::spawn_blocking(move || parse_ytdl_sub_archive_dir(&dir_owned))
+                .await
+                .map_err(|e| MonarrError::Internal(format!("archive scan task failed: {e}")))?
+        } else {
+            Vec::new()
+        };
 
         if req.dry_run {
             return Ok(YtdlSubImportReport {
@@ -18078,5 +18312,130 @@ echo 'MONARR_META|{"title":"Foreign Video","id":"vidForCh001","duration":60.0,"u
         assert!(!root.join(".staging/vid_rev_1").exists());
         assert!(engine.active_downloads.lock().unwrap().is_empty());
         assert!(engine.active_download_tokens.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn as20_as21_as22_as23_youtube_security_regressions() {
+        // AS-20: exact YouTube host + 11-char video ID check.
+        let (dot_id, dot_ext) = derive_video_id_from_url("https://www.youtube.com/watch?v=.");
+        assert_eq!(dot_ext, "yt-dlp");
+        assert!(dot_id.starts_with("ytdlp-"));
+        let (evil_id, evil_ext) =
+            derive_video_id_from_url("https://evil-youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(evil_ext, "yt-dlp");
+        assert_ne!(evil_id, "dQw4w9WgXcQ");
+
+        // AS-21: ytdl_sub_import fails closed & scan skips symlinks; add_channel rejects bad root.
+        let dir = tempfile::tempdir().unwrap();
+        let allowed_root = dir.path().join("yt");
+        let outside_root = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed_root).unwrap();
+        std::fs::create_dir_all(&outside_root).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(outside_root.join("Video [dQw4w9WgXcQ].mp4"), b"x").unwrap();
+            std::os::unix::fs::symlink(&outside_root, allowed_root.join("linked")).unwrap();
+        }
+        let scan = ytdl_sub_import::scan_existing_library_for_uids(&allowed_root, 100).unwrap();
+        assert!(scan.matched_files.is_empty());
+
+        let db = Database::open_in_memory().unwrap();
+        let cfg = FeedsDomainConfig {
+            root_path: allowed_root.clone(),
+            ..Default::default()
+        };
+        let engine = YouTubeEngine::with_vault(
+            cfg.clone(),
+            db.clone(),
+            EventBus::new(16),
+            SecretVault::ephemeral(),
+        );
+        let bad_cfg_yaml = format!(
+            "presets:\n  p1:\n    overrides:\n      tv_show_directory: \"{}\"\n",
+            outside_root.display()
+        );
+        let bad_import = ytdl_sub_import::execute_import(
+            &db,
+            &cfg,
+            ytdl_sub_import::YtdlSubImportRequest {
+                config_yaml: bad_cfg_yaml,
+                subscriptions_yaml: String::new(),
+                scan_existing_root: None,
+                archive_dir: None,
+                dry_run: false,
+            },
+        )
+        .await;
+        assert!(bad_import.is_err());
+        assert!(engine
+            .add_channel(AddChannelReq {
+                input: "UCxxxxxxxxxxxxxxxxxxxxxx".into(),
+                preset_id: None,
+                bucket_id: None,
+                root_path_override: Some(outside_root.to_string_lossy().into_owned()),
+                download_enabled: Some(false),
+                backfill_limit: None,
+            })
+            .await
+            .is_err());
+
+        // AS-22/CDS-06: OAuth tokens sealed in vault, sentinel in SQLite, purged on disconnect.
+        let tok_json = json!({
+            "access_token": "ya29.SENTINEL_ACCESS",
+            "refresh_token": "1//SENTINEL_REFRESH",
+            "expires_in": 3600,
+            "scope": YOUTUBE_READONLY_SCOPE
+        });
+        let row = engine
+            .persist_token_response(&tok_json, Some("acct-vault"), YOUTUBE_READONLY_SCOPE)
+            .await
+            .unwrap();
+        assert_eq!(
+            row.access_token,
+            monarr_db::youtube::OAUTH_TOKEN_VAULT_SENTINEL
+        );
+        let db_row = db
+            .get_youtube_oauth_account("acct-vault")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            db_row.access_token,
+            monarr_db::youtube::OAUTH_TOKEN_VAULT_SENTINEL
+        );
+        assert_eq!(
+            engine.get_valid_access_token(&db_row).await.unwrap(),
+            "ya29.SENTINEL_ACCESS"
+        );
+        engine.disconnect_oauth(Some("acct-vault")).await.unwrap();
+        assert!(db
+            .get_vault_secret_blob(&monarr_db::youtube::youtube_oauth_vault_key("acct-vault"))
+            .await
+            .unwrap()
+            .is_none());
+
+        // AS-23: Production YouTubeEngine rejects redirect/loopback SSRF with 0 hits.
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let app = axum::Router::new().route(
+            "/secret",
+            axum::routing::get(move || {
+                let h = h2.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    "secret"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        assert!(engine
+            .ssrf_get(&format!("http://{addr}/secret"))
+            .await
+            .is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

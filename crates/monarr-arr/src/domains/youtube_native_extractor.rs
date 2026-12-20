@@ -634,13 +634,8 @@ impl ItagSelector {
                 .chain(&meta.progressive_formats)
                 .filter(|f| f.itag == id);
             let stream = formats.next()?;
-            let url = reqwest::Url::parse(&stream.url).ok()?;
-            (formats.next().is_none()
-                && url.scheme() == "https"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port().is_none())
-            .then_some(stream)
+            validate_youtube_cdn_url(&stream.url).ok()?;
+            (formats.next().is_none()).then_some(stream)
         };
         let has_type = |f: &NativeStreamFormat, expected: &str| {
             f.mime_type
@@ -688,6 +683,43 @@ impl ItagSelector {
     }
 }
 
+fn is_allowed_youtube_cdn_host(host: &str) -> bool {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "googlevideo.com" | "youtube.com" | "ytimg.com" | "youtu.be"
+    ) || h.ends_with(".googlevideo.com")
+        || h.ends_with(".youtube.com")
+        || h.ends_with(".ytimg.com")
+}
+
+/// Validate that a YouTube native stream URL uses HTTPS, carries no userinfo or custom port,
+/// resolves to a public IP (rejecting literal private/loopback/metadata IPs), and targets an
+/// official YouTube CDN domain.
+pub fn validate_youtube_cdn_url(raw: &str) -> Result<reqwest::Url> {
+    let parsed = monarr_kernel::http::validate_http_url_with_policy(
+        raw,
+        monarr_kernel::http::IpScopePolicy::PublicOnly,
+    )?;
+    if parsed.scheme() != "https" {
+        return Err(MonarrError::Policy(
+            "youtube stream URL must use https".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
+        return Err(MonarrError::Policy(
+            "youtube stream URL cannot include userinfo or custom port".into(),
+        ));
+    }
+    let host = parsed.host_str().unwrap_or_default();
+    if !is_allowed_youtube_cdn_host(host) {
+        return Err(MonarrError::Policy(format!(
+            "youtube stream host '{host}' is not an allowed YouTube CDN domain"
+        )));
+    }
+    Ok(parsed)
+}
+
 /// Select the best MP4/AAC adaptive pair (or progressive/audio fallback) matching preset constraints.
 pub fn select_best_streams(
     meta: &NativePlayerMetadata,
@@ -699,7 +731,11 @@ pub fn select_best_streams(
     let best_audio = meta
         .adaptive_formats
         .iter()
-        .filter(|f| f.is_audio && f.mime_type.to_ascii_lowercase().starts_with("audio/mp4"))
+        .filter(|f| {
+            f.is_audio
+                && f.mime_type.to_ascii_lowercase().starts_with("audio/mp4")
+                && validate_youtube_cdn_url(&f.url).is_ok()
+        })
         .max_by_key(|f| (f.codecs.contains("mp4a") as u8, f.bitrate))
         .cloned();
 
@@ -733,6 +769,7 @@ pub fn select_best_streams(
                 f.is_video
                     && f.mime_type.to_ascii_lowercase().starts_with("video/mp4")
                     && (!strict_codec || codec_matches(&f.codecs, wanted_codec))
+                    && validate_youtube_cdn_url(&f.url).is_ok()
             })
             .collect();
         mp4_videos
@@ -761,10 +798,17 @@ pub fn select_best_streams(
     if let Some(prog) = meta
         .progressive_formats
         .iter()
-        .filter(|f| f.mime_type.to_ascii_lowercase().starts_with("video/mp4"))
+        .filter(|f| {
+            f.mime_type.to_ascii_lowercase().starts_with("video/mp4")
+                && validate_youtube_cdn_url(&f.url).is_ok()
+        })
         .filter(|f| f.height.unwrap_or(0) <= max_h)
         .max_by_key(|f| (f.height.unwrap_or(0), f.bitrate))
-        .or_else(|| meta.progressive_formats.first())
+        .or_else(|| {
+            meta.progressive_formats
+                .iter()
+                .find(|f| validate_youtube_cdn_url(&f.url).is_ok())
+        })
         .cloned()
     {
         return Ok(SelectedStreams::Progressive {
@@ -805,6 +849,8 @@ where
         timeout_secs,
         cancel,
     } = ctx;
+    let validated_url = validate_youtube_cdn_url(url)?;
+    let url = validated_url.as_str();
     let mut file = tokio::fs::File::create(dest).await.map_err(|e| {
         MonarrError::Storage(format!(
             "failed creating stream temp file '{}': {e}",
@@ -2268,28 +2314,28 @@ mod tests {
             },
             "streamingData": {
                 "formats": [{
-                    "itag": 18, "url": "https://cdn.example/18",
+                    "itag": 18, "url": "https://rr1---sn.googlevideo.com/18",
                     "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"",
                     "width": 640, "height": 360, "bitrate": 500000
                 }],
                 "adaptiveFormats": [
                     {
-                        "itag": 137, "url": "https://cdn.example/137",
+                        "itag": 137, "url": "https://rr1---sn.googlevideo.com/137",
                         "mimeType": "video/mp4; codecs=\"avc1.640028\"",
                         "width": 1920, "height": 1080, "fps": 30, "bitrate": 4000000, "contentLength": "50000000"
                     },
                     {
-                        "itag": 136, "url": "https://cdn.example/136",
+                        "itag": 136, "url": "https://rr1---sn.googlevideo.com/136",
                         "mimeType": "video/mp4; codecs=\"avc1.4d401f\"",
                         "width": 1280, "height": 720, "fps": 25, "bitrate": 1800000, "contentLength": "26455880"
                     },
                     {
-                        "itag": 247, "url": "https://cdn.example/247",
+                        "itag": 247, "url": "https://rr1---sn.googlevideo.com/247",
                         "mimeType": "video/webm; codecs=\"vp9\"",
                         "width": 1280, "height": 720, "fps": 25, "bitrate": 1400000
                     },
                     {
-                        "itag": 140, "url": "https://cdn.example/140",
+                        "itag": 140, "url": "https://rr1---sn.googlevideo.com/140",
                         "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
                         "bitrate": 128000, "contentLength": "3449447"
                     }
@@ -2354,14 +2400,14 @@ mod tests {
             "playabilityStatus": { "status": "OK" },
             "streamingData": {
                 "formats": [
-                    {"itag": 18, "url": "https://cdn.example/18", "mimeType": "video/mp4; codecs=\"avc1.42, mp4a.40.2\""}
+                    {"itag": 18, "url": "https://rr1---sn.googlevideo.com/18", "mimeType": "video/mp4; codecs=\"avc1.42, mp4a.40.2\""}
                 ],
                 "adaptiveFormats": [
-                    {"itag": 137, "url": "https://cdn.example/137", "mimeType": "video/mp4; codecs=\"avc1.64\"", "height": 1080},
-                    {"itag": 136, "url": "https://cdn.example/136", "mimeType": "video/mp4; codecs=\"avc1.4d\"", "height": 720},
-                    {"itag": 247, "url": "https://cdn.example/247", "mimeType": "video/webm; codecs=\"vp9\""},
-                    {"itag": 140, "url": "https://cdn.example/140", "mimeType": "audio/mp4; CODECS = mp4a.40.2"},
-                    {"itag": 4294967436_u64, "url": "https://cdn.example/overflow", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\""}
+                    {"itag": 137, "url": "https://rr1---sn.googlevideo.com/137", "mimeType": "video/mp4; codecs=\"avc1.64\"", "height": 1080},
+                    {"itag": 136, "url": "https://rr1---sn.googlevideo.com/136", "mimeType": "video/mp4; codecs=\"avc1.4d\"", "height": 720},
+                    {"itag": 247, "url": "https://rr1---sn.googlevideo.com/247", "mimeType": "video/webm; codecs=\"vp9\""},
+                    {"itag": 140, "url": "https://rr1---sn.googlevideo.com/140", "mimeType": "audio/mp4; CODECS = mp4a.40.2"},
+                    {"itag": 4294967436_u64, "url": "https://rr1---sn.googlevideo.com/overflow", "mimeType": "audio/mp4; codecs=\"mp4a.40.2\""}
                 ]
             }
         });
@@ -2958,5 +3004,27 @@ mod tests {
             rows[0]["thumbnail_url"],
             "https://yt3.ggpht.com/blippi=s176"
         );
+    }
+
+    #[test]
+    fn as23_validate_youtube_cdn_url_enforces_https_public_ip_and_youtube_hosts() {
+        assert!(validate_youtube_cdn_url(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=1"
+        )
+        .is_ok());
+        for bad in [
+            "http://rr1---sn-abc.googlevideo.com/videoplayback",
+            "https://cdn.example/136",
+            "https://127.0.0.1/videoplayback",
+            "https://169.254.169.254/latest/meta-data",
+            "https://user:pass@rr1---sn-abc.googlevideo.com/videoplayback",
+            "https://rr1---sn-abc.googlevideo.com:8443/videoplayback",
+            "https://evil-googlevideo.com/videoplayback",
+        ] {
+            assert!(
+                validate_youtube_cdn_url(bad).is_err(),
+                "expected url={bad:?} to be rejected"
+            );
+        }
     }
 }

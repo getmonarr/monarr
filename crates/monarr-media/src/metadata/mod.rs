@@ -552,35 +552,81 @@ fn merge_u64_if_missing(
     }
 }
 
-fn item_media_dirs(item: &CatalogItem, files: &[monarr_db::MediaFileEntry]) -> Vec<PathBuf> {
+fn is_strict_child_of_any_root(dir: &Path, allowed_roots: &[PathBuf]) -> bool {
+    if allowed_roots.is_empty() || dir.parent().is_none() {
+        return false;
+    }
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    if canon_dir.parent().is_none() {
+        return false;
+    }
+    for root in allowed_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            if canon_dir.starts_with(&canon_root) && canon_dir != canon_root {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn item_media_dirs(
+    item: &CatalogItem,
+    files: &[monarr_db::MediaFileEntry],
+    allowed_roots: &[PathBuf],
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut seen = HashSet::new();
     for f in files {
         if let Some(parent) = f.path.parent() {
-            if seen.insert(parent.to_path_buf()) {
+            if is_strict_child_of_any_root(parent, allowed_roots)
+                && seen.insert(parent.to_path_buf())
+            {
                 dirs.push(parent.to_path_buf());
             }
-            // For TV `Show/Season XX/ep.mkv`, also inspect the show folder above Season XX.
+            // For TV `Show/Season XX/ep.mkv`, also inspect the show folder above Season XX,
+            // ONLY when it remains a strict descendant of a configured library root (never `/` or `/movies`).
             if let Some(grandparent) = parent.parent() {
-                if grandparent != item.root_path && seen.insert(grandparent.to_path_buf()) {
+                if grandparent != item.root_path
+                    && is_strict_child_of_any_root(grandparent, allowed_roots)
+                    && seen.insert(grandparent.to_path_buf())
+                {
                     dirs.push(grandparent.to_path_buf());
                 }
             }
         }
     }
-    if item.root_path.is_dir() && seen.insert(item.root_path.clone()) {
+    if item.root_path.is_dir()
+        && is_strict_child_of_any_root(&item.root_path, allowed_roots)
+        && seen.insert(item.root_path.clone())
+    {
         dirs.push(item.root_path.clone());
     }
     dirs
 }
 
 fn validate_path_within_roots(path: &Path, roots: &[PathBuf]) -> Result<()> {
+    if roots.is_empty() {
+        return Err(MonarrError::Policy(
+            "no confined library directories available for sidecar artwork".into(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        MonarrError::NotFound(format!("sidecar '{}' does not exist", path.display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(MonarrError::Policy(
+            "sidecar artwork symlink is not permitted".into(),
+        ));
+    }
     let canon = std::fs::canonicalize(path).map_err(|_| {
         MonarrError::NotFound(format!("sidecar '{}' does not exist", path.display()))
     })?;
     for root in roots {
         if let Ok(canon_root) = std::fs::canonicalize(root) {
-            if canon.starts_with(&canon_root) {
+            if canon.starts_with(&canon_root) && canon_root.parent().is_some() {
                 return Ok(());
             }
         }
@@ -1011,15 +1057,16 @@ impl MediaManager {
             hints.imdb_id.as_deref(),
         );
         let candidate = item.clone();
-        if let Some(dup) = self
-            .db
-            .insert_catalog_item_if_absent(&item, ids, move |existing| {
-                crate::find_duplicate_catalog_item(existing, &candidate)
+        self.db
+            .insert_search_item(&item, ids.clone(), None, move |existing, ext_refs| {
+                if let Some(dup) =
+                    crate::find_duplicate_catalog_item_with_refs(&existing, &ext_refs, &candidate)
+                {
+                    return Err(crate::duplicate_catalog_item_error(&dup));
+                }
+                Ok(None)
             })
-            .await?
-        {
-            return Err(crate::duplicate_catalog_item_error(&dup));
-        }
+            .await?;
         self.hydrate_new_item(item, hints).await
     }
 
@@ -1358,7 +1405,8 @@ impl MediaManager {
                 .list_media_files(Some(item.id.clone()))
                 .await
                 .unwrap_or_default();
-            for dir in item_media_dirs(&item, &files) {
+            let allowed_roots = self.configured_media_roots(item.kind);
+            for dir in item_media_dirs(&item, &files, &allowed_roots) {
                 for kind in ["poster", "fanart"] {
                     if self
                         .db
@@ -2084,7 +2132,8 @@ impl MediaManager {
                 .list_media_files(Some(item.id.clone()))
                 .await
                 .unwrap_or_default();
-            for dir in item_media_dirs(&item, &files) {
+            let allowed_roots = self.configured_media_roots(item.kind);
+            for dir in item_media_dirs(&item, &files, &allowed_roots) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
                     let sref = sc.to_string_lossy().to_string();
                     if seen_refs.insert(("sidecar".to_string(), sref.clone())) {
@@ -2252,9 +2301,8 @@ impl MediaManager {
                     .list_media_files(Some(item.id.clone()))
                     .await
                     .unwrap_or_default();
-                let mut roots = item_media_dirs(&item, &files);
-                roots.push(cfg.tv_root);
-                roots.push(cfg.movie_root);
+                let allowed_roots = self.configured_media_roots(item.kind);
+                let roots = item_media_dirs(&item, &files, &allowed_roots);
                 validate_path_within_roots(Path::new(sref), &roots)?;
                 read_sidecar_bytes(Path::new(sref))?;
             }
@@ -2376,7 +2424,8 @@ impl MediaManager {
                 .list_media_files(Some(item.id.clone()))
                 .await
                 .unwrap_or_default();
-            for dir in item_media_dirs(&item, &files) {
+            let allowed_roots = self.configured_media_roots(item.kind);
+            for dir in item_media_dirs(&item, &files, &allowed_roots) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
                     if selector != "sidecar" && selector != sidecar_selector(&sc.to_string_lossy())
                     {
@@ -2446,8 +2495,10 @@ impl MediaManager {
                 .list_media_files(Some(item.id.clone()))
                 .await
                 .unwrap_or_default();
-            for dir in item_media_dirs(&item, &files) {
+            let allowed_roots = self.configured_media_roots(item.kind);
+            for dir in item_media_dirs(&item, &files, &allowed_roots) {
                 if let Some(sc) = detect_sidecar_artwork(&dir, kind.as_str()) {
+                    validate_path_within_roots(&sc, &[dir])?;
                     return read_sidecar_bytes(&sc);
                 }
             }
@@ -2492,9 +2543,8 @@ impl MediaManager {
                     .list_media_files(Some(item.id.clone()))
                     .await
                     .unwrap_or_default();
-                let mut roots = item_media_dirs(item, &files);
-                roots.push(cfg.tv_root);
-                roots.push(cfg.movie_root);
+                let allowed_roots = self.configured_media_roots(item.kind);
+                let roots = item_media_dirs(item, &files, &allowed_roots);
                 let p = Path::new(source_ref);
                 validate_path_within_roots(p, &roots)?;
                 read_sidecar_bytes(p)
@@ -2513,7 +2563,11 @@ impl MediaManager {
                             .list_media_files(Some(item.id.clone()))
                             .await
                             .unwrap_or_default();
-                        if let Some(dir) = item_media_dirs(item, &files).into_iter().next() {
+                        let allowed_roots = self.configured_media_roots(item.kind);
+                        if let Some(dir) = item_media_dirs(item, &files, &allowed_roots)
+                            .into_iter()
+                            .next()
+                        {
                             let _ = monarr_storage::artwork::write_sidecar_atomic(
                                 &dir,
                                 kind.as_str(),
@@ -4384,6 +4438,165 @@ mod tests {
         assert!(
             matches!(err, MonarrError::Policy(_)),
             "non-loopback tvmaze_test_base must be rejected, got {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mp_p0_04_artwork_confinement_blocks_parent_root_and_symlink_escape() {
+        let dir = tempdir().unwrap();
+        let movies_root = dir.path().join("movies");
+        std::fs::create_dir_all(&movies_root).unwrap();
+        let outside_png = dir.path().join("outside.png");
+        std::fs::write(&outside_png, b"\x89PNG\r\n\x1a\nfake").unwrap();
+
+        let db = Database::open_in_memory().unwrap();
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone()).unwrap();
+        let transfers = TransferRouter::new(Default::default());
+        let mgr = MediaManager::new(
+            MediaConfig {
+                tv_root: dir.path().join("tv"),
+                movie_root: movies_root.clone(),
+                tmdb_base_url: Some("https://api.themoviedb.org/3".into()),
+                artwork_sidecar_read: true,
+                ..Default::default()
+            },
+            ImportMode::Hardlink,
+            db.clone(),
+            storage,
+            indexers,
+            transfers,
+            events,
+        );
+        let now = Utc::now();
+        let flat_movie = CatalogItem {
+            id: "mv-flat".into(),
+            kind: MediaKind::Movie,
+            title: "Flat Film".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: movies_root.clone(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_catalog_item(&flat_movie).await.unwrap();
+        let flat_file = movies_root.join("Flat Film.mkv");
+        std::fs::write(&flat_file, b"video").unwrap();
+        db.insert_media_file(&monarr_db::MediaFileEntry {
+            id: "mf-flat".into(),
+            catalog_item_id: flat_movie.id.clone(),
+            path: flat_file,
+            size_bytes: 5,
+            dev: 1,
+            ino: 1001,
+            quality_label: "WEB-DL 1080p".into(),
+            score: 100,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+
+        let files = db
+            .list_media_files(Some(flat_movie.id.clone()))
+            .await
+            .unwrap();
+        assert!(
+            item_media_dirs(&flat_movie, &files, &[movies_root.clone()]).is_empty(),
+            "flat movie in shared root must not expose shared root or parent/grandparent"
+        );
+        let pin_err = mgr
+            .artwork_pin(
+                &flat_movie.id,
+                "poster",
+                "sidecar",
+                outside_png.to_str().unwrap(),
+                -1,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(pin_err, MonarrError::Policy(_)), "got {pin_err}");
+
+        #[cfg(unix)]
+        {
+            let nested = movies_root.join("Nested Film (2024)");
+            std::fs::create_dir_all(&nested).unwrap();
+            let nested_movie = CatalogItem {
+                id: "mv-nested".into(),
+                root_path: nested.clone(),
+                ..flat_movie.clone()
+            };
+            db.upsert_catalog_item(&nested_movie).await.unwrap();
+            std::os::unix::fs::symlink(&outside_png, nested.join("poster.png")).unwrap();
+            let fetch_err = mgr
+                .fetch_unified_artwork_bytes(
+                    &nested_movie.id,
+                    "poster",
+                    -1,
+                    None,
+                    false,
+                    || async { Err(MonarrError::NotFound("no plex".into())) },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(fetch_err, MonarrError::Policy(_)),
+                "expected Policy for symlink sidecar, got {fetch_err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wave0_add_item_with_hints_deduplicates_via_external_id_refs() {
+        let dir = tempdir().unwrap();
+        let (db, _events, mgr) =
+            make_test_manager(dir.path(), "https://api.themoviedb.org/3".into());
+        let first = mgr
+            .add_item(crate::AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Dune".into(),
+                year: Some(2021),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: None,
+            })
+            .await
+            .unwrap();
+        db.upsert_external_id(&monarr_core::ExternalIdRef {
+            catalog_item_id: first.id.clone(),
+            scheme: monarr_core::ExternalIdScheme::Tmdb,
+            value: "438631".into(),
+        })
+        .await
+        .unwrap();
+        let dup_err = mgr
+            .add_item_with_hints(
+                crate::AddCatalogRequest {
+                    kind: MediaKind::Movie,
+                    title: "Dune: Part One".into(),
+                    year: Some(2021),
+                    external_id: Some("tmdb:438631".into()),
+                    quality_profile: None,
+                    monitored: true,
+                    root_path: None,
+                },
+                AddItemMetadataHints {
+                    tmdb_id: Some(438631),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(dup_err, MonarrError::Policy(_)),
+            "expected duplicate Policy error, got {dup_err}"
         );
     }
 }

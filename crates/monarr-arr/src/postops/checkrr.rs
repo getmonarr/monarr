@@ -1381,41 +1381,25 @@ impl IntegrityEngine {
         job: &PostprocessJobV2Row,
         cancel: &CancellationToken,
     ) -> Result<serde_json::Value> {
+        for forbidden in ["ffprobe_bin", "ffmpeg_bin"] {
+            if job.detail_json.get(forbidden).is_some_and(|v| !v.is_null()) {
+                return Err(MonarrError::Policy(format!(
+                    "integrity job detail_json cannot override server executable '{forbidden}'"
+                )));
+            }
+        }
         let use_ffprobe = job
             .detail_json
             .get("use_ffprobe")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let ffprobe_path = if use_ffprobe {
-            Some(
-                job.detail_json
-                    .get("ffprobe_bin")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from("ffprobe")),
-            )
+            Some(PathBuf::from("ffprobe"))
         } else {
             None
         };
-        let ffmpeg_path = if use_ffprobe {
-            job.detail_json
-                .get("ffmpeg_bin")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        } else {
-            None
-        };
-        self.execute_claimed_postprocess_job_with_tools(
-            job,
-            ffprobe_path.as_deref(),
-            ffmpeg_path.as_deref(),
-            cancel,
-        )
-        .await
+        self.execute_claimed_postprocess_job_with_tools(job, ffprobe_path.as_deref(), None, cancel)
+            .await
     }
 
     /// Claim-aware integrity execution with explicit `ffprobe_bin`, `ffmpeg_bin`, and
@@ -3462,5 +3446,44 @@ exit 1
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn as16_checkrr_rejects_caller_controlled_tool_paths_in_detail_json() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = IntegrityEngine::new(IntegrityModuleConfig::default(), db, EventBus::new(8));
+        for key in ["ffprobe_bin", "ffmpeg_bin"] {
+            let job = PostprocessJobV2Row {
+                id: format!("job-{key}"),
+                module_id: "integrity".into(),
+                job_kind: "integrity_check".into(),
+                catalog_item_id: None,
+                media_file_id: None,
+                status: "running".into(),
+                priority: 1,
+                attempts: 1,
+                max_attempts: 1,
+                next_run_at: Utc::now(),
+                started_at: None,
+                finished_at: None,
+                lease_owner: None,
+                lease_expires_at: None,
+                last_error: None,
+                inode_lock_checked: false,
+                dry_run: true,
+                detail_json: serde_json::json!({ key: "/tmp/evil.sh" }),
+                result_json: serde_json::json!({}),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let err = engine
+                .execute_claimed_postprocess_job(&job, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for {key}, got {err}"
+            );
+        }
     }
 }

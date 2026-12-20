@@ -1041,30 +1041,38 @@ impl SonarrDomain {
             .map(|dt| dt.format("%Y-%m-%d").to_string())
             .or(parsed.air_date.clone());
 
+        let item_base_root = {
+            let norm_title = normalize_search_title(&item.title);
+            let tail_matches = item
+                .root_path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| {
+                    !norm_title.is_empty() && normalize_search_title(f).starts_with(&norm_title)
+                });
+            if tail_matches {
+                item.root_path
+                    .parent()
+                    .unwrap_or(&item.root_path)
+                    .to_path_buf()
+            } else {
+                item.root_path.clone()
+            }
+        };
         let base_root = item
             .metadata_json
             .get("root_folder_path")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let norm_title = normalize_search_title(&item.title);
-                let tail_matches = item
-                    .root_path
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .is_some_and(|f| {
-                        !norm_title.is_empty() && normalize_search_title(f).starts_with(&norm_title)
-                    });
-                if tail_matches {
-                    item.root_path
-                        .parent()
-                        .unwrap_or(&item.root_path)
-                        .to_path_buf()
-                } else {
-                    item.root_path.clone()
-                }
-            });
+            .filter(|cand| {
+                cand.is_absolute() == item_base_root.is_absolute()
+                    && !cand
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    && (cand == &item_base_root || cand.starts_with(&item_base_root))
+            })
+            .unwrap_or(item_base_root);
         build_sonarr_episode_path(
             &base_root,
             naming,
@@ -1280,18 +1288,43 @@ impl ArrCatalogDomain for SonarrDomain {
         quality_label: &str,
     ) -> PathBuf {
         let safe_title = sanitize_path_segment(&item.title);
-        let ext = source_path
+        let safe_quality = sanitize_path_segment(quality_label);
+        let ext_raw = source_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
+        let ext: String = ext_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let safe_ext = if ext.is_empty() { "mkv" } else { ext.as_str() };
         let season = node.and_then(|n| n.index_number).unwrap_or(1).max(0);
         let episode = node.and_then(|n| n.secondary_index).unwrap_or(1).max(0);
-        item.root_path
-            .join(&safe_title)
-            .join(format!("Season {season:02}"))
-            .join(format!(
-                "{safe_title} - S{season:02}E{episode:02} [{quality_label}].{ext}"
-            ))
+        let norm_title = normalize_search_title(&item.title);
+        let series_dir = if item
+            .root_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| {
+                f == safe_title
+                    || (!norm_title.is_empty()
+                        && normalize_search_title(f).starts_with(&norm_title))
+            }) {
+            item.root_path.clone()
+        } else {
+            item.root_path.join(&safe_title)
+        };
+        let leaf = format!("{safe_title} - S{season:02}E{episode:02} [{safe_quality}].{safe_ext}");
+        let candidate = series_dir.join(format!("Season {season:02}")).join(&leaf);
+        if !candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            && candidate.starts_with(&item.root_path)
+        {
+            candidate
+        } else {
+            item.root_path.join(leaf)
+        }
     }
 
     fn release_gate(&self, _item: &CatalogItem, node: Option<&CatalogNode>) -> ReleaseGateStatus {
@@ -1631,5 +1664,47 @@ mod tests {
         let parsed_ani = parse_episode_title("[SubsPlease] Frieren - 28 (1080p)");
         let ani_ids = SonarrDomain::resolve_file_to_episodes(&parsed_ani, &[anime_ep], &[], false);
         assert_eq!(ani_ids, vec!["ani1:s01e28"]);
+    }
+
+    #[test]
+    fn as05_sonarr_ignores_out_of_root_metadata_and_sanitizes_quality_label() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "tv-sec".into(),
+            kind: MediaKind::Tv,
+            title: "Safe Show".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/tv/Safe Show"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({ "root_folder_path": "/etc" }),
+            created_at: now,
+            updated_at: now,
+        };
+        let planned = SonarrDomain::plan_sonarr_import_path(
+            &item,
+            &[],
+            Path::new("/downloads/Safe.Show.S01E01.1080p.mkv"),
+            &SonarrNamingConfig::default(),
+            "Safe.Show.S01E01.1080p",
+            &[],
+        );
+        assert!(planned.starts_with(Path::new("/tv")), "got {planned:?}");
+        assert!(!planned.starts_with(Path::new("/etc")));
+
+        let domain = SonarrDomain;
+        let legacy = domain.plan_import_path(
+            &item,
+            None,
+            Path::new("/downloads/Safe.Show.S01E01.mkv"),
+            "../../evil",
+        );
+        assert!(legacy.starts_with(&item.root_path), "got {legacy:?}");
+        assert!(!legacy
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)));
+        assert!(!legacy.to_string_lossy().contains("Safe Show/Safe Show"));
     }
 }

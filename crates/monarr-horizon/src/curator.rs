@@ -31,23 +31,103 @@ pub const ALLOWED_CURATOR_CLI_PROGRAMS: &[&str] = &[
     "opencode",
 ];
 
-const FORBIDDEN_SHELL_BASENAMES: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "fish",
-    "ksh",
-    "csh",
-    "tcsh",
-    "cmd",
-    "powershell",
-    "pwsh",
+const FORBIDDEN_CURATOR_DIR_PREFIXES: &[&str] = &["/tmp", "/var/tmp", "/dev/shm"];
+
+/// Strictly allowlisted zero-argument flags accepted in `horizon.curator.cli_args`.
+const ALLOWED_CURATOR_ZERO_ARG_FLAGS: &[&str] = &[
+    "-p",
+    "--print",
+    "--disable-slash-commands",
+    "--no-session-persistence",
+    "--verbose",
+    "--quiet",
+    "-q",
+    "--json",
+    "--no-color",
+    "--no-stream",
 ];
+
+/// Validate user-configured `horizon.curator.cli_args` fail-closed against a strict
+/// allowlist of safe, non-tool, read-only flags.
+pub fn validate_curator_cli_args(args: &[String]) -> Result<()> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let raw = &args[i];
+        if raw.is_empty() || raw.len() > 256 || raw.chars().any(char::is_control) {
+            return Err(MonarrError::Policy(
+                "horizon.curator.cli_args contains empty, overlong, or control-character argument"
+                    .into(),
+            ));
+        }
+        if ALLOWED_CURATOR_ZERO_ARG_FLAGS.contains(&raw.as_str()) {
+            i += 1;
+            continue;
+        }
+        let (flag, value, consumed) = if let Some((k, v)) = raw.split_once('=') {
+            (k, v, 1usize)
+        } else {
+            let Some(next) = args.get(i + 1) else {
+                return Err(MonarrError::Policy(format!(
+                    "horizon.curator.cli_args flag '{raw}' is not allowlisted or is missing its value"
+                )));
+            };
+            (raw.as_str(), next.as_str(), 2usize)
+        };
+        if value.is_empty()
+            || value.len() > 128
+            || value.starts_with('-')
+            || value.chars().any(char::is_control)
+        {
+            return Err(MonarrError::Policy(format!(
+                "horizon.curator.cli_args value for '{flag}' is invalid"
+            )));
+        }
+        let ok = match flag {
+            "--output-format" => matches!(value, "text" | "json" | "stream-json"),
+            "--input-format" => matches!(value, "text" | "json"),
+            "--model" | "-m" | "--fallback-model" => validate_curator_model(value).is_ok(),
+            "--max-turns" => value.parse::<u32>().is_ok_and(|n| (1..=10).contains(&n)),
+            "--temperature" => value
+                .parse::<f32>()
+                .is_ok_and(|t| t.is_finite() && (0.0..=2.0).contains(&t)),
+            "--effort" => matches!(value, "low" | "medium" | "high"),
+            "--sandbox" => value == "read-only",
+            "--ask-for-approval" => value == "never",
+            _ => false,
+        };
+        if !ok {
+            return Err(MonarrError::Policy(format!(
+                "horizon.curator.cli_args flag '{flag}' (or its value) is not in the safe read-only allowlist"
+            )));
+        }
+        i += consumed;
+    }
+    Ok(())
+}
+
+fn is_forbidden_or_world_writable_dir(dir: &Path) -> bool {
+    if FORBIDDEN_CURATOR_DIR_PREFIXES
+        .iter()
+        .any(|p| dir.starts_with(Path::new(p)))
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(dir) {
+            if meta.permissions().mode() & 0o002 != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Validate a configured curator CLI binary path/name fail-closed against
 /// [`ALLOWED_CURATOR_CLI_PROGRAMS`], rejecting control chars, shell metacharacters,
-/// `..` traversal segments, and symlinks pointing to shells.
+/// `..` traversal segments, world-writable directories, and symlinks resolving
+/// outside the allowlisted curator executables.
 pub fn validate_curator_cli_program(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -88,15 +168,31 @@ pub fn validate_curator_cli_program(raw: &str) -> Result<String> {
             ALLOWED_CURATOR_CLI_PROGRAMS.join(", ")
         )));
     }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if is_forbidden_or_world_writable_dir(parent) {
+            return Err(MonarrError::Policy(format!(
+                "horizon.curator.cli_program '{trimmed}' resides in a forbidden or world-writable directory"
+            )));
+        }
+    }
     if let Ok(canon) = std::fs::canonicalize(path) {
-        if let Some(target_base) = canon.file_name().and_then(|s| s.to_str()) {
-            let low = target_base.to_ascii_lowercase();
-            let clean = low.strip_suffix(".exe").unwrap_or(&low);
-            if clean == "agy" || FORBIDDEN_SHELL_BASENAMES.contains(&clean) {
+        if let Some(parent) = canon.parent() {
+            if is_forbidden_or_world_writable_dir(parent) {
                 return Err(MonarrError::Policy(format!(
-                    "horizon.curator.cli_program '{trimmed}' resolves to forbidden executable '{target_base}'"
+                    "horizon.curator.cli_program '{trimmed}' resolves into a forbidden or world-writable directory"
                 )));
             }
+        }
+        let target_base = canon
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let low = target_base.to_ascii_lowercase();
+        let clean = low.strip_suffix(".exe").unwrap_or(&low);
+        if !ALLOWED_CURATOR_CLI_PROGRAMS.contains(&clean) {
+            return Err(MonarrError::Policy(format!(
+                "horizon.curator.cli_program '{trimmed}' resolves to non-allowlisted executable '{target_base}'"
+            )));
         }
     }
     Ok(trimmed.to_string())
@@ -173,6 +269,7 @@ pub struct CliCuratorBackend {
 impl CliCuratorBackend {
     pub fn for_preset(preset: &str, cfg: &HorizonCuratorConfig) -> Result<Self> {
         let timeout = Duration::from_secs(cfg.timeout_secs.clamp(5, 300));
+        validate_curator_cli_args(&cfg.cli_args)?;
         match preset {
             "agy" => {
                 let program = validate_curator_cli_program(

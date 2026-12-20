@@ -33,14 +33,23 @@ pub fn compute_safety_verdict(nlink: u64, hnr_locked: bool) -> SafetyVerdict {
 
 #[allow(dead_code)]
 pub(crate) fn sanitize_path_segment(name: &str) -> String {
-    name.chars()
+    let cleaned = name
+        .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             other => other,
         })
         .collect::<String>()
         .trim()
-        .to_string()
+        .trim_end_matches([' ', '.'])
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.chars().all(|c| c == '.')
+    {
+        "_".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Canonical registry describing all 26 modular `*arr` capabilities across all 6 archetypes,
@@ -1188,5 +1197,17 @@ mod tests {
         let hnr = compute_safety_verdict(1, true);
         assert!(!hnr.safe_to_delete_file);
         assert!(!hnr.safe_to_transcode_in_place);
+    }
+
+    #[test]
+    fn as20_sanitize_path_segment_neutralizes_dots_and_controls() {
+        for bad in ["..", ".", "...", "  ..  ", "", "a\0b\nc"] {
+            let clean = sanitize_path_segment(bad);
+            assert!(!clean.is_empty(), "empty for {bad:?}");
+            assert_ne!(clean, ".", "dot for {bad:?}");
+            assert_ne!(clean, "..", "dotdot for {bad:?}");
+            assert!(!clean.chars().any(char::is_control), "control for {bad:?}");
+        }
+        assert_eq!(sanitize_path_segment("a\0b\nc"), "abc");
     }
 }

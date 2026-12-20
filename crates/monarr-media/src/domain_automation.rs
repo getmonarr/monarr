@@ -8325,6 +8325,7 @@ impl MediaManager {
         for (idx, r) in rep.results.into_iter().take(250).enumerate() {
             let mv_parsed = parse_movie_title(&r.candidate.title);
             let rejections: Vec<String> = r.rejections.into_iter().map(|rj| rj.message).collect();
+            let (redacted_dl, candidate_json) = redact_release_candidate_json(&r.candidate);
             out.push(json!({
                 "guid": r.candidate.id,
                 "quality": quality_json_for_compat(MediaKind::Movie, &r.quality),
@@ -8344,13 +8345,13 @@ impl MediaManager {
                 "rejected": !r.approved,
                 "rejections": rejections,
                 "publishDate": r.candidate.published_at.map(|d| d.to_rfc3339()),
-                "downloadUrl": redact_embedded_urls(&r.candidate.download_url),
+                "downloadUrl": redacted_dl,
                 "infoHash": r.candidate.info_hash,
                 "protocol": r.candidate.protocol,
                 "seeders": r.candidate.seeders,
                 "leechers": r.candidate.leechers,
                 "movieId": movie_compat_id,
-                "candidate": r.candidate,
+                "candidate": candidate_json,
             }));
         }
         Ok(Value::Array(out))
@@ -15041,4 +15042,68 @@ mod tests {
         let manual = mgr.sync_movie_import_lists(Some(&bad_id)).await.unwrap();
         assert_ne!(manual["runs"][0]["skippedBackoff"], true);
     }
+
+    #[test]
+    fn mp_p0_05_redacts_tracker_passkeys_and_api_keys_from_candidate_json() {
+        let mut extra = BTreeMap::new();
+        extra.insert("api_key".into(), "EXTRA_API_KEY".into());
+        extra.insert(
+            "details".into(),
+            "https://tracker.example/info?passkey=EXTRA_PASSKEY".into(),
+        );
+        let cand = ReleaseCandidate {
+            id: "guid-1".into(),
+            indexer_id: "idx-1".into(),
+            indexer_name: "Mock".into(),
+            title: "Dune.2021.1080p.BluRay-GRP".into(),
+            download_url: "https://tracker.example/dl?passkey=SECRET123&apikey=KEY456".into(),
+            info_hash: None,
+            size_bytes: 1024,
+            seeders: Some(5),
+            leechers: Some(1),
+            is_freeleech: false,
+            download_volume_factor: 1.0,
+            upload_volume_factor: 1.0,
+            published_at: None,
+            categories: vec![2000],
+            imdb_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            protocol: "torrent".into(),
+            extra,
+        };
+        let (dl, val) = redact_release_candidate_json(&cand);
+        let serialized =
+            serde_json::to_string(&json!({ "downloadUrl": dl, "candidate": val })).unwrap();
+        for secret in ["SECRET123", "KEY456", "EXTRA_API_KEY", "EXTRA_PASSKEY"] {
+            assert!(
+                !serialized.contains(secret),
+                "leaked {secret} in {serialized}"
+            );
+        }
+    }
+}
+
+fn redact_release_candidate_json(candidate: &ReleaseCandidate) -> (String, Value) {
+    let redacted_dl = redact_embedded_urls(&candidate.download_url);
+    let mut candidate_json = serde_json::to_value(candidate).unwrap_or(Value::Null);
+    if let Some(obj) = candidate_json.as_object_mut() {
+        obj.insert("download_url".to_string(), json!(redacted_dl));
+        if let Some(Value::Object(extra)) = obj.get_mut("extra") {
+            for (k, v) in extra.iter_mut() {
+                let kl = k.to_ascii_lowercase();
+                if kl.contains("passkey")
+                    || kl.contains("api_key")
+                    || kl.contains("apikey")
+                    || kl.contains("token")
+                    || kl.contains("secret")
+                {
+                    *v = json!("[REDACTED]");
+                } else if let Some(s) = v.as_str() {
+                    *v = json!(redact_embedded_urls(s));
+                }
+            }
+        }
+    }
+    (redacted_dl, candidate_json)
 }

@@ -623,13 +623,19 @@ impl SeerrUserRecord {
     }
 
     pub fn can_request(&self, is_4k: bool) -> bool {
+        if !self.enabled {
+            return false;
+        }
         if self.is_admin() {
             return true;
+        }
+        if self.role == UserRole::Viewer {
+            return false;
         }
         if is_4k {
             self.allow_4k_requests || self.permissions.contains(Permission::Request4k)
         } else {
-            self.role != UserRole::Viewer && self.permissions.contains(Permission::Request)
+            self.permissions.contains(Permission::Request)
         }
     }
 
@@ -931,14 +937,32 @@ impl AuthService {
     pub async fn count_admins(&self) -> Result<usize> {
         self.db
             .with_conn(|conn| {
-                let c: i64 = conn
-                    .query_row(
-                        "SELECT COUNT(*) FROM users WHERE lower(role) = 'admin' AND enabled = 1",
-                        [],
-                        |r| r.get(0),
-                    )
+                let mut stmt = conn
+                    .prepare("SELECT role, notify_prefs_json FROM users WHERE enabled = 1")
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
-                Ok(usize::try_from(c).unwrap_or(0))
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    })
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut count = 0usize;
+                for row in rows {
+                    let (role_s, prefs_s) =
+                        row.map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let role = UserRole::parse(&role_s);
+                    let bits = prefs_s
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .and_then(|v| v.get("permissions").and_then(Value::as_u64))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .map(PermissionFlags::from_bits);
+                    if role == UserRole::Admin
+                        || bits.is_some_and(|p| p.has_raw_bit(Permission::Admin))
+                    {
+                        count += 1;
+                    }
+                }
+                Ok(count)
             })
             .await
     }
@@ -1094,10 +1118,30 @@ impl AuthService {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
         }
+        let prev_role = user.role;
+        let mut revoke_sessions = false;
         if let Some(role) = patch.role {
             user.role = role;
-            if patch.permissions.is_none() {
-                user.permissions = PermissionFlags::default_for_role(role);
+            if role != prev_role {
+                let role_defaults = PermissionFlags::default_for_role(role);
+                if patch.permissions.is_none() {
+                    user.permissions = role_defaults;
+                }
+                if patch.auto_approve_movies.is_none() {
+                    user.auto_approve_movies = role_defaults.contains(Permission::AutoApprove);
+                }
+                if patch.auto_approve_tv.is_none() {
+                    user.auto_approve_tv = role_defaults.contains(Permission::AutoApprove);
+                }
+                if patch.auto_approve_4k.is_none() {
+                    user.auto_approve_4k = role_defaults.contains(Permission::AutoApprove4k);
+                }
+                if patch.allow_4k_requests.is_none() {
+                    user.allow_4k_requests = role_defaults.contains(Permission::Request4k);
+                }
+                if role != UserRole::Admin && prev_role != role {
+                    revoke_sessions = true;
+                }
             }
         }
         if let Some(p) = patch.permissions {
@@ -1130,6 +1174,9 @@ impl AuthService {
         if let Some(v) = patch.enabled {
             user.enabled = v;
         }
+        if !user.enabled || new_pw_hash.is_some() {
+            revoke_sessions = true;
+        }
 
         user.permissions = resolve_user_permissions(
             user.role,
@@ -1149,9 +1196,12 @@ impl AuthService {
         let u_clone = user.clone();
         self.db
             .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                 let notify_s = serde_json::to_string(&u_clone.notify_prefs_json)
                     .unwrap_or_else(|_| "{}".to_string());
-                conn.execute(
+                tx.execute(
                     "UPDATE users SET
                         email = ?2,
                         display_name = ?3,
@@ -1188,22 +1238,101 @@ impl AuthService {
                 )
                 .map_err(map_user_write_error)?;
                 if let Some(ref pw_hash) = new_pw_hash {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE users SET password_hash = ?2,
-                            auth_provider = CASE WHEN plex_user_id IS NOT NULL THEN 'both' ELSE 'local' END
+                            auth_provider = CASE
+                                WHEN lower(auth_provider) IN ('jellyfin', 'emby', 'both') THEN auth_provider
+                                WHEN plex_user_id IS NOT NULL THEN 'both'
+                                ELSE 'local'
+                            END
                          WHERE id = ?1",
                         params![u_clone.id, pw_hash],
                     )
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                 }
+                if revoke_sessions {
+                    tx.execute(
+                        "UPDATE user_sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL",
+                        params![u_clone.id, u_clone.updated_at.to_rfc3339()],
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
                 Ok(())
             })
             .await?;
 
-        if !user.enabled {
-            let _ = self.revoke_all_user_sessions(&user.id).await;
-        }
         Ok(user)
+    }
+
+    /// Self-service password change requiring verification of `current_password`, updating
+    /// the hash in a single `IMMEDIATE` transaction while preserving external `auth_provider`
+    /// and revoking all active sessions for the user.
+    pub async fn change_user_password(
+        &self,
+        user_id: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        if current_password.is_empty() {
+            return Err(MonarrError::Policy("currentPassword is required".into()));
+        }
+        if new_password.is_empty() {
+            return Err(MonarrError::Parse("newPassword cannot be empty".into()));
+        }
+        let id = user_id.to_string();
+        let existing_hash: Option<String> = self
+            .db
+            .with_conn(move |conn| {
+                conn.query_row(
+                    "SELECT password_hash FROM users WHERE id = ?1",
+                    params![&id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| MonarrError::Database(e.to_string()))?
+                .ok_or_else(|| MonarrError::NotFound(format!("user '{id}' not found")))
+            })
+            .await?;
+        let Some(ref hash) = existing_hash else {
+            return Err(MonarrError::Policy(
+                "current account has no local password configured".into(),
+            ));
+        };
+        if !self.hasher.verify_password(current_password, hash).await? {
+            return Err(MonarrError::Policy("currentPassword is incorrect".into()));
+        }
+        let new_hash = self.hasher.hash_password(new_password).await?;
+        let uid = user_id.to_string();
+        let now = Utc::now().to_rfc3339();
+        self.db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "UPDATE users SET password_hash = ?2,
+                        auth_provider = CASE
+                            WHEN lower(auth_provider) IN ('jellyfin', 'emby', 'both') THEN auth_provider
+                            WHEN plex_user_id IS NOT NULL THEN 'both'
+                            ELSE 'local'
+                        END,
+                        updated_at = ?3
+                     WHERE id = ?1",
+                    params![uid, new_hash, now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.execute(
+                    "UPDATE user_sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL",
+                    params![uid, now],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await
     }
 
     pub async fn delete_user(&self, user_id: &str) -> Result<bool> {
@@ -4313,6 +4442,120 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(users_count, 1);
+    }
+
+    #[tokio::test]
+    async fn as15_demotion_resets_privileges_viewer_4k_blocked_and_password_change_atomic() {
+        let db = Database::open_in_memory().unwrap();
+        let auth = AuthService::new(db.clone(), SecretVault::ephemeral());
+        let user = auth
+            .create_user(CreateUserInput {
+                username: "mgr".into(),
+                email: Some("mgr@example.com".into()),
+                display_name: None,
+                role: UserRole::Manager,
+                permissions: None,
+                movie_quota_limit: None,
+                movie_quota_days: None,
+                tv_quota_limit: None,
+                tv_quota_days: None,
+                auto_approve_movies: true,
+                auto_approve_tv: true,
+                auto_approve_4k: true,
+                allow_4k_requests: true,
+                enabled: true,
+                password: Some(SecretString::new("old-pass-123")),
+            })
+            .await
+            .unwrap();
+        let (_, sess) = auth
+            .authenticate_local("mgr", "old-pass-123", None, None)
+            .await
+            .unwrap();
+        assert!(user.can_request(true));
+
+        let demoted = auth
+            .update_user(
+                &user.id,
+                UpdateUserInput {
+                    role: Some(UserRole::Viewer),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!demoted.auto_approve_movies);
+        assert!(!demoted.auto_approve_tv);
+        assert!(!demoted.auto_approve_4k);
+        assert!(!demoted.allow_4k_requests);
+        assert!(!demoted.can_request(true));
+        assert!(!demoted.can_request(false));
+        assert!(auth
+            .validate_session(sess.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
+
+        // Disabled requester must not be able to request 4K or HD.
+        let mut disabled_admin = demoted.clone();
+        disabled_admin.role = UserRole::Admin;
+        disabled_admin.enabled = false;
+        assert!(!disabled_admin.can_request(true));
+        assert!(!disabled_admin.can_request(false));
+
+        // count_admins counts Permission::Admin holders even when role != admin.
+        assert_eq!(auth.count_admins().await.unwrap(), 0);
+        let mut adm_perms = PermissionFlags::default_for_role(UserRole::Requester);
+        adm_perms.grant(Permission::Admin);
+        auth.update_user(
+            &user.id,
+            UpdateUserInput {
+                role: Some(UserRole::Requester),
+                permissions: Some(adm_perms),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(auth.count_admins().await.unwrap(), 1);
+
+        // Mark account as jellyfin provider and verify password change requires currentPassword,
+        // preserves auth_provider, and revokes sessions atomically.
+        db.with_conn({
+            let uid = user.id.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE users SET auth_provider = 'jellyfin' WHERE id = ?1",
+                    params![uid],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        let (_, sess2) = auth
+            .authenticate_local("mgr", "old-pass-123", None, None)
+            .await
+            .unwrap();
+        assert!(auth
+            .change_user_password(&user.id, "", "new-pass-456")
+            .await
+            .is_err());
+        assert!(auth
+            .change_user_password(&user.id, "wrong", "new-pass-456")
+            .await
+            .is_err());
+        auth.change_user_password(&user.id, "old-pass-123", "new-pass-456")
+            .await
+            .unwrap();
+        let updated = auth.get_user_by_id(&user.id).await.unwrap().unwrap();
+        assert_eq!(updated.auth_provider, "jellyfin");
+        assert!(auth
+            .validate_session(sess2.raw_token.expose_secret())
+            .await
+            .unwrap()
+            .is_none());
     }
 }
 

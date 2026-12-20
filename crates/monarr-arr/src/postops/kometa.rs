@@ -166,6 +166,25 @@ pub mod db {
             .map(|d| d.with_timezone(&Utc))
     }
 
+    fn redact_builder_config(val: &Value) -> Value {
+        let mut cloned = val.clone();
+        if let Some(obj) = cloned.as_object_mut() {
+            for key in [
+                "tmdb_api_key",
+                "trakt_client_id",
+                "mdblist_api_key",
+                "tautulli_api_key",
+            ] {
+                if let Some(v) = obj.get_mut(key) {
+                    if v.as_str().is_some_and(|s| !s.trim().is_empty()) {
+                        *v = json!("[REDACTED]");
+                    }
+                }
+            }
+        }
+        cloned
+    }
+
     fn map_rule_row(
         row: &monarr_db::rusqlite::Row<'_>,
     ) -> monarr_db::rusqlite::Result<KometaRuleRow> {
@@ -175,6 +194,7 @@ pub mod db {
         let ov_raw: String = row.get(11)?;
         let created_raw: String = row.get(14)?;
         let updated_raw: String = row.get(15)?;
+        let builder_parsed = serde_json::from_str(&builder_raw).unwrap_or_else(|_| json!({}));
         Ok(KometaRuleRow {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -185,7 +205,7 @@ pub mod db {
             plex_section_keys: serde_json::from_str(&secs_raw).unwrap_or_default(),
             include_channel_feeds: row.get::<_, i64>(7)? != 0,
             builder_type: row.get(8)?,
-            builder_config_json: serde_json::from_str(&builder_raw).unwrap_or_else(|_| json!({})),
+            builder_config_json: redact_builder_config(&builder_parsed),
             presentation_json: serde_json::from_str(&pres_raw).unwrap_or_else(|_| json!({})),
             overlay_style_json: serde_json::from_str(&ov_raw).unwrap_or_else(|_| json!({})),
             schedule_cron: row.get(12)?,
@@ -2294,6 +2314,26 @@ pub mod rules {
         if rule.rule_kind == "overlay" {
             super::overlays::selected_style(&rule.overlay_style_json)?;
         }
+        if let Some(obj) = rule.builder_config_json.as_object() {
+            for forbidden in [
+                "allow_private_urls",
+                "tmdb_base_url",
+                "trakt_base_url",
+                "mdblist_base_url",
+                "imdb_base_url",
+                "tautulli_url",
+                "tmdb_api_key",
+                "trakt_client_id",
+                "mdblist_api_key",
+                "tautulli_api_key",
+            ] {
+                if obj.get(forbidden).is_some_and(|v| !v.is_null()) {
+                    return Err(MonarrError::Policy(format!(
+                        "collection rule builder_config_json cannot override server setting '{forbidden}'"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2693,21 +2733,36 @@ pub mod connectors {
         }
 
         async fn get_json(&self, raw_url: &str, headers: &[(&str, &str)]) -> Result<Value> {
-            let parsed = validate_http_url(raw_url, self.cfg.allow_private_urls)?;
-            self.limiter.acquire_for_url(&parsed).await;
-            let client = if self.cfg.allow_private_urls {
-                self.pool.no_proxy()
+            const MAX_BUILDER_BODY_BYTES: usize = 4 * 1024 * 1024;
+            let policy = if self.cfg.allow_private_urls {
+                monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata
             } else {
-                self.pool.standard()
+                monarr_kernel::http::IpScopePolicy::PublicOnly
             };
-            let mut req = client.get(parsed);
-            for (k, v) in headers {
-                req = req.header(*k, *v);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| MonarrError::Network(format!("external builder GET failed: {e}")))?;
+            let parsed = monarr_kernel::http::validate_http_url_with_policy(raw_url, policy)?;
+            self.limiter.acquire_for_url(&parsed).await;
+            let owned_headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            let resp = monarr_kernel::http::send_with_ssrf_redirects_with_policy(
+                &self.pool,
+                reqwest::Method::GET,
+                parsed.as_str(),
+                policy,
+                false,
+                5,
+                |mut req, same_origin| {
+                    if same_origin {
+                        for (k, v) in &owned_headers {
+                            req = req.header(k.as_str(), v.as_str());
+                        }
+                    }
+                    req
+                },
+            )
+            .await
+            .map_err(|e| MonarrError::Network(format!("external builder GET failed: {e}")))?;
             let status = resp.status();
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                 return Err(MonarrError::Policy(format!(
@@ -2726,34 +2781,42 @@ pub mod connectors {
                     status.as_u16()
                 )));
             }
-            resp.json::<Value>()
-                .await
+            let bytes =
+                monarr_kernel::http::read_bounded_bytes(resp, MAX_BUILDER_BODY_BYTES).await?;
+            serde_json::from_slice::<Value>(&bytes)
                 .map_err(|e| MonarrError::Parse(format!("invalid builder JSON: {e}")))
         }
 
         async fn get_text(&self, raw_url: &str) -> Result<String> {
-            let parsed = validate_http_url(raw_url, self.cfg.allow_private_urls)?;
-            self.limiter.acquire_for_url(&parsed).await;
-            let client = if self.cfg.allow_private_urls {
-                self.pool.no_proxy()
+            const MAX_BUILDER_BODY_BYTES: usize = 4 * 1024 * 1024;
+            let policy = if self.cfg.allow_private_urls {
+                monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata
             } else {
-                self.pool.standard()
+                monarr_kernel::http::IpScopePolicy::PublicOnly
             };
-            let resp = client
-                .get(parsed)
-                .header("Accept", "text/html,application/json")
-                .send()
-                .await
-                .map_err(|e| MonarrError::Network(format!("external builder GET failed: {e}")))?;
+            let parsed = monarr_kernel::http::validate_http_url_with_policy(raw_url, policy)?;
+            self.limiter.acquire_for_url(&parsed).await;
+            let resp = monarr_kernel::http::send_with_ssrf_redirects_with_policy(
+                &self.pool,
+                reqwest::Method::GET,
+                parsed.as_str(),
+                policy,
+                false,
+                5,
+                |req, _same_origin| req.header("Accept", "text/html,application/json"),
+            )
+            .await
+            .map_err(|e| MonarrError::Network(format!("external builder GET failed: {e}")))?;
             if !resp.status().is_success() {
                 return Err(MonarrError::Network(format!(
                     "external builder HTTP {}",
                     resp.status().as_u16()
                 )));
             }
-            resp.text()
-                .await
-                .map_err(|e| MonarrError::Network(format!("read builder text failed: {e}")))
+            let bytes =
+                monarr_kernel::http::read_bounded_bytes(resp, MAX_BUILDER_BODY_BYTES).await?;
+            String::from_utf8(bytes)
+                .map_err(|e| MonarrError::Parse(format!("invalid builder UTF-8: {e}")))
         }
 
         /// Fetch TMDb charts (`popular`, `trending_daily`, `trending_weekly`, `top_rated`).
@@ -2970,6 +3033,28 @@ pub mod connectors {
                 .trim_end_matches('/');
             let trimmed = list_spec.trim().trim_matches('/');
             let mut url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                let candidate = reqwest::Url::parse(trimmed)
+                    .map_err(|e| MonarrError::Parse(format!("invalid mdblist URL: {e}")))?;
+                let base_parsed = reqwest::Url::parse(base)
+                    .map_err(|e| MonarrError::Config(format!("invalid mdblist base URL: {e}")))?;
+                let same_origin = candidate
+                    .scheme()
+                    .eq_ignore_ascii_case(base_parsed.scheme())
+                    && candidate
+                        .host_str()
+                        .zip(base_parsed.host_str())
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    && candidate.port_or_known_default() == base_parsed.port_or_known_default();
+                let is_official_mdblist = candidate.scheme() == "https"
+                    && candidate.host_str().is_some_and(|h| {
+                        h.eq_ignore_ascii_case("mdblist.com")
+                            || h.eq_ignore_ascii_case("api.mdblist.com")
+                    });
+                if !same_origin && !is_official_mdblist {
+                    return Err(MonarrError::Policy(
+                        "MDBList URL must match the configured MDBList origin".into(),
+                    ));
+                }
                 if trimmed.ends_with("/json") {
                     trimmed.to_string()
                 } else {
@@ -2980,14 +3065,16 @@ pub mod connectors {
             } else {
                 format!("{base}/lists/{trimmed}/json")
             };
-            if let Some(ref key) = self
+            if let Some(key) = self
                 .cfg
                 .mdblist_api_key
                 .as_deref()
                 .filter(|k| !k.is_empty())
             {
-                let sep = if url.contains('?') { '&' } else { '?' };
-                url.push_str(&format!("{sep}apikey={key}"));
+                let mut parsed_for_key = reqwest::Url::parse(&url)
+                    .map_err(|e| MonarrError::Parse(format!("invalid mdblist URL: {e}")))?;
+                parsed_for_key.query_pairs_mut().append_pair("apikey", key);
+                url = parsed_for_key.into();
             }
             let val = self.get_json(&url, &[]).await?;
             let arr = val
@@ -4199,6 +4286,15 @@ pub mod overlays {
                 "Select at least one poster badge.".into(),
             ));
         }
+        if style
+            .font_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return Err(MonarrError::Policy(
+                "custom overlay font_path is not permitted via API or rule JSON".into(),
+            ));
+        }
         Ok(style)
     }
 
@@ -4765,12 +4861,18 @@ pub mod overlays {
 
             let font_bytes = match self.custom_font_bytes.clone() {
                 Some(b) => Some(b),
-                None => style
-                    .font_path
-                    .as_deref()
-                    .filter(|p| !p.trim().is_empty())
-                    .and_then(|p| std::fs::read(p).ok())
-                    .map(Arc::new),
+                None => {
+                    if style
+                        .font_path
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+                    {
+                        return Err(MonarrError::Policy(
+                            "custom overlay font_path is not permitted via API or rule JSON".into(),
+                        ));
+                    }
+                    None
+                }
             };
 
             // On memory-constrained 256 MiB hosts, offload image decode/composite to a short-lived
@@ -7301,48 +7403,9 @@ impl CollectionsEngine {
 
     fn effective_external_builder_config(
         &self,
-        rule: &db::KometaRuleRow,
+        _rule: &db::KometaRuleRow,
     ) -> connectors::ExternalBuilderConfig {
-        let mut cfg = self.current_external_builder_config();
-        let bc = &rule.builder_config_json;
-        let pick = |key: &str| {
-            bc.get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        };
-        if let Some(v) = pick("tmdb_api_key") {
-            cfg.tmdb_api_key = Some(v);
-        }
-        if let Some(v) = pick("tmdb_base_url") {
-            cfg.tmdb_base_url = Some(v);
-        }
-        if let Some(v) = pick("trakt_client_id") {
-            cfg.trakt_client_id = Some(v);
-        }
-        if let Some(v) = pick("trakt_base_url") {
-            cfg.trakt_base_url = Some(v);
-        }
-        if let Some(v) = pick("mdblist_api_key") {
-            cfg.mdblist_api_key = Some(v);
-        }
-        if let Some(v) = pick("mdblist_base_url") {
-            cfg.mdblist_base_url = Some(v);
-        }
-        if let Some(v) = pick("imdb_base_url") {
-            cfg.imdb_base_url = Some(v);
-        }
-        if let Some(v) = pick("tautulli_url") {
-            cfg.tautulli_url = Some(v);
-        }
-        if let Some(v) = pick("tautulli_api_key") {
-            cfg.tautulli_api_key = Some(v);
-        }
-        if let Some(allow) = bc.get("allow_private_urls").and_then(Value::as_bool) {
-            cfg.allow_private_urls = allow;
-        }
-        cfg
+        self.current_external_builder_config()
     }
 
     async fn fetch_external_builder_candidates(
@@ -10376,5 +10439,88 @@ collections:
             .unwrap());
         assert_eq!(uploads.lock().unwrap().len(), 2);
         assert_eq!(uploads.lock().unwrap()[1], clean_png);
+    }
+
+    #[tokio::test]
+    async fn as17_as18_kometa_blocks_rule_ssrf_overrides_redacts_keys_and_rejects_font_path() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let mut bad_rule = db::KometaRuleRow {
+            id: "r-evil".into(),
+            name: "Evil Rule".into(),
+            rule_kind: "collection".into(),
+            media_kind: "movie".into(),
+            enabled: true,
+            priority: 1,
+            plex_section_keys: vec![],
+            include_channel_feeds: false,
+            builder_type: "import_list".into(),
+            builder_config_json: json!({
+                "provider": "mdblist_list",
+                "allow_private_urls": true,
+                "mdblist_api_key": "MDB_SECRET"
+            }),
+            presentation_json: json!({}),
+            overlay_style_json: json!({}),
+            schedule_cron: None,
+            source_yaml_hash: None,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(matches!(
+            rules::validate_rule(&bad_rule),
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Even if a pre-existing DB row holds a plaintext key, listing redacts it.
+        db::save_rules(&db, &[bad_rule.clone()], false)
+            .await
+            .unwrap();
+        let listed = db::list_kometa_rules(&db, None, false).await.unwrap();
+        let listed_json = serde_json::to_string(&listed).unwrap();
+        assert!(!listed_json.contains("MDB_SECRET"));
+
+        // MDBList rejects non-MDBList URLs before making any outbound call.
+        let client = connectors::ExternalBuilderClient::new(
+            HttpClientPool::shared().clone(),
+            connectors::ExternalBuilderConfig {
+                mdblist_api_key: Some("MDB_SECRET".into()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            client.fetch_mdblist("https://attacker.example/list").await,
+            Err(MonarrError::Policy(_))
+        ));
+
+        // Effective builder config ignores per-rule allow_private_urls/base_url/api_key overrides.
+        let engine = CollectionsEngine::new(CollectionsModuleConfig::default(), db.clone());
+        let eff = engine.effective_external_builder_config(&bad_rule);
+        assert!(!eff.allow_private_urls);
+        assert!(eff.mdblist_api_key.is_none());
+
+        // AS-18: font_path rejected both in selected_style and render_poster without reading disk.
+        bad_rule.rule_kind = "overlay".into();
+        bad_rule.builder_config_json = json!({});
+        bad_rule.overlay_style_json = json!({
+            "show_resolution": true,
+            "font_path": "/dev/zero"
+        });
+        assert!(matches!(
+            overlays::selected_style(&bad_rule.overlay_style_json),
+            Err(MonarrError::Policy(_))
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let originals = overlays::OverlayOriginalsStore::new(dir.path().join("orig"), 16).unwrap();
+        let comp = overlays::OverlayCompositor::new(originals, SharedAdmissionController::shared());
+        let style = overlays::OverlayStyleConfig {
+            font_path: Some("/dev/zero".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            comp.render_poster(Vec::new(), overlays::OverlaySignals::default(), style)
+                .await,
+            Err(MonarrError::Policy(_))
+        ));
     }
 }

@@ -503,11 +503,17 @@ impl NotificationsEngine {
 
         let now = Utc::now();
         let secret_key = format!("notif.{id}.secret");
+        let target_key = format!("notif.{id}.target");
+        let config_key = format!("notif.{id}.config");
 
-        // If target URL contains an embedded secret/passkey/token, or caller passed explicit secret,
-        // seal secret material into SecretVault and store masked URL/hint in `notification_channels.target`.
-        let mut stored_target = input.target.trim().to_string();
+        let raw_target = input.target.trim().to_string();
+        let raw_target_is_redacted = raw_target.contains("[REDACTED]");
+        let mut stored_target = redact_notif_target(&kind, &raw_target);
         let mut sealed_secret = None;
+        let mut sealed_target = None;
+        let mut sealed_config = None;
+
+        // Seal explicit signing/API secret independently of target URL.
         if let Some(ref raw_sec) = input.secret {
             let trimmed_sec = raw_sec.expose_secret().trim();
             if !trimmed_sec.is_empty() && trimmed_sec != "[REDACTED]" {
@@ -515,24 +521,40 @@ impl NotificationsEngine {
                 let hint = mask_secret_hint(trimmed_sec);
                 sealed_secret = Some((ct, nonce, format!("Notification secret ({name})"), hint));
             }
-        } else if (kind == "discord" || kind == "slack" || kind == "webhook")
-            && (stored_target.starts_with("http://") || stored_target.starts_with("https://"))
-            && stored_target.contains("/webhooks/")
+        }
+
+        // Seal target URL/credential for all non-email providers independently of `input.secret`.
+        if is_secret_bearing_channel_kind(&kind)
+            && !raw_target.is_empty()
+            && !raw_target_is_redacted
         {
-            // Seal full webhook URL in Vault so webhook token never sits in plaintext SQLite!
-            let (ct, nonce) = self.vault.seal(&secret_key, &stored_target)?;
-            let hint = mask_secret_hint(&stored_target);
-            sealed_secret = Some((ct, nonce, format!("Notification webhook ({name})"), hint));
-            stored_target = redact_url_secrets(&stored_target);
+            let (ct, nonce) = self.vault.seal(&target_key, &raw_target)?;
+            let hint = mask_secret_hint(&raw_target);
+            sealed_target = Some((ct, nonce, format!("Notification target ({name})"), hint));
+        }
+
+        let (config_secret_payload, mut stored_config_json) =
+            split_notif_config_secrets(&input.config_json);
+        let config_has_redacted_placeholder = notif_config_has_redacted(&input.config_json);
+        if let Some(secret_obj) = config_secret_payload {
+            let payload_str = serde_json::to_string(&secret_obj)
+                .map_err(|e| MonarrError::Parse(format!("failed encoding channel secrets: {e}")))?;
+            let (ct, nonce) = self.vault.seal(&config_key, &payload_str)?;
+            sealed_config = Some((
+                ct,
+                nonce,
+                format!("Notification config secrets ({name})"),
+                "sealed-config".to_string(),
+            ));
         }
 
         let name_owned = name.to_string();
         let events = input.events;
-        let config_json = input.config_json;
         let rate_limit_rpm = input.rate_limit_rpm.max(1);
         let min_severity = input.min_severity;
         let include_tags = input.include_tags;
         let enabled = input.enabled;
+        let vault_for_merge = self.vault.clone();
 
         self.db
             .with_conn(move |conn| {
@@ -552,14 +574,54 @@ impl NotificationsEngine {
                 let created_at = existing.as_ref().map(|c| c.created_at).unwrap_or(now);
                 let vault_secret_key = if sealed_secret.is_some() {
                     Some(secret_key.clone())
+                } else if let Some(prev) = existing.as_ref().and_then(|c| c.vault_secret_key.clone())
+                {
+                    Some(prev)
+                } else if sealed_target.is_some() {
+                    Some(target_key.clone())
                 } else {
-                    existing.as_ref().and_then(|c| c.vault_secret_key.clone())
+                    None
                 };
 
-                if stored_target.starts_with("http://") || stored_target.starts_with("https://") {
-                    let redacted = redact_url_secrets(&stored_target);
-                    if redacted != stored_target && vault_secret_key.is_some() {
-                        stored_target = redacted;
+                // Preserve existing redacted target/config placeholders when updating metadata.
+                if raw_target_is_redacted {
+                    if let Some(ref prev) = existing {
+                        stored_target = prev.target.clone();
+                    }
+                }
+                if sealed_config.is_some() && config_has_redacted_placeholder {
+                    let prev_blob: Option<(Vec<u8>, Vec<u8>)> = tx
+                        .query_row(
+                            "SELECT ciphertext, nonce FROM secrets_vault WHERE key = ?1",
+                            params![&config_key],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if let Some((prev_ct, prev_nonce)) = prev_blob {
+                        if let Ok(prev_plain) =
+                            vault_for_merge.open(&config_key, &prev_ct, &prev_nonce)
+                        {
+                            if let Ok(prev_val) =
+                                serde_json::from_str::<Value>(prev_plain.expose_secret())
+                            {
+                                let merged = merge_notif_config_secret_updates(
+                                    &prev_val,
+                                    &input.config_json,
+                                );
+                                let merged_str = serde_json::to_string(&merged).map_err(|e| {
+                                    MonarrError::Parse(format!("failed encoding merged secrets: {e}"))
+                                })?;
+                                let (ct, nonce) = vault_for_merge.seal(&config_key, &merged_str)?;
+                                sealed_config = Some((
+                                    ct,
+                                    nonce,
+                                    format!("Notification config secrets ({name_owned})"),
+                                    "sealed-config".to_string(),
+                                ));
+                                stored_config_json = redact_notif_config_json(&input.config_json);
+                            }
+                        }
                     }
                 }
 
@@ -571,7 +633,7 @@ impl NotificationsEngine {
                     enabled,
                     events,
                     vault_secret_key,
-                    config_json,
+                    config_json: stored_config_json,
                     rate_limit_rpm,
                     min_severity,
                     include_tags,
@@ -644,6 +706,26 @@ impl NotificationsEngine {
                         &hint,
                     )?;
                 }
+                if let Some((ct, nonce, label, hint)) = sealed_target {
+                    Database::upsert_vault_secret_on_conn(
+                        &tx,
+                        &target_key,
+                        &ct,
+                        &nonce,
+                        &label,
+                        &hint,
+                    )?;
+                }
+                if let Some((ct, nonce, label, hint)) = sealed_config {
+                    Database::upsert_vault_secret_on_conn(
+                        &tx,
+                        &config_key,
+                        &ct,
+                        &nonce,
+                        &label,
+                        &hint,
+                    )?;
+                }
 
                 tx.commit()
                     .map_err(|e| MonarrError::Database(e.to_string()))?;
@@ -654,7 +736,8 @@ impl NotificationsEngine {
 
     pub async fn get_db_channel(&self, id: &str) -> Result<Option<NotificationChannelRecord>> {
         let cid = id.to_string();
-        self.db
+        let row = self
+            .db
             .with_conn(move |conn| {
                 conn.query_row(
                     &format!("{CHANNEL_SELECT_SQL} WHERE id = ?1"),
@@ -664,11 +747,16 @@ impl NotificationsEngine {
                 .optional()
                 .map_err(|e| MonarrError::Database(e.to_string()))
             })
-            .await
+            .await?;
+        match row {
+            Some(ch) => Ok(Some(self.lazy_migrate_and_redact_channel(ch).await)),
+            None => Ok(None),
+        }
     }
 
     pub async fn list_db_channels(&self) -> Result<Vec<NotificationChannelRecord>> {
-        self.db
+        let rows = self
+            .db
             .with_conn(|conn| {
                 let mut stmt = conn
                     .prepare(&format!("{CHANNEL_SELECT_SQL} ORDER BY name ASC"))
@@ -682,7 +770,110 @@ impl NotificationsEngine {
                 }
                 Ok(out)
             })
-            .await
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for ch in rows {
+            out.push(self.lazy_migrate_and_redact_channel(ch).await);
+        }
+        Ok(out)
+    }
+
+    async fn lazy_migrate_and_redact_channel(
+        &self,
+        mut ch: NotificationChannelRecord,
+    ) -> NotificationChannelRecord {
+        let target_key = format!("notif.{}.target", ch.id);
+        let config_key = format!("notif.{}.config", ch.id);
+        let mut db_target_update: Option<String> = None;
+        let mut db_config_update: Option<Value> = None;
+
+        if is_secret_bearing_channel_kind(&ch.kind)
+            && !ch.target.trim().is_empty()
+            && !ch.target.contains("[REDACTED]")
+        {
+            let raw_t = ch.target.trim().to_string();
+            let redacted_t = redact_notif_target(&ch.kind, &raw_t);
+            if redacted_t != raw_t {
+                if self
+                    .db
+                    .get_vault_secret_blob(&target_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    if let Ok((ct, nonce)) = self.vault.seal(&target_key, &raw_t) {
+                        let _ = self
+                            .db
+                            .upsert_vault_secret(
+                                &target_key,
+                                &ct,
+                                &nonce,
+                                &format!("Notification target ({})", ch.name),
+                                &mask_secret_hint(&raw_t),
+                            )
+                            .await;
+                    }
+                }
+                ch.target = redacted_t.clone();
+                db_target_update = Some(redacted_t);
+            }
+        }
+
+        let (cfg_secrets, redacted_cfg) = split_notif_config_secrets(&ch.config_json);
+        if let Some(secret_obj) = cfg_secrets {
+            if let Ok(payload_str) = serde_json::to_string(&secret_obj) {
+                if self
+                    .db
+                    .get_vault_secret_blob(&config_key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    if let Ok((ct, nonce)) = self.vault.seal(&config_key, &payload_str) {
+                        let _ = self
+                            .db
+                            .upsert_vault_secret(
+                                &config_key,
+                                &ct,
+                                &nonce,
+                                &format!("Notification config secrets ({})", ch.name),
+                                "sealed-config",
+                            )
+                            .await;
+                    }
+                }
+            }
+            ch.config_json = redacted_cfg.clone();
+            db_config_update = Some(redacted_cfg);
+        }
+
+        if db_target_update.is_some() || db_config_update.is_some() {
+            let cid = ch.id.clone();
+            let _ = self
+                .db
+                .with_conn(move |conn| {
+                    if let Some(ref t) = db_target_update {
+                        conn.execute(
+                            "UPDATE notification_channels SET target = ?2 WHERE id = ?1",
+                            params![cid, t],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                    if let Some(ref cfg) = db_config_update {
+                        let s = serde_json::to_string(cfg).unwrap_or_else(|_| "{}".to_string());
+                        conn.execute(
+                            "UPDATE notification_channels SET config_json = ?2 WHERE id = ?1",
+                            params![cid, s],
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        ch
     }
 
     pub async fn delete_db_channel(&self, id: &str) -> Result<bool> {
@@ -712,8 +903,9 @@ impl NotificationsEngine {
 
                 if n > 0 {
                     if let Some(ref vk) = vault_key {
-                        let owned_key = format!("notif.{cid}.secret");
-                        if vk == &owned_key {
+                        let owned_secret = format!("notif.{cid}.secret");
+                        let owned_target = format!("notif.{cid}.target");
+                        if vk == &owned_secret || vk == &owned_target {
                             let still_referenced: bool = tx
                                 .query_row(
                                     "SELECT EXISTS(SELECT 1 FROM notification_channels WHERE vault_secret_key = ?1)
@@ -726,6 +918,23 @@ impl NotificationsEngine {
                                 tx.execute("DELETE FROM secrets_vault WHERE key = ?1", params![vk])
                                     .map_err(|e| MonarrError::Database(e.to_string()))?;
                             }
+                        }
+                    }
+                    for owned_key in [format!("notif.{cid}.target"), format!("notif.{cid}.config")] {
+                        let still_referenced: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM notification_channels WHERE vault_secret_key = ?1)
+                                 OR EXISTS(SELECT 1 FROM racer_networks WHERE vault_secret_key = ?1)",
+                                params![&owned_key],
+                                |row| row.get(0),
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
+                        if !still_referenced {
+                            tx.execute(
+                                "DELETE FROM secrets_vault WHERE key = ?1",
+                                params![&owned_key],
+                            )
+                            .map_err(|e| MonarrError::Database(e.to_string()))?;
                         }
                     }
                 }
@@ -768,7 +977,7 @@ impl NotificationsEngine {
             payload_override: None,
             source_event: None,
         };
-        let dry_run = self.cfg.dry_run && !is_loopback_webhook_target(&resolved.target);
+        let dry_run = self.cfg.dry_run;
         self.deliver_one_channel(&resolved, &notif, dry_run, None)
             .await
     }
@@ -925,34 +1134,54 @@ impl NotificationsEngine {
     async fn resolve_db_channel(&self, ch: &NotificationChannelRecord) -> ResolvedChannel {
         let mut secret: Option<SecretString> = None;
         let mut target = ch.target.clone();
+        let mut config_json = ch.config_json.clone();
+        let target_key = format!("notif.{}.target", ch.id);
+        let config_key = format!("notif.{}.config", ch.id);
+        let mut target_restored_from_slot = false;
+
+        if let Ok(Some(blob)) = self.db.get_vault_secret_blob(&target_key).await {
+            if let Ok(plain) = self.vault.open(&target_key, &blob.ciphertext, &blob.nonce) {
+                let s = plain.expose_secret().trim().to_string();
+                if !s.is_empty() {
+                    target = s;
+                    target_restored_from_slot = true;
+                }
+            }
+        }
+        if let Ok(Some(blob)) = self.db.get_vault_secret_blob(&config_key).await {
+            if let Ok(plain) = self.vault.open(&config_key, &blob.ciphertext, &blob.nonce) {
+                if let Ok(sec_val) = serde_json::from_str::<Value>(plain.expose_secret()) {
+                    merge_notif_config_secrets_into(&mut config_json, &sec_val);
+                }
+            }
+        }
         if let Some(ref vk) = ch.vault_secret_key {
-            if let Ok(Some(blob)) = self.db.get_vault_secret_blob(vk).await {
-                if let Ok(plain) = self.vault.open(vk, &blob.ciphertext, &blob.nonce) {
-                    let s = plain.expose_secret().trim().to_string();
-                    if (ch.kind == "discord" || ch.kind == "slack" || ch.kind == "webhook")
-                        && (s.starts_with("http://") || s.starts_with("https://"))
-                        && target.contains("REDACTED")
-                    {
-                        target = s;
-                    } else {
-                        secret = Some(plain);
+            if vk != &target_key {
+                if let Ok(Some(blob)) = self.db.get_vault_secret_blob(vk).await {
+                    if let Ok(plain) = self.vault.open(vk, &blob.ciphertext, &blob.nonce) {
+                        let s = plain.expose_secret().trim().to_string();
+                        if !target_restored_from_slot
+                            && (ch.kind == "discord" || ch.kind == "slack" || ch.kind == "webhook")
+                            && (s.starts_with("http://") || s.starts_with("https://"))
+                            && target.contains("REDACTED")
+                        {
+                            target = s;
+                        } else {
+                            secret = Some(plain);
+                        }
                     }
                 }
             }
         }
-        let allow_local = self.cfg.allow_private_targets
-            || ch
-                .config_json
-                .get("allow_local")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+        // Fail-closed: DB channel config_json.allow_local may never override server policy.
+        let allow_local = self.cfg.allow_private_targets;
         ResolvedChannel {
             id: ch.id.clone(),
             name: ch.name.clone(),
             kind: ch.kind.trim().to_ascii_lowercase(),
             target,
             secret,
-            config_json: ch.config_json.clone(),
+            config_json,
             rate_limit_rpm: ch.rate_limit_rpm.max(1),
             allow_local,
             from_db: true,
@@ -2973,23 +3202,196 @@ fn map_delivery_row(
 
 // ---- SSRF Validation & Redaction ----
 
-fn is_loopback_webhook_target(raw: &str) -> bool {
-    let Ok(url) = Url::parse(raw.trim()) else {
-        return false;
-    };
-    if !matches!(url.scheme(), "http" | "https") {
-        return false;
+const NOTIF_SECRET_CONFIG_KEYS: &[&str] = &[
+    "urls",
+    "token",
+    "bot_token",
+    "user_key",
+    "app_token",
+    "api_key",
+    "apikey",
+    "secret",
+    "password",
+    "webhook_url",
+    "access_token",
+    "user",
+];
+
+fn is_secret_bearing_channel_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "discord"
+            | "slack"
+            | "telegram"
+            | "pushover"
+            | "gotify"
+            | "apprise"
+            | "webhook"
+            | "ntfy"
+            | "notifiarr"
+    )
+}
+
+fn redact_telegram_bot_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("bot") {
+        let after_bot = &rest[pos + 3..];
+        let digits_len = after_bot.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 && after_bot.as_bytes().get(digits_len) == Some(&b':') {
+            let tok_start = digits_len + 1;
+            let tok_len = after_bot[tok_start..]
+                .bytes()
+                .take_while(|b| !matches!(b, b'/' | b'?' | b'#' | b'&' | b' ' | b'\t'))
+                .count();
+            if tok_len > 0 {
+                out.push_str(&rest[..pos + 3 + tok_start]);
+                out.push_str("[REDACTED]");
+                rest = &after_bot[tok_start + tok_len..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..pos + 3]);
+        rest = after_bot;
     }
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
-    if clean.eq_ignore_ascii_case("localhost") {
-        return true;
+    out.push_str(rest);
+    out
+}
+
+fn redact_slack_services_path(raw: &str) -> String {
+    if let Some(idx) = raw.find("/services/") {
+        let after = &raw[idx + "/services/".len()..];
+        let mut parts = after.split('/');
+        if let (Some(t), Some(b), Some(x)) = (parts.next(), parts.next(), parts.next()) {
+            if !t.is_empty() && !b.is_empty() && !x.is_empty() {
+                let tail_start = idx + "/services/".len() + t.len() + 1 + b.len() + 1;
+                let x_end = x.find(['?', '#', '&']).unwrap_or(x.len());
+                let mut out = String::with_capacity(raw.len());
+                out.push_str(&raw[..tail_start]);
+                out.push_str("[REDACTED]");
+                out.push_str(&raw[tail_start + x_end..]);
+                return out;
+            }
+        }
     }
-    clean
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback())
+    raw.to_string()
+}
+
+fn redact_notif_target(kind: &str, raw: &str) -> String {
+    if !is_secret_bearing_channel_kind(kind) {
+        return raw.to_string();
+    }
+    let step1 = redact_url_secrets(raw);
+    let step2 = redact_telegram_bot_token(&step1);
+    let step3 = redact_slack_services_path(&step2);
+    if step3.contains("/webhooks/") && !step3.contains("[REDACTED]") {
+        if let Some(idx) = step3.find("/webhooks/") {
+            let after = &step3[idx + "/webhooks/".len()..];
+            if let Some((wid, tok)) = after.split_once('/') {
+                let tok_end = tok.find(['/', '?', '#', '&']).unwrap_or(tok.len());
+                if !wid.is_empty() && tok_end > 0 {
+                    let start = idx + "/webhooks/".len() + wid.len() + 1;
+                    return format!("{}[REDACTED]{}", &step3[..start], &step3[start + tok_end..]);
+                }
+            }
+        }
+    }
+    step3
+}
+
+fn is_redacted_value(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s.contains("[REDACTED]"),
+        Value::Array(arr) => arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.contains("[REDACTED]"))),
+        _ => false,
+    }
+}
+
+fn notif_config_has_redacted(cfg: &Value) -> bool {
+    cfg.as_object().is_some_and(|obj| {
+        NOTIF_SECRET_CONFIG_KEYS
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(is_redacted_value))
+    })
+}
+
+fn split_notif_config_secrets(cfg: &Value) -> (Option<Value>, Value) {
+    let mut stored = cfg.clone();
+    let mut secrets = serde_json::Map::new();
+    if let Some(obj) = stored.as_object_mut() {
+        for &k in NOTIF_SECRET_CONFIG_KEYS {
+            if let Some(val) = obj.get_mut(k) {
+                match val {
+                    Value::String(s) if !s.trim().is_empty() && !s.contains("[REDACTED]") => {
+                        secrets.insert(k.to_string(), Value::String(s.clone()));
+                        *s = "[REDACTED]".to_string();
+                    }
+                    Value::Array(arr)
+                        if arr.iter().any(|item| {
+                            item.as_str()
+                                .is_some_and(|s| !s.trim().is_empty() && !s.contains("[REDACTED]"))
+                        }) =>
+                    {
+                        secrets.insert(k.to_string(), Value::Array(arr.clone()));
+                        for item in arr.iter_mut() {
+                            if let Some(s) = item.as_str() {
+                                if !s.trim().is_empty() {
+                                    *item = Value::String("[REDACTED]".to_string());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if secrets.is_empty() {
+        (None, stored)
+    } else {
+        (Some(Value::Object(secrets)), stored)
+    }
+}
+
+fn redact_notif_config_json(cfg: &Value) -> Value {
+    split_notif_config_secrets(cfg).1
+}
+
+fn merge_notif_config_secret_updates(prev: &Value, incoming: &Value) -> Value {
+    let mut merged = prev.as_object().cloned().unwrap_or_default();
+    if let Some(obj) = incoming.as_object() {
+        for &k in NOTIF_SECRET_CONFIG_KEYS {
+            if let Some(val) = obj.get(k) {
+                match val {
+                    Value::String(s) if !s.trim().is_empty() && !s.contains("[REDACTED]") => {
+                        merged.insert(k.to_string(), Value::String(s.clone()));
+                    }
+                    Value::Array(arr)
+                        if !arr
+                            .iter()
+                            .any(|v| v.as_str().is_some_and(|s| s.contains("[REDACTED]"))) =>
+                    {
+                        merged.insert(k.to_string(), Value::Array(arr.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
+fn merge_notif_config_secrets_into(target: &mut Value, secrets: &Value) {
+    if let (Some(dst), Some(src)) = (target.as_object_mut(), secrets.as_object()) {
+        for (k, v) in src {
+            let needs_restore = dst.get(k).is_none_or(is_redacted_value);
+            if needs_restore {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
 }
 
 fn redact_kv_secrets_in_text(raw: &str) -> String {
@@ -4676,14 +5078,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        // In dry_run mode, external test_db_channel stays dry_run (zero external egress),
-        // while loopback test_db_channel can exercise the local mock receiver.
+        // In dry_run mode, BOTH external and loopback test_db_channel stay dry_run (AS-11).
         let ext_res = engine.test_db_channel(&ext_ch.id).await.unwrap();
         assert_eq!(ext_res.status, "dry_run");
         assert_eq!(ext_res.attempts, 0);
 
         let loop_res = engine.test_db_channel(&loop_ch.id).await.unwrap();
-        assert_eq!(loop_res.status, "sent");
+        assert_eq!(loop_res.status, "dry_run");
+        assert_eq!(loop_res.attempts, 0);
 
         let deliveries = engine
             .dispatch_structured(
@@ -4734,5 +5136,162 @@ pub(crate) mod tests {
                 "webhook payload leaked secret '{secret}': {payload_body}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn as10_as11_vaults_provider_creds_fixes_discord_hmac_and_blocks_allow_local_dry_run_bypass(
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move || {
+                let h = h2.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let vault = SecretVault::ephemeral();
+        let events = EventBus::new(16);
+        let cfg = NotificationsModuleConfig {
+            dry_run: true,
+            allow_private_targets: false,
+            ..Default::default()
+        };
+        let engine = NotificationsEngine::new(cfg, db.clone(), events).with_vault(vault.clone());
+
+        // AS-10: Discord webhook + HMAC secret must NOT corrupt target URL.
+        let disc = engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-disc".into()),
+                name: "disc-hmac".into(),
+                kind: "discord".into(),
+                target: "https://discord.com/api/webhooks/12345/DISC_TOK_SECRET".into(),
+                enabled: true,
+                events: vec![],
+                secret: Some(SecretString::new("HMAC_SIGNING_SECRET")),
+                config_json: json!({}),
+                rate_limit_rpm: 30,
+                min_severity: NotificationSeverity::Info,
+                include_tags: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(!disc.target.contains("DISC_TOK_SECRET"));
+        let disc_resolved = engine.resolve_db_channel(&disc).await;
+        assert_eq!(
+            disc_resolved.target,
+            "https://discord.com/api/webhooks/12345/DISC_TOK_SECRET"
+        );
+        assert_eq!(
+            disc_resolved.secret.as_ref().map(|s| s.expose_secret()),
+            Some("HMAC_SIGNING_SECRET")
+        );
+
+        // AS-10: Telegram, Slack, and Apprise secrets sealed in vault and redacted in list/SQLite.
+        let tg = engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-tg".into()),
+                name: "tg".into(),
+                kind: "telegram".into(),
+                target: "https://api.telegram.org/bot123456:TG_SECRET_TOKEN/sendMessage".into(),
+                enabled: true,
+                events: vec![],
+                secret: None,
+                config_json: json!({ "chat_id": "-1001" }),
+                rate_limit_rpm: 30,
+                min_severity: NotificationSeverity::Info,
+                include_tags: vec![],
+            })
+            .await
+            .unwrap();
+        let slack = engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-sl".into()),
+                name: "slack".into(),
+                kind: "slack".into(),
+                target: "https://hooks.slack.com/services/T1/B2/SLACK_SECRET".into(),
+                enabled: true,
+                events: vec![],
+                secret: None,
+                config_json: json!({}),
+                rate_limit_rpm: 30,
+                min_severity: NotificationSeverity::Info,
+                include_tags: vec![],
+            })
+            .await
+            .unwrap();
+        let apprise = engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-ap".into()),
+                name: "apprise".into(),
+                kind: "apprise".into(),
+                target: "https://apprise.example/notify".into(),
+                enabled: true,
+                events: vec![],
+                secret: None,
+                config_json: json!({ "urls": ["discord://APPRISE_SECRET"] }),
+                rate_limit_rpm: 30,
+                min_severity: NotificationSeverity::Info,
+                include_tags: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(!tg.target.contains("TG_SECRET_TOKEN"));
+        assert!(!slack.target.contains("SLACK_SECRET"));
+        assert!(!apprise.config_json.to_string().contains("APPRISE_SECRET"));
+        let list_json = serde_json::to_string(&engine.list_db_channels().await.unwrap()).unwrap();
+        for tok in [
+            "DISC_TOK_SECRET",
+            "HMAC_SIGNING_SECRET",
+            "TG_SECRET_TOKEN",
+            "SLACK_SECRET",
+            "APPRISE_SECRET",
+        ] {
+            assert!(!list_json.contains(tok), "list leaked {tok}: {list_json}");
+        }
+        assert!(engine
+            .resolve_db_channel(&tg)
+            .await
+            .target
+            .contains("TG_SECRET_TOKEN"));
+        assert!(engine
+            .resolve_db_channel(&apprise)
+            .await
+            .config_json
+            .to_string()
+            .contains("APPRISE_SECRET"));
+
+        // AS-11: allow_local: true in DB config_json cannot override allow_private_targets=false or dry_run=true.
+        let local_ch = engine
+            .upsert_db_channel(UpsertNotificationChannelInput {
+                id: Some("ch-local".into()),
+                name: "local-bypass".into(),
+                kind: "webhook".into(),
+                target: format!("http://{addr}/hook"),
+                enabled: true,
+                events: vec![],
+                secret: None,
+                config_json: json!({ "allow_local": true }),
+                rate_limit_rpm: 30,
+                min_severity: NotificationSeverity::Info,
+                include_tags: vec![],
+            })
+            .await
+            .unwrap();
+        assert!(!engine.resolve_db_channel(&local_ch).await.allow_local);
+        let delivery = engine.test_db_channel(&local_ch.id).await.unwrap();
+        assert_eq!(delivery.status, "dry_run");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

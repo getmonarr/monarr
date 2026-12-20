@@ -78,6 +78,8 @@ pub struct HorizonEngine {
     btn_rpc: Arc<RwLock<Option<Arc<BtnJsonRpcClient>>>>,
     sync_lock: tokio::sync::Mutex<()>,
     tmdb_enrich_bucket: TokenBucket,
+    #[cfg(test)]
+    allow_loopback_tmdb_for_test: bool,
 }
 
 impl HorizonEngine {
@@ -96,7 +98,19 @@ impl HorizonEngine {
             btn_rpc: Arc::new(RwLock::new(None)),
             sync_lock: tokio::sync::Mutex::new(()),
             tmdb_enrich_bucket: TokenBucket::new(240, 5),
+            #[cfg(test)]
+            allow_loopback_tmdb_for_test: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_loopback_tmdb_for_test(
+        config: Arc<RwLock<MonarrConfig>>,
+        db: Database,
+    ) -> Result<Self> {
+        let mut engine = Self::new(config, db)?;
+        engine.allow_loopback_tmdb_for_test = true;
+        Ok(engine)
     }
 
     pub async fn cleanup_legacy_overviews(&self) -> Result<(usize, usize)> {
@@ -1071,7 +1085,31 @@ impl HorizonEngine {
             base_url.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-        let mut url = reqwest::Url::parse(&raw_url).map_err(|_| TmdbEnrichErr::Abort)?;
+        #[cfg(test)]
+        let allow_loopback = self.allow_loopback_tmdb_for_test;
+        #[cfg(not(test))]
+        let allow_loopback = false;
+        let policy = if allow_loopback {
+            monarr_kernel::http::IpScopePolicy::AllowPrivateButBlockMetadata
+        } else {
+            monarr_kernel::http::IpScopePolicy::PublicOnly
+        };
+        let mut url = monarr_kernel::http::validate_http_url_with_policy(&raw_url, policy)
+            .map_err(|e| {
+                warn!(error = %e, "horizon tmdb url rejected by SSRF policy");
+                TmdbEnrichErr::Abort
+            })?;
+        if !allow_loopback {
+            let host = url.host_str().unwrap_or_default();
+            if url.scheme() != "https" || !host.eq_ignore_ascii_case("api.themoviedb.org") {
+                warn!(
+                    host,
+                    scheme = url.scheme(),
+                    "refusing to send TMDB credentials to non-TMDB origin"
+                );
+                return Err(TmdbEnrichErr::Abort);
+            }
+        }
         let secret = api_key.trim();
         let is_bearer = secret.len() > 40 && secret.contains('.');
         {
@@ -2229,7 +2267,9 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let mut cfg = MonarrConfig::default();
         cfg.horizon.enrich_library = false;
-        let engine = HorizonEngine::new(Arc::new(RwLock::new(cfg)), db.clone()).unwrap();
+        let engine =
+            HorizonEngine::new_with_loopback_tmdb_for_test(Arc::new(RwLock::new(cfg)), db.clone())
+                .unwrap();
 
         let btn_cfg = IndexerConfig {
             id: "btn-rpc".into(),
@@ -2604,7 +2644,9 @@ mod tests {
         let mut cfg = MonarrConfig::default();
         cfg.media.tmdb_api_key = Some(SecretString::new("tmdb_test_key"));
         cfg.media.tmdb_base_url = Some(format!("http://{addr}"));
-        let engine = HorizonEngine::new(Arc::new(RwLock::new(cfg)), db.clone()).unwrap();
+        let engine =
+            HorizonEngine::new_with_loopback_tmdb_for_test(Arc::new(RwLock::new(cfg)), db.clone())
+                .unwrap();
 
         let count1 = engine
             .enrich_missing_with_tmdb("tmdb_test_key", &format!("http://{addr}"))
@@ -2635,5 +2677,106 @@ mod tests {
             .await;
         assert_eq!(count2, 0);
         assert_eq!(search_calls.load(Ordering::Relaxed), calls_before);
+    }
+
+    #[test]
+    fn as07_curator_rejects_symlink_to_non_allowlisted_binary_and_unsafe_cli_args() {
+        use crate::curator::{validate_curator_cli_args, validate_curator_cli_program};
+        let dir = std::env::temp_dir().join(format!("monarr-as07-curator-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("claude");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/usr/bin/python3", &link).unwrap();
+            assert!(validate_curator_cli_program(link.to_str().unwrap()).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(validate_curator_cli_program("/tmp/claude").is_err());
+
+        for bad in [
+            vec!["--dangerously-skip-permissions".to_string()],
+            vec!["--mcp-config".to_string(), "/tmp/evil.json".to_string()],
+            vec![
+                "-c".to_string(),
+                "sandbox_mode=danger-full-access".to_string(),
+            ],
+            vec!["--allowedTools".to_string(), "Bash".to_string()],
+            vec!["--sandbox".to_string(), "danger-full-access".to_string()],
+            vec!["--max-turns".to_string(), "999".to_string()],
+        ] {
+            assert!(
+                validate_curator_cli_args(&bad).is_err(),
+                "expected cli_args={bad:?} to be rejected"
+            );
+        }
+        assert!(validate_curator_cli_args(&[
+            "--output-format".into(),
+            "json".into(),
+            "--model".into(),
+            "sonnet".into(),
+            "--max-turns".into(),
+            "1".into(),
+            "--sandbox=read-only".into(),
+        ])
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn as08_horizon_tmdb_blocks_metadata_ip_and_non_tmdb_hosts_in_production() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        let app = axum::Router::new().route(
+            "/movie/1",
+            axum::routing::get(move || {
+                let h = h2.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(json!({}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let engine =
+            HorizonEngine::new(Arc::new(RwLock::new(MonarrConfig::default())), db).unwrap();
+        let mut calls = 0usize;
+        assert!(engine
+            .tmdb_get_json(
+                "http://169.254.169.254",
+                "/latest/meta-data",
+                &[],
+                "secret",
+                &mut calls
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .tmdb_get_json(
+                &format!("http://{addr}"),
+                "/movie/1",
+                &[],
+                "secret",
+                &mut calls
+            )
+            .await
+            .is_err());
+        assert!(engine
+            .tmdb_get_json(
+                "https://attacker.example",
+                "/movie/1",
+                &[],
+                "secret",
+                &mut calls
+            )
+            .await
+            .is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 }

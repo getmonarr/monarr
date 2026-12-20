@@ -886,7 +886,12 @@ impl MediaManager {
         let mode = self.effective_import_mode(source_path, source_info_hash.as_deref());
         let download_roots = self.storage_download_roots();
         let media_roots = self.configured_media_roots(kind);
-        if !download_roots.is_empty() && !media_roots.is_empty() {
+        if media_roots.is_empty() {
+            return Err(MonarrError::Policy(
+                "no configured media roots available for destination confinement".into(),
+            ));
+        }
+        if !download_roots.is_empty() {
             return self
                 .storage
                 .import_catalog_file(
@@ -902,14 +907,12 @@ impl MediaManager {
                 )
                 .await;
         }
-        if !self.storage_media_roots().is_empty() {
-            let dst = dest_path.to_path_buf();
-            tokio::task::spawn_blocking(move || {
-                ensure_path_within_roots_sync(&dst, &media_roots, "dest")
-            })
-            .await
-            .map_err(|e| MonarrError::Internal(format!("dest validation task failed: {e}")))??;
-        }
+        let dst = dest_path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            ensure_path_within_roots_sync(&dst, &media_roots, "dest")
+        })
+        .await
+        .map_err(|e| MonarrError::Internal(format!("dest validation task failed: {e}")))??;
         self.storage
             .import_catalog_file(source_path, dest_path, mode, source_info_hash, None)
             .await
@@ -1052,7 +1055,15 @@ impl MediaManager {
             }
         }
         let root_path = match custom_root {
-            Some(root) => root,
+            Some(root) => {
+                let cfg = self.media_cfg();
+                let mut configured_roots = vec![self.default_root_for(req.kind)?];
+                configured_roots.extend(self.discovery_roots.iter().cloned());
+                configured_roots.extend(cfg.discovery_roots.iter().cloned());
+                configured_roots.extend(self.storage_media_roots());
+                ensure_path_within_roots_sync(&root, &configured_roots, "root_path")?;
+                root
+            }
             None => self.default_root_for(req.kind)?,
         };
         if is_restricted_catalog_path(&root_path) {
@@ -1912,7 +1923,7 @@ impl MediaManager {
                     };
                     let fname = source_path
                         .file_name()
-                        .map(|f| f.to_string_lossy().to_string())
+                        .map(|f| sanitize_filename(&f.to_string_lossy()))
                         .unwrap_or_else(|| format!("{safe_title}.{ext}"));
                     item.root_path.join(folder).join(fname)
                 }
@@ -1926,7 +1937,7 @@ impl MediaManager {
                 | MediaKind::LiveChannel => {
                     let fname = source_path
                         .file_name()
-                        .map(|f| f.to_string_lossy().to_string())
+                        .map(|f| sanitize_filename(&f.to_string_lossy()))
                         .unwrap_or_else(|| format!("{safe_title}.{ext}"));
                     item.root_path.join(&safe_title).join(fname)
                 }
@@ -6657,13 +6668,6 @@ fn find_duplicate_catalog_item_with_refs(
         .cloned()
 }
 
-fn find_duplicate_catalog_item(
-    existing: &[CatalogItem],
-    candidate: &CatalogItem,
-) -> Option<CatalogItem> {
-    find_duplicate_catalog_item_with_refs(existing, &[], candidate)
-}
-
 fn find_matching_preferred_index(
     preferred: &[CatalogItem],
     candidate: &CatalogItem,
@@ -7345,15 +7349,71 @@ fn read_dir_sorted(dir: &Path) -> Option<Vec<PathBuf>> {
     Some(paths)
 }
 
+fn is_windows_reserved_stem(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_filename(name: &str) -> String {
-    name.chars()
+    const MAX_FILENAME_BYTES: usize = 240;
+    let mut cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             other => other,
         })
         .collect::<String>()
         .trim()
-        .to_string()
+        .trim_end_matches([' ', '.'])
+        .to_string();
+    if cleaned.len() > MAX_FILENAME_BYTES {
+        let mut idx = MAX_FILENAME_BYTES;
+        while idx > 0 && !cleaned.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        cleaned.truncate(idx);
+        cleaned = cleaned.trim_end_matches([' ', '.']).to_string();
+    }
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.chars().all(|c| c == '.')
+    {
+        return "_".to_string();
+    }
+    if is_windows_reserved_stem(&cleaned) {
+        cleaned.insert(0, '_');
+        if cleaned.len() > MAX_FILENAME_BYTES {
+            let mut idx = MAX_FILENAME_BYTES;
+            while idx > 0 && !cleaned.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            cleaned.truncate(idx);
+        }
+    }
+    cleaned
 }
 
 pub(crate) fn urlencoding_simple(s: &str) -> String {
@@ -15228,7 +15288,11 @@ mod tests {
         let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
         let router = TransferRouter::new(ExternalClientsConfig::default());
         let mgr = MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                movie_root: PathBuf::from("/movies"),
+                tv_root: PathBuf::from("/tv"),
+                ..MediaConfig::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             storage,
@@ -15446,7 +15510,11 @@ mod tests {
         let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
         let router = TransferRouter::new(ExternalClientsConfig::default());
         let mgr = MediaManager::new(
-            MediaConfig::default(),
+            MediaConfig {
+                movie_root: PathBuf::from("/movies"),
+                tv_root: PathBuf::from("/tv"),
+                ..MediaConfig::default()
+            },
             ImportMode::Hardlink,
             db.clone(),
             storage,
@@ -15580,6 +15648,53 @@ mod tests {
             2
         );
         assert_eq!(db.list_catalog_items(Some(MediaKind::Tv)).await?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mp_p0_06_sanitize_filename_and_prepare_item_confinement() -> Result<()> {
+        assert_eq!(sanitize_filename(".."), "_");
+        assert_eq!(sanitize_filename("."), "_");
+        assert!(sanitize_filename("CON").starts_with('_'));
+        let nul = sanitize_filename("a\0b.");
+        assert!(!nul.contains('\0') && !nul.ends_with('.'));
+        let long = sanitize_filename(&"é".repeat(200));
+        assert!(long.len() <= 240);
+
+        let dir = tempdir().unwrap();
+        let cfg = MediaConfig {
+            movie_root: dir.path().join("movies"),
+            tv_root: dir.path().join("tv"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&cfg.movie_root).unwrap();
+        std::fs::create_dir_all(&cfg.tv_root).unwrap();
+        let db = Database::open_in_memory()?;
+        let storage = StorageEngine::new(db.clone());
+        let events = EventBus::default();
+        let indexers = IndexerHub::from_configs(&[], db.clone(), events.clone())?;
+        let router = TransferRouter::new(ExternalClientsConfig::default());
+        let mgr = MediaManager::new(
+            cfg,
+            ImportMode::Hardlink,
+            db,
+            storage,
+            indexers,
+            router,
+            events,
+        );
+        let err = mgr
+            .prepare_item(AddCatalogRequest {
+                kind: MediaKind::Movie,
+                title: "Escape".into(),
+                year: Some(2024),
+                external_id: None,
+                quality_profile: None,
+                monitored: true,
+                root_path: Some(dir.path().join("outside")),
+            })
+            .unwrap_err();
+        assert!(matches!(err, MonarrError::Policy(_)), "got {err}");
         Ok(())
     }
 }

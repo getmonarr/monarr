@@ -790,13 +790,22 @@ fn re_token() -> &'static Regex {
 }
 
 /// Sanitize filename segment according to `ColonReplacementFormat` + OS-illegal character rules.
+/// Unconditionally neutralizes path separators (`/`, `\`), control chars (including NUL),
+/// and dot-only segments (`.`, `..`) regardless of `replace_illegal`.
 pub fn clean_filename_segment(
     input: &str,
     replace_illegal: bool,
     colon_mode: ColonReplacementFormat,
     custom_colon: &str,
 ) -> String {
-    let mut s = input.to_string();
+    let mut s: String = input
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '/' | '\\' => '_',
+            other => other,
+        })
+        .collect();
     if replace_illegal {
         s = match colon_mode {
             ColonReplacementFormat::Delete => s.replace(':', ""),
@@ -823,9 +832,40 @@ pub fn clean_filename_segment(
         .join(" ")
         .trim()
         .to_string();
-    truncate_utf8_bytes(&s, 240)
+    let cleaned = truncate_utf8_bytes(&s, 240)
         .trim_end_matches([' ', '.'])
-        .to_string()
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.chars().all(|c| c == '.')
+    {
+        String::new()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_extension(ext: &str, default_ext: &str) -> String {
+    let cleaned: String = ext
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if cleaned.is_empty() {
+        default_ext.to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn ensure_contained_path(library_root: &Path, candidate: PathBuf, fallback_leaf: &str) -> PathBuf {
+    let has_parent_dir = candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
+    if !has_parent_dir && candidate.starts_with(library_root) {
+        candidate
+    } else {
+        library_root.join(fallback_leaf)
+    }
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
@@ -1214,6 +1254,13 @@ pub fn build_sonarr_episode_path_with_mediainfo(
             &cfg.custom_colon_replacement_format,
         )
     };
+    let safe_ext = sanitize_extension(ext, "mkv");
+    let safe_name = if rendered_name.is_empty() {
+        "_"
+    } else {
+        rendered_name.as_str()
+    };
+    let leaf = format!("{safe_name}.{safe_ext}");
     let series_dir = if series_folder.is_empty() {
         library_root.to_path_buf()
     } else {
@@ -1224,7 +1271,7 @@ pub fn build_sonarr_episode_path_with_mediainfo(
     } else {
         series_dir.join(season_folder)
     };
-    parent_dir.join(format!("{rendered_name}.{ext}"))
+    ensure_contained_path(library_root, parent_dir.join(&leaf), &leaf)
 }
 
 /// Build full target library path for a Radarr movie file.
@@ -1331,7 +1378,19 @@ pub fn build_radarr_movie_path_with_mediainfo(
             &cfg.custom_colon_replacement_format,
         )
     };
-    library_root.join(folder).join(format!("{file_stem}.{ext}"))
+    let safe_ext = sanitize_extension(ext, "mkv");
+    let safe_stem = if file_stem.is_empty() {
+        "_"
+    } else {
+        file_stem.as_str()
+    };
+    let leaf = format!("{safe_stem}.{safe_ext}");
+    let parent = if folder.is_empty() {
+        library_root.to_path_buf()
+    } else {
+        library_root.join(folder)
+    };
+    ensure_contained_path(library_root, parent.join(&leaf), &leaf)
 }
 
 #[cfg(test)]
@@ -1589,5 +1648,66 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Severance"));
+    }
+
+    #[test]
+    fn as05_organizer_prevents_traversal_even_when_replace_illegal_is_false() {
+        let cfg = RadarrNamingConfig {
+            rename_movies: true,
+            replace_illegal_characters: false,
+            ..Default::default()
+        };
+        for evil in ["/tmp/pwn", "../../etc/passwd", "..", "a\0b\nc"] {
+            let planned = build_radarr_movie_path(
+                Path::new("/movies"),
+                &cfg,
+                &RadarrRenameContext {
+                    movie_title: evil.into(),
+                    quality: QualityModel {
+                        quality: ArrQuality::Webdl1080p,
+                        revision: Revision::default(),
+                    },
+                    ..Default::default()
+                },
+                "../../sh",
+            );
+            assert!(
+                planned.starts_with(Path::new("/movies")),
+                "escaped root for {evil:?}: {planned:?}"
+            );
+            assert!(
+                !planned
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir)),
+                "ParentDir found for {evil:?}: {planned:?}"
+            );
+            assert!(!planned.to_string_lossy().chars().any(char::is_control));
+        }
+
+        let scfg = SonarrNamingConfig {
+            rename_episodes: true,
+            replace_illegal_characters: false,
+            ..Default::default()
+        };
+        let sp = build_sonarr_episode_path(
+            Path::new("/tv"),
+            &scfg,
+            &SonarrRenameContext {
+                series_title: "/etc/cron.d/evil".into(),
+                episode_title: "../../escape".into(),
+                season_number: 1,
+                episode_numbers: vec![1],
+                quality: QualityModel {
+                    quality: ArrQuality::Webdl1080p,
+                    revision: Revision::default(),
+                },
+                ..Default::default()
+            },
+            "mkv",
+        );
+        assert!(sp.starts_with(Path::new("/tv")), "got {sp:?}");
+        assert!(!sp
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)));
     }
 }

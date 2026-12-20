@@ -881,18 +881,20 @@ impl TranscodeEngine {
         job: &PostprocessJobV2Row,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        let ffmpeg_bin = self
-            .cfg_tool_path(&job.detail_json, "ffmpeg_bin", "ffmpeg")
-            .unwrap_or_else(|| PathBuf::from("ffmpeg"));
-        let ffprobe_bin = self
-            .cfg_tool_path(&job.detail_json, "ffprobe_bin", "ffprobe")
-            .unwrap_or_else(|| ffmpeg_bin.with_file_name("ffprobe"));
-        let media_roots = self.parse_media_roots(&job.detail_json);
+        for forbidden in ["ffmpeg_bin", "ffprobe_bin", "media_roots"] {
+            if job.detail_json.get(forbidden).is_some_and(|v| !v.is_null()) {
+                return Err(MonarrError::Policy(format!(
+                    "transcode job detail_json cannot override server setting '{forbidden}'"
+                )));
+            }
+        }
+        let ffmpeg_bin = PathBuf::from("ffmpeg");
+        let ffprobe_bin = PathBuf::from("ffprobe");
         self.execute_claimed_postprocess_job_with_tools(
             job,
             &ffmpeg_bin,
             &ffprobe_bin,
-            media_roots.as_deref(),
+            None,
             cancel,
         )
         .await
@@ -1376,29 +1378,6 @@ impl TranscodeEngine {
             "dry_run": false,
             "executed": true,
         }))
-    }
-
-    fn cfg_tool_path(&self, detail: &Value, key: &str, _default_name: &str) -> Option<PathBuf> {
-        detail
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-    }
-
-    fn parse_media_roots(&self, detail: &Value) -> Option<Vec<PathBuf>> {
-        detail
-            .get("media_roots")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .collect()
-            })
     }
 
     async fn persist_pre_exec_checkpoint(
@@ -3883,5 +3862,53 @@ impl Module for TranscodeEngine {
         debug!(target_codec = %self.cfg.target_codec, dry_run = self.cfg.dry_run, "transcode module active");
         cancel.cancelled().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod as16_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn as16_tdarr_rejects_caller_controlled_tool_paths_and_media_roots() {
+        let db = Database::open_in_memory().unwrap();
+        let engine = TranscodeEngine::new(TranscodeModuleConfig::default(), db, EventBus::new(8));
+        for (key, val) in [
+            ("ffmpeg_bin", json!("/tmp/evil-ffmpeg")),
+            ("ffprobe_bin", json!("/tmp/evil-ffprobe")),
+            ("media_roots", json!(["/"])),
+        ] {
+            let job = PostprocessJobV2Row {
+                id: format!("job-td-{key}"),
+                module_id: "transcode".into(),
+                job_kind: "transcode".into(),
+                catalog_item_id: None,
+                media_file_id: None,
+                status: "running".into(),
+                priority: 1,
+                attempts: 1,
+                max_attempts: 1,
+                next_run_at: Utc::now(),
+                started_at: None,
+                finished_at: None,
+                lease_owner: None,
+                lease_expires_at: None,
+                last_error: None,
+                inode_lock_checked: false,
+                dry_run: true,
+                detail_json: json!({ key: val }),
+                result_json: json!({}),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let err = engine
+                .execute_claimed_postprocess_job(&job, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MonarrError::Policy(_)),
+                "expected Policy error for {key}, got {err}"
+            );
+        }
     }
 }

@@ -22,7 +22,29 @@ fn parse_opt_dt(raw: Option<String>) -> Option<DateTime<Utc>> {
         .map(|d| d.with_timezone(&Utc))
 }
 
-#[derive(Debug, Clone)]
+/// Non-secret sentinel stored in `youtube_oauth_accounts.{access_token,refresh_token}`
+/// once tokens are sealed in `SecretVault`.
+pub const OAUTH_TOKEN_VAULT_SENTINEL: &str = "[VAULTED]";
+
+/// Canonical `SecretVault` slot key for a YouTube OAuth account's sealed tokens.
+pub fn youtube_oauth_vault_key(account_id: &str) -> String {
+    let clean = account_id.trim();
+    let candidate = format!("youtube.oauth.tokens.{clean}");
+    if candidate.len() <= 96 {
+        candidate
+    } else {
+        let sum = ring::digest::digest(&ring::digest::SHA256, clean.as_bytes());
+        let hex: String = sum
+            .as_ref()
+            .iter()
+            .take(16)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("youtube.oauth.tokens.h-{hex}")
+    }
+}
+
+#[derive(Clone)]
 pub struct YouTubeOAuthAccountRow {
     pub id: String,
     pub account_label: String,
@@ -38,6 +60,27 @@ pub struct YouTubeOAuthAccountRow {
     pub last_synced_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for YouTubeOAuthAccountRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YouTubeOAuthAccountRow")
+            .field("id", &self.id)
+            .field("account_label", &self.account_label)
+            .field("youtube_channel_id", &self.youtube_channel_id)
+            .field("youtube_handle", &self.youtube_handle)
+            .field("thumbnail_url", &self.thumbnail_url)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("token_expires_at", &self.token_expires_at)
+            .field("scope", &self.scope)
+            .field("status", &self.status)
+            .field("last_error", &self.last_error)
+            .field("last_synced_at", &self.last_synced_at)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5855,5 +5898,33 @@ mod tests {
             ),
             ("feed-b", 1, 2)
         );
+    }
+
+    #[test]
+    fn cds06_oauth_row_debug_redacts_tokens_and_vault_key_is_bounded() {
+        let now = Utc::now();
+        let row = YouTubeOAuthAccountRow {
+            id: "acct-1".into(),
+            account_label: "Test".into(),
+            youtube_channel_id: None,
+            youtube_handle: None,
+            thumbnail_url: None,
+            access_token: "ya29.SENTINEL_ACCESS".into(),
+            refresh_token: "1//SENTINEL_REFRESH".into(),
+            token_expires_at: None,
+            scope: "readonly".into(),
+            status: "connected".into(),
+            last_error: None,
+            last_synced_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let dbg = format!("{row:?}");
+        assert!(!dbg.contains("SENTINEL_ACCESS"));
+        assert!(!dbg.contains("SENTINEL_REFRESH"));
+        assert!(dbg.contains("[REDACTED]"));
+        let long_id = "a".repeat(120);
+        let key = youtube_oauth_vault_key(&long_id);
+        assert!(key.len() <= 96, "key too long: {}", key.len());
     }
 }

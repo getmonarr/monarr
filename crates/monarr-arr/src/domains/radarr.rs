@@ -1054,30 +1054,38 @@ impl RadarrDomain {
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
+        let item_base_root = {
+            let norm_title = normalize_search_title(&item.title);
+            let tail_matches = item
+                .root_path
+                .file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| {
+                    !norm_title.is_empty() && normalize_search_title(f).starts_with(&norm_title)
+                });
+            if tail_matches {
+                item.root_path
+                    .parent()
+                    .unwrap_or(&item.root_path)
+                    .to_path_buf()
+            } else {
+                item.root_path.clone()
+            }
+        };
         let base_root = item
             .metadata_json
             .get("root_folder_path")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let norm_title = normalize_search_title(&item.title);
-                let tail_matches = item
-                    .root_path
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .is_some_and(|f| {
-                        !norm_title.is_empty() && normalize_search_title(f).starts_with(&norm_title)
-                    });
-                if tail_matches {
-                    item.root_path
-                        .parent()
-                        .unwrap_or(&item.root_path)
-                        .to_path_buf()
-                } else {
-                    item.root_path.clone()
-                }
-            });
+            .filter(|cand| {
+                cand.is_absolute() == item_base_root.is_absolute()
+                    && !cand
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    && (cand == &item_base_root || cand.starts_with(&item_base_root))
+            })
+            .unwrap_or(item_base_root);
         let mut effective_naming = naming.clone();
         effective_naming.standard_movie_format =
             Self::resolve_mediainfo_tokens(&naming.standard_movie_format, mediainfo, parsed.is_3d);
@@ -1300,25 +1308,53 @@ impl ArrCatalogDomain for RadarrDomain {
         quality_label: &str,
     ) -> PathBuf {
         let safe_title = sanitize_path_segment(&item.title);
-        let ext = source_path
+        let safe_quality = sanitize_path_segment(quality_label);
+        let ext_raw = source_path
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("mkv");
+        let ext: String = ext_raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let safe_ext = if ext.is_empty() { "mkv" } else { ext.as_str() };
         let parsed = source_path
             .file_name()
             .and_then(|f| f.to_str())
             .map(parse_release);
         let edition_suffix = parsed
             .and_then(|p| p.edition)
-            .map(|e| format!(" {{edition-{e}}}"))
+            .map(|e| format!(" {{edition-{}}}", sanitize_path_segment(&e)))
             .unwrap_or_default();
         let folder = match item.year {
             Some(y) => format!("{safe_title} ({y})"),
-            None => safe_title,
+            None => safe_title.clone(),
         };
-        item.root_path
-            .join(&folder)
-            .join(format!("{folder}{edition_suffix} [{quality_label}].{ext}"))
+        let norm_title = normalize_search_title(&item.title);
+        let base_root = if item
+            .root_path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| {
+                f == folder
+                    || (!norm_title.is_empty()
+                        && normalize_search_title(f).starts_with(&norm_title))
+            }) {
+            item.root_path.clone()
+        } else {
+            item.root_path.join(&folder)
+        };
+        let leaf = format!("{folder}{edition_suffix} [{safe_quality}].{safe_ext}");
+        let candidate = base_root.join(&leaf);
+        if !candidate
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            && candidate.starts_with(&item.root_path)
+        {
+            candidate
+        } else {
+            item.root_path.join(leaf)
+        }
     }
 
     fn release_gate(&self, item: &CatalogItem, _node: Option<&CatalogNode>) -> ReleaseGateStatus {
@@ -1594,5 +1630,49 @@ mod tests {
             None,
         );
         assert_eq!(bdmv_var.disc_format.as_deref(), Some("bdmv"));
+    }
+
+    #[test]
+    fn as05_radarr_ignores_out_of_root_metadata_and_sanitizes_quality_label() {
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "mv-sec".into(),
+            kind: MediaKind::Movie,
+            title: "Safe Film".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "HD-1080p".into(),
+            root_path: PathBuf::from("/movies/Safe Film (2024)"),
+            status: "wanted".into(),
+            metadata_json: serde_json::json!({ "root_folder_path": "/etc" }),
+            created_at: now,
+            updated_at: now,
+        };
+        let planned = RadarrDomain::plan_radarr_import_path_with_mediainfo(
+            &item,
+            Path::new("/downloads/Safe.Film.2024.1080p.mkv"),
+            &RadarrNamingConfig::default(),
+            "Safe.Film.2024.1080p",
+            &[],
+            None,
+        );
+        assert!(planned.starts_with(Path::new("/movies")), "got {planned:?}");
+        assert!(!planned.starts_with(Path::new("/etc")));
+
+        let domain = RadarrDomain;
+        let legacy = domain.plan_import_path(
+            &item,
+            None,
+            Path::new("/downloads/Safe.Film.mkv"),
+            "../../evil",
+        );
+        assert!(legacy.starts_with(&item.root_path), "got {legacy:?}");
+        assert!(!legacy
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir)));
+        assert!(!legacy
+            .to_string_lossy()
+            .contains("Safe Film (2024)/Safe Film (2024)/"));
     }
 }
