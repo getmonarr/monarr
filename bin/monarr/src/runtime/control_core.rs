@@ -815,6 +815,14 @@ impl MonarrRuntime {
         if patch.get("arr").is_some() {
             self.kometa.update_cfg(cfg.arr.collections.clone());
         }
+        #[cfg(feature = "transcode")]
+        if patch.get("arr").is_some() {
+            self.tdarr.update_cfg(cfg.arr.transcode.clone());
+        }
+        #[cfg(feature = "integrity")]
+        if patch.get("arr").is_some() {
+            self.checkrr.update_cfg(cfg.arr.integrity.clone());
+        }
         #[cfg(feature = "plex")]
         self.plex.update_config(cfg);
         #[cfg(feature = "requests")]

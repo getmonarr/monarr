@@ -822,6 +822,13 @@ pub(super) fn validate_enqueue(spec: &super::EnqueuePostprocessJob) -> Result<()
             "detail_json._recipe_state is reserved".into(),
         ));
     }
+    for key in ["ffmpeg_bin", "ffprobe_bin", "media_roots"] {
+        if obj.contains_key(key) {
+            return Err(MonarrError::Policy(format!(
+                "detail_json.{key} override is forbidden"
+            )));
+        }
+    }
     if let Some(prov) = parse_provenance(&spec.detail_json)? {
         prov.validate_for_job(&spec.id, &spec.module_id, &spec.job_kind)?;
     }

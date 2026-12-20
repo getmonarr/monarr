@@ -368,7 +368,7 @@ fn request_presented_auth_credential(headers: &HeaderMap, query: Option<&str>) -
         url::form_urlencoded::parse(q.as_bytes()).any(|(k, v)| {
             matches!(
                 k.to_ascii_lowercase().as_str(),
-                "apikey" | "api_key" | "x-api-key" | "token" | "ticket"
+                "apikey" | "api_key" | "x-api-key" | "token" | "ticket" | "wt"
             ) && !v.trim().is_empty()
         })
     })

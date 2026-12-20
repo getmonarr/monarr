@@ -1115,7 +1115,17 @@ fn main() -> Result<()> {
             return Ok(tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(monarr_usenet::serve_worker())?);
+                .block_on(async {
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    let signal_cancel = cancel.clone();
+                    let signal_task = tokio::spawn(async move {
+                        shutdown_signal().await;
+                        signal_cancel.cancel();
+                    });
+                    let res = monarr_usenet::serve_worker_with_cancel(cancel).await;
+                    signal_task.abort();
+                    res
+                })?);
         }
         _ => {}
     }

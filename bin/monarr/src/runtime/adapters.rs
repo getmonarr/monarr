@@ -2129,7 +2129,8 @@ impl monarr_postprocess::PostProcessJobHandler for TranscodePostProcessHandler {
         let ffmpeg_path = std::path::PathBuf::from(ffmpeg_bin);
         let ffprobe_path = std::path::PathBuf::from(ffprobe_bin);
 
-        let v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
+        let mut v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
+        v2_row.dry_run = effective_dry_run;
         match self
             .tdarr
             .execute_claimed_postprocess_job_with_tools(
@@ -2231,7 +2232,8 @@ impl monarr_postprocess::PostProcessJobHandler for IntegrityPostProcessHandler {
         let ffprobe_path = use_ffprobe.then(|| std::path::PathBuf::from(cfg_ffprobe));
         let ffmpeg_path = use_ffprobe.then(|| std::path::PathBuf::from(cfg_ffmpeg));
 
-        let v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
+        let mut v2_row = postprocess_record_to_v2_row(job, &ctx.lease_owner);
+        v2_row.dry_run = effective_dry_run;
         match self
             .checkrr
             .execute_claimed_postprocess_job_with_tools(

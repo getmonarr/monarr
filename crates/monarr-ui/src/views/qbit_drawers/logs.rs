@@ -155,13 +155,23 @@ impl LogView {
                 .map(|e| s_field(e, &["reason"]))
                 .filter(|s| !s.is_empty())
                 .collect();
-            let opts = std::iter::once((String::new(), "All reasons".to_string()))
-                .chain(reasons.into_iter().map(|s| (s.to_string(), s.to_string())))
-                .collect();
+            let opts: Vec<(String, String)> =
+                std::iter::once((String::new(), "All reasons".to_string()))
+                    .chain(reasons.into_iter().map(|s| (s.to_string(), s.to_string())))
+                    .collect();
+            let reason_sig = self.reason;
+            let opts_for_sel = opts.clone();
             out.push(d::el(
                 "flex wrap",
                 vec![
-                    d::select_sig("input-sm", opts, self.reason),
+                    d::select_ex(
+                        "",
+                        "input-sm",
+                        "Filter by reason",
+                        Box::new(move || reason_sig.get()),
+                        Box::new(move |v| reason_sig.set(v)),
+                        Box::new(move || opts_for_sel.clone()),
+                    ),
                     d::checkbox_row("check-row", "Reveal addresses", self.reveal),
                 ],
             ));

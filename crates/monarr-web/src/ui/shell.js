@@ -291,3 +291,7 @@ addEventListener('storage', e => {
     childList:true, subtree:true, attributes:true, attributeFilter:['data-client','data-section']
   });
 })();
+
+if ((location.pathname === '/requests' || location.pathname.startsWith('/requests/')) && navigator.serviceWorker) {
+  navigator.serviceWorker.register('/requests/sw.js', { scope: '/requests' }).catch(() => {});
+}

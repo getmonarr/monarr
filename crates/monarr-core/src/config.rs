@@ -143,13 +143,15 @@ impl MonarrConfig {
     /// Leaves `sections` empty when unconfigured so `PlexEngine` syncs and scans both TV and Movie libraries.
     pub fn effective_plex_config(&self) -> PlexConfig {
         let mut eff = self.plex.clone();
-        if eff.url.as_ref().is_none_or(|s| s.trim().is_empty()) {
+        let used_legacy = eff.url.as_ref().is_none_or(|s| s.trim().is_empty());
+        if used_legacy {
             eff.url = self.media.plex_refresh_url.clone();
         }
         if eff.token.as_ref().is_none_or(|s| s.is_empty()) {
             eff.token = self.media.plex_token.clone();
         }
-        if !eff.enabled
+        if used_legacy
+            && !eff.enabled
             && eff.url.as_ref().is_some_and(|s| !s.trim().is_empty())
             && eff.token.as_ref().is_some_and(|t| !t.is_empty())
         {

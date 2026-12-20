@@ -244,6 +244,7 @@ pub(crate) async fn index_html(
     State(st): State<WebAppState>,
     eff_cfg_ext: Option<Extension<EffectiveWebConfig>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> Response {
     let eff_cfg = eff_cfg_ext
         .as_ref()
@@ -251,6 +252,26 @@ pub(crate) async fn index_html(
         .unwrap_or(&st.cfg);
     if !eff_cfg.enable_ui {
         return (StatusCode::NOT_FOUND, Html("UI disabled".to_string())).into_response();
+    }
+    let path = uri.path();
+    if path == "/requests" || path.starts_with("/requests/") {
+        let mut decoder = flate2::read::GzDecoder::new(assets::DASHBOARD_HTML_GZ);
+        let mut html = String::new();
+        if std::io::Read::read_to_string(&mut decoder, &mut html).is_ok() {
+            let scoped = html.replace(
+                r#"href="/manifest.webmanifest""#,
+                r#"href="/requests/manifest.webmanifest""#,
+            );
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                scoped,
+            )
+                .into_response();
+        }
     }
     assets::serve_precompressed_asset(
         &headers,

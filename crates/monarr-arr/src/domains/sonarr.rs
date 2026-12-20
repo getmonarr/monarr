@@ -978,7 +978,8 @@ impl SonarrDomain {
                     .info_hash
                     .as_ref()
                     .is_some_and(|h| blocklisted_hashes.contains(&h.to_ascii_lowercase()))
-                    || blocklisted_titles.contains(&cand.title);
+                    || blocklisted_titles.contains(&cand.title)
+                    || blocklisted_titles.contains(&cand.title.to_ascii_lowercase());
                 let age_minutes = cand
                     .published_at
                     .map(|p| ((now - p).num_minutes().max(0)) as f64)
