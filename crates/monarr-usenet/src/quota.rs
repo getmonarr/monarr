@@ -97,19 +97,44 @@ impl DailyQuota {
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn reserve(&self) -> std::result::Result<Reservation<'_>, NntpError> {
-        self.reserve_at(|| Utc::now().date_naive()).await
+        self.reserve_at(|| Utc::now().date_naive(), None).await
+    }
+
+    /// Cancel-safe variant: checks `cancel` while waiting for the budget lock
+    /// or released credit, and never aborts mid-SQLite `persist()`.
+    pub(super) async fn reserve_with_cancel(
+        &self,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Option<Reservation<'_>>, NntpError> {
+        match self
+            .reserve_at(|| Utc::now().date_naive(), Some(cancel))
+            .await
+        {
+            Ok(res) => Ok(Some(res)),
+            Err(NntpError::Protocol(msg)) if msg == "cancelled" => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     async fn reserve_at(
         &self,
         today: impl Fn() -> NaiveDate,
+        cancel: Option<&CancellationToken>,
     ) -> std::result::Result<Reservation<'_>, NntpError> {
         loop {
             let notified = self.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let mut lock = self.budget.lock().await;
+            let mut lock = match cancel {
+                Some(token) => tokio::select! {
+                    biased;
+                    _ = token.cancelled() => return Err(NntpError::Protocol("cancelled".into())),
+                    guard = self.budget.lock() => guard,
+                },
+                None => self.budget.lock().await,
+            };
             let budget = lock.as_mut().ok_or(NntpError::QuotaUnavailable)?;
             let day = today();
             if day < budget.ledger.day {
@@ -127,7 +152,14 @@ impl DailyQuota {
                     return Err(NntpError::QuotaExhausted);
                 }
                 drop(lock);
-                notified.await;
+                match cancel {
+                    Some(token) => tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Err(NntpError::Protocol("cancelled".into())),
+                        _ = notified => {}
+                    },
+                    None => notified.await,
+                }
                 continue;
             }
             let next = Ledger {
@@ -189,19 +221,19 @@ mod tests {
         quota.load(Some(&db)).await.unwrap();
         let day = Utc::now().date_naive();
         let tomorrow = day.succ_opt().unwrap();
-        let slow = quota.reserve_at(|| day).await.unwrap();
-        drop(quota.reserve_at(|| day).await.unwrap());
+        let slow = quota.reserve_at(|| day, None).await.unwrap();
+        drop(quota.reserve_at(|| day, None).await.unwrap());
         assert!(quota.status(day).await.unwrap().blocked);
 
-        let next = quota.reserve_at(|| tomorrow).await.unwrap();
+        let next = quota.reserve_at(|| tomorrow, None).await.unwrap();
         slow.settle(12).await.unwrap();
         next.settle(24).await.unwrap();
         assert_eq!(quota.status(tomorrow).await.unwrap().charged_bytes, 24);
         assert!(matches!(
-            quota.reserve_at(|| day).await,
+            quota.reserve_at(|| day, None).await,
             Err(NntpError::QuotaExhausted)
         ));
-        drop(quota.reserve_at(|| tomorrow).await.unwrap());
+        drop(quota.reserve_at(|| tomorrow, None).await.unwrap());
         drop(quota);
 
         let reopened = DailyQuota::new(MAX_BODY_WIRE_BYTES * 2);
@@ -211,7 +243,7 @@ mod tests {
             MAX_BODY_WIRE_BYTES + 24
         );
         assert!(matches!(
-            reopened.reserve_at(|| tomorrow).await,
+            reopened.reserve_at(|| tomorrow, None).await,
             Err(NntpError::QuotaExhausted)
         ));
         assert_eq!(

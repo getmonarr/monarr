@@ -11,9 +11,9 @@ use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
 mod server;
-pub use server::serve_worker;
 #[cfg(test)]
 pub(crate) use server::serve_worker_in;
+pub use server::{serve_worker, serve_worker_with_cancel};
 
 const MAX_REQUEST: usize = 8192;
 const CHUNK: usize = 16 * 1024;

@@ -32,7 +32,7 @@ pub use watch::WatchStatus;
 #[cfg(unix)]
 mod worker;
 #[cfg(unix)]
-pub use worker::serve_worker;
+pub use worker::{serve_worker, serve_worker_with_cancel};
 pub mod yenc;
 
 use async_trait::async_trait;
@@ -107,7 +107,7 @@ pub fn parse_nzb_bytes(raw: &[u8]) -> Result<NzbDocument> {
         )));
     }
     let xml = yenc::decode_utf8_or_latin1(raw);
-    parse_nzb(&xml)
+    parse_nzb_inner(&xml, false)
 }
 
 /// Common structural gate before handing NZB contents to any queue.
@@ -130,7 +130,11 @@ pub fn validate_nzb_bytes(raw: &[u8]) -> Result<NzbDocument> {
 }
 
 pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
-    if xml.len() > MAX_NZB_BYTES {
+    parse_nzb_inner(xml, true)
+}
+
+fn parse_nzb_inner(xml: &str, check_len: bool) -> Result<NzbDocument> {
+    if check_len && xml.len() > MAX_NZB_BYTES {
         return Err(MonarrError::Parse(format!(
             "NZB exceeds maximum raw size cap ({} > {MAX_NZB_BYTES} bytes)",
             xml.len()
@@ -238,9 +242,12 @@ pub fn parse_nzb(xml: &str) -> Result<NzbDocument> {
                         let k = String::from_utf8_lossy(attr.key.as_ref()).to_ascii_lowercase();
                         let v = String::from_utf8_lossy(attr.value.as_ref());
                         if k == "number" {
-                            number = v.parse().unwrap_or(0);
+                            number = v.trim().parse::<u32>().map_err(|_| invalid())?;
+                            if number == 0 {
+                                return Err(invalid());
+                            }
                         } else if k == "bytes" {
-                            bytes = v.parse().unwrap_or(0);
+                            bytes = v.trim().parse::<u64>().map_err(|_| invalid())?;
                         }
                     }
                     cur_seg = Some(NzbSegment {
@@ -463,6 +470,16 @@ impl ServerPool {
         cancel: &CancellationToken,
         now_override: Option<chrono::DateTime<Utc>>,
     ) -> std::result::Result<Option<Vec<u8>>, NntpError> {
+        // Run pacer.wait() BEFORE acquiring provider/daily quota reservations so
+        // waiting on bandwidth pacing never holds pending quota debits or stalls failover.
+        let mut pacing = match &self.pacer {
+            Some(pacer) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(None),
+                r = pacer.wait() => Some(r?),
+            },
+            None => None,
+        };
         let prov_res = match &self.provider_quotas {
             Some(ledger) => {
                 let res = match now_override {
@@ -477,45 +494,21 @@ impl ServerPool {
             }
             None => None,
         };
-        let mut pacing = match &self.pacer {
-            Some(pacer) => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    if let Some(res) = prov_res {
-                        res.settle(0).await?;
-                    }
-                    return Ok(None);
-                }
-                r = pacer.wait() => match r {
-                    Ok(permit) => Some(permit),
-                    Err(err) => {
-                        if let Some(res) = prov_res {
-                            let _ = res.settle(0).await;
-                        }
-                        return Err(err);
-                    }
-                },
-            },
-            None => None,
-        };
         let reservation = match &self.quota {
-            Some(quota) => tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
+            Some(quota) => match quota.reserve_with_cancel(cancel).await {
+                Ok(Some(res)) => Some(res),
+                Ok(None) => {
                     if let Some(res) = prov_res {
-                        res.settle(0).await?;
+                        let _ = res.settle(0).await;
                     }
                     return Ok(None);
                 }
-                r = quota.reserve() => match r {
-                    Ok(res) => Some(res),
-                    Err(err) => {
-                        if let Some(res) = prov_res {
-                            let _ = res.settle(0).await;
-                        }
-                        return Err(err);
+                Err(err) => {
+                    if let Some(res) = prov_res {
+                        let _ = res.settle(0).await;
                     }
-                },
+                    return Err(err);
+                }
             },
             None => None,
         };
@@ -545,14 +538,24 @@ impl ServerPool {
                 history.missing_articles = history.missing_articles.saturating_add(1);
             }
         }
+        let mut post_err: Option<NntpError> = None;
         if let Some(permit) = &mut pacing {
-            permit.charge(wire).await?;
+            if let Err(err) = permit.charge(wire).await {
+                post_err = Some(err);
+            }
         }
         if let Some(reservation) = reservation {
-            reservation.settle(wire).await?;
+            if let Err(err) = reservation.settle(wire).await {
+                post_err.get_or_insert(err);
+            }
         }
         if let Some(res) = prov_res {
-            res.settle(wire).await?;
+            if let Err(err) = res.settle(wire).await {
+                post_err.get_or_insert(err);
+            }
+        }
+        if let Some(err) = post_err {
+            return Err(err);
         }
         result
     }
@@ -599,7 +602,12 @@ impl ServerPool {
         let mut result = self
             .request_body_at(&mut conn, message_id, cancel, now_override)
             .await;
-        if used_pooled && matches!(result, Err(NntpError::Io(_))) {
+        let reconnect_needed = match &result {
+            Err(NntpError::Io(_)) => true,
+            Err(NntpError::Protocol(msg)) => msg.contains("(400)") || msg.contains("(480)"),
+            _ => false,
+        };
+        if used_pooled && reconnect_needed {
             drop(conn);
             conn = tokio::select! {
                 _ = cancel.cancelled() => return Ok(None),
@@ -796,6 +804,7 @@ struct JobRecord {
     completion_hook: Option<hook_receipt::Receipt>,
     job_cancel: CancellationToken,
     done_notify: Arc<Notify>,
+    retry_after: Option<chrono::DateTime<Utc>>,
     active: bool,
 }
 
@@ -1109,7 +1118,10 @@ impl UsenetEngine {
             let mut sched =
                 scheduler::LiveScheduleState::load(&db, self.cfg.speed_limit_bytes_per_second)
                     .await?;
-            let (live_status, _, _) = sched.evaluate(Utc::now(), None);
+            let (live_status, _, timed_expired) = sched.evaluate(Utc::now(), None);
+            if timed_expired {
+                let _ = sched.save(&db).await;
+            }
             *self.inner.live_schedule.lock().await = sched;
             self.inner
                 .pacer
@@ -1174,6 +1186,7 @@ impl UsenetEngine {
                     completion_hook: row.completion_hook,
                     job_cancel: CancellationToken::new(),
                     done_notify: Arc::new(Notify::new()),
+                    retry_after: None,
                     active: false,
                 };
                 let legacy = rec.generation == 0;
@@ -1926,6 +1939,7 @@ impl UsenetEngine {
             completion_hook: None,
             job_cancel: CancellationToken::new(),
             done_notify: Arc::new(Notify::new()),
+            retry_after: None,
             active: false,
         };
 
@@ -2163,6 +2177,7 @@ impl UsenetEngine {
                         return Err(error);
                     }
                     rec.pending_backup = None;
+                    rec.retry_after = None;
                     rec.job_cancel = CancellationToken::new();
                     self.inner.wake.notify_one();
                 }
@@ -2170,6 +2185,7 @@ impl UsenetEngine {
             TransferAction::Remove => {
                 let generation = rec.generation;
                 if rec.active {
+                    let prev_state = rec.info.state;
                     rec.job_cancel.cancel();
                     rec.info.state = TransferState::Paused;
                     let done = rec.done_notify.clone();
@@ -2177,13 +2193,21 @@ impl UsenetEngine {
                     tokio::pin!(notified);
                     notified.as_mut().enable();
                     drop(jobs);
-                    tokio::time::timeout(std::time::Duration::from_secs(15), notified)
+                    if tokio::time::timeout(std::time::Duration::from_secs(15), notified)
                         .await
-                        .map_err(|_| {
-                            MonarrError::Policy(
-                                "Usenet worker still active, no files removed".into(),
-                            )
-                        })?;
+                        .is_err()
+                    {
+                        let mut jobs = self.inner.jobs.write().await;
+                        if let Some(rec) = jobs
+                            .get_mut(info_hash)
+                            .filter(|r| r.generation == generation && r.active)
+                        {
+                            rec.info.state = prev_state;
+                        }
+                        return Err(MonarrError::Policy(
+                            "Usenet worker still active, no files removed".into(),
+                        ));
+                    }
                     jobs = self.inner.jobs.write().await;
                 }
                 let rec = jobs
@@ -2204,7 +2228,7 @@ impl UsenetEngine {
                     db.remove_usenet_job(info_hash).await?;
                 }
                 if let Some(rec) = jobs.remove(info_hash) {
-                    cleanup_job_files(&rec.tracked_paths(), delete_policy).await;
+                    cleanup_job_with_outputs(&rec, delete_policy).await;
                 }
             }
         }
@@ -2260,6 +2284,22 @@ impl Module for UsenetEngine {
 /// further release choice belong to catalog policy. This event never requests
 /// torrent-specific cleanup or a blocklist entry.
 pub fn terminal_failure_event(info: &TransferInfo) -> MonarrEvent {
+    let reason = match info.client_state.as_deref() {
+        Some("repair_exhausted") => "Usenet PAR2 repair exhausted available recovery blocks".into(),
+        Some("failed") => info
+            .tracker_status
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_bytes(&monarr_core::redact_embedded_urls(s), 240))
+            .unwrap_or_else(|| "Usenet download failed. Inspect the queue before retrying".into()),
+        Some("needs_attention") => info
+            .tracker_status
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8_bytes(&monarr_core::redact_embedded_urls(s), 240))
+            .unwrap_or_else(|| "Usenet job requires operator attention".into()),
+        _ => "Usenet download failed. Inspect the queue before retrying".into(),
+    };
     MonarrEvent::TransferFailed {
         info_hash: info.info_hash.clone(),
         catalog_item_id: None,
@@ -2268,12 +2308,23 @@ pub fn terminal_failure_event(info: &TransferInfo) -> MonarrEvent {
         release_title: monarr_core::redact_embedded_urls(&info.name),
         category: info.category.clone(),
         verdict: "usenet_failed".into(),
-        reason: "Usenet download failed. Inspect the queue before retrying".into(),
+        reason,
         should_blocklist: false,
         already_blocklisted: false,
         auto_retry: false,
         at: Utc::now(),
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 async fn run_download_job(
@@ -2369,15 +2420,42 @@ async fn run_download_job(
                     rec.info.client_state = Some("verified".into());
                     rec.info.tracker_status = Some("completed".into());
                 }
-                Err(MonarrError::RateLimited { .. }) => {
+                Err(MonarrError::RateLimited { retry_after_ms }) => {
+                    let now = Utc::now();
+                    let wait_ms = retry_after_ms.max(1_000);
+                    let daily_blocked = match inner.quota.as_ref() {
+                        Some(q) => q.status(now.date_naive()).await.is_some_and(|s| s.blocked),
+                        None => false,
+                    };
+                    let active_names: Vec<String> = inner
+                        .servers
+                        .iter()
+                        .filter(|s| !s.history().auth_rejected)
+                        .map(|s| s.cfg.name.clone())
+                        .collect();
+                    let provider_blocked = inner
+                        .provider_quotas
+                        .earliest_reset_delay(&active_names, now)
+                        .is_some()
+                        || active_names
+                            .iter()
+                            .any(|n| inner.provider_quotas.is_exhausted_without_pending(n, now));
                     rec.info.state = TransferState::Queued;
-                    if inner.quota.is_some() {
+                    rec.retry_after = Some(
+                        now + chrono::Duration::milliseconds(
+                            i64::try_from(wait_ms).unwrap_or(60_000),
+                        ),
+                    );
+                    if daily_blocked {
                         rec.info.client_state = Some("daily_quota".into());
                         rec.info.tracker_status = Some("waiting for UTC daily NNTP quota".into());
-                    } else {
+                    } else if provider_blocked {
                         rec.info.client_state = Some("provider_quota".into());
                         rec.info.tracker_status =
                             Some("waiting for UTC NNTP provider quota reset".into());
+                    } else {
+                        rec.info.client_state = Some("rate_limited".into());
+                        rec.info.tracker_status = Some("waiting for NNTP retry backoff".into());
                     }
                 }
                 Ok(JobOutcome::Pending(reason)) => {
@@ -2398,10 +2476,13 @@ async fn run_download_job(
                             && rec.duplicate.is_none()
                             && rec.consumer.is_none()
                             && !rec.verified_handoff;
-                    let reason = failed
-                        .err()
-                        .map(|e| e.to_string())
-                        .unwrap_or_else(|| "no verified outputs".into());
+                    let reason = truncate_utf8_bytes(
+                        &failed
+                            .err()
+                            .map(|e| e.to_string())
+                            .unwrap_or_else(|| "no verified outputs".into()),
+                        512,
+                    );
                     warn!(
                         job_id=%job_id,
                         terminal,
@@ -2725,7 +2806,8 @@ async fn run_completion_hook(
 
     match completion_hook::run_classified(hook_cfg, total_files, total_bytes, cancel).await {
         Ok(()) => {}
-        Err(completion_hook::HookRunError::PreStart(_cause)) => {
+        Err(completion_hook::HookRunError::PreStart(cause)) => {
+            warn!(job_id = %id, cause = %cause, "Usenet completion hook pre-start failure");
             let mut jobs = inner.jobs.write().await;
             let Some(rec) = jobs.get_mut(id) else {
                 return Err(MonarrError::Policy(
@@ -2775,7 +2857,8 @@ async fn run_completion_hook(
             }
             return Err(err);
         }
-        Err(completion_hook::HookRunError::Uncertain(_cause)) => {
+        Err(completion_hook::HookRunError::Uncertain(cause)) => {
+            warn!(job_id = %id, cause = %cause, "Usenet completion hook uncertain failure");
             return Err(MonarrError::Policy("Usenet completion hook failed".into()));
         }
     }
@@ -3041,7 +3124,7 @@ async fn execute_download_job(
             let _disk_guard = file_lock.lock().await;
 
             // Check if job was removed or cancelled while waiting for disk lock.
-            let (need_truncate, needs_identity, expected_name) = {
+            let (need_truncate, needs_identity, expected_name, remaining_file_bytes) = {
                 let guard = inner.jobs.read().await;
                 let Some(rec) = guard.get(job_id) else {
                     return Ok(JobOutcome::Cancelled);
@@ -3050,13 +3133,28 @@ async fn execute_download_job(
                 let end = offset
                     .checked_add(write_len)
                     .ok_or_else(|| MonarrError::Parse("invalid yEnc file offset".into()))?;
+                // Unconditionally enforce per-file and cumulative per-job size caps
+                // even when post-processing is disabled (prevents sparse-file bombs).
+                let cumulative_size =
+                    rec.file_states
+                        .iter()
+                        .enumerate()
+                        .try_fold(0u64, |sum, (i, other)| {
+                            let sz = if i == file_idx {
+                                decoded.file_size
+                            } else {
+                                other.expected_size
+                            };
+                            sum.checked_add(sz)
+                        });
                 if write_len == 0
                     || decoded.name.starts_with(".monarr.")
                     || decoded
                         .part
                         .is_some_and(|part| part as usize != seg_idx + 1)
-                    || (inner.cfg.processing.enabled
-                        && decoded.file_size > inner.cfg.processing.max_output_bytes)
+                    || decoded.file_size > inner.cfg.processing.max_output_bytes
+                    || cumulative_size
+                        .is_none_or(|total| total > inner.cfg.processing.max_output_bytes)
                     || (fs.expected_crc.is_some()
                         && decoded.crc32.is_some()
                         && fs.expected_crc != decoded.crc32)
@@ -3092,10 +3190,15 @@ async fn execute_download_job(
                         )));
                     }
                 }
+                let remaining = decoded
+                    .file_size
+                    .saturating_sub(fs.downloaded_bytes)
+                    .max(write_len);
                 (
                     !fs.part_truncated && fs.completed_segments == 0,
                     fs.completed_segments == 0,
                     decoded.name.clone(),
+                    remaining,
                 )
             };
 
@@ -3104,7 +3207,7 @@ async fn execute_download_job(
             if !scheduler::recheck_space(inner, job_id, actual).await {
                 return Ok(JobOutcome::Cancelled);
             }
-            processing::check_space(&save_path, write_len)?;
+            processing::check_space(&save_path, remaining_file_bytes)?;
             // Commit the part identity before creating the file. A crash
             // after the very first sync but before its article row then
             // leaves a known, uncredited range that can safely be refetched.
@@ -3265,21 +3368,172 @@ async fn write_segment_at_offset(
     opts.mode(0o600)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     let mut file = opts.open(part_path).await?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = file.metadata().await?;
-        if !m.is_file() || m.nlink() != 1 {
-            return Err(MonarrError::Policy(
-                "refusing to modify shared or irregular partial file".into(),
-            ));
+    let write_res: Result<()> = async {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = file.metadata().await?;
+            if !m.is_file() || m.nlink() != 1 {
+                return Err(MonarrError::Policy(
+                    "refusing to modify shared or irregular partial file".into(),
+                ));
+            }
+        }
+        file.seek(SeekFrom::Start(offset)).await?;
+        file.write_all(data).await?;
+        file.flush().await?;
+        file.sync_data().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = write_res {
+        drop(file);
+        if truncate_first {
+            // Do not leave a newly created .part file behind on segment 0 error
+            // (e.g. ENOSPC), which would permanently wedge in-process Resume.
+            let _ = tokio::fs::remove_file(part_path).await;
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn remove_owned_file(path: &Path, delete_policy: DeletePolicy) {
+    let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+        return;
+    };
+    if meta.is_dir() {
+        return;
+    }
+    match delete_policy {
+        DeletePolicy::ForceDelete => {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        DeletePolicy::SafeHardlink => {
+            if !meta.file_type().is_symlink() && !has_multiple_hardlinks_meta(&meta) {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
+        DeletePolicy::TorrentOnly => {}
+    }
+}
+
+async fn cleanup_owned_subdir(root: &Path, delete_policy: DeletePolicy) {
+    let Ok(meta) = tokio::fs::symlink_metadata(root).await else {
+        return;
+    };
+    if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+        return;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        dirs.push(dir);
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type().await else {
+                continue;
+            };
+            if ft.is_dir() && !ft.is_symlink() {
+                stack.push(path);
+            } else {
+                remove_owned_file(&path, delete_policy).await;
+            }
         }
     }
-    file.seek(SeekFrom::Start(offset)).await?;
-    file.write_all(data).await?;
-    file.flush().await?;
-    file.sync_data().await?;
-    Ok(())
+    for dir in dirs.into_iter().rev() {
+        let _ = tokio::fs::remove_dir(&dir).await;
+    }
+}
+
+async fn remove_empty_dirs_under(root: &Path, stop_at: &Path) {
+    let mut cur = root.to_path_buf();
+    while cur.starts_with(stop_at) && cur != stop_at {
+        if tokio::fs::remove_dir(&cur).await.is_err() {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+    }
+}
+
+async fn cleanup_job_with_outputs(rec: &JobRecord, delete_policy: DeletePolicy) {
+    if delete_policy == DeletePolicy::TorrentOnly {
+        return;
+    }
+    let save_path = &rec.info.save_path;
+    cleanup_job_files(&rec.tracked_paths(), delete_policy).await;
+
+    let mut candidate_dirs = BTreeSet::new();
+    if let Some(promo) = &rec.promotion {
+        for dir in promo.output_dirs(save_path) {
+            candidate_dirs.insert(dir);
+        }
+    }
+    for file in &rec.info.files {
+        if let Ok(rel) = file.path.strip_prefix(save_path) {
+            let mut has_traversal = false;
+            for comp in rel.components() {
+                if matches!(
+                    comp,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                ) {
+                    has_traversal = true;
+                    break;
+                }
+            }
+            if !has_traversal {
+                // Verify no intermediate directory is a symlink before unlinking output.
+                let mut cur = save_path.clone();
+                let mut symlink_free = true;
+                if let Some(parent) = rel.parent() {
+                    for comp in parent.components() {
+                        cur.push(comp);
+                        match tokio::fs::symlink_metadata(&cur).await {
+                            Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {}
+                            _ => {
+                                symlink_free = false;
+                                break;
+                            }
+                        }
+                    }
+                    if symlink_free && cur.starts_with(save_path) && cur != *save_path {
+                        candidate_dirs.insert(cur);
+                    }
+                }
+                if symlink_free {
+                    remove_owned_file(&file.path, delete_policy).await;
+                }
+            }
+        }
+    }
+
+    // Collect any verified-* / .stage-* directories owned under save_path (e.g. partial unpacks).
+    if let Ok(mut rd) = tokio::fs::read_dir(save_path).await {
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if (s.starts_with("verified-") || s.starts_with(".stage-"))
+                && entry
+                    .file_type()
+                    .await
+                    .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
+                candidate_dirs.insert(entry.path());
+            }
+        }
+    }
+
+    for dir in candidate_dirs.into_iter().rev() {
+        cleanup_owned_subdir(&dir, delete_policy).await;
+        remove_empty_dirs_under(&dir, save_path).await;
+    }
+    let _ = tokio::fs::remove_dir(save_path).await;
 }
 
 async fn cleanup_job_files(paths: &[(PathBuf, PathBuf)], delete_policy: DeletePolicy) {
@@ -3288,32 +3542,28 @@ async fn cleanup_job_files(paths: &[(PathBuf, PathBuf)], delete_policy: DeletePo
     }
     for (part_path, final_path) in paths {
         let _ = tokio::fs::remove_file(part_path).await;
-        match delete_policy {
-            DeletePolicy::ForceDelete => {
-                let _ = tokio::fs::remove_file(final_path).await;
-            }
-            DeletePolicy::SafeHardlink => {
-                if !has_multiple_hardlinks(final_path).await {
-                    let _ = tokio::fs::remove_file(final_path).await;
-                }
-            }
-            DeletePolicy::TorrentOnly => {}
-        }
+        remove_owned_file(final_path, delete_policy).await;
     }
 }
 
 #[cfg(unix)]
-async fn has_multiple_hardlinks(path: &Path) -> bool {
+fn has_multiple_hardlinks_meta(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    match tokio::fs::metadata(path).await {
-        Ok(meta) => meta.nlink() > 1,
-        Err(_) => false,
-    }
+    meta.nlink() > 1
 }
 
 #[cfg(not(unix))]
-async fn has_multiple_hardlinks(_path: &Path) -> bool {
+fn has_multiple_hardlinks_meta(_meta: &std::fs::Metadata) -> bool {
     false
+}
+
+#[cfg(all(test, unix))]
+#[allow(dead_code)]
+async fn has_multiple_hardlinks(path: &Path) -> bool {
+    match tokio::fs::metadata(path).await {
+        Ok(meta) => has_multiple_hardlinks_meta(&meta),
+        Err(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -5586,6 +5836,451 @@ mod tests {
             engine.get_transfer(&added.id).await.unwrap().unwrap().state,
             TransferState::Queued
         );
+    }
+
+    #[tokio::test]
+    async fn usn01_rejects_sparse_yenc_bomb_and_cumulative_cap_under_default_config() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"200 ready\r\n").await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+            // 2-byte yEnc segment claiming an 8 EiB file size.
+            let body = b"=ybegin part=1 total=1 line=128 size=9223372036854775807 name=bomb.bin\r\n=ypart begin=9223372036854775806 end=9223372036854775807\r\nr\x93\r\n=yend size=2 part=1\r\n";
+            w.write_all(b"222 0 <bomb@test>\r\n").await.unwrap();
+            w.write_all(body).await.unwrap();
+            w.write_all(b".\r\n").await.unwrap();
+            let _ = lines.next_line().await;
+        });
+
+        let dir = tempdir().unwrap();
+        let cfg = UsenetConfig {
+            download_dir: dir.path().to_path_buf(),
+            servers: vec![NntpServerConfig {
+                name: "s".into(),
+                host: "127.0.0.1".into(),
+                port,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 1,
+                priority: 0,
+            }],
+            ..Default::default()
+        };
+        assert!(!cfg.processing.enabled);
+        let engine = UsenetEngine::new(cfg);
+        let nzb = make_nzb("bomb", &[(1, 2, "bomb@test")]);
+        let job = engine
+            .add_transfer(AddTransferRequest::from_source(TransferSource::NzbBytes(
+                nzb,
+            )))
+            .await
+            .unwrap();
+        engine
+            .inner
+            .jobs
+            .write()
+            .await
+            .get_mut(&job.id)
+            .unwrap()
+            .info
+            .state = TransferState::Downloading;
+        let cancel = CancellationToken::new();
+        let mut deferred = BTreeSet::new();
+        let err = execute_download_job(&engine.inner, &job.id, &cancel, &mut deferred)
+            .await
+            .err()
+            .expect("bomb must fail");
+        assert!(
+            matches!(err, MonarrError::Parse(_)),
+            "unexpected err: {err}"
+        );
+        let entries: Vec<_> = std::fs::read_dir(&job.save_path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        assert!(entries.is_empty(), "bomb must not create any .part file");
+
+        // Cumulative cap check: 2 files claiming 800B each under max_output_bytes = 1024.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener2.accept().await.unwrap();
+            let (r, mut w) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"200 ready\r\n").await.unwrap();
+            for _ in 0..2 {
+                let Ok(Some(line)) = lines.next_line().await else {
+                    break;
+                };
+                if line.contains("f1@test") {
+                    let payload = vec![b'x'; 800];
+                    let enc = yenc::encode_yenc_bytes(&payload, 128);
+                    let mut body =
+                        format!("=ybegin line=128 size={} name=f1.bin\r\n", payload.len())
+                            .into_bytes();
+                    body.extend_from_slice(&enc);
+                    body.extend_from_slice(
+                        format!("\r\n=yend size={}\r\n", payload.len()).as_bytes(),
+                    );
+                    w.write_all(b"222 0 <f1@test>\r\n").await.unwrap();
+                    w.write_all(&body).await.unwrap();
+                    w.write_all(b".\r\n").await.unwrap();
+                } else if line.contains("f2@test") {
+                    let payload = vec![b'y'; 800];
+                    let enc = yenc::encode_yenc_bytes(&payload, 128);
+                    let mut body =
+                        format!("=ybegin line=128 size={} name=f2.bin\r\n", payload.len())
+                            .into_bytes();
+                    body.extend_from_slice(&enc);
+                    body.extend_from_slice(
+                        format!("\r\n=yend size={}\r\n", payload.len()).as_bytes(),
+                    );
+                    w.write_all(b"222 0 <f2@test>\r\n").await.unwrap();
+                    w.write_all(&body).await.unwrap();
+                    w.write_all(b".\r\n").await.unwrap();
+                } else {
+                    break;
+                }
+            }
+        });
+        let mut cfg2 = UsenetConfig {
+            download_dir: dir.path().to_path_buf(),
+            servers: vec![NntpServerConfig {
+                name: "s2".into(),
+                host: "127.0.0.1".into(),
+                port: port2,
+                use_tls: false,
+                username: None,
+                password: None,
+                connections: 1,
+                priority: 0,
+            }],
+            ..Default::default()
+        };
+        cfg2.processing.max_output_bytes = 1024;
+        let engine2 = UsenetEngine::new(cfg2);
+        let nzb2 = br#"<nzb><file subject="f1" poster="p"><groups><group>alt.t</group></groups><segments><segment bytes="800" number="1">f1@test</segment></segments></file><file subject="f2" poster="p"><groups><group>alt.t</group></groups><segments><segment bytes="800" number="1">f2@test</segment></segments></file></nzb>"#.to_vec();
+        let job2 = engine2
+            .add_transfer(AddTransferRequest::from_source(TransferSource::NzbBytes(
+                nzb2,
+            )))
+            .await
+            .unwrap();
+        engine2
+            .inner
+            .jobs
+            .write()
+            .await
+            .get_mut(&job2.id)
+            .unwrap()
+            .info
+            .state = TransferState::Downloading;
+        let err2 = execute_download_job(&engine2.inner, &job2.id, &cancel, &mut deferred)
+            .await
+            .err()
+            .expect("cumulative cap must fail");
+        assert!(
+            matches!(err2, MonarrError::Parse(_)),
+            "unexpected err2: {err2}"
+        );
+        let has_f2 = std::fs::read_dir(&job2.save_path)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("f2.bin"));
+        assert!(
+            !has_f2,
+            "file 2 .part must not be created past cumulative cap"
+        );
+    }
+
+    #[tokio::test]
+    async fn usn02_exhausted_primary_quota_plus_fill_430_backs_off_without_spin() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let fill_hits = Arc::new(AtomicUsize::new(0));
+        let fill_hits_srv = Arc::clone(&fill_hits);
+        let fill_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fill_port = fill_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = fill_listener.accept().await {
+                let hits = Arc::clone(&fill_hits_srv);
+                tokio::spawn(async move {
+                    let (r, mut w) = socket.into_split();
+                    let mut lines = BufReader::new(r).lines();
+                    let _ = w.write_all(b"200 fill ready\r\n").await;
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if line.starts_with("BODY ") {
+                            hits.fetch_add(1, AtomicOrdering::SeqCst);
+                            let _ = w.write_all(b"430 missing\r\n").await;
+                        } else if line.starts_with("QUIT") {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("usn02.db")).unwrap();
+        let cfg = UsenetConfig {
+            download_dir: dir.path().to_path_buf(),
+            daily_quota_bytes: Some(nntp::MAX_BODY_WIRE_BYTES * 4),
+            servers: vec![
+                NntpServerConfig {
+                    name: "Primary".into(),
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    use_tls: false,
+                    username: None,
+                    password: None,
+                    connections: 1,
+                    priority: 0,
+                },
+                NntpServerConfig {
+                    name: "Fill".into(),
+                    host: "127.0.0.1".into(),
+                    port: fill_port,
+                    use_tls: false,
+                    username: None,
+                    password: None,
+                    connections: 1,
+                    priority: 1,
+                },
+            ],
+            ..Default::default()
+        };
+        let engine = UsenetEngine::new_with_db(cfg, db.clone());
+        engine
+            .set_provider_quota_policies(vec![compat::ProviderQuotaPolicy {
+                provider_name: "primary".into(),
+                window: compat::QuotaWindow::Daily,
+                limit_bytes: nntp::MAX_BODY_WIRE_BYTES,
+            }])
+            .await
+            .unwrap();
+        assert!(engine
+            .inner
+            .provider_quotas
+            .try_charge("Primary", 10, Utc::now()));
+        engine.inner.provider_quotas.save(&db).await.unwrap();
+
+        let nzb = make_nzb("spin-check", &[(1, 16, "spin@test")]);
+        let job = engine
+            .add_transfer(AddTransferRequest::from_source(TransferSource::NzbBytes(
+                nzb,
+            )))
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let runner = {
+            let eng = engine.clone();
+            let c = cancel.clone();
+            tokio::spawn(async move { eng.run(c).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        cancel.cancel();
+        let _ = runner.await;
+
+        assert_eq!(
+            fill_hits.load(AtomicOrdering::SeqCst),
+            1,
+            "fill server must only receive 1 BODY within 500ms backoff window"
+        );
+        let info = engine.get_transfer(&job.id).await.unwrap().unwrap();
+        assert_eq!(info.state, TransferState::Queued);
+        assert_eq!(
+            info.client_state.as_deref(),
+            Some("provider_quota"),
+            "must attribute provider quota rather than daily_quota (USN-22)"
+        );
+    }
+
+    #[tokio::test]
+    async fn usn03_remove_cleans_verified_outputs_and_respects_safe_hardlink() {
+        let dir = tempdir().unwrap();
+        let cfg = UsenetConfig {
+            download_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let engine = UsenetEngine::new(cfg);
+
+        // Case 1: ForceDelete removes raw inputs, verified-*, .stage-*, and save_path.
+        let nzb1 = make_nzb("clean-force", &[(1, 4, "cf1@test")]);
+        let job1 = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb1),
+                paused: true,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
+            })
+            .await
+            .unwrap();
+        let verified_dir1 = job1.save_path.join("verified-0123456789abcdef");
+        let stage_dir1 = job1.save_path.join(".stage-abc123");
+        std::fs::create_dir_all(&verified_dir1).unwrap();
+        std::fs::create_dir_all(&stage_dir1).unwrap();
+        let media1 = verified_dir1.join("movie.mkv");
+        std::fs::write(&media1, b"mkv!").unwrap();
+        std::fs::write(stage_dir1.join("tmp.bin"), b"tmp").unwrap();
+        std::fs::write(job1.save_path.join("raw.rar"), b"rar").unwrap();
+        {
+            let mut jobs = engine.inner.jobs.write().await;
+            let rec = jobs.get_mut(&job1.id).unwrap();
+            rec.file_states[0].sanitized_name = Some("raw.rar".into());
+            rec.info.files = vec![TransferFile {
+                index: 0,
+                path: media1.clone(),
+                size_bytes: 4,
+                verified_bytes: 4,
+                progress: 1.0,
+                priority: monarr_core::TransferFilePriority::Normal,
+            }];
+        }
+        engine
+            .control_transfer(&job1.id, TransferAction::Remove, DeletePolicy::ForceDelete)
+            .await
+            .unwrap();
+        assert!(
+            !job1.save_path.exists(),
+            "ForceDelete must remove save_path"
+        );
+
+        // Case 2: SafeHardlink removes raw inputs while preserving nlink > 1 output.
+        let nzb2 = make_nzb("clean-link", &[(1, 4, "cl2@test")]);
+        let job2 = engine
+            .add_transfer(AddTransferRequest {
+                source: TransferSource::NzbBytes(nzb2),
+                paused: true,
+                ..AddTransferRequest::from_source(TransferSource::NzbBytes(Vec::new()))
+            })
+            .await
+            .unwrap();
+        let verified_dir2 = job2.save_path.join("verified-fedcba9876543210");
+        std::fs::create_dir_all(&verified_dir2).unwrap();
+        let media2 = verified_dir2.join("movie.mkv");
+        let ext_link = dir.path().join("library-movie.mkv");
+        let raw2 = job2.save_path.join("raw2.rar");
+        std::fs::write(&media2, b"mkv!").unwrap();
+        std::fs::hard_link(&media2, &ext_link).unwrap();
+        std::fs::write(&raw2, b"rar").unwrap();
+        {
+            let mut jobs = engine.inner.jobs.write().await;
+            let rec = jobs.get_mut(&job2.id).unwrap();
+            rec.file_states[0].sanitized_name = Some("raw2.rar".into());
+            rec.info.files = vec![TransferFile {
+                index: 0,
+                path: media2.clone(),
+                size_bytes: 4,
+                verified_bytes: 4,
+                progress: 1.0,
+                priority: monarr_core::TransferFilePriority::Normal,
+            }];
+        }
+        engine
+            .control_transfer(&job2.id, TransferAction::Remove, DeletePolicy::SafeHardlink)
+            .await
+            .unwrap();
+        assert!(
+            !raw2.exists(),
+            "SafeHardlink must remove unshared raw input"
+        );
+        assert!(
+            media2.exists(),
+            "SafeHardlink must preserve hardlinked output"
+        );
+        assert!(ext_link.exists(), "external hardlink must remain intact");
+    }
+
+    #[tokio::test]
+    async fn usn06_usn07_usn21_segment_cleanup_stale_400_reconnect_and_nzb_parsing() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // USN-06: failing write on newly created segment 0 unlinks .part file.
+        let dir = tempdir().unwrap();
+        let part = dir.path().join("seg0.part");
+        let err = write_segment_at_offset(&part, u64::MAX, b"hi", true)
+            .await
+            .unwrap_err();
+        let _ = err;
+        assert!(!part.exists(), "failed segment 0 write must unlink .part");
+
+        // USN-07: pooled socket returning 400 Idle timeout reconnects and retries once.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s1, _) = listener.accept().await.unwrap();
+            let (r1, mut w1) = s1.into_split();
+            let mut l1 = BufReader::new(r1).lines();
+            w1.write_all(b"200 ready\r\n").await.unwrap();
+            let _ = l1.next_line().await.unwrap();
+            w1.write_all(b"222 0 <warm@test>\r\nhello\r\n.\r\n")
+                .await
+                .unwrap();
+            let _ = l1.next_line().await.unwrap();
+            w1.write_all(b"400 Idle timeout\r\n").await.unwrap();
+
+            let (s2, _) = listener.accept().await.unwrap();
+            let (r2, mut w2) = s2.into_split();
+            let mut l2 = BufReader::new(r2).lines();
+            w2.write_all(b"200 ready\r\n").await.unwrap();
+            let _ = l2.next_line().await.unwrap();
+            w2.write_all(b"222 0 <next@test>\r\nfresh\r\n.\r\n")
+                .await
+                .unwrap();
+        });
+        let pool = ServerPool::new(NntpServerConfig {
+            name: "pooled".into(),
+            host: "127.0.0.1".into(),
+            port,
+            use_tls: false,
+            username: None,
+            password: None,
+            connections: 1,
+            priority: 0,
+        });
+        let cancel = CancellationToken::new();
+        assert_eq!(
+            pool.fetch_body_with_cancel("warm@test", &cancel)
+                .await
+                .unwrap(),
+            Some(b"hello\n".to_vec())
+        );
+        assert_eq!(
+            pool.fetch_body_with_cancel("next@test", &cancel)
+                .await
+                .unwrap(),
+            Some(b"fresh\n".to_vec())
+        );
+
+        // USN-21: Latin-1 NZB within raw 32 MiB cap parses even when UTF-8 expands > 32 MiB;
+        // invalid bytes attribute rejected.
+        let bad_bytes = br#"<nzb><file subject="a" poster="b"><groups><group>alt.test</group></groups><segments><segment bytes="-5" number="1">a@test</segment></segments></file></nzb>"#;
+        assert!(parse_nzb_bytes(bad_bytes).is_err());
+
+        let mut latin1 = Vec::with_capacity(18 * 1024 * 1024);
+        latin1.extend_from_slice(br#"<nzb><!--"#);
+        latin1.resize(latin1.len() + 17 * 1024 * 1024, 0xA0);
+        latin1.extend_from_slice(br#"--><file subject="lat" poster="p"><groups><group>alt.t</group></groups><segments><segment bytes="10" number="1">l@test</segment></segments></file></nzb>"#);
+        let doc = parse_nzb_bytes(&latin1).unwrap();
+        assert_eq!(doc.files.len(), 1);
+        assert_eq!(doc.total_bytes, 10);
+
+        // USN-14: tracker_status helper truncates safely to <= 512 bytes.
+        let big = "é".repeat(400);
+        let truncated = truncate_utf8_bytes(&big, 512);
+        assert!(truncated.len() <= 512);
     }
 
     #[tokio::test]

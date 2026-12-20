@@ -36,8 +36,39 @@ fn lower_hex(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Returns `true` when `path` contains a standalone `"sample"` directory component
+/// or a delimiter-bounded `"sample"` token in its filename (ignoring words like
+/// `Sample.People` or `Unsampled`).
+pub(crate) fn is_sample_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut parts = lower.split(['/', '\\']).peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_some() {
+            if part == "sample" || part == "samples" {
+                return true;
+            }
+            continue;
+        }
+        let stem = Path::new(part)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(part);
+        if stem == "sample"
+            || stem.ends_with("-sample")
+            || stem.ends_with(".sample")
+            || stem.ends_with("_sample")
+            || stem.ends_with(" sample")
+            || stem.starts_with("sample-")
+            || stem.starts_with("sample_")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn media_path(path: &str) -> bool {
-    is_media_path(Path::new(path)) && !path.to_ascii_lowercase().contains("sample")
+    is_media_path(Path::new(path)) && !is_sample_path(path)
 }
 
 fn safe_path(path: &str) -> bool {

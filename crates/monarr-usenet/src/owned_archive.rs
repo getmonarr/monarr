@@ -5,7 +5,8 @@
 //! Processing is strictly opt-in and restricted to the native `monarr-archive`
 //! worker without external fallbacks or synthetic Usenet jobs.
 
-use super::{processing, ArchivePasswords, FileState};
+pub use super::ArchivePasswords;
+use super::{processing, FileState};
 use monarr_core::config::UsenetConfig;
 use monarr_core::{MonarrError, Result};
 use sha2::{Digest, Sha256};
@@ -118,7 +119,7 @@ fn is_native_monarr_archive(name: &str) -> bool {
         || (ext.len() == 3
             && ext.bytes().all(|b| b.is_ascii_digit())
             && (stem.ends_with(".zip") || stem.ends_with(".7z")))
-        || (ext.len() == 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit()))
+        || processing::rar_continuation(ext)
 }
 fn has_traversal_components(path: &Path) -> bool {
     path.components()

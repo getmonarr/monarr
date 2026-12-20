@@ -3710,3 +3710,35 @@ async fn overlapping_two_connection_provider_quota_charges_exact_per_attempt_wir
     stop_p.cancel();
     stop_f.cancel();
 }
+
+#[tokio::test]
+async fn usn13_live_schedule_snapshot_does_not_mutate_live_state() {
+    let dir = tempdir().unwrap();
+    let db = Database::open(&dir.path().join("usn13.db")).unwrap();
+    let cfg = UsenetConfig {
+        download_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let engine = UsenetEngine::new_with_db(cfg.clone(), db.clone());
+    engine.ensure_jobs_loaded().await.unwrap();
+    let now = Utc::now();
+    let past_expiry = now - chrono::Duration::seconds(5);
+    {
+        let mut state = engine.inner.live_schedule.lock().await;
+        state.timed_pause_until = Some(past_expiry);
+        state.save(&db).await.unwrap();
+    }
+    // Future snapshot must NOT clear active pause in live_schedule.
+    let snap = engine
+        .live_schedule_snapshot(now + chrono::Duration::hours(1))
+        .await;
+    assert!(snap.timed_pause_until.is_none());
+    assert_eq!(
+        engine.inner.live_schedule.lock().await.timed_pause_until,
+        Some(past_expiry)
+    );
+    // apply_autonomous_schedule_tick MUST still see timed_expired == true and persist None to SQLite.
+    let _ = engine.apply_autonomous_schedule_tick().await;
+    let reloaded = scheduler::LiveScheduleState::load(&db, None).await.unwrap();
+    assert!(reloaded.timed_pause_until.is_none());
+}

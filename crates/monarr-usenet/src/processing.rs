@@ -326,6 +326,17 @@ fn dir_exists_nofollow(path: &Path) -> Result<bool> {
 }
 
 impl Promotion {
+    /// Returns the candidate staging and final verified directory paths under `root`.
+    pub(super) fn output_dirs(&self, root: &Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for name in [&self.staging, &self.output] {
+            if let Ok(clean) = yenc::sanitize_filename(name) {
+                dirs.push(root.join(clean));
+            }
+        }
+        dirs
+    }
+
     /// Only the published file at this exact manifest position owns the hash.
     pub(super) fn output_digest(&self, index: usize, relative: &str, size: u64) -> Option<&str> {
         let (folder, path) = relative.split_once('/')?;
@@ -836,7 +847,7 @@ pub(super) fn check_relative(name: &str) -> Result<()> {
 
 fn media(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
-    !low.contains("sample") && monarr_core::is_media_path(Path::new(&low))
+    !super::handoff::is_sample_path(name) && monarr_core::is_media_path(Path::new(&low))
 }
 
 fn sidecar(name: &str) -> bool {
@@ -959,6 +970,38 @@ async fn listing(
     String::from_utf8(bytes).map_err(|_| policy("archive contains non-UTF-8 names"))
 }
 
+fn parse_bsdtar_size(detail: &str, name: &str) -> Option<u64> {
+    let prefix = detail.strip_suffix(name)?.trim_end();
+    let tokens: Vec<&str> = prefix.split_ascii_whitespace().collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+    let last = tokens[tokens.len() - 1];
+    let second = tokens[tokens.len() - 2];
+    let is_time_or_year = (last.contains(':')
+        && last.bytes().all(|b| b.is_ascii_digit() || b == b':'))
+        || (last.len() == 4 && last.bytes().all(|b| b.is_ascii_digit()));
+    if is_time_or_year
+        && second.contains('-')
+        && second.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        // ISO timestamp: "... <size> YYYY-MM-DD HH:MM <name>"
+        return tokens.get(tokens.len() - 3)?.parse::<u64>().ok();
+    }
+    if is_time_or_year && tokens.len() >= 5 {
+        // BSD/POSIX ls timestamp: "... <size> Mon DD HH:MM|YYYY <name>" or "... <size> DD Mon HH:MM|YYYY <name>"
+        let third = tokens[tokens.len() - 3];
+        let is_day_or_month = |s: &str| {
+            ((1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+                || (s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        };
+        if is_day_or_month(second) && is_day_or_month(third) {
+            return tokens.get(tokens.len() - 4)?.parse::<u64>().ok();
+        }
+    }
+    tokens.get(4)?.parse::<u64>().ok()
+}
+
 async fn extract_external(
     cfg: &UsenetConfig,
     tool: &str,
@@ -1001,11 +1044,8 @@ async fn extract_external(
                 .max_output_bytes
                 .saturating_sub(inventory.used),
         );
-        let size = detail
-            .split_ascii_whitespace()
-            .nth(4)
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| policy("missing archive length"))?;
+        let size =
+            parse_bsdtar_size(detail, name).ok_or_else(|| policy("missing archive length"))?;
         if size > budget {
             return Err(policy("archive expansion limit exceeded"));
         }
@@ -1040,8 +1080,14 @@ async fn extract_external(
     Ok(())
 }
 
-fn rar_continuation(ext: &str) -> bool {
-    ext.len() == 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit())
+/// Returns `true` for old-style RAR continuation volume extensions `.r00`..`.y99`
+/// (excluding `.zNN`, which belong to spanning ZIP archives).
+pub(super) fn rar_continuation(ext: &str) -> bool {
+    let bytes = ext.as_bytes();
+    bytes.len() == 3
+        && matches!(bytes[0], b'r'..=b'y')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
 }
 
 /// A plain .zip is the last disk of a spanning ZIP, or the entire archive.
@@ -1081,7 +1127,7 @@ fn volume(name: &str) -> Result<(String, usize)> {
     }
     if ext == "rar" {
         if let Some((base, part)) = stem.rsplit_once(".part") {
-            if part.bytes().all(|b| b.is_ascii_digit()) {
+            if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
                 return Ok((
                     format!("{base}.part.rar"),
                     part.parse().map_err(|_| policy("invalid RAR part"))?,
@@ -1089,10 +1135,9 @@ fn volume(name: &str) -> Result<(String, usize)> {
             }
         }
     } else if rar_continuation(ext) {
-        return Ok((
-            format!("{stem}.rar"),
-            2 + ext[1..].parse::<usize>().unwrap(),
-        ));
+        let letter_offset = usize::from(ext.as_bytes()[0] - b'r');
+        let digits = ext[1..].parse::<usize>().unwrap();
+        return Ok((format!("{stem}.rar"), 2 + letter_offset * 100 + digits));
     } else if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
         if !stem.ends_with(".7z") {
             return Err(policy("unknown split archive format"));
@@ -1307,10 +1352,20 @@ pub(super) async fn prepare_with_passwords(
         if zip_split(&parts[&1]).is_some() {
             return Err(policy("split ZIP requires the native archive worker"));
         }
+        if parts.len() > 1 && key.ends_with(".rar") {
+            return Err(policy("multipart RAR requires the native archive worker"));
+        }
         let archive_name = if parts.len() == 1 {
             parts[&1].clone()
         } else {
-            let joined = format!(".combined-{:016x}.{key}", rand::random::<u64>());
+            let short_ext = key
+                .rsplit('.')
+                .next()
+                .filter(|e| {
+                    !e.is_empty() && e.len() <= 16 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .unwrap_or("bin");
+            let joined = format!(".combined-{:016x}.{short_ext}", rand::random::<u64>());
             let mut dest = fs::OpenOptions::new()
                 .create_new(true)
                 .write(true)
@@ -1716,5 +1771,40 @@ mod tests {
                 vec![b'x'; 16384]
             );
         }
+    }
+
+    #[test]
+    fn usn10_usn19_usn20_volumes_sample_filter_and_bsdtar_sizes() {
+        assert_eq!(volume("Movie.s00").unwrap(), ("movie.rar".into(), 102));
+        assert_eq!(volume("Movie.y99").unwrap(), ("movie.rar".into(), 801));
+        assert_eq!(volume("Movie.z01").unwrap(), ("movie.zip".into(), 1));
+        assert_eq!(
+            volume("Movie.part.rar").unwrap(),
+            ("movie.part.rar".into(), 1)
+        );
+        assert_eq!(
+            volume("Movie.part02.rar").unwrap(),
+            ("movie.part.rar".into(), 2)
+        );
+
+        assert!(media("Sample.People.2000.mkv"));
+        assert!(media("Unsampled.2021.mkv"));
+        assert!(!media("Sample/movie-sample.mkv"));
+        assert!(!media("movie.sample.mkv"));
+
+        assert_eq!(
+            parse_bsdtar_size(
+                "-rw-r--r-- 0 alice Domain Users 12345 Dec 20 01:08 movie.mkv",
+                "movie.mkv"
+            ),
+            Some(12345)
+        );
+        assert_eq!(
+            parse_bsdtar_size(
+                "-rw-r--r-- 0 0 0 9876 2026-12-20 01:08 my file.mkv",
+                "my file.mkv"
+            ),
+            Some(9876)
+        );
     }
 }

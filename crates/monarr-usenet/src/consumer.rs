@@ -900,6 +900,7 @@ mod unit_tests {
             completion_hook: None,
             job_cancel: CancellationToken::new(),
             done_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            retry_after: None,
             active: false,
         }
     }

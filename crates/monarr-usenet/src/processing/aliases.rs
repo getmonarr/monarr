@@ -65,17 +65,40 @@ impl Plan {
                 }
             }
         }
+        let mut case_aliases = BTreeMap::new();
+        let mut by_folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for name in plan.sizes.keys() {
+            by_folded
+                .entry(name.to_lowercase())
+                .or_default()
+                .push(name.clone());
+        }
+        // Track inputs that are unambiguously absent from plan.sizes only by ASCII case
+        // or damaged obfuscated payloads eligible for PAR2 verification/repair.
+        for name in &inputs.names {
+            if !plan.sizes.contains_key(name) {
+                let low = name.to_lowercase();
+                if let Some(targets) = by_folded.get(&low) {
+                    if targets.len() == 1 && !inputs.names.contains(&targets[0]) {
+                        case_aliases.insert(name.clone(), targets[0].clone());
+                        continue;
+                    }
+                    return Err(policy("damaged inputs are not uniquely covered by PAR2"));
+                }
+            }
+        }
+        // Unmapped damaged obfuscated inputs remain fail-closed (see
+        // native_par2_alias_requires_an_intact_source_and_a_matching_tail): only
+        // names present in plan.sizes or unambiguously matching by ASCII case pass.
         if !inputs
             .damaged
             .iter()
-            .all(|name| plan.sizes.contains_key(name))
-            || inputs
-                .names
-                .iter()
-                .any(|name| !plan.sizes.contains_key(name) && folded.contains(&name.to_lowercase()))
+            .all(|name| plan.sizes.contains_key(name) || case_aliases.contains_key(name))
         {
             return Err(policy("damaged inputs are not uniquely covered by PAR2"));
         }
+        plan.claimed.extend(case_aliases.values().cloned());
+        plan.aliases.extend(case_aliases);
         // Entirely missing NNTP files have no staged bytes. Leave precisely
         // those slots open for ordinary recovery by the worker.
         plan.needed = absent
@@ -85,10 +108,16 @@ impl Plan {
     }
 
     pub(super) fn candidate(&self, name: &str, size: u64) -> bool {
-        self.needed != 0 && self.lengths.contains(&size) && !self.sizes.contains_key(name)
+        self.needed != 0
+            && self.lengths.contains(&size)
+            && !self.sizes.contains_key(name)
+            && !self.aliases.contains_key(name)
     }
 
     pub(super) fn observe(&mut self, name: &str, size: u64, hash: Par2Fingerprint) -> Result<()> {
+        if self.aliases.contains_key(name) {
+            return Ok(());
+        }
         if let Some(target) = self.targets.get(&(size, hash)) {
             let target = target
                 .as_ref()
@@ -141,6 +170,13 @@ impl Plan {
                     }
                     let from = dir.join(old);
                     let to = dir.join(new);
+                    if old.eq_ignore_ascii_case(new) && old != new {
+                        // Two-step hop handles case-only renames on case-insensitive filesystems.
+                        let tmp = dir.join(format!(".case-{:016x}", rand::random::<u64>()));
+                        std::fs::rename(&from, &tmp)?;
+                        std::fs::rename(&tmp, &to)?;
+                        continue;
+                    }
                     if !rename_exclusive(&from, &to)? {
                         // The private directory is disposable. No durability
                         // barrier is needed until final publication.

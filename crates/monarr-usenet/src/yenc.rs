@@ -91,9 +91,7 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
         || trimmed == ".."
         || has_windows_drive_prefix(trimmed)
     {
-        return Err(MonarrError::Parse(format!(
-            "unsafe or invalid yEnc filename: {raw:?}"
-        )));
+        return Err(MonarrError::Parse("unsafe or invalid yEnc filename".into()));
     }
 
     let path = Path::new(trimmed);
@@ -104,15 +102,13 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
                 .to_str()
                 .ok_or_else(|| MonarrError::Parse("non-UTF-8 yEnc filename".into()))?;
             if base != trimmed {
-                return Err(MonarrError::Parse(format!(
-                    "yEnc filename must be a plain basename: {raw:?}"
-                )));
+                return Err(MonarrError::Parse(
+                    "yEnc filename must be a plain basename".into(),
+                ));
             }
             Ok(base.to_string())
         }
-        _ => Err(MonarrError::Parse(format!(
-            "unsafe or invalid yEnc filename: {raw:?}"
-        ))),
+        _ => Err(MonarrError::Parse("unsafe or invalid yEnc filename".into())),
     }
 }
 
@@ -194,6 +190,11 @@ fn parse_ybegin(line: &[u8]) -> Result<YBeginHeader> {
         } else {
             let mut name_slice = after_name.trim_end();
             let mut trailing = Vec::new();
+            let mut seen_trailing = std::collections::BTreeSet::new();
+            let before_keys: std::collections::BTreeSet<&str> = before_name
+                .split_ascii_whitespace()
+                .filter_map(|t| t.split_once('=').map(|(k, _)| k))
+                .collect();
             loop {
                 let trimmed = name_slice.trim_end();
                 let Some(last_ws) = trimmed.rfind(|c: char| c.is_ascii_whitespace()) else {
@@ -201,7 +202,10 @@ fn parse_ybegin(line: &[u8]) -> Result<YBeginHeader> {
                 };
                 let candidate = &trimmed[last_ws + 1..];
                 if let Some((k, _)) = candidate.split_once('=') {
-                    if matches!(k, "line" | "size" | "part" | "total") {
+                    if matches!(k, "line" | "size" | "part" | "total")
+                        && !before_keys.contains(k)
+                        && seen_trailing.insert(k)
+                    {
                         trailing.push(candidate);
                         name_slice = &trimmed[..last_ws];
                         continue;
@@ -988,5 +992,16 @@ mod tests {
         oversize_body.resize(oversize_body.len() + over_limit, b'A');
         oversize_body.extend_from_slice(format!("\r\n=yend size={over_limit}\r\n").as_bytes());
         assert!(decode_yenc_segment(&oversize_body).is_err());
+
+        // USN-14: oversized unsafe filename error never echoes raw bytes.
+        let huge_name = format!("{}/evil", "A".repeat(1024 * 1024));
+        let err = sanitize_filename(&huge_name).unwrap_err();
+        assert!(err.to_string().len() < 256);
+        assert!(!err.to_string().contains("AAAA"));
+
+        // USN-24: filename containing " part=2" is preserved when part= is already seen.
+        let raw_hdr = b"=ybegin part=1 total=2 line=128 size=2 name=Show part=2.mkv\r\n=ypart begin=1 end=2\r\nr\x93\r\n=yend size=2 part=1\r\n";
+        let seg = decode_yenc_segment(raw_hdr).unwrap();
+        assert_eq!(seg.name, "Show part=2.mkv");
     }
 }

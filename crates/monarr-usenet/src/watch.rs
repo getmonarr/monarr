@@ -9,6 +9,8 @@ pub struct WatchStatus {
     pub pending: usize,
     pub receipted: usize,
     pub refused: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 pub(super) async fn run(engine: UsenetEngine, cancel: CancellationToken) {
@@ -18,9 +20,12 @@ pub(super) async fn run(engine: UsenetEngine, cancel: CancellationToken) {
         #[cfg(unix)]
         let scan = inbox.scan(&engine, &cancel).await;
         #[cfg(not(unix))]
-        let scan = Err::<WatchStatus, ()>(());
-        let mut result = scan.unwrap_or_else(|_| WatchStatus {
+        let scan: Result<WatchStatus> = Err(MonarrError::Policy(
+            "native NZB inbox unsupported on this platform".into(),
+        ));
+        let mut result = scan.unwrap_or_else(|err| WatchStatus {
             blocked: true,
+            last_error: Some(err.to_string().chars().take(240).collect()),
             ..Default::default()
         });
         result.scanned = true;
@@ -184,7 +189,9 @@ mod unix {
         let entries = Dir::read_from(&dir).map_err(|_| invalid())?;
         for (i, entry) in entries.enumerate() {
             if i >= MAX_ENTRIES + 2 {
-                return Err(invalid());
+                return Err(MonarrError::Policy(format!(
+                    "native NZB inbox exceeded {MAX_ENTRIES} entry threshold"
+                )));
             }
             let entry = entry.map_err(|_| invalid())?;
             let Ok(name) = entry.file_name().to_str() else {
@@ -492,9 +499,15 @@ impl CharMatcher {
                 let is_word = raw.is_ascii_alphanumeric() || raw == '_';
                 let hit = chars.iter().any(|&c| ch == Self::fold(c, case_sensitive))
                     || ranges.iter().any(|&(lo, hi)| {
-                        let a = Self::fold(lo, case_sensitive);
-                        let b = Self::fold(hi, case_sensitive);
-                        ch >= a && ch <= b
+                        // Compare folded char against folded raw range endpoints while also
+                        // handling ASCII ranges spanning case boundaries (e.g. [Z-a]).
+                        if lo.is_ascii() && hi.is_ascii() && !case_sensitive && lo <= hi {
+                            (lo..=hi).any(|c| Self::fold(c, false) == ch)
+                        } else {
+                            let a = Self::fold(lo, case_sensitive);
+                            let b = Self::fold(hi, case_sensitive);
+                            ch >= a && ch <= b
+                        }
                     })
                     || (*digit && raw.is_ascii_digit())
                     || (*word && is_word)
@@ -1115,6 +1128,9 @@ impl<'a> CompiledRssRule<'a> {
 
 /// Evaluate RSS feed filter rules (`Require` -> `Accept` / `Reject` -> default `Hold`)
 /// deterministically in dry-run preview or live intake mode.
+/// Preview RSS filter decisions without mutating the queue.
+///
+/// Standalone preview API kept public for upcoming control-plane and UI wiring.
 pub fn preview_rss_feed(
     rules: &[RssFilterRule],
     items: &[RssFeedItem],
@@ -1277,7 +1293,9 @@ fn validate_sorting_token_value(field: &str, raw: &str) -> Result<String> {
         || trimmed == "."
         || trimmed == ".."
         || trimmed.starts_with('.')
-        || trimmed.contains("..")
+        || trimmed
+            .split(['/', '\\'])
+            .any(|seg| seg == ".." || seg == ".")
         || trimmed.contains(['/', '\\', ':', '*', '?', '<', '>', '|', '"', '\0'])
         || trimmed.chars().any(char::is_control)
     {
@@ -1311,17 +1329,32 @@ fn validate_approved_root(root: &Path) -> Result<PathBuf> {
             "sorting approved_root must be a normalized absolute path".into(),
         ));
     }
-    if let Ok(meta) = std::fs::symlink_metadata(root) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return Err(MonarrError::Policy(
-                "sorting approved_root must be a real non-symlink directory".into(),
-            ));
-        }
-        let canon = root.canonicalize()?;
-        if canon != root {
-            return Err(MonarrError::Policy(
-                "sorting approved_root contains a redirected symlink ancestor".into(),
-            ));
+    // Walk upward to the deepest existing ancestor so non-existent roots under a
+    // symlinked parent directory are still rejected fail-closed.
+    let mut probe = root;
+    loop {
+        match std::fs::symlink_metadata(probe) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(MonarrError::Policy(
+                        "sorting approved_root must not traverse a symlink".into(),
+                    ));
+                }
+                let canon = probe.canonicalize()?;
+                if canon != probe {
+                    return Err(MonarrError::Policy(
+                        "sorting approved_root contains a redirected symlink ancestor".into(),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    break;
+                };
+                probe = parent;
+            }
+            Err(err) => return Err(err.into()),
         }
     }
     Ok(root.to_path_buf())
@@ -1330,6 +1363,8 @@ fn validate_approved_root(root: &Path) -> Result<PathBuf> {
 /// Preview the destination path for a Series, Movie, or Daily-Dated sorting rule,
 /// failing closed against path traversal (`..`), drive prefixes, hidden/control segments,
 /// symlinked roots/ancestors, or root escapes.
+///
+/// Standalone preview API kept public for upcoming control-plane and UI wiring.
 pub fn preview_sorting_path(
     rule: &SortingRule,
     meta: &SortingMetadata,
@@ -2385,6 +2420,53 @@ mod tests {
                 },
             )
             .is_err());
+
+            // USN-23: non-existent root under symlink ancestor rejected; ellipsis accepted.
+            let nested_under_link = root.join("Harbor Watch (2025)").join("new-sub");
+            let sym_rule = SortingRule {
+                name: "sym".into(),
+                kind: SortingCategoryKind::Movie,
+                template: "{title}.{ext}".into(),
+                approved_root: nested_under_link,
+            };
+            assert!(preview_sorting_path(
+                &sym_rule,
+                &SortingMetadata {
+                    kind: SortingCategoryKind::Movie,
+                    title: "Safe".into(),
+                    year: Some(2025),
+                    season: None,
+                    episode: None,
+                    episode_title: None,
+                    air_date: None,
+                    quality: None,
+                    extension: "mkv".into(),
+                },
+            )
+            .is_err());
         }
+
+        let ellipsis = preview_sorting_path(
+            &movie_rule,
+            &SortingMetadata {
+                kind: SortingCategoryKind::Movie,
+                title: "Waiting...".into(),
+                year: Some(2025),
+                season: None,
+                episode: None,
+                episode_title: None,
+                air_date: None,
+                quality: Some("1080p".into()),
+                extension: "mkv".into(),
+            },
+        )
+        .unwrap();
+        assert!(ellipsis.safe);
+
+        let rx = NfaCompiler::compile("^[Z-a]$", false).unwrap();
+        assert!(rx.is_match("z"));
+        assert!(rx.is_match("Z"));
+        assert!(rx.is_match("a"));
+        assert!(rx.is_match("A"));
     }
 }

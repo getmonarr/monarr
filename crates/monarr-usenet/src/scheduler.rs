@@ -125,7 +125,11 @@ impl JobRecord {
     }
 
     fn eligible_at(&self, cfg: &UsenetConfig) -> Option<DateTime<Utc>> {
-        let deadline = self.schedule.resume_at.max(cfg.pause_until);
+        let deadline = self
+            .schedule
+            .resume_at
+            .max(cfg.pause_until)
+            .max(self.retry_after);
         if cfg.propagation_delay_secs == 0 || !self.needs_articles(cfg) {
             return deadline;
         }
@@ -329,10 +333,11 @@ impl UsenetEngine {
                 continue;
             }
             rec.active = true;
+            rec.retry_after = None;
             rec.info.state = TransferState::Downloading;
             if matches!(
                 rec.info.client_state.as_deref(),
-                Some("daily_quota" | "provider_quota")
+                Some("daily_quota" | "provider_quota" | "rate_limited")
             ) {
                 rec.info.client_state = None;
                 rec.info.tracker_status = None;
@@ -1166,8 +1171,10 @@ impl UsenetEngine {
 
     pub async fn live_schedule_snapshot(&self, now: DateTime<Utc>) -> compat::LiveScheduleStatus {
         let _ = self.ensure_jobs_loaded().await;
-        let mut state = self.inner.live_schedule.lock().await;
-        let (status, _, _) = state.evaluate(now, None);
+        // Evaluate on a clone so read-only snapshot calls never mutate live state
+        // or suppress timed-pause expiry persistence in apply_autonomous_schedule_tick().
+        let mut snapshot = self.inner.live_schedule.lock().await.clone();
+        let (status, _, _) = snapshot.evaluate(now, None);
         status
     }
 

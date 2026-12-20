@@ -44,6 +44,8 @@ pub use crate::watch::{
 
 /// Render operator-visible UTC quota statuses including exact remaining bytes,
 /// reset timestamps, and countdown seconds (credential-free).
+///
+/// Standalone preview/projection helper kept public for control-plane and UI wiring.
 pub fn project_provider_quota_status(
     statuses: &[ProviderQuotaStatus],
     evaluated_at_utc: chrono::DateTime<chrono::Utc>,
@@ -67,6 +69,8 @@ pub fn project_provider_quota_status(
 
 /// Render operator-visible recurring schedule status distinguishing explicit manual
 /// pause overrides from scheduled pause windows, plus the next UTC transition.
+///
+/// Standalone preview/projection helper kept public for control-plane and UI wiring.
 pub fn project_schedule_status(snapshot: &ScheduleSnapshot) -> Value {
     json!({
         "pause_state": snapshot.pause_state,
@@ -83,6 +87,8 @@ pub fn project_schedule_status(snapshot: &ScheduleSnapshot) -> Value {
 }
 
 /// Render an RSS filter dry-run preview report for operator inspection.
+///
+/// Standalone preview/projection helper kept public for control-plane and UI wiring.
 pub fn project_rss_preview(report: &RssPreviewReport) -> Value {
     json!({
         "dry_run": report.dry_run,
@@ -96,6 +102,8 @@ pub fn project_rss_preview(report: &RssPreviewReport) -> Value {
 }
 
 /// Render a sorting rule path preview result for operator confirmation.
+///
+/// Standalone preview/projection helper kept public for control-plane and UI wiring.
 pub fn project_sorting_preview(preview: &SortingPreviewResult) -> Value {
     json!({
         "rule_name": preview.rule_name,
@@ -630,8 +638,12 @@ impl UsenetEngine {
                         std::cmp::Reverse((row.record.info.completed_at, row.identity.id))
                     });
                 }
+                let global_paused = self
+                    .inner
+                    .global_paused
+                    .load(super::AtomicOrdering::Acquire);
                 if summary {
-                    return nzb_status(&rows);
+                    return nzb_status(&rows, global_paused);
                 }
                 let view = match (driver, history) {
                     (_, true) => "history",
@@ -644,6 +656,7 @@ impl UsenetEngine {
                     rows.iter().map(|row| (&row.record.info, Some(*row))),
                     start,
                     limit,
+                    global_paused,
                 )?;
                 if history {
                     if let Some(export) = export.as_ref() {
@@ -1127,6 +1140,7 @@ pub fn project(client: UsenetQueueDriver, view: &str, jobs: &[TransferInfo]) -> 
         jobs.iter().map(|j| (j, None)),
         0,
         MAX_NATIVE_JOBS,
+        false,
     )
 }
 
@@ -1161,7 +1175,7 @@ fn live_sizes(record: &super::JobRecord, paused: bool) -> (u64, u64, u64) {
     (total, remaining, held)
 }
 
-fn nzb_status(rows: &[Live<'_>]) -> Result<Value> {
+fn nzb_status(rows: &[Live<'_>], global_paused: bool) -> Result<Value> {
     let mut remaining = 0u64;
     let mut rate = 0u64;
     let mut processing = 0usize;
@@ -1183,13 +1197,11 @@ fn nzb_status(rows: &[Live<'_>]) -> Result<Value> {
             _ => {}
         }
     }
-    // The native scheduler has no global pause register. A set of
-    // individually paused jobs must not turn into a global pause.
     Ok(json!({"result":{
         "RemainingSizeLo":remaining as u32, "RemainingSizeHi":remaining >> 32,
         "RemainingSizeMB":remaining >> 20, "DownloadRate":rate,
         "DownloadRateLo":rate as u32, "DownloadRateHi":rate >> 32,
-        "PostJobCount":processing, "ServerStandBy":standby, "DownloadPaused":false
+        "PostJobCount":processing, "ServerStandBy":standby, "DownloadPaused":global_paused
     }}))
 }
 
@@ -1199,6 +1211,7 @@ fn render<'a>(
     jobs: impl Iterator<Item = (&'a TransferInfo, Option<Live<'a>>)>,
     start: usize,
     limit: usize,
+    global_paused: bool,
 ) -> Result<Value> {
     use UsenetQueueDriver::{Nzbget, Sabnzbd};
     let history = match (client, view) {
@@ -1425,7 +1438,7 @@ fn render<'a>(
     }
     Ok(match client {
         Sabnzbd if !history => {
-            json!({ (view): { "paused": false, "noofslots": count, "slots": slots } })
+            json!({ (view): { "paused": global_paused, "noofslots": count, "slots": slots } })
         }
         Sabnzbd => json!({ (view): { "noofslots": count, "slots": slots } }),
         Nzbget => json!({ "id": 1, "result": slots }),
@@ -2693,5 +2706,18 @@ mod tests {
         let p_json = project_sorting_preview(&sort);
         assert_eq!(p_json["safe"], true);
         assert_eq!(p_json["relative_path"], "Show/Season 01/Show - S01E02.mkv");
+    }
+
+    #[test]
+    fn usn12_global_pause_reflected_in_nzbget_status_and_sabnzbd_queue() {
+        let status_json = nzb_status(&[], true).unwrap();
+        assert_eq!(status_json["result"]["DownloadPaused"], true);
+        let status_active = nzb_status(&[], false).unwrap();
+        assert_eq!(status_active["result"]["DownloadPaused"], false);
+
+        let sab_paused = render(Sabnzbd, "queue", std::iter::empty(), 0, 10, true).unwrap();
+        assert_eq!(sab_paused["queue"]["paused"], true);
+        let sab_active = render(Sabnzbd, "queue", std::iter::empty(), 0, 10, false).unwrap();
+        assert_eq!(sab_active["queue"]["paused"], false);
     }
 }

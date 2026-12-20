@@ -150,6 +150,8 @@ pub fn canonical_release_key(title: &str) -> String {
 
 /// Apply duplicate arbitration for an RSS-accepted candidate while using a canonicalized
 /// title fallback when neither side carries an explicit `DupeKey`.
+///
+/// Standalone RSS arbitration helper kept public for upcoming control-plane wiring.
 pub fn decide_rss_candidate<'a>(incoming: &Entry<'_>, existing: &[Entry<'a>]) -> Decision<'a> {
     if !incoming.key.is_empty() {
         return decide(incoming, existing);

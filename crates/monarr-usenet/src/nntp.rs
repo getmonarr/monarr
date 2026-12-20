@@ -182,6 +182,7 @@ fn shared_tls_config() -> std::result::Result<Arc<rustls::ClientConfig>, NntpErr
 pub struct NntpClient {
     reader: BufReader<Transport>,
     server_name: String,
+    poisoned: bool,
 }
 
 impl NntpClient {
@@ -234,6 +235,7 @@ impl NntpClient {
         let mut client = Self {
             reader: BufReader::new(transport),
             server_name: server.name.clone(),
+            poisoned: false,
         };
 
         let (code, _) = client.read_status_line().await?;
@@ -302,14 +304,15 @@ impl NntpClient {
     }
 
     fn auth_error(code: u16) -> NntpError {
-        // RFC 3977 §3.2.1 permits temporary service failures on any
-        // command. Do not latch them as a bad login or immediately repeat
-        // the rejected exchange. Never include provider reply text.
+        // RFC 3977 §3.2.1 & RFC 4643 §2.3: only 481 indicates definitively
+        // rejected credentials. Temporary/capacity/server codes (400, 403,
+        // 482, 483, 502, 503, etc.) must NOT permanently latch auth_rejected.
+        // Never include provider reply text.
         match code {
-            400 | 403 => NntpError::Protocol(format!(
-                "NNTP service temporarily unavailable during authentication ({code})"
+            481 => NntpError::AuthFailed("AUTHINFO rejected (481)".into()),
+            _ => NntpError::Protocol(format!(
+                "NNTP service temporarily unavailable or rejected authentication ({code})"
             )),
-            _ => NntpError::AuthFailed(format!("AUTHINFO rejected ({code})")),
         }
     }
 
@@ -353,10 +356,16 @@ impl NntpClient {
         wire_bytes: &mut u64,
         max_wire_bytes: u64,
     ) -> std::result::Result<Vec<u8>, NntpError> {
+        if self.poisoned {
+            return Err(NntpError::Protocol("NNTP session poisoned".into()));
+        }
         if !(3..=MAX_BODY_WIRE_BYTES).contains(&max_wire_bytes) {
             return Err(NntpError::Protocol("invalid NNTP body limit".into()));
         }
         let clean_id = normalize_message_id(message_id)?;
+        // Mark poisoned before touching the wire so any cancelled, timed-out,
+        // or malformed exchange can never desynchronize a reused socket.
+        self.poisoned = true;
         self.write_command(&format!("BODY <{clean_id}>\r\n"))
             .await?;
 
@@ -375,21 +384,30 @@ impl NntpClient {
                     || number.parse::<i32>().is_err()
                     || id != Some(clean_id)
                 {
+                    // Leave session poisoned: a 222 multiline body may still be queued.
                     return Err(NntpError::Protocol("invalid NNTP BODY identity".into()));
                 }
-                self.read_dot_terminated_body(
-                    wire_bytes,
-                    max_wire_bytes,
-                    Instant::now() + BODY_TIMEOUT,
-                )
-                .await
+                let body = self
+                    .read_dot_terminated_body(
+                        wire_bytes,
+                        max_wire_bytes,
+                        Instant::now() + BODY_TIMEOUT,
+                    )
+                    .await?;
+                self.poisoned = false;
+                Ok(body)
             }
-            430 => Err(NntpError::ArticleNotFound(clean_id.to_string())),
-            480..=482 => Err(NntpError::AuthFailed(format!(
-                "BODY access denied ({code})"
+            430 => {
+                self.poisoned = false;
+                Err(NntpError::ArticleNotFound(clean_id.to_string()))
+            }
+            481 => Err(NntpError::AuthFailed("BODY access denied (481)".into())),
+            480 | 482 | 483 => Err(NntpError::Protocol(format!(
+                "NNTP BODY auth/session status from '{}': ({code})",
+                self.server_name
             ))),
             _ => Err(NntpError::Protocol(format!(
-                "unexpected BODY response from '{}': {code}",
+                "unexpected BODY response from '{}': ({code})",
                 self.server_name
             ))),
         }
@@ -513,11 +531,6 @@ impl NntpClient {
                 });
             }
             if let Some(pos) = newline {
-                if out.len() + line_buf.len() + pos + 1 > MAX_SEGMENT_BYTES {
-                    return Err(NntpError::SegmentTooLarge {
-                        max_bytes: MAX_SEGMENT_BYTES,
-                    });
-                }
                 line_buf.extend_from_slice(&buf[..pos]);
                 self.reader.consume(pos + 1);
 
@@ -543,7 +556,9 @@ impl NntpClient {
                 out.push(b'\n');
                 line_buf.clear();
             } else {
-                if out.len() + line_buf.len() + buf.len() > MAX_SEGMENT_BYTES {
+                // Allow a single line up to MAX_SEGMENT_BYTES + 1 octets before CRLF
+                // and dot-unstuffing (normalized line + '\n' <= MAX_SEGMENT_BYTES).
+                if line_buf.len() + buf.len() > MAX_SEGMENT_BYTES + 1 {
                     return Err(NntpError::SegmentTooLarge {
                         max_bytes: MAX_SEGMENT_BYTES,
                     });
@@ -905,5 +920,104 @@ mod tests {
     #[test]
     fn tls_client_config_initializes_with_webpki_roots() {
         assert!(shared_tls_config().is_ok());
+    }
+
+    #[tokio::test]
+    async fn usn04_transient_502_auth_and_480_body_do_not_latch_auth_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s1, _) = listener.accept().await.unwrap();
+            let (r1, mut w1) = s1.into_split();
+            let mut l1 = BufReader::new(r1).lines();
+            w1.write_all(b"200 Ready\r\n").await.unwrap();
+            let _ = l1.next_line().await.unwrap();
+            w1.write_all(b"381 Pass\r\n").await.unwrap();
+            let _ = l1.next_line().await.unwrap();
+            w1.write_all(b"502 Too many connections\r\n").await.unwrap();
+
+            let (s2, _) = listener.accept().await.unwrap();
+            let (r2, mut w2) = s2.into_split();
+            let mut l2 = BufReader::new(r2).lines();
+            w2.write_all(b"200 Ready\r\n").await.unwrap();
+            let _ = l2.next_line().await.unwrap();
+            w2.write_all(b"381 Pass\r\n").await.unwrap();
+            let _ = l2.next_line().await.unwrap();
+            w2.write_all(b"281 Accepted\r\n").await.unwrap();
+            let _ = l2.next_line().await.unwrap();
+            w2.write_all(b"480 Auth required for BODY\r\n")
+                .await
+                .unwrap();
+        });
+        let cfg = plain_server(port, Some("u"), Some("p"));
+        let err1 = match NntpClient::connect(&cfg).await {
+            Ok(_) => panic!("expected 502 error"),
+            Err(e) => e,
+        };
+        assert!(matches!(err1, NntpError::Protocol(_)), "got {err1:?}");
+
+        let mut client = NntpClient::connect(&cfg).await.unwrap();
+        let err2 = client.fetch_body("a@test").await.unwrap_err();
+        assert!(matches!(err2, NntpError::Protocol(_)), "got {err2:?}");
+    }
+
+    #[tokio::test]
+    async fn usn16_allows_normalized_body_at_max_segment_bytes_with_framing() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Each line: ".a\r\n" stuffed as "..a\r\n" (5 wire bytes -> 3 normalized bytes).
+        // 2_796_202 lines * 3 = 8_388_606 bytes, plus "x\r\n" -> "x\n" = 8_388_608 bytes (== MAX_SEGMENT_BYTES).
+        // Wire bytes = 2_796_202 * 5 + 3 + 3 = 13_981_016 bytes (> MAX_SEGMENT_BYTES, < MAX_BODY_WIRE_BYTES).
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"200 Ready\r\n").await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+            w.write_all(b"222 0 <exact@test>\r\n").await.unwrap();
+            let chunk = b"..a\r\n".repeat(1024);
+            let mut remaining = 2_796_202usize;
+            while remaining >= 1024 {
+                w.write_all(&chunk).await.unwrap();
+                remaining -= 1024;
+            }
+            for _ in 0..remaining {
+                w.write_all(b"..a\r\n").await.unwrap();
+            }
+            w.write_all(b"x\r\n.\r\n").await.unwrap();
+        });
+        let mut client = NntpClient::connect(&plain_server(port, None, None))
+            .await
+            .unwrap();
+        let body = client.fetch_body("exact@test").await.unwrap();
+        assert_eq!(body.len(), MAX_SEGMENT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn usn17_poisons_client_after_body_identity_mismatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (r, mut w) = socket.into_split();
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"200 Ready\r\n").await.unwrap();
+            let _ = lines.next_line().await.unwrap();
+            w.write_all(b"222 0 <wrong@test>\r\nbody\r\n.\r\n")
+                .await
+                .unwrap();
+        });
+        let mut client = NntpClient::connect(&plain_server(port, None, None))
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.fetch_body("want@test").await,
+            Err(NntpError::Protocol(_))
+        ));
+        let err = client.fetch_body("want@test").await.unwrap_err();
+        assert!(
+            matches!(err, NntpError::Protocol(ref m) if m.contains("poisoned")),
+            "expected poisoned error, got {err:?}"
+        );
     }
 }

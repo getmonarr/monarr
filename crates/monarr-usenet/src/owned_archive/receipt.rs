@@ -355,14 +355,20 @@ async fn replay_verified_dir(
     }
 
     let receipt_path = verified_dir.join(RECEIPT_FILENAME);
-    let (mut receipt_file, receipt_meta) = open_regular_nofollow(&receipt_path).await?;
+    let (receipt_file, receipt_meta) = open_regular_nofollow(&receipt_path).await?;
     check_single_link(&receipt_meta, "receipt")?;
     if receipt_meta.len() == 0 || receipt_meta.len() > MAX_RECEIPT_BYTES {
         return Err(policy("owned archive receipt size outside bounds"));
     }
 
     let mut receipt_bytes = Vec::with_capacity(receipt_meta.len() as usize);
-    receipt_file.read_to_end(&mut receipt_bytes).await?;
+    receipt_file
+        .take(MAX_RECEIPT_BYTES + 1)
+        .read_to_end(&mut receipt_bytes)
+        .await?;
+    if receipt_bytes.len() as u64 > MAX_RECEIPT_BYTES {
+        return Err(policy("owned archive receipt size outside bounds"));
+    }
     let receipt: OwnedArchiveReceipt = serde_json::from_slice(&receipt_bytes)
         .map_err(|_| policy("malformed owned archive receipt"))?;
 
@@ -577,7 +583,7 @@ pub async fn open_or_extract_owned_archive_with_passwords(
     #[cfg(test)]
     maybe_crash_for_test("after_rename");
     processing::sync_directory(&scratch_root)?;
-    std::mem::forget(stage_temp);
+    let _ = stage_temp.keep();
 
     let _ = output.close();
 

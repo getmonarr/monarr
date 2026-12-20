@@ -175,7 +175,12 @@ impl<'a> Job<'a> {
             .ok_or_else(missing)?
             .for_native_job(self.id)
             .await
-            .map_err(|_| missing())?
+            .map_err(|_| {
+                MonarrError::Policy(
+                    "ZIP password vault lookup failed; check database and vault configuration"
+                        .into(),
+                )
+            })?
             .filter(|s| (1..=1024).contains(&s.expose_secret().len()))
             .ok_or_else(missing)?;
         let token = cancel.child_token();

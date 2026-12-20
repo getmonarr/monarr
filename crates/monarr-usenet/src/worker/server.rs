@@ -306,6 +306,15 @@ fn bind(root: &Path) -> io::Result<(UnixListener, fs::File)> {
 /// Run only in the dedicated worker process. Resource limits and umask apply
 /// to the whole process and are inherited by its isolated children.
 pub async fn serve_worker() -> io::Result<()> {
+    serve_worker_with_cancel(tokio_util::sync::CancellationToken::new()).await
+}
+
+/// Run the dedicated worker loop until `cancel` is triggered (e.g. on SIGTERM/SIGINT).
+/// Any in-flight request completes or is aborted cleanly and the socket file is removed
+/// before returning so container stops do not leave a stale `/jobs/worker.sock`.
+pub async fn serve_worker_with_cancel(
+    cancel: tokio_util::sync::CancellationToken,
+) -> io::Result<()> {
     if getuid().is_root() || geteuid().is_root() {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -318,9 +327,37 @@ pub async fn serve_worker() -> io::Result<()> {
     let root = Path::new("/jobs");
     let (listener, _lock) = bind(root)?;
     loop {
-        let (stream, _) = listener.accept().await?;
-        if handle(root, stream).await.is_err() {
-            eprintln!("Worker rejected request or helper failed");
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                let socket = root.join("worker.sock");
+                if let Ok(metadata) = socket.symlink_metadata() {
+                    if metadata.file_type().is_socket() && metadata.uid() == geteuid().as_raw() {
+                        let _ = fs::remove_file(&socket);
+                    }
+                }
+                return Ok(());
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let socket = root.join("worker.sock");
+                        if let Ok(metadata) = socket.symlink_metadata() {
+                            if metadata.file_type().is_socket() && metadata.uid() == geteuid().as_raw() {
+                                let _ = fs::remove_file(&socket);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    res = handle(root, stream) => {
+                        if res.is_err() {
+                            eprintln!("Worker rejected request or helper failed");
+                        }
+                    }
+                };
+            }
         }
     }
 }

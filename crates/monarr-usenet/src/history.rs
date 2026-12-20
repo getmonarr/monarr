@@ -328,6 +328,7 @@ async fn reacquire(
         completion_hook: None,
         job_cancel: CancellationToken::new(),
         done_notify: Default::default(),
+        retry_after: None,
         active: false,
     };
     let saved = async {

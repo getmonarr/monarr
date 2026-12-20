@@ -409,6 +409,7 @@ mod tests {
             completion_hook: None,
             job_cancel: CancellationToken::new(),
             done_notify: Arc::new(Notify::new()),
+            retry_after: None,
             active: false,
         }
     }

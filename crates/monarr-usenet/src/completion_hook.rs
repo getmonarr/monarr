@@ -112,10 +112,32 @@ fn prepare_sandbox(cfg: &UsenetCompletionHookConfig) -> Result<(TempDir, PathBuf
         return Err(rejected());
     }
 
-    let scratch = tempfile::Builder::new()
-        .prefix("monarr-hook-")
-        .tempdir()
-        .map_err(|_| MonarrError::Internal("Usenet completion hook scratch unavailable".into()))?;
+    let mut scratch_builder = tempfile::Builder::new();
+    scratch_builder.prefix("monarr-hook-");
+    let scratch = if let Some(custom) = std::env::var_os("MONARR_HOOK_SCRATCH_DIR") {
+        let custom_path = PathBuf::from(custom);
+        if !custom_path.is_absolute() {
+            return Err(rejected());
+        }
+        let cmeta = fs::symlink_metadata(&custom_path).map_err(|_| rejected())?;
+        if !cmeta.is_dir()
+            || custom_path.canonicalize().ok().as_deref() != Some(custom_path.as_path())
+        {
+            return Err(rejected());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let euid = rustix::process::geteuid().as_raw();
+            if cmeta.uid() != euid || (cmeta.mode() & 0o077 != 0) {
+                return Err(rejected());
+            }
+        }
+        scratch_builder.tempdir_in(custom_path)
+    } else {
+        scratch_builder.tempdir()
+    }
+    .map_err(|_| MonarrError::Internal("Usenet completion hook scratch unavailable".into()))?;
 
     #[cfg(unix)]
     {
@@ -234,7 +256,13 @@ fn build_sandbox_command(program: &Path, cwd: &Path) -> Result<Command> {
         "--cap-drop",
         "ALL",
     ]);
-    for lib in ["/lib", "/lib64", "/usr/lib", "/etc/ld.so.cache"] {
+    for lib in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/etc/ld.so.cache",
+    ] {
         if Path::new(lib).exists() {
             cmd.args(["--ro-bind", lib, lib]);
         }
@@ -445,6 +473,12 @@ pub(super) async fn run_classified(
                             "Usenet completion hook wait failed".into(),
                         ))
                     })?;
+                // Leader PID has already been reaped; never signal its PGID afterward (PID reuse risk).
+                #[cfg(unix)]
+                {
+                    guard.pgid = None;
+                }
+                guard.child = None;
                 if status.success() {
                     Ok(())
                 } else {
@@ -457,9 +491,6 @@ pub(super) async fn run_classified(
 
         if outcome.is_err() {
             guard.terminate_and_wait().await;
-        } else {
-            guard.kill_group();
-            guard.child = None;
         }
         drop(guard);
         let _ = scratch.close();

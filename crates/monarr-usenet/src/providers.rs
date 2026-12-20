@@ -246,6 +246,16 @@ pub(super) struct ProviderReservation<'a> {
     settled: bool,
 }
 
+fn normalize_provider_key(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+fn is_retryable_protocol(msg: &str) -> bool {
+    ["(400)", "(480)", "(482)", "(483)", "(502)", "(503)"]
+        .iter()
+        .any(|code| msg.contains(code))
+}
+
 impl ProviderQuotaLedger {
     fn validate_policies(
         policies: Vec<ProviderQuotaPolicy>,
@@ -259,8 +269,9 @@ impl ProviderQuotaLedger {
                     nntp::MAX_BODY_WIRE_BYTES
                 )));
             }
+            let key = normalize_provider_key(&name);
             policy.provider_name = name.clone();
-            if map.insert(name.clone(), policy).is_some() {
+            if map.insert(key, policy).is_some() {
                 return Err(MonarrError::Config(format!(
                     "duplicate quota policy for NNTP provider '{name}'"
                 )));
@@ -343,13 +354,42 @@ impl ProviderQuotaLedger {
     pub async fn load(&self, db: &Database) -> Result<()> {
         self.attach_db(Some(db.clone()));
         let _ledger_guard = self.ledger_lock.lock().await;
+        if !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return Err(MonarrError::Policy(
+                "cannot reload provider quota during a BODY request".into(),
+            ));
+        }
         let persisted = match db.get_kv(PROVIDER_QUOTAS_KEY).await? {
             Some(value) => serde_json::from_value::<PersistedProviderQuotas>(value)
                 .map_err(|_| MonarrError::Database("invalid NNTP provider quota ledger".into()))?,
             None => PersistedProviderQuotas::default(),
         };
+        let mut normalized = PersistedProviderQuotas::default();
+        for (raw_name, window) in persisted.entries {
+            let key = normalize_provider_key(&raw_name);
+            if key.is_empty() {
+                continue;
+            }
+            normalized
+                .entries
+                .entry(key)
+                .and_modify(|existing| {
+                    if window.window_start_utc > existing.window_start_utc
+                        || (window.window_start_utc == existing.window_start_utc
+                            && window.used_bytes > existing.used_bytes)
+                    {
+                        *existing = window.clone();
+                    }
+                })
+                .or_insert(window);
+        }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = persisted;
+        *guard = normalized;
         Ok(())
     }
 
@@ -373,15 +413,16 @@ impl ProviderQuotaLedger {
         provider_name: &str,
         now: chrono::DateTime<Utc>,
     ) -> bool {
+        let key = normalize_provider_key(provider_name);
         let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
-        let Some(policy) = policies.get(provider_name) else {
+        let Some(policy) = policies.get(&key) else {
             return false;
         };
         let has_pending = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(provider_name)
+            .get(&key)
             .copied()
             .unwrap_or(0)
             > 0;
@@ -389,7 +430,7 @@ impl ProviderQuotaLedger {
             return false;
         }
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Self::evaluate_entry(policy, state.entries.get(provider_name), now).exhausted
+        Self::evaluate_entry(policy, state.entries.get(&key), now).exhausted
     }
 
     /// If every named server is currently quota-exhausted (with zero pending reservations
@@ -409,15 +450,16 @@ impl ProviderQuotaLedger {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut earliest: Option<std::time::Duration> = None;
         for name in server_names {
-            let Some(policy) = policies.get(name) else {
+            let key = normalize_provider_key(name);
+            let Some(policy) = policies.get(&key) else {
                 // Unconstrained server can admit traffic immediately.
                 return None;
             };
-            if pending.get(name).copied().unwrap_or(0) > 0 {
+            if pending.get(&key).copied().unwrap_or(0) > 0 {
                 // Another connection holds a reservation and may settle unused credit.
                 return None;
             }
-            let status = Self::evaluate_entry(policy, state.entries.get(name), now);
+            let status = Self::evaluate_entry(policy, state.entries.get(&key), now);
             if !status.exhausted {
                 return None;
             }
@@ -444,12 +486,13 @@ impl ProviderQuotaLedger {
         now_fn: impl Fn() -> chrono::DateTime<Utc>,
         cancel: &CancellationToken,
     ) -> std::result::Result<ProviderReserve<'_>, NntpError> {
+        let key = normalize_provider_key(provider_name);
         loop {
             let has_policy = self
                 .policies
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(provider_name);
+                .contains_key(&key);
             if !has_policy {
                 return Ok(ProviderReserve::Unconstrained);
             }
@@ -465,7 +508,7 @@ impl ProviderQuotaLedger {
 
             let policy = {
                 let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
-                let Some(policy) = policies.get(provider_name) else {
+                let Some(policy) = policies.get(&key) else {
                     return Ok(ProviderReserve::Unconstrained);
                 };
                 policy.clone()
@@ -480,7 +523,7 @@ impl ProviderQuotaLedger {
             let (cur_start, _) = window_bounds_utc(policy.window, now);
 
             let mut next_state = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let used = match next_state.entries.get(provider_name) {
+            let used = match next_state.entries.get(&key) {
                 Some(saved) if saved.window == policy.window => {
                     if now < saved.window_start_utc {
                         return Err(NntpError::ProviderQuotaExhausted);
@@ -499,7 +542,7 @@ impl ProviderQuotaLedger {
                     .pending
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .get(provider_name)
+                    .get(&key)
                     .copied()
                     .unwrap_or(0)
                     > 0;
@@ -515,7 +558,7 @@ impl ProviderQuotaLedger {
             }
 
             next_state.entries.insert(
-                provider_name.to_owned(),
+                key.clone(),
                 PersistedProviderWindow {
                     window: policy.window,
                     window_start_utc: cur_start,
@@ -532,12 +575,12 @@ impl ProviderQuotaLedger {
                 .pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .entry(provider_name.to_owned())
+                .entry(key.clone())
                 .or_insert(0) += 1;
             drop(ledger_guard);
             return Ok(ProviderReserve::Reserved(ProviderReservation {
                 ledger: self,
-                provider_name: provider_name.to_owned(),
+                provider_name: key,
                 window: policy.window,
                 window_start_utc: cur_start,
                 settled: false,
@@ -595,14 +638,11 @@ impl ProviderQuotaLedger {
         provider_name: &str,
         now: chrono::DateTime<Utc>,
     ) -> Option<ProviderQuotaStatus> {
+        let key = normalize_provider_key(provider_name);
         let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
-        let policy = policies.get(provider_name)?;
+        let policy = policies.get(&key)?;
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Some(Self::evaluate_entry(
-            policy,
-            guard.entries.get(provider_name),
-            now,
-        ))
+        Some(Self::evaluate_entry(policy, guard.entries.get(&key), now))
     }
 
     /// Return statuses for all configured providers in deterministic name order.
@@ -610,10 +650,8 @@ impl ProviderQuotaLedger {
         let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         policies
-            .values()
-            .map(|policy| {
-                Self::evaluate_entry(policy, guard.entries.get(&policy.provider_name), now)
-            })
+            .iter()
+            .map(|(key, policy)| Self::evaluate_entry(policy, guard.entries.get(key), now))
             .collect()
     }
 
@@ -638,18 +676,19 @@ impl ProviderQuotaLedger {
     /// Returns `true` if admitted and charged, or `false` if quota would be exceeded
     /// or the system clock rewound.
     pub fn try_charge(&self, provider_name: &str, bytes: u64, now: chrono::DateTime<Utc>) -> bool {
+        let key = normalize_provider_key(provider_name);
         let policies = self.policies.read().unwrap_or_else(|e| e.into_inner());
-        let Some(policy) = policies.get(provider_name) else {
+        let Some(policy) = policies.get(&key) else {
             return true;
         };
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let status = Self::evaluate_entry(policy, guard.entries.get(provider_name), now);
+        let status = Self::evaluate_entry(policy, guard.entries.get(&key), now);
         if status.clock_rewound || status.remaining_bytes < bytes.max(nntp::MAX_BODY_WIRE_BYTES) {
             return false;
         }
         let next_used = status.used_bytes.saturating_add(bytes);
         guard.entries.insert(
-            provider_name.to_owned(),
+            key,
             PersistedProviderWindow {
                 window: policy.window,
                 window_start_utc: status.window_start_utc,
@@ -813,6 +852,9 @@ pub(super) async fn download_and_decode_segment_with_quotas(
             drop(permit);
             match result {
                 Err(NntpError::Io(_)) if !retrying => retries.push(server),
+                Err(NntpError::Protocol(ref msg)) if !retrying && is_retryable_protocol(msg) => {
+                    retries.push(server)
+                }
                 Ok(None) => return Ok(None),
                 Ok(Some(raw_body)) => match yenc::decode_yenc_segment_with_crc(&raw_body) {
                     Ok((decoded, segment_crc)) => {
@@ -844,11 +886,29 @@ pub(super) async fn download_and_decode_segment_with_quotas(
                 Err(NntpError::QuotaUnavailable) => {
                     return Err(MonarrError::Policy("NNTP quota ledger unavailable".into()))
                 }
-                Err(_) => {
+                Err(NntpError::SegmentTooLarge { max_bytes }) => {
                     transport_err = Some(MonarrError::Transfer {
                         backend: "usenet".into(),
-                        message: "NNTP transport or protocol failure, check connectivity and TLS"
+                        message: format!("NNTP article exceeded {max_bytes} byte segment limit"),
+                    });
+                }
+                Err(NntpError::Tls) => {
+                    transport_err = Some(MonarrError::Transfer {
+                        backend: "usenet".into(),
+                        message: "NNTP TLS handshake failed, check server certificate and port"
                             .into(),
+                    });
+                }
+                Err(NntpError::Protocol(_)) => {
+                    transport_err = Some(MonarrError::Transfer {
+                        backend: "usenet".into(),
+                        message: "NNTP protocol failure or transient server rejection".into(),
+                    });
+                }
+                Err(NntpError::Io(_)) => {
+                    transport_err = Some(MonarrError::Transfer {
+                        backend: "usenet".into(),
+                        message: "NNTP transport or timeout failure, check connectivity".into(),
                     });
                 }
             }
@@ -1026,5 +1086,45 @@ mod quota_tests {
         // Next ISO Monday (2027-01-04 00:00:00Z): Weekly resets to 0.
         let jan4 = utc(2027, 1, 4, 0, 0, 0);
         assert_eq!(reopened.status_for("weekly-p", jan4).unwrap().used_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn usn05_and_usn24_normalizes_provider_names_and_rejects_reload_while_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("norm.db")).unwrap();
+        let ledger = ProviderQuotaLedger::new(vec![ProviderQuotaPolicy {
+            provider_name: "primary-eu".into(),
+            window: QuotaWindow::Daily,
+            limit_bytes: nntp::MAX_BODY_WIRE_BYTES * 2,
+        }])
+        .unwrap();
+        ledger.attach_db(Some(db.clone()));
+        assert!(ledger.try_charge(" Primary-EU ", 500, utc(2026, 12, 20, 1, 0, 0)));
+        assert_eq!(
+            ledger
+                .status_for("PRIMARY-EU", utc(2026, 12, 20, 1, 0, 0))
+                .unwrap()
+                .used_bytes,
+            500
+        );
+        // Reject case-folded duplicate policy names.
+        assert!(ProviderQuotaLedger::new(vec![
+            ProviderQuotaPolicy {
+                provider_name: "Primary".into(),
+                window: QuotaWindow::Daily,
+                limit_bytes: nntp::MAX_BODY_WIRE_BYTES,
+            },
+            ProviderQuotaPolicy {
+                provider_name: " primary ".into(),
+                window: QuotaWindow::Daily,
+                limit_bytes: nntp::MAX_BODY_WIRE_BYTES,
+            },
+        ])
+        .is_err());
+
+        // Reject load() while a reservation is pending.
+        let cancel = CancellationToken::new();
+        let _res = ledger.reserve("Primary-EU", &cancel).await.unwrap();
+        assert!(ledger.load(&db).await.is_err());
     }
 }
