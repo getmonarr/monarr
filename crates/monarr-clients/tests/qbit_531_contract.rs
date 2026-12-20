@@ -787,7 +787,7 @@ fn capability_matrix_and_btn_ptp_validators_cover_all_releases() {
         assert!(validate_safe_qbit_preferences_json(&bad).is_err(), "{bad}");
     }
 
-    // Vault api_key resolution order
+    // Vault api_key resolution order (CDS-03: named instances never fall back to shared slots).
     let cfg = QbittorrentConfig {
         id: Some("seedbox".into()),
         url: "http://127.0.0.1:8080".into(),
@@ -796,13 +796,31 @@ fn capability_matrix_and_btn_ptp_validators_cover_all_releases() {
     };
     assert_eq!(
         cfg.vault_api_key_keys(),
-        vec![
-            "clients.qbittorrent.seedbox.api_key",
-            "clients.qbittorrent.api_key",
-            "qbit.api_key"
-        ]
+        vec!["clients.qbittorrent.seedbox.api_key"]
     );
-    let resolved = resolve_qbit_vault_api_key(&cfg, |k| {
+    assert_eq!(
+        resolve_qbit_vault_api_key(&cfg, |k| {
+            (k == "clients.qbittorrent.api_key").then(|| SecretString::new(VALID_API_KEY))
+        })
+        .unwrap()
+        .expose_secret(),
+        "qbt_FallbackKey12345678901234567"
+    );
+    let resolved_named = resolve_qbit_vault_api_key(&cfg, |k| {
+        (k == "clients.qbittorrent.seedbox.api_key").then(|| SecretString::new(VALID_API_KEY))
+    })
+    .unwrap();
+    assert_eq!(resolved_named.expose_secret(), VALID_API_KEY);
+    let primary_cfg = QbittorrentConfig {
+        id: None,
+        url: "http://127.0.0.1:8080".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        primary_cfg.vault_api_key_keys(),
+        vec!["clients.qbittorrent.api_key", "qbit.api_key"]
+    );
+    let resolved = resolve_qbit_vault_api_key(&primary_cfg, |k| {
         (k == "clients.qbittorrent.api_key").then(|| SecretString::new(VALID_API_KEY))
     })
     .unwrap();

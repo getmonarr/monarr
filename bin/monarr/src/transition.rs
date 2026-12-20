@@ -269,30 +269,38 @@ fn is_allowed_transition_secret_key(key: &str) -> bool {
         return true;
     }
     const ALLOWED_PREFIXES: &[&str] = &[
+        "aither.",
+        "ant.",
         "arr.",
         "arr_sync.",
         "autobrr.",
         "bazarr.",
         "bhd.",
+        "blu.",
         "bt.",
         "btn.",
         "client.",
         "clients.",
         "crossseed.",
         "filelist.",
+        "ggn.",
         "hdbits.",
         "indexer.",
+        "ipt.",
         "irc.",
         "jellyfin.",
         "jellyseerr.",
         "kometa.",
         "maintainerr.",
+        "mam.",
         "media.",
+        "mtv.",
         "native_idx.",
         "notif.",
         "notifiarr.",
         "notifications.",
         "nzbget.",
+        "ops.",
         "overseerr.",
         "plex.",
         "policy.",
@@ -301,10 +309,12 @@ fn is_allowed_transition_secret_key(key: &str) -> bool {
         "qbit.",
         "racer.",
         "recyclarr.",
+        "red.",
         "rss.",
         "sabnzbd.",
         "seerr.",
         "tautulli.",
+        "tl.",
         "transition.",
         "transmission.",
         "usenet.",
@@ -11293,6 +11303,8 @@ root_path = "/data/media/feeds"
                 cfg.modules.set_enabled(ModuleId::BtExternal, true);
                 cfg.modules.set_enabled(ModuleId::Guardian, true);
                 cfg.modules.set_enabled(ModuleId::Retention, true);
+                cfg.arr.retention.dry_run = false;
+                cfg.guardian.dry_run = false;
             }
             cfg.media.tv_root = tv_root.clone();
             cfg.clients.tracker_routes.insert(

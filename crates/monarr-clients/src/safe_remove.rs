@@ -119,12 +119,23 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return Err(MonarrError::Policy(format!(
-                        "refusing symlink in private directory path '{}'",
-                        cur.display()
-                    )));
-                }
-                if !meta.is_dir() {
+                    #[cfg(target_os = "macos")]
+                    let is_os_root_alias = matches!(
+                        (cur.as_os_str().as_encoded_bytes(), std::fs::canonicalize(&cur).ok()),
+                        (b"/var", Some(canon)) if canon == Path::new("/private/var")
+                    ) || matches!(
+                        (cur.as_os_str().as_encoded_bytes(), std::fs::canonicalize(&cur).ok()),
+                        (b"/tmp", Some(canon)) if canon == Path::new("/private/tmp")
+                    );
+                    #[cfg(not(target_os = "macos"))]
+                    let is_os_root_alias = false;
+                    if !is_os_root_alias {
+                        return Err(MonarrError::Policy(format!(
+                            "refusing symlink in private directory path '{}'",
+                            cur.display()
+                        )));
+                    }
+                } else if !meta.is_dir() {
                     return Err(MonarrError::Policy(format!(
                         "expected directory at '{}'",
                         cur.display()

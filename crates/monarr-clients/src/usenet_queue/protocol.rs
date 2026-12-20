@@ -602,7 +602,7 @@ impl UsenetQueueBackend {
             // SAB 5.1.3 prepends active AND queued post-processing records
             // to database history. A queued record may have loaded=false.
             let processing = match response[mode].get("ppslots") {
-                Some(value) if history && ids.is_none() => number(value).ok_or_else(malformed)?,
+                Some(value) if history => number(value).ok_or_else(malformed)?,
                 _ => 0,
             };
             observations.extend(rows.iter().enumerate().map(|(index, r)| {

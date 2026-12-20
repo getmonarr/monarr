@@ -101,7 +101,9 @@ fn make_ts_packet(pid: u16, tag: u8) -> [u8; TS_PACKET_SIZE] {
 fn make_ts_burst(pmt_pid: u16, tag: u8, payload_packets: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity((payload_packets + 2) * TS_PACKET_SIZE);
     out.extend_from_slice(&make_pat_packet(pmt_pid));
-    out.extend_from_slice(&make_ts_packet(pmt_pid, tag));
+    let mut pmt = make_ts_packet(pmt_pid, tag);
+    pmt[1] |= 0x40; // ISO 13818-1 PUSI bit required for PMT section start
+    out.extend_from_slice(&pmt);
     for _ in 0..payload_packets {
         out.extend_from_slice(&make_ts_packet(0x0100, tag));
     }
@@ -2121,7 +2123,9 @@ async fn hls_segment_enforces_profile_and_adult_acl_zero_oracle_404() {
             })
             .await
             .unwrap();
-        let hls_dir = monarr_livetv::proxy::LiveHlsDir::create(dir.path(), cid).unwrap();
+        let hls_dir =
+            monarr_livetv::proxy::LiveHlsDir::create_for_profile(dir.path(), cid, "direct")
+                .unwrap();
         std::fs::write(
             hls_dir.dir().join("seg0.ts"),
             format!("seg-{cid}").as_bytes(),

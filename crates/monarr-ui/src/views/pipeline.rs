@@ -2529,7 +2529,7 @@ fn transfers_workspace(app: AppState) -> AnyView {
             let n = poll_n.try_get_untracked().unwrap_or(0).wrapping_add(1);
             let _ = poll_n.try_set(n);
             let ws_live = app.ws_state.get_untracked().is_live();
-            if !ws_live || n % 6 == 0 {
+            if !ws_live || n.is_multiple_of(6) {
                 fetch_transfers(app, feed, false);
             } else if transfers.with_untracked(|rows| {
                 rows.iter().any(|r| {
@@ -2540,10 +2540,10 @@ fn transfers_workspace(app: AppState) -> AnyView {
                 // Coalesce newly completed live transfers on the visible poll.
                 fetch_badges(feed, BadgeScope::Owned, false);
             }
-            if enabled.0 && n % 3 == 0 && clients.get_untracked().qbit {
+            if enabled.0 && n.is_multiple_of(3) && clients.get_untracked().qbit {
                 fetch_qbit_instances(app);
             }
-            if n % 30 == 0 {
+            if n.is_multiple_of(30) {
                 load_clients();
             }
             if let Some(h) = inspected

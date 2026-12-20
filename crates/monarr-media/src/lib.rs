@@ -11501,7 +11501,7 @@ mod tests {
         };
         let backend_a = Arc::new(IsolatedMockBackend {
             instance: "qbit-a".into(),
-            transfers: Mutex::new(vec![unowned_same_hash_on_a]),
+            transfers: Mutex::new(Vec::new()),
             save_root: dir_a.clone(),
             raw_only: true,
             add_hash: "a0e1d2c3b4a5f0e1d2c3b4a5f0e1d2c3b4a5f0e1".into(),
@@ -11615,6 +11615,13 @@ mod tests {
                 Some("qbit-b"),
             )
             .await?;
+        // Inject unowned mirror on qbit-a after strict PTP grab-time dedup passes so
+        // completion still proves cross-instance isolation.
+        backend_a
+            .transfers
+            .lock()
+            .unwrap()
+            .push(unowned_same_hash_on_a);
 
         let attempts_a = db
             .torrent_attempts_for_hash(&cand_a.info_hash.clone().unwrap())

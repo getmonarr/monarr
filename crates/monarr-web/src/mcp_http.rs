@@ -167,13 +167,10 @@ pub(crate) async fn mcp_http_handler(
             "Content-Type must be application/json",
         );
     }
-    if let Err(e) = st.control.require_module_enabled(ModuleId::Mcp).await {
-        return mcp_unavailable_response(&e, &[]);
-    }
-    let Some(ref mcp) = st.mcp else {
-        return mcp_unavailable_response(&MonarrError::ModuleNotCompiled(ModuleId::Mcp), &[]);
-    };
-    let max_bytes = mcp.max_message_bytes();
+    let max_bytes = st
+        .mcp
+        .as_ref()
+        .map_or(24 * 1024 * 1024, |m| m.max_message_bytes());
     if let Some(cl) = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -194,6 +191,12 @@ pub(crate) async fn mcp_http_handler(
                 format!("MCP JSON-RPC payload exceeds {max_bytes} byte limit"),
             );
         }
+    };
+    if let Err(e) = st.control.require_module_enabled(ModuleId::Mcp).await {
+        return mcp_unavailable_response(&e, &body);
+    }
+    let Some(ref mcp) = st.mcp else {
+        return mcp_unavailable_response(&MonarrError::ModuleNotCompiled(ModuleId::Mcp), &body);
     };
     match mcp.handle_jsonrpc_bytes_with_auth(&body, auth_ctx).await {
         Some(resp) => Json(resp).into_response(),

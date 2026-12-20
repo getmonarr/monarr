@@ -1028,7 +1028,7 @@ mod tests {
         addr
     }
 
-    type SeenQbitRequest = (String, String, Option<String>);
+    type SeenQbitRequest = (String, String, Option<String>, Option<String>);
 
     async fn spawn_qbit_v52_bearer_stub(
         expected_key: &'static str,
@@ -1067,10 +1067,23 @@ mod tests {
                                 .eq_ignore_ascii_case("authorization")
                                 .then(|| value.trim().to_string())
                         });
+                    let x_api_key_header = req
+                        .lines()
+                        .skip(1)
+                        .take_while(|line| !line.trim().is_empty())
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("x-api-key")
+                                .then(|| value.trim().to_string())
+                        });
                     hits.fetch_add(1, Ordering::SeqCst);
-                    seen.lock()
-                        .unwrap()
-                        .push((method.clone(), path.clone(), auth_header.clone()));
+                    seen.lock().unwrap().push((
+                        method.clone(),
+                        path.clone(),
+                        auth_header.clone(),
+                        x_api_key_header,
+                    ));
 
                     let expected_auth = format!("Bearer {expected_key}");
                     let (status, body) = if auth_header.as_deref() != Some(expected_auth.as_str()) {
@@ -1097,13 +1110,14 @@ mod tests {
     }
 
     #[cfg(any(feature = "media-tv", feature = "media-movies"))]
-    fn assert_v52_bearer_only_requests(
-        requests: &[(String, String, Option<String>)],
-        expected_key: Option<&str>,
-    ) {
+    fn assert_v52_bearer_only_requests(requests: &[SeenQbitRequest], expected_key: Option<&str>) {
         assert!(!requests.is_empty());
         let expected_auth = expected_key.map(|k| format!("Bearer {k}"));
-        for (method, path, auth) in requests {
+        if let Some(ref expected) = expected_auth {
+            assert_eq!(requests[0].2.as_deref(), Some(expected.as_str()));
+            assert_eq!(requests[0].3.as_deref(), None);
+        }
+        for (method, path, auth, x_api_key) in requests {
             assert_eq!(method, "GET", "unexpected non-GET request: {method} {path}");
             assert_ne!(
                 path, "/api/v2/auth/login",
@@ -1111,8 +1125,16 @@ mod tests {
             );
             assert!(!path.contains("/torrents/"), "unexpected path: {path}");
             assert!(!path.contains("preferences"), "unexpected path: {path}");
-            if let Some(ref expected) = expected_auth {
-                assert_eq!(auth.as_deref(), Some(expected.as_str()));
+            if let (Some(ref expected_bearer), Some(expected_raw)) = (&expected_auth, expected_key)
+            {
+                let bearer_only = auth.as_deref() == Some(expected_bearer.as_str())
+                    && x_api_key.as_deref().is_none();
+                let x_api_key_only =
+                    auth.as_deref().is_none() && x_api_key.as_deref() == Some(expected_raw);
+                assert!(
+                    bearer_only || x_api_key_only,
+                    "unexpected auth headers on {method} {path}: auth={auth:?} x_api_key={x_api_key:?}"
+                );
             }
         }
     }
@@ -2286,13 +2308,12 @@ mode = "external"
             assert_v52_bearer_only_requests(&requests, Some(VALID_KEY));
         }
 
-        // Legacy qbit.api_key slot is also accepted for daemon parity.
+        // CDS-03: named instance must NOT fall back to legacy qbit.api_key slot.
         seen.lock().unwrap().clear();
-        write_private_config(
-            &cfg_path,
-            &api_key_vault_toml.replace("clients.qbittorrent.tv-qbit.api_key", "qbit.api_key"),
-        );
-        let report = run_with_options_and_vault_env(
+        let legacy_named_toml =
+            api_key_vault_toml.replace("clients.qbittorrent.tv-qbit.api_key", "qbit.api_key");
+        write_private_config(&cfg_path, &legacy_named_toml);
+        let named_legacy_err = run_with_options_and_vault_env(
             CheckMedia::Tv,
             &cfg_path,
             "tv-qbit",
@@ -2301,7 +2322,28 @@ mode = "external"
             Some(VaultKeyEnvOverride::default()),
         )
         .await
-        .expect("tv-check should resolve legacy qbit.api_key slot from read-only vault");
+        .expect_err("named instance must reject legacy qbit.api_key slot");
+        assert!(
+            named_legacy_err
+                .to_string()
+                .contains("unsupported or unresolved vault secret"),
+            "{named_legacy_err}"
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        // Primary unnamed instance accepts legacy qbit.api_key slot for daemon parity.
+        let primary_legacy_toml = legacy_named_toml.replace("id = \"tv-qbit\"\n", "");
+        write_private_config(&cfg_path, &primary_legacy_toml);
+        let report = run_with_options_and_vault_env(
+            CheckMedia::Tv,
+            &cfg_path,
+            "qbittorrent",
+            None,
+            false,
+            Some(VaultKeyEnvOverride::default()),
+        )
+        .await
+        .expect("tv-check should resolve legacy qbit.api_key slot on primary unnamed instance");
         assert_eq!(report["ready_for_inspection_only"], true);
         {
             let requests = seen.lock().unwrap();
@@ -2416,15 +2458,26 @@ mode = "external"
         assert!(!err.contains(WRONG_KEY), "{err}");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // 4. Empty secret value in vault must fail closed.
-        write_private_config(
-            &cfg_path,
-            &vault_cfg.replace("clients.qbittorrent.tv-qbit.password", "qbit.password"),
-        );
+        // 4. Empty secret value in vault must fail closed (using a permitted named slot).
+        let (empty_ct, empty_nonce) = vault
+            .seal("clients.qbittorrent.empty-qbit.password", "   ")
+            .unwrap();
+        let db = Database::open(&data_dir.join("monarr.db")).unwrap();
+        db.upsert_vault_secret(
+            "clients.qbittorrent.empty-qbit.password",
+            &empty_ct,
+            &empty_nonce,
+            "Empty named",
+            "••••",
+        )
+        .await
+        .unwrap();
+        drop(db);
+        write_private_config(&cfg_path, &vault_cfg.replace("tv-qbit", "empty-qbit"));
         let err = run_with_options_and_vault_env(
             CheckMedia::Tv,
             &cfg_path,
-            "tv-qbit",
+            "empty-qbit",
             None,
             false,
             Some(VaultKeyEnvOverride {
@@ -2438,18 +2491,12 @@ mode = "external"
         assert!(err.contains("empty"), "{err}");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // 5. Missing vault slot in DB must fail closed.
-        write_private_config(
-            &cfg_path,
-            &vault_cfg.replace(
-                "clients.qbittorrent.tv-qbit.password",
-                "clients.qbittorrent.password",
-            ),
-        );
+        // 5. Missing vault slot in DB must fail closed (permitted named slot absent from DB).
+        write_private_config(&cfg_path, &vault_cfg.replace("tv-qbit", "missing-qbit"));
         let err = run_with_options_and_vault_env(
             CheckMedia::Tv,
             &cfg_path,
-            "tv-qbit",
+            "missing-qbit",
             None,
             false,
             Some(VaultKeyEnvOverride {
@@ -2463,8 +2510,13 @@ mode = "external"
         assert!(err.contains("missing"), "{err}");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-        // 6. Disallowed other secret (non-qBit or other alias) must fail closed without leaking key name.
-        for disallowed in ["plex.token", "clients.qbittorrent.other-qbit.password"] {
+        // 6. Disallowed other secret (non-qBit, other alias, or primary/legacy under CDS-03) must fail closed without leaking key name.
+        for disallowed in [
+            "plex.token",
+            "clients.qbittorrent.other-qbit.password",
+            "qbit.password",
+            "clients.qbittorrent.password",
+        ] {
             write_private_config(
                 &cfg_path,
                 &vault_cfg.replace("clients.qbittorrent.tv-qbit.password", disallowed),

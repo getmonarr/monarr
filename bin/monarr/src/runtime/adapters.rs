@@ -3691,6 +3691,37 @@ mod watchlist_submitter_tests {
             .await
             .expect("dry-run sync");
         assert!(dry_rep.dry_run);
+        let after_dry = stack
+            .media
+            .get_import_list(&stored_list.id)
+            .await
+            .unwrap()
+            .expect("reload plex_watchlist after dry-run");
+        assert_eq!(after_dry.updated_at, stale_list.updated_at);
+        assert!(stack.seerr.list_requests().await.unwrap().is_empty());
+        assert_no_catalog_writes_or_grabs(&stack.db).await;
+
+        // Explicitly advance the persisted import list revision before testing stale live sync.
+        stack
+            .media
+            .upsert_import_list(ImportListUpsertRequest {
+                id: Some("plex-wl-stale-rev".to_string()),
+                name: "Plex Watchlist Stale Rev v2".to_string(),
+                kind: "any".to_string(),
+                provider: "plex_watchlist".to_string(),
+                enabled: true,
+                enable_auto_add: false,
+                search_on_add: false,
+                monitor_mode: "all".to_string(),
+                quality_profile: "HD-1080p".to_string(),
+                root_path: String::new(),
+                tags: Vec::new(),
+                config_json: json!({ "request_user_id": requester.id }),
+                vault_secret_key: None,
+                sync_interval_secs: Some(21600),
+            })
+            .await
+            .expect("advance plex_watchlist revision");
 
         let stale_err = stack
             .media

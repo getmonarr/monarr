@@ -8486,6 +8486,7 @@ mod tests {
         cfg.general.data_dir = tmp.0.clone();
         cfg.general.db_path = Some(tmp.0.join("monarr.db"));
         cfg.modules.plex = true;
+        cfg.plex.enabled = true;
         cfg.plex.url = Some("http://127.0.0.1:9".to_string());
         cfg.plex.token = Some(monarr_core::SecretString::new("test-token"));
         let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
@@ -10162,6 +10163,7 @@ mod video_history_control_tests {
             cfg.arr.requests.auto_approve_movies = false;
             cfg.arr.requests.auto_approve_tv = false;
             cfg.arr.requests.search_on_approve = false;
+            cfg.storage.media_roots = vec![std::path::PathBuf::from("/media")];
             cfg
         };
 

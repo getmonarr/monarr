@@ -1310,9 +1310,12 @@ mod tests {
         cfg.general.lock_runtime_mutations = false;
         cfg.modules.media_subtitles = true;
         cfg.modules.media_movies = true;
+        cfg.modules.web = false;
         cfg.arr.subtitles.sync_mode = "disabled".to_string();
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
-        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
+        let rt = MonarrRuntime::build_for_serve(cfg)
+            .await
+            .expect("build runtime");
 
         let item = sample_item(root, MediaKind::Movie);
         rt.db.upsert_catalog_item(&item).await.unwrap();
@@ -1373,6 +1376,7 @@ mod tests {
         assert_eq!(del_res["deleted"], true);
         assert_eq!(del_res["file_removed"], true);
         assert!(!sub.exists());
+        rt.shutdown(std::time::Duration::from_secs(2)).await;
         assert!(
             monarr_postprocess::providers::get_subtitle_track(&rt.db, &track.id)
                 .await

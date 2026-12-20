@@ -804,6 +804,12 @@ impl AnnounceDownloadResolver for RacerAnnounceResolver {
                 no_proxy: true,
             });
         }
+        if trimmed.to_ascii_lowercase().starts_with("irc://") {
+            return Err(MonarrError::Policy(format!(
+                "unsupported announce locator '{}'",
+                redact_url_secrets(trimmed)
+            )));
+        }
         Err(MonarrError::Parse(format!(
             "unsupported announce locator '{}'",
             redact_url_secrets(trimmed)

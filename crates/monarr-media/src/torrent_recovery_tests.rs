@@ -466,6 +466,7 @@ async fn scoped_grabs_recover_two_independent_owners_and_ignore_stale_readd() ->
     let release = movie_release(&a)?;
     let (_, eval) =
         evaluate_candidate_canonical(&manager.db, &item, TITLE, release.size_bytes).await?;
+    let mut saved_a = None;
     for client in [&a, &b] {
         let op = manager.grab_candidate_on_instance(
             &item.id,
@@ -484,7 +485,14 @@ async fn scoped_grabs_recover_two_independent_owners_and_ignore_stale_readd() ->
         .await
         .expect("scoped dispatch stalled");
         assert!(matches!(res, Err(MonarrError::Network(_))), "{res:?}");
+        // Hide client `a` from live cross-client dedup while client `b` grabs
+        // (CLI-04 forbids duplicate live hashes across active BT clients), then
+        // restore it before restart recovery so both owners reconcile.
+        if client.instance == a.instance {
+            saved_a = a.row.lock().unwrap().take();
+        }
     }
+    *a.row.lock().unwrap() = saved_a;
     assert_eq!(manager.db.pending_torrent_attempts().await?.len(), 2);
     drop(manager);
     let manager = open_manager(dir.path(), [&b, &a]).await?;
@@ -1860,8 +1868,26 @@ async fn preexisting_mirror_blocks_default_pinned_grab_while_explicit_instance_o
     assert_eq!(pinned.adds.load(Ordering::SeqCst), 1);
     assert_eq!(origin.adds.load(Ordering::SeqCst), 0);
 
-    // Explicit manual Some(instance) takes precedence over the pin and retains
-    // dual-profile semantics even when the pinned client already holds HASH.
+    // CLI-04 forbids grabbing HASH onto a second client while `pinned` still holds it live.
+    let dup_err = manager
+        .grab_candidate_on_instance(
+            &item.id,
+            Vec::new(),
+            &release,
+            &eval,
+            Some("movies".into()),
+            Some("origin"),
+        )
+        .await;
+    assert!(
+        matches!(dup_err, Err(MonarrError::Policy(_))),
+        "expected CLI-04 duplicate refusal while pinned holds HASH: {dup_err:?}"
+    );
+    assert_eq!(origin.adds.load(Ordering::SeqCst), 0);
+
+    // Once `pinned` no longer holds HASH live, explicit manual Some(instance) takes
+    // precedence over the pin and dispatches to `origin`.
+    pinned.hide();
     let (explicit_grab, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
             manager.grab_candidate_on_instance(

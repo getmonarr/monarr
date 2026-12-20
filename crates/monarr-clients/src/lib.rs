@@ -6286,7 +6286,7 @@ impl TransferRouter {
                 )
                 .await?;
 
-            // Enforce same-IP cross-client infohash deduplication even on named-backend routes.
+            // Enforce same-IP cross-client infohash deduplication unconditionally on ALL routes (CLI-04).
             self.check_duplicate_hash_across_active_bt_clients(&guard, info_hash.as_deref())
                 .await?;
 
@@ -11929,8 +11929,15 @@ mod tests {
         assert_eq!(snaps[0].display_name, "Primary Seedbox");
         assert_eq!(snaps[0].url, "http://127.0.0.1:9090");
 
-        // Vault password resolution order: instance-scoped -> canonical -> legacy -> cfg fallback.
-        let cfg = QbittorrentConfig {
+        // Vault password resolution order:
+        // - Primary (id: None): canonical -> legacy -> cfg fallback.
+        // - Named (id: Some("box-a")): strictly instance-scoped -> cfg fallback (CDS-03 isolation).
+        let primary_cfg = QbittorrentConfig {
+            id: None,
+            password: SecretString::new("cfg-fallback"),
+            ..Default::default()
+        };
+        let named_cfg = QbittorrentConfig {
             id: Some("box-a".into()),
             password: SecretString::new("cfg-fallback"),
             ..Default::default()
@@ -11938,23 +11945,31 @@ mod tests {
         let mut vault = HashMap::new();
         vault.insert("qbit.password".to_string(), SecretString::new("legacy-pw"));
         assert_eq!(
-            resolve_qbit_vault_password(&cfg, |k| vault.get(k).cloned()).expose_secret(),
+            resolve_qbit_vault_password(&primary_cfg, |k| vault.get(k).cloned()).expose_secret(),
             "legacy-pw"
+        );
+        assert_eq!(
+            resolve_qbit_vault_password(&named_cfg, |k| vault.get(k).cloned()).expose_secret(),
+            "cfg-fallback"
         );
         vault.insert(
             "clients.qbittorrent.password".to_string(),
             SecretString::new("canonical-pw"),
         );
         assert_eq!(
-            resolve_qbit_vault_password(&cfg, |k| vault.get(k).cloned()).expose_secret(),
+            resolve_qbit_vault_password(&primary_cfg, |k| vault.get(k).cloned()).expose_secret(),
             "canonical-pw"
+        );
+        assert_eq!(
+            resolve_qbit_vault_password(&named_cfg, |k| vault.get(k).cloned()).expose_secret(),
+            "cfg-fallback"
         );
         vault.insert(
             "clients.qbittorrent.box-a.password".to_string(),
             SecretString::new("instance-pw"),
         );
         assert_eq!(
-            resolve_qbit_vault_password(&cfg, |k| vault.get(k).cloned()).expose_secret(),
+            resolve_qbit_vault_password(&named_cfg, |k| vault.get(k).cloned()).expose_secret(),
             "instance-pw"
         );
     }

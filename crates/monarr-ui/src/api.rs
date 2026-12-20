@@ -525,8 +525,9 @@ pub fn report_client_error(tab: &str, message: &str) {
 
 // ---- WebSocket Events Stream ----
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum WsDeferReason {
+    #[default]
     None,
     Hidden,
     Offline,
@@ -546,12 +547,6 @@ struct WsController {
     listeners_bound: bool,
     app: Option<AppState>,
     on_event: Option<Rc<dyn Fn(Value)>>,
-}
-
-impl Default for WsDeferReason {
-    fn default() -> Self {
-        Self::None
-    }
 }
 
 impl WsController {
@@ -2715,7 +2710,7 @@ mod api_ws_tests {
 
     #[test]
     fn sbuf_and_pad_match_std_format() {
-        use super::{fmt_pre, fmt_suf, fmt_wrap, sbuf, PadVal, SignedVal};
+        use super::{fmt_pre, fmt_suf, fmt_wrap, PadVal, SignedVal};
         assert_eq!(fmt_pre("id=", &42u64), "id=42");
         assert_eq!(fmt_suf(&-7i64, "s"), "-7s");
         assert_eq!(fmt_wrap("(", &"ok", ")"), "(ok)");

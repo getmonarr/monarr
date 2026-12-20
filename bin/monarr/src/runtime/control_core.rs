@@ -55,12 +55,32 @@ fn qbit_binding_guard_checks_primary_and_fleet_fallback_slots() {
         });
     for key in [
         "clients.qbittorrent.new.password",
-        "qbit.api_key",
-        "clients.qbittorrent.password",
+        "clients.qbittorrent.new.api_key",
     ] {
         let secrets = std::collections::HashSet::from([key.to_string()]);
         assert!(check_qbit_bindings(&current, &fleet, &secrets).is_err());
         assert!(check_qbit_bindings(&fleet, &fleet, &secrets).is_ok());
+    }
+    for key in ["qbit.api_key", "clients.qbittorrent.password"] {
+        let secrets = std::collections::HashSet::from([key.to_string()]);
+        assert!(check_qbit_bindings(&current, &fleet, &secrets).is_ok());
+    }
+    let mut base_unnamed = MonarrConfig::default();
+    base_unnamed.clients.qbittorrent = Some(monarr_core::config::QbittorrentConfig {
+        url: "http://localhost:8080".into(),
+        ..Default::default()
+    });
+    let mut moved_unnamed = base_unnamed.clone();
+    moved_unnamed.clients.qbittorrent.as_mut().unwrap().url = "http://localhost:8081".into();
+    for key in [
+        "qbit.password",
+        "qbit.api_key",
+        "clients.qbittorrent.password",
+        "clients.qbittorrent.api_key",
+    ] {
+        let secrets = std::collections::HashSet::from([key.to_string()]);
+        assert!(check_qbit_bindings(&base_unnamed, &moved_unnamed, &secrets).is_err());
+        assert!(check_qbit_bindings(&moved_unnamed, &moved_unnamed, &secrets).is_ok());
     }
 }
 
@@ -409,9 +429,8 @@ impl MonarrRuntime {
     }
 
     pub(super) async fn cp_patch_config(&self, patch: Value) -> Result<Value> {
-        let (redacted, _) = self
-            .apply_config_patch_with_primary_meta(patch, None, false)
-            .await?;
+        let (redacted, _) =
+            Box::pin(self.apply_config_patch_with_primary_meta(patch, None, false)).await?;
         Ok(redacted)
     }
 
@@ -452,7 +471,7 @@ impl MonarrRuntime {
             .and_then(|root| root.remove("modules"))
             .map(|modules| json!({ "modules": modules }));
         let _patch_guard = self.config_patch_lock.lock().await;
-        let prev_cfg = self.config.read().await.clone();
+        let prev_cfg = Box::new(self.config.read().await.clone());
         let prev_overlay = self.db.get_kv("runtime:config_overlay").await?;
         let (
             mut redacted,
@@ -468,14 +487,14 @@ impl MonarrRuntime {
             deleted_primary_slot,
             applied_cfg,
         ) = {
-            let cfg = &prev_cfg;
+            let cfg = &*prev_cfg;
             if require_primary_transmission && cfg.clients.transmission.is_none() {
                 return Err(MonarrError::Config(
                     "primary Transmission client is not configured".into(),
                 ));
             }
             let prev_modules = cfg.modules.clone();
-            let mut candidate = cfg.clone();
+            let mut candidate = Box::new(cfg.clone());
             candidate.apply_json_patch(&patch)?;
             // Keep unified MCP HTTP enablement flags synchronized when either key is patched.
             let web_mcp_patched = patch.pointer("/web/enable_mcp_http").is_some();
@@ -618,7 +637,9 @@ impl MonarrRuntime {
                 .and_then(|w| w.get("enable_torznab_proxy"))
                 .map(|_| candidate.web.enable_torznab_proxy);
             let crossseed_cfg_opt = patch.get("crossseed").map(|_| candidate.crossseed.clone());
-            let feed_roots_cfg_opt = patch.pointer("/arr/feeds").map(|_| candidate.clone());
+            let feed_roots_cfg_opt = patch
+                .pointer("/arr/feeds")
+                .map(|_| Box::new((*candidate).clone()));
             let disable_share_limits_now = patch.get("guardian").is_some()
                 && candidate.guardian.disable_qbt_default_share_limits
                 && !candidate.guardian.dry_run
@@ -627,7 +648,7 @@ impl MonarrRuntime {
             // Brief lock acquisition solely for the in-memory config swap (no async I/O under write guard).
             {
                 let mut write_cfg = self.config.write().await;
-                *write_cfg = candidate.clone();
+                *write_cfg = (*candidate).clone();
             }
             if patch.get("web").is_some() || patch.get("mcp").is_some() {
                 *self.live_web_cfg.write().await = candidate.web.clone();
@@ -663,7 +684,7 @@ impl MonarrRuntime {
                     }
                     {
                         let mut write_cfg = self.config.write().await;
-                        *write_cfg = prev_cfg.clone();
+                        *write_cfg = (*prev_cfg).clone();
                     }
                     if patch.get("web").is_some() || patch.get("mcp").is_some() {
                         *self.live_web_cfg.write().await = prev_cfg.web.clone();
@@ -2572,11 +2593,11 @@ impl MonarrRuntime {
                     "Transmission password cannot be '[REDACTED]'".into(),
                 ));
             }
-            self.apply_config_patch_with_primary_meta(
+            Box::pin(self.apply_config_patch_with_primary_meta(
                 json!({"clients": {"transmission": {"password": raw_value}}}),
                 Some((&label, &hint)),
                 true,
-            )
+            ))
             .await?;
             let verify_result = if !verify {
                 None
@@ -2750,13 +2771,12 @@ impl MonarrRuntime {
     pub(super) async fn cp_secrets_delete(&self, key: &str) -> Result<Value> {
         let key = validate_secret_key(key)?;
         if key == PRIMARY_TRANSMISSION_PASSWORD_SLOT {
-            let (_, deleted) = self
-                .apply_config_patch_with_primary_meta(
-                    json!({"clients": {"transmission": {"password": Value::Null}}}),
-                    None,
-                    true,
-                )
-                .await?;
+            let (_, deleted) = Box::pin(self.apply_config_patch_with_primary_meta(
+                json!({"clients": {"transmission": {"password": Value::Null}}}),
+                None,
+                true,
+            ))
+            .await?;
             return Ok(json!({
                 "status": if deleted { "deleted" } else { "not_found" },
                 "key": key,

@@ -364,7 +364,6 @@ impl Database {
             conn.execute_batch(
                 "PRAGMA query_only = ON;
                  PRAGMA busy_timeout = 5000;
-                 PRAGMA locking_mode = EXCLUSIVE;
                  PRAGMA temp_store = MEMORY;
                  PRAGMA cache_size = -12000;
                  PRAGMA mmap_size = 0;",

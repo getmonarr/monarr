@@ -775,7 +775,13 @@ pub(crate) fn link_matched_files_preserving_existing(
         CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
     ) {
         for src in matched_paths.iter().flatten() {
-            if !StorageEngine::same_filesystem(src, link_root)? {
+            let same_fs = StorageEngine::same_filesystem(src, link_root).map_err(|e| {
+                MonarrError::Storage(format!(
+                    "hardlink precheck failed for '{}': {e}",
+                    src.display()
+                ))
+            })?;
+            if !same_fs {
                 return Err(MonarrError::Storage(format!(
                     "cross-filesystem {} refused (EXDEV guard): '{}' and '{}' are on different mounts — configure same-FS link_dir or explicit link_type='symlink'",
                     link_type_as_str(link_type),
@@ -802,7 +808,20 @@ pub(crate) fn link_matched_files_preserving_existing(
             }
             continue;
         };
-        let src_id = StorageEngine::inspect_file(src)?;
+        let src_id = match StorageEngine::inspect_file(src) {
+            Ok(id) => id,
+            Err(e) => {
+                rollback_links(
+                    &out.created,
+                    link_root,
+                    !root_existed && out.preexisting.is_empty(),
+                );
+                return Err(MonarrError::Storage(format!(
+                    "hardlink/inspect failed for '{}': {e}",
+                    src.display()
+                )));
+            }
+        };
         if src_id.size_bytes != *expected_len {
             rollback_links(
                 &out.created,
@@ -862,7 +881,11 @@ pub(crate) fn link_matched_files_preserving_existing(
                 link_root,
                 !root_existed && out.preexisting.is_empty(),
             );
-            return Err(err);
+            return Err(MonarrError::Storage(format!(
+                "link failed for '{}' -> '{}': {err}",
+                src.display(),
+                dest.display()
+            )));
         }
         out.created.push(dest.clone());
     }
@@ -891,7 +914,13 @@ pub fn link_matched_files(
         CrossSeedLinkType::HardlinkStrict | CrossSeedLinkType::Reflink
     ) {
         for src in matched_paths.iter().flatten() {
-            if !StorageEngine::same_filesystem(src, link_root)? {
+            let same_fs = StorageEngine::same_filesystem(src, link_root).map_err(|e| {
+                MonarrError::Storage(format!(
+                    "hardlink precheck failed for '{}': {e}",
+                    src.display()
+                ))
+            })?;
+            if !same_fs {
                 return Err(MonarrError::Storage(format!(
                     "cross-filesystem {} refused (EXDEV guard): '{}' and '{}' are on different mounts — configure same-FS link_dir or explicit link_type='symlink'",
                     link_type_as_str(link_type),
@@ -909,7 +938,11 @@ pub fn link_matched_files(
         };
         if let Err(err) = StorageEngine::link_file_strict(src, dest, link_type) {
             rollback_links(&created, link_root, !root_existed);
-            return Err(err);
+            return Err(MonarrError::Storage(format!(
+                "link failed for '{}' -> '{}': {err}",
+                src.display(),
+                dest.display()
+            )));
         }
         created.push(dest.clone());
     }

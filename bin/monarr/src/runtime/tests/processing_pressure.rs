@@ -413,6 +413,7 @@ async fn admission_overlap_usenet_queue_offline_transcode_and_hls_capacity_conte
         priority: 0,
     }];
     cfg.modules.transcode = true;
+    cfg.arr.transcode.dry_run = false;
     cfg.modules.usenet = true;
     cfg.modules.mediaserver = true;
     cfg.modules.web = true;
@@ -1362,6 +1363,7 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
         cfg.media.ffprobe_bin = missing_ffprobe.to_string_lossy().to_string();
         cfg.modules.transcode = true;
         cfg.modules.integrity = true;
+        cfg.modules.web = false;
         cfg.arr.postprocess.poll_interval_secs = 1;
         cfg
     };
@@ -1389,7 +1391,7 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
 
     // Boot 1: enqueue concurrent transcode (held preset) + integrity_check, let them settle,
     // then seed an interrupted foreign-boot running job before restart #1.
-    let rt1 = MonarrRuntime::build(make_cfg())
+    let rt1 = MonarrRuntime::build_for_serve(make_cfg())
         .await
         .expect("build runtime boot 1");
     rt1.registry.start_enabled().await;
@@ -1422,7 +1424,6 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
     int_live.media_file_id = Some("mf-p09-1".to_string());
     int_live.detail_json = json!({
         "use_ffprobe": true,
-        "ffprobe_bin": missing_ffprobe.to_string_lossy(),
         "include_sha256": true
     });
 
@@ -1469,7 +1470,6 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
         interrupted1.media_file_id = Some("mf-p09-1".to_string());
         interrupted1.detail_json = json!({
             "use_ffprobe": true,
-            "ffprobe_bin": missing_ffprobe.to_string_lossy(),
             "include_sha256": true
         });
         monarr_postprocess::enqueue_or_requeue_postprocess_job(&db, &interrupted1)
@@ -1493,7 +1493,7 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
     }
 
     // Boot 2 (restart #1): must recover p09-restart-recover-1 without replaying completed/blocked jobs.
-    let rt2 = MonarrRuntime::build(make_cfg())
+    let rt2 = MonarrRuntime::build_for_serve(make_cfg())
         .await
         .expect("build runtime boot 2");
     rt2.registry.start_enabled().await;
@@ -1566,7 +1566,6 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
         interrupted2.media_file_id = Some("mf-p09-1".to_string());
         interrupted2.detail_json = json!({
             "use_ffprobe": true,
-            "ffprobe_bin": missing_ffprobe.to_string_lossy(),
             "include_sha256": true
         });
         monarr_postprocess::enqueue_or_requeue_postprocess_job(&db, &interrupted2)
@@ -1591,7 +1590,7 @@ async fn unified_postprocess_stages_recover_across_two_restarts_and_drain_permit
 
     // Boot 3 (restart #2): recovers p09-restart-recover-2 once, leaves prior completed jobs untouched,
     // and drains all admission permits to baseline.
-    let rt3 = MonarrRuntime::build(make_cfg())
+    let rt3 = MonarrRuntime::build_for_serve(make_cfg())
         .await
         .expect("build runtime boot 3");
     rt3.registry.start_enabled().await;

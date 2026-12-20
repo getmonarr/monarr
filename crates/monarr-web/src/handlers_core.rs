@@ -262,10 +262,34 @@ pub(crate) async fn index_html(
                 r#"href="/manifest.webmanifest""#,
                 r#"href="/requests/manifest.webmanifest""#,
             );
+            let accepts_gzip = headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.split(',').any(|p| p.trim().starts_with("gzip")));
+            if accepts_gzip {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                if std::io::Write::write_all(&mut enc, scoped.as_bytes()).is_ok() {
+                    if let Ok(gz) = enc.finish() {
+                        return (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                                (header::CONTENT_ENCODING, "gzip"),
+                                (header::VARY, "accept-encoding"),
+                                (header::CACHE_CONTROL, "no-cache"),
+                            ],
+                            gz,
+                        )
+                            .into_response();
+                    }
+                }
+            }
             return (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::VARY, "accept-encoding"),
                     (header::CACHE_CONTROL, "no-cache"),
                 ],
                 scoped,

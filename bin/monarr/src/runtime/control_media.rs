@@ -3687,12 +3687,16 @@ mod tests {
         })
         .to_string();
 
-        // Unconfigured machine_id must not qualify for auto-owner admin bootstrap.
-        let unconfigured = rt
+        // Unconfigured machine_id must fail closed and never enroll users.
+        let unconfigured_err = rt
             .seerr_authenticate_plex_pin(&payload)
             .await
-            .expect("unconfigured machine sign-in");
-        assert_eq!(unconfigured["user"]["role"], "requester");
+            .expect_err("unconfigured machine_id must fail closed");
+        assert!(
+            matches!(unconfigured_err, MonarrError::Policy(ref msg) if msg.contains("machine_id")),
+            "expected machine_id policy error, got {unconfigured_err:?}"
+        );
+        assert_eq!(rt.auth_service.count_admins().await.unwrap(), 0);
 
         // Configured matching owned machine_id bootstraps first admin when count_admins() == 0.
         rt.config.write().await.plex.machine_id = Some("srv-owned-1".to_string());
@@ -6168,10 +6172,10 @@ mod tv_node_tests {
         cfg.modules.media_movies = false;
         cfg.web.enable_sonarr_compat = false;
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
-        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
-
         let tv_root = tmp.0.join("tv");
         std::fs::create_dir_all(&tv_root).expect("create tv root");
+        cfg.storage.media_roots = vec![tv_root.clone()];
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let series = rt
             .add_library_item(json!({
@@ -6392,10 +6396,10 @@ mod tv_node_tests {
         cfg.modules.media_tv = true;
         cfg.modules.media_movies = false;
         cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
-        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
-
         let tv_root = tmp.0.join("tv");
         std::fs::create_dir_all(&tv_root).expect("create tv root");
+        cfg.storage.media_roots = vec![tv_root.clone()];
+        let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
         let series = rt
             .add_library_item(json!({

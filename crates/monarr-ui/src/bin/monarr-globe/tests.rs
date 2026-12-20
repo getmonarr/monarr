@@ -20,7 +20,7 @@ fn atlas_projection_round_trips_and_rejects_outside_clicks() {
         let mut count = 0;
         while !records.is_empty() {
             let (line, rest) = records[2..].split_at(4 * records[1] as usize);
-            for point in line.chunks_exact(4) {
+            for point in line.as_chunks::<4>().0 {
                 if point[0].abs() >= 89.99 || point[1].abs() >= 179.99 {
                     continue;
                 }
@@ -41,7 +41,7 @@ fn atlas_projection_round_trips_and_rejects_outside_clicks() {
     // Every segment must stay on the sphere and respect the angular limit.
     assert_eq!(vertices.len() % 8, 0);
     assert!(vertices.len() >= 2162 * 8);
-    for segment in vertices.chunks_exact(8) {
+    for segment in vertices.as_chunks::<8>().0 {
         let (a, b) = segment.split_at(4);
         assert_eq!(a[3], b[3]);
         for p in [a, b] {

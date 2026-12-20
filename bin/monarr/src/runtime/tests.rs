@@ -830,6 +830,11 @@ async fn shadow_lock_enforces_domain_isolation_on_tags_and_add_library_item() {
     cfg.general.lock_runtime_mutations = true;
     cfg.general.allow_tv_mutations_in_shadow = false;
     cfg.general.allow_movie_mutations_in_shadow = false;
+    let movies_root = tmp.0.join("movies");
+    let tv_root = tmp.0.join("tv");
+    std::fs::create_dir_all(&movies_root).expect("create movies root");
+    std::fs::create_dir_all(&tv_root).expect("create tv root");
+    cfg.storage.media_roots = vec![movies_root.clone(), tv_root.clone()];
     cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
@@ -866,7 +871,7 @@ async fn shadow_lock_enforces_domain_isolation_on_tags_and_add_library_item() {
             "title": "Shadow Canary Movie",
             "year": 2025,
             "monitored": true,
-            "root_path": "/tmp/movies"
+            "root_path": movies_root
         }))
         .await
         .expect("adding movie must respect allow_movie_mutations_in_shadow");
@@ -877,7 +882,7 @@ async fn shadow_lock_enforces_domain_isolation_on_tags_and_add_library_item() {
             "kind": "tv",
             "title": "Locked Series",
             "monitored": true,
-            "root_path": "/tmp/tv"
+            "root_path": tv_root
         }))
         .await
         .unwrap_err();
@@ -4603,7 +4608,12 @@ fn normalize_discover_detail_value_populates_tmdb_artwork_external_ids_and_runti
 #[tokio::test]
 async fn add_library_item_normalizes_youtube_and_wanted_missing_enriches_rows() {
     let tmp = TempDirGuard::new("monarr-yt-wanted-enrich");
-    let rt = build_test_runtime(&tmp.0).await;
+    let yt_root = tmp.0.join("youtube");
+    std::fs::create_dir_all(&yt_root).expect("create youtube root");
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+    cfg.storage.media_roots = vec![yt_root];
+    let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
     rt.toggle_module(ModuleId::MediaFeeds, true)
         .await
         .expect("enable media-feeds");
@@ -4769,7 +4779,12 @@ async fn compute_wanted_subtitle_records_db_resolves_episode_code_and_dedupes_sl
 #[tokio::test]
 async fn activity_history_and_blocklist_enrich_indexer_names_and_channels() {
     let tmp = TempDirGuard::new("monarr-hist-enrich");
-    let rt = build_test_runtime(&tmp.0).await;
+    let tv_root = tmp.0.join("tv");
+    std::fs::create_dir_all(&tv_root).expect("create tv root");
+    let mut cfg = test_monarr_config(&tmp.0);
+    cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
+    cfg.storage.media_roots = vec![tv_root];
+    let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
     for id in [ModuleId::MediaTv, ModuleId::Indexers] {
         rt.toggle_module(id, true).await.expect("enable module");
     }
@@ -7128,7 +7143,8 @@ async fn local_incident_http_auth_duplicate_recovery_and_late_reply() {
         address: stub.local_addr().unwrap(),
         model: "fixture".into(),
     });
-    let rt = MonarrRuntime::build(cfg.clone()).await.unwrap();
+    cfg.modules.web = false;
+    let rt = MonarrRuntime::build_for_serve(cfg.clone()).await.unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/v1/assistant", listener.local_addr().unwrap());
     let web = WebServerModule::with_live_config(
@@ -7280,9 +7296,12 @@ async fn local_incident_http_auth_duplicate_recovery_and_late_reply() {
 #[tokio::test]
 async fn cp_library_item_grab_rejects_malformed_instance_id_and_forged_policy_revision() {
     let tmp = TempDirGuard::new("monarr-grab-policy-instance");
+    let movies_root = tmp.0.join("movies");
+    std::fs::create_dir_all(&movies_root).expect("create movies root");
     let mut cfg = test_monarr_config(&tmp.0);
     cfg.modules.media_movies = true;
     cfg.general.lock_runtime_mutations = false;
+    cfg.storage.media_roots = vec![movies_root];
     cfg.web.assistant_url = Some("http://127.0.0.1:9".to_string());
     let rt = MonarrRuntime::build(cfg).await.expect("build runtime");
 
@@ -9491,7 +9510,7 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
     cfg.guardian.unregistered_grace_secs = 0;
     cfg.guardian.default_delete_policy = DeletePolicy::SafeHardlink;
     cfg.guardian.orphan_cleanup_enabled = true;
-    cfg.guardian.orphan_grace_hours = 1;
+    cfg.guardian.orphan_grace_hours = 0;
     cfg.guardian.orphan_recycle_dir = Some(recycle_root.clone());
     cfg.guardian.cleanuperr.enabled = true;
     cfg.guardian.cleanuperr.dry_run = false;
@@ -10119,11 +10138,11 @@ async fn w02_w04_scheduled_guardian_and_retention_enforce_live_fence_at_last_rev
             .await
             .unwrap();
 
-        // In `run_retention_tick`: evaluate_retention=#1, RecordIntent=#2,
-        // BeforeMove(0)=#3 (bumps HWM while moving ep1 so BeforeMove(1)'s pre-move gate fails
-        // closed BEFORE ep2 moves!).
+        // In `run_retention_tick`: evaluate_retention=#1, process_due_with_auth=#2,
+        // RecordIntent=#3, BeforeMove(0)=#4 (bumps HWM while moving ep1 so BeforeMove(1)'s
+        // pre-move gate fails closed BEFORE ep2 moves!).
         let ctrl_ret = Arc::clone(&obs_ctrl);
-        backend.arm_list_trigger(3, move || {
+        backend.arm_list_trigger(4, move || {
             ctrl_ret.former_hwm.fetch_add(1, Ordering::SeqCst);
         });
         rt.maintainerr.run_retention_tick().await;
@@ -10616,7 +10635,7 @@ async fn w08_codex_full_stack_review_pins_controlplane_http_cache_and_restart() 
         .unwrap();
     assert_eq!(mcp_prev["result"]["isError"], false, "{mcp_prev}");
     let m1 = &mcp_prev["result"]["structuredContent"];
-    let mcp_app = mcp
+    let mcp_app_confirm = mcp
         .handle_jsonrpc(json!({
             "jsonrpc": "2.0",
             "id": 9103,
@@ -10629,6 +10648,37 @@ async fn w08_codex_full_stack_review_pins_controlplane_http_cache_and_restart() 
                     "review_id": m1["review_id"],
                     "local_preview_revision": m1["local_preview_revision"],
                     "content_digest": m1["content_digest"]
+                }
+            }
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        mcp_app_confirm["result"]["isError"], false,
+        "{mcp_app_confirm}"
+    );
+    assert_eq!(
+        mcp_app_confirm["result"]["structuredContent"]["confirmation_required"],
+        true
+    );
+    let confirm_tok = mcp_app_confirm["result"]["structuredContent"]["confirm_token"]
+        .as_str()
+        .expect("confirm_token")
+        .to_string();
+    let mcp_app = mcp
+        .handle_jsonrpc(json!({
+            "jsonrpc": "2.0",
+            "id": 91031,
+            "method": "tools/call",
+            "params": {
+                "name": "monarr_policy_sync",
+                "arguments": {
+                    "bundle_id": "trash-hd-bluray-web",
+                    "dry_run": false,
+                    "review_id": m1["review_id"],
+                    "local_preview_revision": m1["local_preview_revision"],
+                    "content_digest": m1["content_digest"],
+                    "confirm_token": confirm_tok
                 }
             }
         }))
@@ -10878,7 +10928,38 @@ custom_formats:
         }))
         .await
         .unwrap();
-    assert!(mcp_locked["error"].is_object() || mcp_locked["result"]["isError"] == true);
+    if mcp_locked["result"]["structuredContent"]["confirmation_required"] == true {
+        let tok = mcp_locked["result"]["structuredContent"]["confirm_token"]
+            .as_str()
+            .expect("locked confirm_token")
+            .to_string();
+        let mcp_locked_confirmed = mcp
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0",
+                "id": 91041,
+                "method": "tools/call",
+                "params": {
+                    "name": "monarr_policy_sync",
+                    "arguments": {
+                        "bundle_id": "trash-uhd-remux",
+                        "dry_run": false,
+                        "review_id": p5["review_id"],
+                        "local_preview_revision": p5["local_preview_revision"],
+                        "content_digest": p5["content_digest"],
+                        "confirm_token": tok
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert!(
+            mcp_locked_confirmed["error"].is_object()
+                || mcp_locked_confirmed["result"]["isError"] == true,
+            "locked MCP apply must fail even with confirm_token: {mcp_locked_confirmed}"
+        );
+    } else {
+        assert!(mcp_locked["error"].is_object() || mcp_locked["result"]["isError"] == true);
+    }
     assert!(rt
         .recyclarr
         .sync_bundle_scheduled("trash-uhd-remux", Some(false))

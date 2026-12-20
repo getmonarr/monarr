@@ -275,7 +275,6 @@ impl MonarrRuntime {
         include_sha256: bool,
     ) -> Result<Value> {
         self.gate(ModuleId::Integrity)?;
-        self.ensure_mutations_allowed("run_integrity_check").await?;
         #[cfg(feature = "plex")]
         if let Some(reason) = self.plex.should_defer_maintenance() {
             return Ok(json!({

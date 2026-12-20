@@ -2251,9 +2251,27 @@ mod tests {
             json!({"media":{"plex_refresh_url":"http://127.0.0.1:12345"}}),
         ] {
             let mut after = before.clone();
-            after.apply_json_patch(&patch).unwrap();
-            assert!(validate_config_patch_policy(&before, &after, &patch).is_err());
+            match after.apply_json_patch(&patch) {
+                Err(err) => assert!(matches!(err, MonarrError::Policy(_)), "got {err:?}"),
+                Ok(()) => assert!(validate_config_patch_policy(&before, &after, &patch).is_err()),
+            }
         }
+        let mut after_plex = before.clone();
+        after_plex.plex.url = Some("http://127.0.0.1:12345".into());
+        assert!(validate_config_patch_policy(
+            &before,
+            &after_plex,
+            &json!({"plex":{"url":"http://127.0.0.1:12345"}}),
+        )
+        .is_err());
+        let mut after_media = before.clone();
+        after_media.media.plex_refresh_url = Some("http://127.0.0.1:12345".into());
+        assert!(validate_config_patch_policy(
+            &before,
+            &after_media,
+            &json!({"media":{"plex_refresh_url":"http://127.0.0.1:12345"}}),
+        )
+        .is_err());
         let mut after = before.clone();
         after.plex.enabled = !before.plex.enabled;
         assert!(validate_config_patch_policy(&before, &after, &json!({})).is_ok());

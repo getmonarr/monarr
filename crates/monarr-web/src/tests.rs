@@ -12309,8 +12309,13 @@ async fn pwa_manifest_serves_without_auth_with_security_headers_and_html_link() 
             .await
             .unwrap();
         let html = String::from_utf8(bytes.to_vec()).unwrap();
+        let expected_manifest = if route == "/requests" {
+            r#"<link rel="manifest" href="/requests/manifest.webmanifest" />"#
+        } else {
+            r#"<link rel="manifest" href="/manifest.webmanifest" />"#
+        };
         assert!(
-            html.contains(r#"<link rel="manifest" href="/manifest.webmanifest" />"#),
+            html.contains(expected_manifest),
             "missing manifest link on {route}"
         );
     }

@@ -309,6 +309,30 @@ async fn recyclarr_seerr_maintainerr_dispatcharr_kometa_notifiarr_work() {
         updated_at: old_ts,
     };
     db.upsert_catalog_item(&locked_item).await.unwrap();
+    let locked_file = dir.path().join("Protected.Classic.1999.1080p.mkv");
+    std::fs::write(&locked_file, b"classic-video").unwrap();
+    let locked_meta = std::fs::metadata(&locked_file).unwrap();
+    #[cfg(unix)]
+    let (locked_dev, locked_ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (locked_meta.dev(), locked_meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (locked_dev, locked_ino) = (0u64, 0u64);
+    db.insert_media_file(&MediaFileEntry {
+        id: "mf-old-locked".into(),
+        catalog_item_id: locked_item.id.clone(),
+        path: locked_file,
+        size_bytes: locked_meta.len(),
+        dev: locked_dev,
+        ino: locked_ino,
+        quality_label: "1080p".into(),
+        score: 1500,
+        source_info_hash: Some("hnrhash".into()),
+        imported_at: old_ts,
+    })
+    .await
+    .unwrap();
     db.upsert_transfer_binding(&TransferBinding {
         id: "tb-hnr".into(),
         info_hash: "hnrhash".into(),
@@ -344,7 +368,7 @@ async fn recyclarr_seerr_maintainerr_dispatcharr_kometa_notifiarr_work() {
             id: "ch-101".into(),
             number: 101,
             name: "Monarr Cinema".into(),
-            source_url: "http://127.0.0.1:8787/media/stream/1".into(),
+            source_url: "http://stream.example.com/media/stream/1".into(),
             epg_id: Some("monarr.cinema".into()),
         })
         .await
@@ -829,6 +853,7 @@ async fn recyclarr_upstream_etag_304_diff_and_db_sync() {
             .with_conn(|conn| {
                 conn.execute_batch(
                     "CREATE TRIGGER w08_fail_mid_tx BEFORE INSERT ON kv_settings
+                     WHEN NEW.key != 'claim_revision_clock:v1'
                      BEGIN
                          SELECT RAISE(ABORT, 'injected mid-tx failure');
                      END;",
@@ -2021,16 +2046,20 @@ async fn maintainerr_rules_interrupted_multi_file_staging_survives_reopen() {
     assert_eq!(preview["restored"], 0);
     assert_eq!(db.get_kv(&key).await.unwrap().unwrap(), receipt);
     verify(2);
-    let checker = Arc::new(InterruptAfterFirstMove(
+    let first_restored = members[0].0.clone();
+    let restarted = restarted.with_safety_checker(Arc::new(InterruptAfterFirstMove(
         members[0].0.clone(),
         tokio::sync::Notify::new(),
-    ));
-    let restarted = restarted.with_safety_checker(checker.clone());
-    tokio::select! {
-        result = restarted.restore_recycled(operation,Some(false)) => panic!("expected interruption, got {result:?}"),
-        _ = checker.1.notified() => {},
-        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("first file was never restored"),
-    }
+    )));
+    // AS-57 exempts restore from HnR safety checks; interrupt between file 0 and file 1
+    // via stream-deferral gate once file 0 has returned to its original path.
+    restarted.set_stream_deferral_check(Arc::new(move || first_restored.exists()));
+    let interrupted = restarted.restore_recycled(operation, Some(false)).await;
+    assert!(
+        interrupted.is_err(),
+        "expected interruption after first restored file, got {interrupted:?}"
+    );
+    restarted.set_stream_deferral_check(Arc::new(|| false));
     drop(restarted);
     drop(db);
     let db = Database::open(&dir.path().join("maintainerr_test.db")).unwrap();
@@ -2398,7 +2427,11 @@ async fn maintainerr_rules_restore_requires_exact_live_ownership() {
         .is_err());
     cfg.dry_run = true;
     engine.update_config(cfg.clone());
-    assert_eq!(restore().await.unwrap()["dry_run"], true);
+    // Default (None) still honors dry-run; AS-57 exempts explicit Some(false) from cfg.dry_run lockout.
+    assert_eq!(
+        engine.restore_recycled(operation, None).await.unwrap()["dry_run"],
+        true
+    );
     cfg.dry_run = false;
     engine.update_config(cfg);
     engine.set_mutation_lock_check(std::sync::Arc::new(|| true));
@@ -2757,6 +2790,20 @@ printf '%s\n' '{"streams":[{"codec_type":"video","codec_name":"hevc","width":320
         db_jobs.iter().find(|r| r.id == hl_job.id).unwrap().status,
         "dry_run"
     );
+
+    // cfg.dry_run = true acts as a master safety lock even if caller passes Some(false).
+    let locked_out = tdarr
+        .execute_transcode_job(&hl_job, Some(&stub_ffmpeg), Some(false))
+        .await
+        .unwrap();
+    assert!(locked_out.dry_run);
+    assert!(!locked_out.executed);
+    tdarr.update_cfg(TranscodeModuleConfig {
+        dry_run: false,
+        target_codec: "hevc".into(),
+        copy_on_write_on_hardlink: true,
+        respect_hnr_lock: true,
+    });
 
     // Live CoW transcode creates `<stem>.transcoded.<ext>` on a new inode and keeps original seed intact.
     let cow_out = tdarr

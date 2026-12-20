@@ -1912,7 +1912,17 @@ async fn torrent_verified_pack_mirrored_hash_paused_sibling_and_obsolete_attempt
         .map_err(|e| e.into_inner())?;
     db.accept_torrent(&gen1_attempt.job_id, &gen1_info).await?;
 
-    let mirror_info = router
+    // CLI-04: router unconditionally refuses duplicate infohash across clients.
+    assert!(router
+        .add_bound_transfer(add_bound(
+            "tx-mirror",
+            PACK_HASH,
+            &mirror_attempt.marker(),
+            &dl_mirror,
+        ))
+        .await
+        .is_err());
+    let mirror_info = mirror_backend
         .add_bound_transfer(add_bound(
             "tx-mirror",
             PACK_HASH,
@@ -2017,7 +2027,16 @@ async fn torrent_verified_pack_mirrored_hash_paused_sibling_and_obsolete_attempt
         t.upload_ratio = 3.0;
         t.seconds_seeding = 14400;
     }
-    let gen2_info = router
+    assert!(router
+        .add_bound_transfer(add_bound(
+            "tx-primary",
+            PACK_HASH,
+            &gen2_attempt.marker(),
+            &dl_primary,
+        ))
+        .await
+        .is_err());
+    let gen2_info = primary_backend
         .add_bound_transfer(add_bound(
             "tx-primary",
             PACK_HASH,

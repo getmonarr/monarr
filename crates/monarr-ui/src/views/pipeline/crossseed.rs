@@ -57,7 +57,7 @@ pub(super) fn watch(
         ticks.update(|t| *t = t.wrapping_add(1));
         if busy.get_untracked()
             || status.with_untracked(running)
-            || ticks.get_untracked() % 6 == 0
+            || ticks.get_untracked().is_multiple_of(6)
             || app.danger_confirm.get_untracked().is_some()
         {
             poll();

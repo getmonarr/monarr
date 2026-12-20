@@ -2723,6 +2723,7 @@ impl MediaManager {
                 .await
             {
                 Ok(n) => n,
+                Err(e @ MonarrError::Policy(_)) => return Err(e),
                 Err(e) => {
                     skipped.push(json!({
                         "media_file_id": mf_id,
