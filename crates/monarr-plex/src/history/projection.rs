@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const KV_SCOPED_PROJECTION_PREFIX: &str = "plex.history_projection.v1.";
 const KV_SCOPED_PROJECTION_ACCOUNTS_PREFIX: &str = "plex.history_projection_accounts.v1.";
+const MAX_PROJECTED_EVENTS_PER_ACCOUNT: usize = 10_000;
 const KV_SELECT_SQL: &str = "SELECT value_json FROM kv_settings WHERE key = ?1";
 const KV_UPSERT_SQL: &str =
     "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
@@ -211,6 +212,8 @@ fn upsert_account_projection_tx(
         },
     };
 
+    let mut changed = false;
+    let mut cap_exceeded = state.events.len() > MAX_PROJECTED_EVENTS_PER_ACCOUNT;
     for ev in ingested_events {
         let normalized_account = ev.account_id.trim();
         let normalized_section = ev.section_key.trim();
@@ -220,42 +223,102 @@ fn upsert_account_projection_tx(
         {
             continue;
         }
-        state
-            .events
-            .entry(ev.dedup_key.clone())
-            .or_insert_with(|| StoredProjectedEvent {
+        if state.events.contains_key(&ev.dedup_key) {
+            continue;
+        }
+        if state.events.len() >= MAX_PROJECTED_EVENTS_PER_ACCOUNT {
+            cap_exceeded = true;
+            continue;
+        }
+        state.events.insert(
+            ev.dedup_key.clone(),
+            StoredProjectedEvent {
                 rating_key: ev.rating_key.clone(),
                 section_key: normalized_section.to_string(),
                 catalog_item_id: ev.catalog_item_id.clone(),
                 title: ev.title.clone(),
                 account_id: normalized_account.to_string(),
                 viewed_at_epoch: ev.viewed_at_epoch,
-            });
+            },
+        );
+        changed = true;
     }
 
-    state.completeness = if complete {
+    let next_completeness = if complete && !cap_exceeded {
         HistoryCompleteness::Complete
     } else {
         HistoryCompleteness::Unknown
     };
+    if state.completeness != next_completeness {
+        state.completeness = next_completeness;
+        changed = true;
+    }
     if let Some(wm) = watermark_epoch {
-        state.watermark_epoch = Some(state.watermark_epoch.map_or(wm, |prev| prev.max(wm)));
+        let next_wm = Some(state.watermark_epoch.map_or(wm, |prev| prev.max(wm)));
+        if state.watermark_epoch != next_wm {
+            state.watermark_epoch = next_wm;
+            changed = true;
+        }
     }
     for (sec, wm) in per_library_watermarks {
         let normalized_section = sec.trim();
         if normalized_section.is_empty() {
             continue;
         }
-        state
+        let next_sec_wm = state
             .per_library_watermarks
-            .entry(normalized_section.to_string())
-            .and_modify(|prev| *prev = (*prev).max(*wm))
-            .or_insert(*wm);
+            .get(normalized_section)
+            .map_or(*wm, |prev| (*prev).max(*wm));
+        if state.per_library_watermarks.get(normalized_section) != Some(&next_sec_wm) {
+            state
+                .per_library_watermarks
+                .insert(normalized_section.to_string(), next_sec_wm);
+            changed = true;
+        }
     }
 
+    if !changed {
+        return Ok(());
+    }
     let val = serde_json::to_string(&state)
         .map_err(|e| MonarrError::Parse(format!("failed to serialize history projection: {e}")))?;
     set_kv_tx(tx, &key, &val, updated_at)
+}
+
+fn ensure_tracked_accounts_tx(
+    tx: &Transaction<'_>,
+    server_scope: &str,
+    server_scope_fp: &str,
+    add_accounts: impl IntoIterator<Item = String>,
+    updated_at: &str,
+) -> Result<ServerProjectionAccounts> {
+    let accounts_key = projection_accounts_kv_key(server_scope);
+    let mut tracked = match get_kv_tx(tx, &accounts_key)? {
+        Some(raw) => {
+            let parsed: ServerProjectionAccounts = serde_json::from_str(&raw).map_err(|e| {
+                MonarrError::Parse(format!("invalid persisted projection account index: {e}"))
+            })?;
+            if parsed.server_scope_fp != server_scope_fp {
+                return Err(MonarrError::Policy(
+                    "projection account index scope mismatch".into(),
+                ));
+            }
+            parsed
+        }
+        None => ServerProjectionAccounts {
+            server_scope_fp: server_scope_fp.to_string(),
+            accounts: BTreeSet::new(),
+        },
+    };
+    let prev_len = tracked.accounts.len();
+    tracked.accounts.extend(add_accounts);
+    if tracked.accounts.len() != prev_len {
+        let val = serde_json::to_string(&tracked).map_err(|e| {
+            MonarrError::Parse(format!("failed to serialize projection account index: {e}"))
+        })?;
+        set_kv_tx(tx, &accounts_key, &val, updated_at)?;
+    }
+    Ok(tracked)
 }
 
 pub(crate) fn record_sync_projection_tx(
@@ -277,6 +340,13 @@ pub(crate) fn record_sync_projection_tx(
     let server_scope_fp = sha256_hex(clean_server.as_bytes());
 
     if let Some(clean_account) = clean_account {
+        let _ = ensure_tracked_accounts_tx(
+            tx,
+            clean_server,
+            &server_scope_fp,
+            std::iter::once(clean_account.to_string()),
+            &updated_at,
+        )?;
         let scoped_events: Vec<&ProjectionIngestEvent> = ingested_events
             .iter()
             .filter(|ev| ev.account_id.trim() == clean_account)
@@ -307,33 +377,13 @@ pub(crate) fn record_sync_projection_tx(
             .push(ev);
     }
 
-    let accounts_key = projection_accounts_kv_key(clean_server);
-    let mut tracked = match get_kv_tx(tx, &accounts_key)? {
-        Some(raw) => {
-            let parsed: ServerProjectionAccounts = serde_json::from_str(&raw).map_err(|e| {
-                MonarrError::Parse(format!("invalid persisted projection account index: {e}"))
-            })?;
-            if parsed.server_scope_fp != server_scope_fp {
-                return Err(MonarrError::Policy(
-                    "projection account index scope mismatch".into(),
-                ));
-            }
-            parsed
-        }
-        None => ServerProjectionAccounts {
-            server_scope_fp: server_scope_fp.clone(),
-            accounts: BTreeSet::new(),
-        },
-    };
-
-    let prev_len = tracked.accounts.len();
-    tracked.accounts.extend(by_account.keys().cloned());
-    if tracked.accounts.len() != prev_len {
-        let val = serde_json::to_string(&tracked).map_err(|e| {
-            MonarrError::Parse(format!("failed to serialize projection account index: {e}"))
-        })?;
-        set_kv_tx(tx, &accounts_key, &val, &updated_at)?;
-    }
+    let tracked = ensure_tracked_accounts_tx(
+        tx,
+        clean_server,
+        &server_scope_fp,
+        by_account.keys().cloned(),
+        &updated_at,
+    )?;
 
     for account in &tracked.accounts {
         let acct_events = by_account.get(account).map(Vec::as_slice).unwrap_or(&[]);
@@ -2573,5 +2623,83 @@ mod tests {
         .unwrap();
         assert_eq!(proj_2.observed_count, 1);
         assert_eq!(proj_2.watermark_epoch, Some(BASE_TS + 20));
+    }
+
+    #[tokio::test]
+    async fn scoped_sync_registers_account_and_caps_projected_events() {
+        let db = Database::open_in_memory().unwrap();
+        let scope = "machine:cap-srv";
+        record_sync_projection(
+            &db,
+            scope,
+            Some("acct-scoped"),
+            true,
+            Some(BASE_TS + 1),
+            &[ProjectionIngestEvent {
+                dedup_key: "k-init".into(),
+                rating_key: "1".into(),
+                section_key: "1".into(),
+                catalog_item_id: "cat-1".into(),
+                title: "Init".into(),
+                account_id: "acct-scoped".into(),
+                viewed_at_epoch: BASE_TS + 1,
+            }],
+        )
+        .await
+        .unwrap();
+
+        let accounts_raw = db
+            .get_kv(&projection_accounts_kv_key(scope))
+            .await
+            .unwrap()
+            .expect("scoped sync must register account in ServerProjectionAccounts");
+        let tracked: ServerProjectionAccounts = serde_json::from_value(accounts_raw).unwrap();
+        assert!(tracked.accounts.contains("acct-scoped"));
+
+        // Over-cap ingest bounds stored events and drops completeness to Unknown.
+        let batch: Vec<ProjectionIngestEvent> = (0..(MAX_PROJECTED_EVENTS_PER_ACCOUNT + 5))
+            .map(|i| ProjectionIngestEvent {
+                dedup_key: format!("cap-{i}"),
+                rating_key: "1".into(),
+                section_key: "1".into(),
+                catalog_item_id: "cat-1".into(),
+                title: "T".into(),
+                account_id: "acct-cap".into(),
+                viewed_at_epoch: BASE_TS + i as i64,
+            })
+            .collect();
+        record_sync_projection(
+            &db,
+            scope,
+            Some("acct-cap"),
+            true,
+            Some(BASE_TS + MAX_PROJECTED_EVENTS_PER_ACCOUNT as i64),
+            &batch,
+        )
+        .await
+        .unwrap();
+        let p = HistoryPrincipal {
+            principal_id: "u".into(),
+            server_scope: scope.into(),
+            allowed_libraries: vec!["1".into()],
+            account_scope: "acct-cap".into(),
+            allow_titles: false,
+        };
+        let agg = read_history_aggregate(
+            &db,
+            &p,
+            &HistoryProjectionQuery {
+                target_principal_id: "u".into(),
+                server_scope: scope.into(),
+                section_key: None,
+                account_scope: "acct-cap".into(),
+                include_titles: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(agg.observed_count, MAX_PROJECTED_EVENTS_PER_ACCOUNT);
+        assert_eq!(agg.completeness, HistoryCompleteness::Unknown);
+        assert_eq!(agg.total_count, None);
     }
 }

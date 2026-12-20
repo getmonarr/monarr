@@ -11,16 +11,19 @@ use quick_xml::Reader as XmlReader;
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tracing::warn;
 
 pub const PLEX_COLLECTION_PAGE_SIZE: usize = 200;
 pub const PLEX_COLLECTION_BATCH_SIZE: usize = 50;
+pub const PLEX_MAX_PAGES: usize = 500;
 pub const OVERLAY_SOURCE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const PLEX_ERROR_SNIPPET_MAX_BYTES: usize = 64 * 1024;
 const PLEX_SMALL_RESPONSE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const PLEX_PAGE_JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PLEX_DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
+const PLEX_HEAVY_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn read_bounded_text(resp: Response, max_bytes: usize) -> Result<String> {
     let bytes = read_bounded_bytes(resp, max_bytes).await?;
@@ -69,6 +72,7 @@ pub struct PlexMediaItem {
 #[derive(Debug, Clone)]
 pub struct PlexPage<T> {
     pub total_size: usize,
+    pub raw_count: usize,
     pub items: Vec<T>,
 }
 
@@ -202,6 +206,16 @@ impl PlexClient {
                 "plex.url must use http:// or https:// with a valid host".into(),
             ));
         }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(MonarrError::Config(
+                "plex.url must not contain embedded credentials, query parameters, or fragments"
+                    .into(),
+            ));
+        }
 
         let pool = HttpClientPool::shared();
         let http = pool.no_redirect_lan_safe().clone();
@@ -245,12 +259,21 @@ impl PlexClient {
         extra_headers: &[(&str, String)],
         body: Option<(Vec<u8>, &str)>,
     ) -> Result<Response> {
+        self.send_method_with_timeout(method, path, extra_headers, body, PLEX_DEFAULT_TIMEOUT)
+            .await
+    }
+
+    pub(super) async fn send_method_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        extra_headers: &[(&str, String)],
+        body: Option<(Vec<u8>, &str)>,
+        timeout: Duration,
+    ) -> Result<Response> {
         let url = format!("{}{}", self.base_url, path);
-        let mut req = self.apply_plex_headers(
-            self.http
-                .request(method.clone(), &url)
-                .timeout(Duration::from_secs(8)),
-        );
+        let mut req =
+            self.apply_plex_headers(self.http.request(method.clone(), &url).timeout(timeout));
         for (k, v) in extra_headers {
             req = req.header(*k, v);
         }
@@ -262,7 +285,7 @@ impl PlexClient {
                 "plex {} '{}' failed: {}",
                 method,
                 self.safe_endpoint_for_log(path),
-                redact_error(&e)
+                redact_error(&e.without_url())
             ))
         })?;
         let status = resp.status();
@@ -311,6 +334,15 @@ impl PlexClient {
 
     async fn send_checked(&self, path: &str, extra_headers: &[(&str, String)]) -> Result<Response> {
         self.send_method(Method::GET, path, extra_headers, None)
+            .await
+    }
+
+    async fn send_checked_heavy(
+        &self,
+        path: &str,
+        extra_headers: &[(&str, String)],
+    ) -> Result<Response> {
+        self.send_method_with_timeout(Method::GET, path, extra_headers, None, PLEX_HEAVY_TIMEOUT)
             .await
     }
 
@@ -421,7 +453,7 @@ impl PlexClient {
         let encoded_sec = utf8_percent_encode(section_key, NON_ALPHANUMERIC).to_string();
         let path = format!("/library/sections/{encoded_sec}/all?includeGuids=1");
         let resp = self
-            .send_checked(
+            .send_checked_heavy(
                 &path,
                 &[
                     ("X-Plex-Container-Start", start.to_string()),
@@ -441,12 +473,17 @@ impl PlexClient {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let raw_count = meta.len();
 
         let items = meta
             .iter()
             .filter_map(|m| parse_metadata_item(m, section_key))
             .collect();
-        Ok(PlexPage { total_size, items })
+        Ok(PlexPage {
+            total_size,
+            raw_count,
+            items,
+        })
     }
 
     pub async fn refresh_section_path(
@@ -464,6 +501,41 @@ impl PlexClient {
         };
         let resp = self.send_checked(&path, &[]).await?;
         Ok(resp.status().as_u16())
+    }
+
+    /// Fetch Plex account ID -> display name mappings (`GET /accounts`).
+    pub async fn list_accounts(&self) -> Result<HashMap<String, String>> {
+        let resp = self.send_checked("/accounts", &[]).await?;
+        let val: Value = read_bounded_json(resp, PLEX_SMALL_RESPONSE_MAX_BYTES).await?;
+        let accounts = val
+            .pointer("/MediaContainer/Account")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut map = HashMap::with_capacity(accounts.len());
+        for acct in accounts {
+            let Some(id) = acct.get("id").and_then(|v| {
+                v.as_u64().map(|n| n.to_string()).or_else(|| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            }) else {
+                continue;
+            };
+            let name = acct
+                .get("name")
+                .or_else(|| acct.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            if let Some(n) = name {
+                map.insert(id, n);
+            }
+        }
+        Ok(map)
     }
 
     pub async fn sessions(
@@ -503,7 +575,7 @@ impl PlexClient {
             None => "/status/sessions/history/all?sort=viewedAt:asc".to_string(),
         };
         let resp = self
-            .send_checked(
+            .send_checked_heavy(
                 &path,
                 &[
                     ("X-Plex-Container-Start", start.to_string()),
@@ -530,22 +602,43 @@ impl PlexClient {
         width: u32,
         height: u32,
     ) -> Result<(Vec<u8>, String)> {
+        let is_artwork_endpoint = match thumb_path.split('/').skip(1).collect::<Vec<_>>().as_slice()
+        {
+            ["library", "metadata", _, kind, ..] => matches!(
+                *kind,
+                "thumb"
+                    | "art"
+                    | "banner"
+                    | "composite"
+                    | "poster"
+                    | "squareArt"
+                    | "clearLogo"
+                    | "theme"
+            ),
+            ["library", "sections", _, kind, ..] => {
+                matches!(*kind, "thumb" | "art" | "banner" | "composite")
+            }
+            [":", "resources", _, ..] => true,
+            _ => false,
+        };
         if !thumb_path.starts_with('/')
             || thumb_path.starts_with("//")
-            || thumb_path.contains(['?', '#', '\r', '\n', '\0', '\\'])
+            || thumb_path.contains(['%', '?', '#', '\r', '\n', '\0', '\\'])
             || thumb_path
                 .split('/')
-                .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("%2e%2e"))
+                .skip(1)
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+            || !is_artwork_endpoint
         {
             return Err(MonarrError::Parse(
-                "invalid plex thumb path (must be clean server-relative path)".into(),
+                "invalid plex thumb path (must be clean server-relative artwork path)".into(),
             ));
         }
         let enc_thumb = utf8_percent_encode(thumb_path, NON_ALPHANUMERIC).to_string();
         let path = format!(
             "/photo/:/transcode?width={width}&height={height}&minSize=1&upscale=0&url={enc_thumb}"
         );
-        let mut resp = self.send_checked(&path, &[]).await?;
+        let mut resp = self.send_checked_heavy(&path, &[]).await?;
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -579,7 +672,7 @@ impl PlexClient {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| MonarrError::Network(e.to_string()))?
+            .map_err(|e| MonarrError::Network(redact_error(&e.without_url())))?
         {
             if bytes.len().saturating_add(chunk.len()) > MAX_ARTWORK_BYTES {
                 return Err(MonarrError::Parse(
@@ -625,10 +718,10 @@ impl PlexClient {
         let enc_sec = utf8_percent_encode(section_key, NON_ALPHANUMERIC).to_string();
         let mut out = Vec::new();
         let mut start = 0usize;
-        loop {
+        for page_idx in 0..PLEX_MAX_PAGES {
             let path = format!("/library/sections/{enc_sec}/collections");
             let resp = self
-                .send_checked(
+                .send_checked_heavy(
                     &path,
                     &[
                         ("X-Plex-Container-Start", start.to_string()),
@@ -652,7 +745,7 @@ impl PlexClient {
                 .cloned()
                 .unwrap_or_default();
             if meta.is_empty() {
-                break;
+                return Ok(out);
             }
             let page_len = meta.len();
             for m in &meta {
@@ -660,9 +753,14 @@ impl PlexClient {
                     out.push(info);
                 }
             }
-            start += page_len;
+            start = start.saturating_add(page_len);
             if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
-                break;
+                return Ok(out);
+            }
+            if page_idx + 1 == PLEX_MAX_PAGES {
+                return Err(MonarrError::Policy(
+                    "plex list_collections exceeded maximum page limit".into(),
+                ));
             }
         }
         Ok(out)
@@ -672,11 +770,12 @@ impl PlexClient {
     pub async fn collection_items(&self, collection_rating_key: &str) -> Result<Vec<String>> {
         let enc_col = utf8_percent_encode(collection_rating_key, NON_ALPHANUMERIC).to_string();
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         let mut start = 0usize;
-        loop {
+        for page_idx in 0..PLEX_MAX_PAGES {
             let path = format!("/library/collections/{enc_col}/children");
             let resp = self
-                .send_checked(
+                .send_checked_heavy(
                     &path,
                     &[
                         ("X-Plex-Container-Start", start.to_string()),
@@ -700,19 +799,24 @@ impl PlexClient {
                 .cloned()
                 .unwrap_or_default();
             if meta.is_empty() {
-                break;
+                return Ok(out);
             }
             let page_len = meta.len();
             for m in &meta {
                 if let Some(rk) = json_rating_key(m) {
-                    if !out.contains(&rk) {
+                    if seen.insert(rk.clone()) {
                         out.push(rk);
                     }
                 }
             }
-            start += page_len;
+            start = start.saturating_add(page_len);
             if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
-                break;
+                return Ok(out);
+            }
+            if page_idx + 1 == PLEX_MAX_PAGES {
+                return Err(MonarrError::Policy(
+                    "plex collection_items exceeded maximum page limit".into(),
+                ));
             }
         }
         Ok(out)
@@ -727,9 +831,17 @@ impl PlexClient {
         title: &str,
         initial_rating_keys: &[String],
     ) -> Result<PlexCollectionInfo> {
+        let mut seen = HashSet::with_capacity(initial_rating_keys.len());
+        let mut clean_keys = Vec::with_capacity(initial_rating_keys.len());
+        for rk in initial_rating_keys {
+            let trimmed = rk.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                clean_keys.push(trimmed.to_string());
+            }
+        }
         let enc_title = utf8_percent_encode(title, NON_ALPHANUMERIC).to_string();
         let enc_sec = utf8_percent_encode(section_key, NON_ALPHANUMERIC).to_string();
-        let mut chunks = initial_rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE);
+        let mut chunks = clean_keys.chunks(PLEX_COLLECTION_BATCH_SIZE);
         let first_batch = chunks.next().unwrap_or(&[]);
         let mut path = format!(
             "/library/collections?type={plex_type}&title={enc_title}&smart=0&sectionId={enc_sec}"
@@ -747,11 +859,18 @@ impl PlexClient {
             .ok_or_else(|| {
                 MonarrError::Parse("create_collection response missing Metadata[0]".into())
             })?;
+        let mut actual_count = first_batch.len() as u64;
         for batch in chunks {
-            self.add_items_to_collection(machine_id, &info.rating_key, batch)
-                .await?;
+            actual_count = actual_count.saturating_add(
+                self.add_items_to_collection(machine_id, &info.rating_key, batch)
+                    .await? as u64,
+            );
         }
-        info.child_count = initial_rating_keys.len() as u64;
+        info.child_count = if info.child_count > 0 && actual_count == clean_keys.len() as u64 {
+            info.child_count
+        } else {
+            actual_count
+        };
         Ok(info)
     }
 
@@ -1016,9 +1135,9 @@ impl PlexClient {
     pub async fn list_playlists(&self) -> Result<Vec<PlexPlaylistInfo>> {
         let mut out = Vec::new();
         let mut start = 0usize;
-        loop {
+        for page_idx in 0..PLEX_MAX_PAGES {
             let resp = self
-                .send_checked(
+                .send_checked_heavy(
                     "/playlists",
                     &[
                         ("X-Plex-Container-Start", start.to_string()),
@@ -1042,7 +1161,7 @@ impl PlexClient {
                 .cloned()
                 .unwrap_or_default();
             if meta.is_empty() {
-                break;
+                return Ok(out);
             }
             let page_len = meta.len();
             for m in &meta {
@@ -1050,9 +1169,14 @@ impl PlexClient {
                     out.push(info);
                 }
             }
-            start += page_len;
+            start = start.saturating_add(page_len);
             if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
-                break;
+                return Ok(out);
+            }
+            if page_idx + 1 == PLEX_MAX_PAGES {
+                return Err(MonarrError::Policy(
+                    "plex list_playlists exceeded maximum page limit".into(),
+                ));
             }
         }
         Ok(out)
@@ -1062,11 +1186,12 @@ impl PlexClient {
     pub async fn playlist_items(&self, playlist_rating_key: &str) -> Result<Vec<String>> {
         let enc_pl = utf8_percent_encode(playlist_rating_key, NON_ALPHANUMERIC).to_string();
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         let mut start = 0usize;
-        loop {
+        for page_idx in 0..PLEX_MAX_PAGES {
             let path = format!("/playlists/{enc_pl}/items");
             let resp = self
-                .send_checked(
+                .send_checked_heavy(
                     &path,
                     &[
                         ("X-Plex-Container-Start", start.to_string()),
@@ -1090,19 +1215,24 @@ impl PlexClient {
                 .cloned()
                 .unwrap_or_default();
             if meta.is_empty() {
-                break;
+                return Ok(out);
             }
             let page_len = meta.len();
             for m in &meta {
                 if let Some(rk) = json_rating_key(m) {
-                    if !out.contains(&rk) {
+                    if seen.insert(rk.clone()) {
                         out.push(rk);
                     }
                 }
             }
-            start += page_len;
+            start = start.saturating_add(page_len);
             if page_len < PLEX_COLLECTION_PAGE_SIZE || (total_size > 0 && start >= total_size) {
-                break;
+                return Ok(out);
+            }
+            if page_idx + 1 == PLEX_MAX_PAGES {
+                return Err(MonarrError::Policy(
+                    "plex playlist_items exceeded maximum page limit".into(),
+                ));
             }
         }
         Ok(out)
@@ -1116,9 +1246,17 @@ impl PlexClient {
         playlist_type: &str,
         initial_rating_keys: &[String],
     ) -> Result<PlexPlaylistInfo> {
+        let mut seen = HashSet::with_capacity(initial_rating_keys.len());
+        let mut clean_keys = Vec::with_capacity(initial_rating_keys.len());
+        for rk in initial_rating_keys {
+            let trimmed = rk.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed) {
+                clean_keys.push(trimmed.to_string());
+            }
+        }
         let enc_title = utf8_percent_encode(title, NON_ALPHANUMERIC).to_string();
         let enc_type = utf8_percent_encode(playlist_type, NON_ALPHANUMERIC).to_string();
-        let mut chunks = initial_rating_keys.chunks(PLEX_COLLECTION_BATCH_SIZE);
+        let mut chunks = clean_keys.chunks(PLEX_COLLECTION_BATCH_SIZE);
         let first_batch = chunks.next().unwrap_or(&[]);
         let mut path = format!("/playlists?type={enc_type}&title={enc_title}&smart=0");
         if !first_batch.is_empty() {
@@ -1134,11 +1272,18 @@ impl PlexClient {
             .ok_or_else(|| {
                 MonarrError::Parse("create_playlist response missing Metadata[0]".into())
             })?;
+        let mut actual_count = first_batch.len() as u64;
         for batch in chunks {
-            self.add_items_to_playlist(machine_id, &info.rating_key, batch)
-                .await?;
+            actual_count = actual_count.saturating_add(
+                self.add_items_to_playlist(machine_id, &info.rating_key, batch)
+                    .await? as u64,
+            );
         }
-        info.leaf_count = initial_rating_keys.len() as u64;
+        info.leaf_count = if info.leaf_count > 0 && actual_count == clean_keys.len() as u64 {
+            info.leaf_count
+        } else {
+            actual_count
+        };
         Ok(info)
     }
 
@@ -1350,15 +1495,17 @@ impl PlexClient {
         let detected_ct = validate_image_magic(&bytes).ok_or_else(|| {
             MonarrError::Parse("poster upload payload failed image magic check".into())
         })?;
-        let eff_ct = if content_type.trim().is_empty() {
-            detected_ct
-        } else {
-            content_type.trim()
-        };
+        let _ = content_type;
         let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
         let upload_path = format!("/library/metadata/{enc_rk}/posters");
-        self.send_method(Method::POST, &upload_path, &[], Some((bytes, eff_ct)))
-            .await?;
+        self.send_method_with_timeout(
+            Method::POST,
+            &upload_path,
+            &[],
+            Some((bytes, detected_ct)),
+            PLEX_HEAVY_TIMEOUT,
+        )
+        .await?;
 
         let thumb_query = format!("/library/metadata/{enc_rk}?includeFields=thumb");
         match self.send_checked(&thumb_query, &[]).await {
@@ -1393,8 +1540,37 @@ impl PlexClient {
 
     /// Select an existing poster key/URL for a Plex item (`PUT /library/metadata/{rk}/poster`).
     pub async fn select_poster(&self, rating_key: &str, poster_url: &str) -> Result<()> {
+        let trimmed = poster_url.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            return Err(MonarrError::Policy("invalid plex poster_url".into()));
+        }
+        if trimmed.starts_with('/') {
+            if trimmed.starts_with("//")
+                || trimmed.contains(['%', '?', '#', '\\'])
+                || trimmed
+                    .split('/')
+                    .skip(1)
+                    .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+                || !trimmed.starts_with("/library/")
+            {
+                return Err(MonarrError::Policy(
+                    "invalid server-relative plex poster_url".into(),
+                ));
+            }
+        } else {
+            let parsed = validate_http_url_with_policy(trimmed, IpScopePolicy::PublicOnly)
+                .map_err(|e| MonarrError::Policy(format!("unsafe plex poster_url: {e}")))?;
+            if !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(MonarrError::Policy(
+                    "plex poster_url must not contain credentials or fragment".into(),
+                ));
+            }
+        }
         let enc_rk = utf8_percent_encode(rating_key, NON_ALPHANUMERIC).to_string();
-        let enc_url = utf8_percent_encode(poster_url, NON_ALPHANUMERIC).to_string();
+        let enc_url = utf8_percent_encode(trimmed, NON_ALPHANUMERIC).to_string();
         let path = format!("/library/metadata/{enc_rk}/poster?url={enc_url}");
         self.send_method(Method::PUT, &path, &[], None).await?;
         Ok(())
@@ -1411,10 +1587,12 @@ impl PlexClient {
             .header("X-Plex-Client-Identifier", &self.client_id)
             .header("X-Plex-Platform", "Rust")
             .header("X-Plex-Token", self.token.expose_secret());
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| MonarrError::Network(format!("plex SSE connect failed: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            MonarrError::Network(format!(
+                "plex SSE connect failed: {}",
+                redact_error(&e.without_url())
+            ))
+        })?;
         let status = resp.status();
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             return Err(MonarrError::Policy(format!(
@@ -1560,18 +1738,15 @@ fn epoch_to_utc(v: Option<&Value>) -> Option<DateTime<Utc>> {
 }
 
 fn parse_metadata_item(m: &Value, section_key: &str) -> Option<PlexMediaItem> {
-    let rating_key = m.get("ratingKey").and_then(Value::as_str)?.to_string();
+    let rating_key = json_rating_key(m)?;
     let title = m.get("title").and_then(Value::as_str)?.to_string();
     let item_type = m
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
-    let parent_rating_key = m
-        .get("parentRatingKey")
-        .or_else(|| m.get("grandparentRatingKey"))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let parent_rating_key =
+        json_key_field(m, "parentRatingKey").or_else(|| json_key_field(m, "grandparentRatingKey"));
     let year = m
         .get("year")
         .and_then(Value::as_u64)
@@ -1651,16 +1826,8 @@ fn mask_user_label(name: &str, mask: bool) -> String {
 }
 
 fn parse_session_item(m: &Value, mask_usernames: bool, include_ips: bool) -> PlexSessionSummary {
-    let rating_key = m
-        .get("ratingKey")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let session_key = m
-        .get("sessionKey")
-        .and_then(Value::as_str)
-        .unwrap_or(&rating_key)
-        .to_string();
+    let rating_key = json_rating_key(m).unwrap_or_default();
+    let session_key = json_key_field(m, "sessionKey").unwrap_or_else(|| rating_key.clone());
     let raw_user = m
         .pointer("/User/title")
         .and_then(Value::as_str)
@@ -1692,11 +1859,23 @@ fn parse_session_item(m: &Value, mask_usernames: bool, include_ips: bool) -> Ple
     let media_decision = m
         .pointer("/Media/0/Part/0/decision")
         .and_then(Value::as_str);
+    let ts_is_copy_only = ts_session.is_some_and(|ts| {
+        let v = ts.get("videoDecision").and_then(Value::as_str);
+        let a = ts.get("audioDecision").and_then(Value::as_str);
+        if v.is_none() && a.is_none() {
+            return false;
+        }
+        let ok_copy = |d: Option<&str>| {
+            d.is_none_or(|s| s.eq_ignore_ascii_case("copy") || s.eq_ignore_ascii_case("directplay"))
+        };
+        ok_copy(v) && ok_copy(a)
+    });
+    let ts_is_transcode = ts_session.is_some() && !ts_is_copy_only;
     let is_transcode =
-        ts_session.is_some() || media_decision.is_some_and(|d| d.eq_ignore_ascii_case("transcode"));
+        ts_is_transcode || media_decision.is_some_and(|d| d.eq_ignore_ascii_case("transcode"));
     let decision = if is_transcode {
         "Transcode".to_string()
-    } else if media_decision.is_some_and(|d| d.eq_ignore_ascii_case("copy")) {
+    } else if ts_is_copy_only || media_decision.is_some_and(|d| d.eq_ignore_ascii_case("copy")) {
         "Direct Stream".to_string()
     } else {
         "Direct Play".to_string()
@@ -1734,11 +1913,8 @@ fn parse_session_item(m: &Value, mask_usernames: bool, include_ips: bool) -> Ple
     PlexSessionSummary {
         session_key,
         rating_key,
-        parent_rating_key: m
-            .get("grandparentRatingKey")
-            .or_else(|| m.get("parentRatingKey"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        parent_rating_key: json_key_field(m, "grandparentRatingKey")
+            .or_else(|| json_key_field(m, "parentRatingKey")),
         title: m
             .get("title")
             .and_then(Value::as_str)
@@ -1779,28 +1955,20 @@ fn parse_session_item(m: &Value, mask_usernames: bool, include_ips: bool) -> Ple
 }
 
 fn parse_history_item(m: &Value) -> Option<PlexHistoryItem> {
-    let rating_key = m.get("ratingKey").and_then(Value::as_str)?.to_string();
+    let rating_key = json_rating_key(m)?;
     let viewed_at = epoch_to_utc(m.get("viewedAt"))?;
-    let account_id = m
-        .get("accountID")
-        .and_then(|v| {
-            v.as_u64()
-                .map(|n| n.to_string())
-                .or_else(|| v.as_str().map(ToOwned::to_owned))
-        })
-        .unwrap_or_else(|| "0".to_string());
+    let account_id = json_key_field(m, "accountID").unwrap_or_else(|| "0".to_string());
     let account_name = m
         .get("account")
         .and_then(Value::as_str)
-        .unwrap_or("Plex User")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("")
         .to_string();
     Some(PlexHistoryItem {
         rating_key,
-        parent_rating_key: m
-            .get("grandparentRatingKey")
-            .or_else(|| m.get("parentRatingKey"))
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        parent_rating_key: json_key_field(m, "grandparentRatingKey")
+            .or_else(|| json_key_field(m, "parentRatingKey")),
         title: m
             .get("title")
             .and_then(Value::as_str)
@@ -1821,12 +1989,18 @@ fn parse_history_item(m: &Value) -> Option<PlexHistoryItem> {
     })
 }
 
-fn json_rating_key(m: &Value) -> Option<String> {
-    m.get("ratingKey").and_then(|v| {
+fn json_key_field(m: &Value, field: &str) -> Option<String> {
+    m.get(field).and_then(|v| {
         v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
             .or_else(|| v.as_u64().map(|n| n.to_string()))
     })
+}
+
+fn json_rating_key(m: &Value) -> Option<String> {
+    json_key_field(m, "ratingKey")
 }
 
 fn build_plex_metadata_uri(machine_id: &str, rating_keys: &[String]) -> String {
@@ -1957,11 +2131,7 @@ fn parse_playlist_info(m: &Value) -> Option<PlexPlaylistInfo> {
 
 fn parse_poster_info(m: &Value) -> Option<PlexPosterInfo> {
     let key = m.get("key").and_then(Value::as_str)?.to_string();
-    let rating_key = m
-        .get("ratingKey")
-        .and_then(Value::as_str)
-        .unwrap_or(&key)
-        .to_string();
+    let rating_key = json_rating_key(m).unwrap_or_else(|| key.clone());
     let selected = m
         .get("selected")
         .and_then(|v| v.as_bool().or_else(|| v.as_str().map(|s| s == "1")))
@@ -2479,6 +2649,212 @@ mod tests {
         assert!(
             matches!(err, MonarrError::Policy(_)),
             "expected Policy byte-cap error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn plex_client_rejects_credentials_query_and_fragment_in_base_url() {
+        for bad in [
+            "http://user:pass@127.0.0.1:32400",
+            "http://127.0.0.1:32400?X-Plex-Token=leak",
+            "http://127.0.0.1:32400#frag",
+        ] {
+            assert!(
+                PlexClient::new(bad, SecretString::new("tok"), "cid".into()).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_transcoded_artwork_blocks_encoded_traversal_and_select_poster_blocks_ssrf() {
+        let client = PlexClient::new(
+            "http://127.0.0.1:32400",
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        for bad in [
+            "/library/metadata/1/%2e./%2e./status/sessions",
+            "/library/metadata/1/.%2e/secret",
+            "/library/metadata/1/%2f/x",
+            "/library/sections/1/refresh",
+            "/status/sessions",
+        ] {
+            let err = client
+                .fetch_transcoded_artwork(bad, 100, 100)
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid plex thumb path"),
+                "expected rejection for {bad}, got {err}"
+            );
+        }
+        for bad_poster in [
+            "http://169.254.169.254/a.jpg",
+            "http://127.0.0.1/a.jpg",
+            "//evil.example/a.jpg",
+            "/status/sessions",
+            "/library/metadata/1/%2e./secret",
+        ] {
+            assert!(
+                client.select_poster("1", bad_poster).await.is_err(),
+                "expected select_poster rejection for {bad_poster}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_session_item_classifies_copy_only_transcode_session_as_direct_stream() {
+        let copy_both = serde_json::json!({
+            "sessionKey": 7,
+            "ratingKey": 42,
+            "grandparentRatingKey": 10,
+            "title": "Ep",
+            "TranscodeSession": { "videoDecision": "copy", "audioDecision": "copy" }
+        });
+        let s = parse_session_item(&copy_both, false, false);
+        assert_eq!(s.rating_key, "42");
+        assert_eq!(s.session_key, "7");
+        assert_eq!(s.parent_rating_key.as_deref(), Some("10"));
+        assert!(!s.is_transcode);
+        assert_eq!(s.decision, "Direct Stream");
+
+        let transcode_audio = serde_json::json!({
+            "sessionKey": "8",
+            "ratingKey": "43",
+            "title": "Movie",
+            "TranscodeSession": { "videoDecision": "copy", "audioDecision": "transcode" }
+        });
+        let s2 = parse_session_item(&transcode_audio, false, false);
+        assert!(s2.is_transcode);
+        assert_eq!(s2.decision, "Transcode");
+    }
+
+    #[tokio::test]
+    async fn upload_poster_uses_magic_ct_create_collection_dedups_and_suspicion_probe_labels() {
+        use axum::{
+            extract::Query,
+            http::{header, HeaderMap, StatusCode},
+            routing::{get, post, put},
+            Json, Router,
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let captured_ct = Arc::new(Mutex::new(String::new()));
+        let captured_ct_srv = Arc::clone(&captured_ct);
+        let captured_label_query = Arc::new(Mutex::new(String::new()));
+        let captured_label_query_srv = Arc::clone(&captured_label_query);
+        let labels_store = Arc::new(Mutex::new(vec!["OldTag".to_string()]));
+        let labels_store_srv = Arc::clone(&labels_store);
+
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/library/metadata/{rk}/posters",
+                post(move |headers: HeaderMap| {
+                    let captured_ct_srv = Arc::clone(&captured_ct_srv);
+                    async move {
+                        *captured_ct_srv.lock().unwrap() = headers
+                            .get(header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/library/metadata/{rk}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "MediaContainer": { "Metadata": [{ "thumb": "/library/metadata/1/thumb/2" }] }
+                    }))
+                }),
+            )
+            .route(
+                "/library/collections",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "MediaContainer": { "Metadata": [{ "ratingKey": 90, "title": "C", "childCount": 0 }] }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/1/all",
+                put(move |Query(q): Query<HashMap<String, String>>| {
+                    let captured_label_query_srv = Arc::clone(&captured_label_query_srv);
+                    let labels_store_srv = Arc::clone(&labels_store_srv);
+                    async move {
+                        let mut parts: Vec<String> =
+                            q.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        parts.sort();
+                        *captured_label_query_srv.lock().unwrap() = parts.join("&");
+                        // Simulate PMS 1.41+ append behavior when no `label[].tag.tag-=` is sent.
+                        let mut store = labels_store_srv.lock().unwrap();
+                        if !q.contains_key("label[].tag.tag-") {
+                            for (k, v) in &q {
+                                if k.starts_with("label[")
+                                    && k.ends_with("].tag.tag")
+                                    && !v.is_empty()
+                                    && !store.contains(v)
+                                {
+                                    store.push(v.clone());
+                                }
+                            }
+                        }
+                        StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        // upload_poster sends magic-verified image/png even when caller spoofs text/html.
+        let png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        let _ = client.upload_poster("1", png, "text/html").await.unwrap();
+        assert_eq!(*captured_ct.lock().unwrap(), "image/png");
+
+        // create_collection deduplicates repeated initial rating keys.
+        let col = client
+            .create_collection(
+                "mid",
+                "1",
+                1,
+                "C",
+                &["10".into(), "10".into(), "11".into(), "".into()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(col.child_count, 2);
+
+        // [SUSPICION] probe for PLX-16: sync_item_labels omits `label[].tag.tag-=` removal syntax.
+        client
+            .sync_item_labels("1", 1, "42", &["NewTag".into()])
+            .await
+            .unwrap();
+        let qs = captured_label_query.lock().unwrap().clone();
+        assert!(qs.contains("label[0].tag.tag=NewTag"), "query was: {qs}");
+        assert!(
+            !qs.contains("label[].tag.tag-="),
+            "wire query unexpectedly contained delta removal: {qs}"
+        );
+        // Under simulated PMS 1.41+ append semantics, OldTag persists alongside NewTag.
+        assert_eq!(
+            *labels_store.lock().unwrap(),
+            vec!["OldTag".to_string(), "NewTag".to_string()]
         );
     }
 }

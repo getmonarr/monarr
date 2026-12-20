@@ -20,12 +20,18 @@ mod tests;
 const LABEL: &str = "✓ Monarr Verified";
 
 fn hold() -> MonarrError {
-    MonarrError::Policy(
-        "Plex verification label held. Check server, library sync, item and file ownership.".into(),
-    )
+    hold_code("verification_held")
+}
+fn hold_code(reason: &'static str) -> MonarrError {
+    MonarrError::Policy(format!(
+        "Plex verification label held [{reason}]. Check server, library sync, item and file ownership."
+    ))
 }
 fn require(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or_else(hold)
+}
+fn require_code(ok: bool, reason: &'static str) -> Result<()> {
+    ok.then_some(()).ok_or_else(|| hold_code(reason))
 }
 
 fn same_file(a: &MediaFileEntry, b: &MediaFileEntry) -> bool {
@@ -83,20 +89,31 @@ impl Scope {
             .db
             .get_kv(KV_ACTIVE_SERVER_SCOPE)
             .await?
-            .ok_or_else(hold)?;
-        let scope = active.as_str().ok_or_else(hold)?;
+            .ok_or_else(|| hold_code("server_scope_missing"))?;
+        let scope = active
+            .as_str()
+            .ok_or_else(|| hold_code("server_scope_invalid"))?;
         let machine = scope
             .strip_prefix("machine:")
             .filter(|s| !s.is_empty() && s.trim() == *s)
-            .ok_or_else(hold)?;
-        require(cfg.machine_id.as_deref().is_none_or(|m| m == machine))?;
+            .ok_or_else(|| hold_code("machine_scope_required"))?;
+        require_code(
+            cfg.machine_id.as_deref().is_none_or(|m| m == machine),
+            "machine_pin_mismatch",
+        )?;
         let snap_key = snapshot_kv_key(&sha256_hex(scope.as_bytes()));
-        let snapshot: ServerLibrarySnapshot =
-            serde_json::from_value(engine.db.get_kv(&snap_key).await?.ok_or_else(hold)?)
-                .map_err(|_| hold())?;
-        require(
+        let snapshot: ServerLibrarySnapshot = serde_json::from_value(
+            engine
+                .db
+                .get_kv(&snap_key)
+                .await?
+                .ok_or_else(|| hold_code("snapshot_missing"))?,
+        )
+        .map_err(|_| hold_code("snapshot_invalid"))?;
+        require_code(
             snapshot.server_scope == scope
                 && snapshot.origin == normalized_origin(client.base_url()),
+            "snapshot_scope_mismatch",
         )?;
         Ok(Self {
             client,
@@ -127,13 +144,24 @@ impl Scope {
             .snapshot
             .sections
             .get(&row.section_key)
-            .ok_or_else(hold)?;
-        let id = key(&row.section_key)?.parse::<u32>().map_err(|_| hold())?;
-        require(
-            (self.cfg.sections.is_empty() || self.cfg.sections.contains(&id))
-                && row.catalog_item_id.as_deref() == Some(owner)
-                && matches!(row.match_confidence.as_deref(), Some("path" | "exact_guid"))
-                && section.section_key == row.section_key
+            .ok_or_else(|| hold_code("section_snapshot_missing"))?;
+        let id = key(&row.section_key)?
+            .parse::<u32>()
+            .map_err(|_| hold_code("section_key_invalid"))?;
+        require_code(
+            self.cfg.sections.is_empty() || self.cfg.sections.contains(&id),
+            "section_not_allowed",
+        )?;
+        require_code(
+            row.catalog_item_id.as_deref() == Some(owner),
+            "owner_mismatch",
+        )?;
+        require_code(
+            matches!(row.match_confidence.as_deref(), Some("path" | "exact_guid")),
+            "match_confidence_insufficient",
+        )?;
+        require_code(
+            section.section_key == row.section_key
                 && section.last_complete_sync_at == self.snapshot.updated_at
                 && section.item_count == section.rating_keys.len()
                 && section
@@ -142,12 +170,13 @@ impl Scope {
                     .filter(|v| *v == &row.rating_key)
                     .count()
                     == 1,
+            "section_snapshot_incomplete",
         )?;
         section
             .uuid
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .ok_or_else(hold)
+            .ok_or_else(|| hold_code("section_uuid_missing"))
     }
 }
 

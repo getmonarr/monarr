@@ -1,9 +1,10 @@
-use crate::client::{PlexClient, PlexMediaItem};
+use crate::client::{PlexClient, PlexMediaItem, PLEX_MAX_PAGES};
 use crate::scanner::PathMapper;
 use chrono::Utc;
 use monarr_core::{CatalogItem, ExternalIdScheme, MediaKind, MonarrError, Result};
 use monarr_db::horizon::normalize_title_key;
 use monarr_db::plex::{PlexItemRow, PlexSectionRow};
+use monarr_db::rusqlite::{params, TransactionBehavior};
 use monarr_db::Database;
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
@@ -95,15 +96,60 @@ type TitleKindMap = HashMap<(String, String), Vec<(Option<u16>, String)>>;
 struct MatchIndex {
     by_ext_id: HashMap<(String, String), String>,
     by_path: HashMap<String, String>,
+    section_roots: HashSet<String>,
     by_title_kind: TitleKindMap,
     kind_by_cat: HashMap<String, MediaKind>,
 }
 
 impl MatchIndex {
+    #[cfg(test)]
     async fn build(db: &Database, mapper: &PathMapper) -> Result<Self> {
+        Self::build_with_section_roots(db, mapper, &[]).await
+    }
+
+    async fn build_with_section_roots(
+        db: &Database,
+        mapper: &PathMapper,
+        section_roots_in: &[String],
+    ) -> Result<Self> {
         let catalog = db.list_catalog_items(None).await?;
         let ext_ids = db.list_all_external_ids().await?;
         let files = db.list_media_files(None).await?;
+
+        let mut section_roots: HashSet<String> = HashSet::new();
+        for sr in section_roots_in {
+            let norm = normalize_fs_path(sr);
+            if !norm.is_empty() {
+                section_roots.insert(norm.clone());
+                let mapped = normalize_fs_path(&mapper.map_to_monarr(&norm));
+                if !mapped.is_empty() {
+                    section_roots.insert(mapped);
+                }
+            }
+        }
+        let mut excluded_roots: HashSet<String> = HashSet::new();
+        let mut root_counts: HashMap<String, usize> = HashMap::new();
+        for item in &catalog {
+            if item.kind.is_restricted() {
+                continue;
+            }
+            let root_str = item.root_path.to_string_lossy();
+            if !root_str.is_empty() {
+                let norm = normalize_fs_path(&root_str);
+                if !norm.is_empty() {
+                    *root_counts.entry(norm).or_insert(0) += 1;
+                }
+                let mapped = normalize_fs_path(&mapper.map_to_plex(&item.root_path));
+                if !mapped.is_empty() {
+                    *root_counts.entry(mapped).or_insert(0) += 1;
+                }
+            }
+        }
+        for (path, count) in root_counts {
+            if count > 1 || path == "/" {
+                excluded_roots.insert(path);
+            }
+        }
 
         let mut by_ext_id = HashMap::new();
         let mut by_path = HashMap::new();
@@ -129,10 +175,27 @@ impl MatchIndex {
             for key in ["tvdb_id", "tmdb_id", "imdb_id"] {
                 if let Some(v) = item.metadata_json.get(key) {
                     let s = match key {
-                        "tvdb_id" => v.as_u64().map(|n| ("tvdb".to_string(), n.to_string())),
-                        "tmdb_id" => v.as_u64().map(|n| ("tmdb".to_string(), n.to_string())),
+                        "tvdb_id" => v
+                            .as_u64()
+                            .map(|n| ("tvdb".to_string(), n.to_string()))
+                            .or_else(|| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| ("tvdb".to_string(), s.to_string()))
+                            }),
+                        "tmdb_id" => v
+                            .as_u64()
+                            .map(|n| ("tmdb".to_string(), n.to_string()))
+                            .or_else(|| {
+                                v.as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| ("tmdb".to_string(), s.to_string()))
+                            }),
                         "imdb_id" => v
                             .as_str()
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(|s| ("imdb".to_string(), s.to_ascii_lowercase())),
                         _ => None,
@@ -145,13 +208,13 @@ impl MatchIndex {
             let root_str = item.root_path.to_string_lossy();
             if !root_str.is_empty() {
                 let norm = normalize_fs_path(&root_str);
-                if !norm.is_empty() {
+                if !norm.is_empty() && !excluded_roots.contains(&norm) {
                     by_path
                         .entry(norm.clone())
                         .or_insert_with(|| item.id.clone());
                 }
                 let mapped = normalize_fs_path(&mapper.map_to_plex(&item.root_path));
-                if !mapped.is_empty() {
+                if !mapped.is_empty() && !excluded_roots.contains(&mapped) {
                     by_path.entry(mapped).or_insert_with(|| item.id.clone());
                 }
             }
@@ -206,6 +269,7 @@ impl MatchIndex {
         Ok(Self {
             by_ext_id,
             by_path,
+            section_roots,
             by_title_kind,
             kind_by_cat,
         })
@@ -231,17 +295,26 @@ impl MatchIndex {
         for fp in &item.file_paths {
             let mapped = normalize_fs_path(&mapper.map_to_monarr(fp));
             if let Some(cat_id) = self.by_path.get(&mapped) {
-                return (Some(cat_id.clone()), Some("path".to_string()));
+                if self.kind_compatible(cat_id, &item.item_type) {
+                    return (Some(cat_id.clone()), Some("path".to_string()));
+                }
             }
             let raw = normalize_fs_path(fp);
             if let Some(cat_id) = self.by_path.get(&raw) {
-                return (Some(cat_id.clone()), Some("path".to_string()));
+                if self.kind_compatible(cat_id, &item.item_type) {
+                    return (Some(cat_id.clone()), Some("path".to_string()));
+                }
             }
-            // Check parent directory (useful for movie files inside `Movie (Year)/file.mkv`)
+            // Check parent directory (useful for movie files inside `Movie (Year)/file.mkv`),
+            // but never treat a Plex section root as a specific item's enclosing directory.
             if let Some(parent) = std::path::Path::new(&mapped).parent() {
                 let p_norm = normalize_fs_path(&parent.to_string_lossy());
-                if let Some(cat_id) = self.by_path.get(&p_norm) {
-                    return (Some(cat_id.clone()), Some("path".to_string()));
+                if !self.section_roots.contains(&p_norm) {
+                    if let Some(cat_id) = self.by_path.get(&p_norm) {
+                        if self.kind_compatible(cat_id, &item.item_type) {
+                            return (Some(cat_id.clone()), Some("path".to_string()));
+                        }
+                    }
                 }
             }
         }
@@ -256,13 +329,15 @@ impl MatchIndex {
             };
             if let Some(candidates) = self.by_title_kind.get(&(norm_t, k_str.to_string())) {
                 if let Some(py) = item.year {
-                    if let Some((_, cat_id)) = candidates
-                        .iter()
-                        .find(|(cy, _)| cy.is_none_or(|y| y.abs_diff(py) <= 1))
-                    {
+                    if let Some((_, cat_id)) = candidates.iter().find(|(cy, cid)| {
+                        cy.is_none_or(|y| y.abs_diff(py) <= 1)
+                            && self.kind_compatible(cid, &item.item_type)
+                    }) {
                         return (Some(cat_id.clone()), Some("fuzzy".to_string()));
                     }
-                } else if candidates.len() == 1 {
+                } else if candidates.len() == 1
+                    && self.kind_compatible(&candidates[0].1, &item.item_type)
+                {
                     return (Some(candidates[0].1.clone()), Some("fuzzy".to_string()));
                 }
             }
@@ -286,31 +361,43 @@ impl MatchIndex {
 
 pub fn parse_guid_pair(raw: &str) -> Option<(String, String)> {
     let lower = raw.trim().to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("tvdb://") {
-        let id = rest.split(['?', '/']).next()?.trim();
+    for (prefix, scheme) in [
+        ("tvdb://", "tvdb"),
+        ("tmdb://", "tmdb"),
+        ("imdb://", "imdb"),
+        ("com.plexapp.agents.thetvdb://", "tvdb"),
+        ("com.plexapp.agents.tvdb://", "tvdb"),
+        ("com.plexapp.agents.themoviedb://", "tmdb"),
+        ("com.plexapp.agents.tmdb://", "tmdb"),
+        ("com.plexapp.agents.imdb://", "imdb"),
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let id = rest.split(['?', '/']).next()?.trim();
+            if !id.is_empty() {
+                return Some((scheme.to_string(), id.to_string()));
+            }
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("tvdb:") {
+        let id = rest.trim();
         if !id.is_empty() {
             return Some(("tvdb".to_string(), id.to_string()));
         }
     }
-    if let Some(rest) = lower.strip_prefix("tmdb://") {
-        let id = rest.split(['?', '/']).next()?.trim();
+    if let Some(rest) = lower.strip_prefix("tmdb:") {
+        let id = rest.trim();
         if !id.is_empty() {
             return Some(("tmdb".to_string(), id.to_string()));
         }
     }
-    if let Some(rest) = lower.strip_prefix("imdb://") {
-        let id = rest.split(['?', '/']).next()?.trim();
+    if let Some(rest) = lower.strip_prefix("imdb:") {
+        let id = rest.trim();
         if !id.is_empty() {
             return Some(("imdb".to_string(), id.to_string()));
         }
     }
-    if let Some(rest) = lower.strip_prefix("tvdb:") {
-        return Some(("tvdb".to_string(), rest.trim().to_string()));
-    }
-    if let Some(rest) = lower.strip_prefix("tmdb:") {
-        return Some(("tmdb".to_string(), rest.trim().to_string()));
-    }
-    if lower.starts_with("tt") && lower[2..].chars().all(|c| c.is_ascii_digit()) {
+    if lower.len() > 2 && lower.starts_with("tt") && lower[2..].chars().all(|c| c.is_ascii_digit())
+    {
         return Some(("imdb".to_string(), lower));
     }
     None
@@ -324,13 +411,84 @@ pub fn extract_item_year_map(items: &[CatalogItem]) -> HashMap<String, Option<u1
     items.iter().map(|c| (c.id.clone(), c.year)).collect()
 }
 
+/// Atomically clear unscoped Plex library tables and server scope binding so an operator
+/// can cleanly switch to a different Plex Media Server without cross-wiring rating keys.
+pub async fn reset_server_binding(
+    db: &Database,
+    confirm_expected_old_scope: Option<&str>,
+) -> Result<()> {
+    let expected = confirm_expected_old_scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    db.with_conn(move |conn| {
+        let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let existing_scope: Option<String> = {
+            use monarr_db::rusqlite::OptionalExtension;
+            tx.query_row(
+                "SELECT value_json FROM kv_settings WHERE key = ?1",
+                params![KV_ACTIVE_SERVER_SCOPE],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+        };
+        if let Some(ref exp) = expected {
+            if existing_scope.as_deref() != Some(exp.as_str()) {
+                return Err(MonarrError::Policy(
+                    "Plex server binding changed; refusing reset".into(),
+                ));
+            }
+        }
+        tx.execute("DELETE FROM plex_items", []).map_err(db_err)?;
+        tx.execute("DELETE FROM plex_sections", [])
+            .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM kv_settings WHERE key = ?1",
+            params![KV_ACTIVE_SERVER_SCOPE],
+        )
+        .map_err(db_err)?;
+        if let Some(ref old_scope) = existing_scope {
+            let snap_key = snapshot_kv_key(&sha256_hex(old_scope.as_bytes()));
+            tx.execute("DELETE FROM kv_settings WHERE key = ?1", params![snap_key])
+                .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(())
+    })
+    .await
+}
+
 pub async fn sync_library(
     client: &PlexClient,
     db: &Database,
     mapper: &PathMapper,
     configured_sections: &[u32],
 ) -> Result<PlexSyncReport> {
+    sync_library_for_machine(client, db, mapper, configured_sections, None).await
+}
+
+pub async fn sync_library_for_machine(
+    client: &PlexClient,
+    db: &Database,
+    mapper: &PathMapper,
+    configured_sections: &[u32],
+    expected_machine_id: Option<&str>,
+) -> Result<PlexSyncReport> {
     let server_scope = resolve_server_scope(client).await?;
+    if let Some(pin) = expected_machine_id.map(str::trim).filter(|m| !m.is_empty()) {
+        let expected_scope = format!("machine:{pin}");
+        if server_scope != expected_scope {
+            return Err(MonarrError::Policy(format!(
+                "refusing Plex library sync for server '{server_scope}': config pins '{expected_scope}'"
+            )));
+        }
+    }
     let server_fp = sha256_hex(server_scope.as_bytes());
     let origin = normalized_origin(client.base_url());
 
@@ -361,8 +519,12 @@ pub async fn sync_library(
     snapshot.origin = origin;
 
     let sections = client.sections().await?;
+    let section_roots: Vec<String> = sections
+        .iter()
+        .flat_map(|s| s.locations.iter().cloned())
+        .collect();
     let now = Utc::now();
-    let idx = MatchIndex::build(db, mapper).await?;
+    let idx = MatchIndex::build_with_section_roots(db, mapper, &section_roots).await?;
 
     let mut report = PlexSyncReport {
         synced_at: now.to_rfc3339(),
@@ -371,6 +533,7 @@ pub async fn sync_library(
     };
 
     let mut sec_rows = Vec::new();
+    let mut valid_section_keys: HashSet<String> = HashSet::new();
     for sec in &sections {
         if !matches!(sec.section_type.as_str(), "movie" | "show") {
             continue;
@@ -383,27 +546,28 @@ pub async fn sync_library(
         {
             continue;
         }
+        valid_section_keys.insert(sec.key.clone());
 
         let mut start = 0usize;
         let mut keep_keys = HashSet::new();
         let mut section_total = 0usize;
         let mut section_complete = true;
 
-        loop {
+        for page_idx in 0..PLEX_MAX_PAGES {
             let page = client
                 .section_items_page(&sec.key, start, SYNC_PAGE_SIZE)
                 .await?;
             if page.total_size > 0 {
                 section_total = section_total.max(page.total_size);
             }
-            let page_len = page.items.len();
-            if page_len == 0 {
+            let raw_page_len = page.raw_count;
+            if raw_page_len == 0 {
                 if section_total > start {
                     section_complete = false;
                 }
                 break;
             }
-            let mut db_rows = Vec::with_capacity(page_len);
+            let mut db_rows = Vec::with_capacity(page.items.len());
             for it in &page.items {
                 if !keep_keys.insert(it.rating_key.clone()) {
                     continue;
@@ -439,8 +603,8 @@ pub async fn sync_library(
             }
 
             db.upsert_plex_items_batch(&db_rows).await?;
-            start += page_len;
-            if page_len < SYNC_PAGE_SIZE {
+            start = start.saturating_add(raw_page_len);
+            if raw_page_len < SYNC_PAGE_SIZE {
                 if section_total > start {
                     section_complete = false;
                 }
@@ -449,17 +613,18 @@ pub async fn sync_library(
             if page.total_size > 0 && start >= page.total_size {
                 break;
             }
+            if page_idx + 1 == PLEX_MAX_PAGES {
+                section_complete = false;
+            }
         }
 
         let item_count = if section_complete {
             report.pruned_stale += db
                 .prune_stale_plex_items_in_section(&sec.key, &keep_keys)
                 .await?;
-            let count = if section_total == 0 {
-                keep_keys.len()
-            } else {
-                section_total
-            };
+            // Always persist distinct synced key count so `item_count == rating_keys.len()`
+            // holds even when Plex returns duplicate ratingKeys inside a section.
+            let count = keep_keys.len();
             let mut sorted_keys: Vec<String> = keep_keys.into_iter().collect();
             sorted_keys.sort();
             snapshot.sections.insert(
@@ -480,7 +645,7 @@ pub async fn sync_library(
                 .sections
                 .get(&sec.key)
                 .map(|prev| prev.item_count as i64)
-                .unwrap_or_else(|| section_total.max(keep_keys.len()) as i64)
+                .unwrap_or_else(|| keep_keys.len() as i64)
         };
 
         sec_rows.push(PlexSectionRow {
@@ -495,13 +660,93 @@ pub async fn sync_library(
         report.sections_synced += 1;
     }
 
-    db.upsert_plex_sections_batch(&sec_rows).await?;
-    snapshot.updated_at = now.to_rfc3339();
-    db.set_kv(KV_ACTIVE_SERVER_SCOPE, &Value::String(server_scope))
-        .await?;
-    if let Ok(snap_val) = serde_json::to_value(&snapshot) {
-        let _ = db.set_kv(&snap_key, &snap_val).await;
+    let prune_removed_sections = configured_sections.is_empty() && report.truncated_sections == 0;
+    if prune_removed_sections {
+        snapshot
+            .sections
+            .retain(|k, _| valid_section_keys.contains(k));
     }
+    snapshot.updated_at = now.to_rfc3339();
+    let snap_val = serde_json::to_value(&snapshot)
+        .map_err(|e| MonarrError::Parse(format!("failed to serialize plex sync snapshot: {e}")))?;
+
+    let prepared_sections: Vec<_> = sec_rows
+        .iter()
+        .map(|sec| {
+            (
+                sec.section_key.clone(),
+                sec.title.clone(),
+                sec.section_type.clone(),
+                sec.uuid.clone(),
+                serde_json::to_string(&sec.locations).unwrap_or_else(|_| "[]".to_string()),
+                sec.item_count,
+                sec.last_synced_at.to_rfc3339(),
+            )
+        })
+        .collect();
+    let server_scope_val = Value::String(server_scope);
+    let valid_keys_owned = valid_section_keys;
+    let pruned_sections_items = db
+        .with_conn(move |conn| {
+            let db_err = |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let mut pruned = 0usize;
+            if prune_removed_sections {
+                let existing_keys: Vec<String> = {
+                    let mut stmt = tx
+                        .prepare_cached("SELECT section_key FROM plex_sections")
+                        .map_err(db_err)?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(db_err)?;
+                    rows.collect::<std::result::Result<Vec<_>, _>>()
+                        .map_err(db_err)?
+                };
+                for old_key in existing_keys {
+                    if !valid_keys_owned.contains(&old_key) {
+                        pruned += tx
+                            .execute(
+                                "DELETE FROM plex_items WHERE section_key = ?1",
+                                params![old_key],
+                            )
+                            .map_err(db_err)?;
+                        tx.execute(
+                            "DELETE FROM plex_sections WHERE section_key = ?1",
+                            params![old_key],
+                        )
+                        .map_err(db_err)?;
+                    }
+                }
+            }
+            if !prepared_sections.is_empty() {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "INSERT INTO plex_sections (
+                            section_key, title, section_type, uuid, locations_json, item_count, last_synced_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(section_key) DO UPDATE SET
+                            title = excluded.title,
+                            section_type = excluded.section_type,
+                            uuid = excluded.uuid,
+                            locations_json = excluded.locations_json,
+                            item_count = excluded.item_count,
+                            last_synced_at = excluded.last_synced_at",
+                    )
+                    .map_err(db_err)?;
+                for sec in &prepared_sections {
+                    stmt.execute(params![sec.0, sec.1, sec.2, sec.3, sec.4, sec.5, sec.6])
+                        .map_err(db_err)?;
+                }
+            }
+            Database::set_kv_tx(&tx, KV_ACTIVE_SERVER_SCOPE, &server_scope_val)?;
+            Database::set_kv_tx(&tx, &snap_key, &snap_val)?;
+            tx.commit().map_err(db_err)?;
+            Ok(pruned)
+        })
+        .await?;
+    report.pruned_stale += pruned_sections_items;
     Ok(report)
 }
 
@@ -944,5 +1189,221 @@ mod tests {
         assert!(matched_id.is_none());
         assert!(method.is_none());
         assert!(!idx.kind_compatible("restricted-plex-1", "movie"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_keys_single_bad_item_max_pages_reset_and_shared_root_guards() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        // Seed 2 movies sharing `/media/movies` root_path and 1 TV show.
+        for (id, title) in [("radarr:1", "A"), ("radarr:2", "B")] {
+            db.upsert_catalog_item(&CatalogItem {
+                id: id.into(),
+                kind: MediaKind::Movie,
+                title: title.into(),
+                year: Some(2024),
+                external_id: None,
+                monitored: true,
+                quality_profile: "hd".into(),
+                root_path: PathBuf::from("/media/movies"),
+                status: "available".into(),
+                metadata_json: json!({}),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+        }
+        db.upsert_catalog_item(&CatalogItem {
+            id: "sonarr:3".into(),
+            kind: MediaKind::Tv,
+            title: "MyShow".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "hd".into(),
+            root_path: PathBuf::from("/media/tv/MyShow"),
+            status: "available".into(),
+            metadata_json: json!({ "tvdb_id": "777" }),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+        let mapper = PathMapper::new(vec![]);
+        let idx = MatchIndex::build_with_section_roots(&db, &mapper, &["/media/movies".into()])
+            .await
+            .unwrap();
+        // Shared root_path must not match unrelated movie.
+        let other = PlexMediaItem {
+            rating_key: "x".into(),
+            section_key: "1".into(),
+            item_type: "movie".into(),
+            parent_rating_key: None,
+            title: "Other".into(),
+            year: Some(2024),
+            guids: vec![],
+            file_paths: vec!["/media/movies/Other.mkv".into()],
+            thumb_path: None,
+            art_path: None,
+            view_count: 0,
+            last_viewed_at: None,
+            added_at: None,
+        };
+        assert_eq!(idx.match_item(&other, &mapper), (None, None));
+        // TV path must not match a Plex movie item (kind_compatible enforced on path matches).
+        let wrong_kind = PlexMediaItem {
+            file_paths: vec!["/media/tv/MyShow/Ep.mkv".into()],
+            ..other
+        };
+        assert_eq!(idx.match_item(&wrong_kind, &mapper), (None, None));
+        // Legacy agent GUIDs and string tvdb_id parse cleanly.
+        assert_eq!(
+            parse_guid_pair("com.plexapp.agents.thetvdb://777?lang=en"),
+            Some(("tvdb".into(), "777".into()))
+        );
+        assert_eq!(
+            parse_guid_pair("com.plexapp.agents.imdb://tt1234567?lang=en"),
+            Some(("imdb".into(), "tt1234567".into()))
+        );
+
+        // Server 1: duplicate-key section (totalSize=4, 3 unique -> item_count == 3),
+        // then 250-item section with 1 malformed item still fetches page 2.
+        let mode = Arc::new(AtomicUsize::new(0));
+        let mode_srv = Arc::clone(&mode);
+        let page2_hits = Arc::new(AtomicUsize::new(0));
+        let page2_hits_srv = Arc::clone(&page2_hits);
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({ "MediaContainer": { "machineIdentifier": "srv-plx07" } }))
+                }),
+            )
+            .route(
+                "/library/sections",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "Directory": [{
+                                "key": "1",
+                                "title": "Movies",
+                                "type": "movie",
+                                "uuid": "uuid-plx07",
+                                "Location": [{ "path": "/media/movies" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/all",
+                get(move |headers: axum::http::HeaderMap| {
+                    let m = mode_srv.load(Ordering::SeqCst);
+                    let p2 = Arc::clone(&page2_hits_srv);
+                    async move {
+                        let start: usize = headers
+                            .get("X-Plex-Container-Start")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        match m {
+                            0 => {
+                                let mk = |rk: &str| json!({ "ratingKey": rk, "type": "movie", "title": rk });
+                                Json(json!({
+                                    "MediaContainer": {
+                                        "totalSize": 4,
+                                        "Metadata": [mk("1"), mk("1"), mk("2"), mk("3")]
+                                    }
+                                }))
+                            }
+                            1 => {
+                                if start >= 200 {
+                                    p2.fetch_add(1, Ordering::SeqCst);
+                                    let items: Vec<Value> = (200..250)
+                                        .map(|i| json!({ "ratingKey": i, "type": "movie", "title": format!("M{i}") }))
+                                        .collect();
+                                    Json(json!({ "MediaContainer": { "totalSize": 250, "Metadata": items } }))
+                                } else {
+                                    // Item 0 lacks `title` so parser drops it, leaving 199 parsed / 200 raw.
+                                    let mut items: Vec<Value> = (0..200)
+                                        .map(|i| {
+                                            if i == 0 {
+                                                json!({ "ratingKey": "bad" })
+                                            } else {
+                                                json!({ "ratingKey": i, "type": "movie", "title": format!("M{i}") })
+                                            }
+                                        })
+                                        .collect();
+                                    let _ = &mut items;
+                                    Json(json!({ "MediaContainer": { "totalSize": 250, "Metadata": items } }))
+                                }
+                            }
+                            _ => {
+                                // Infinite totalSize=0 full pages must terminate at PLEX_MAX_PAGES.
+                                let items: Vec<Value> = (0..200)
+                                    .map(|i| json!({ "ratingKey": format!("inf-{}", start + i), "type": "movie", "title": "Inf" }))
+                                    .collect();
+                                Json(json!({ "MediaContainer": { "totalSize": 0, "Metadata": items } }))
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+
+        let rep_dup = sync_library(&client, &db, &mapper, &[]).await.unwrap();
+        assert!(rep_dup.complete);
+        let sec_rows = db.list_plex_sections().await.unwrap();
+        assert_eq!(sec_rows[0].item_count, 3);
+        let snap_key = snapshot_kv_key(&sha256_hex(b"machine:srv-plx07"));
+        let snap: ServerLibrarySnapshot =
+            serde_json::from_value(db.get_kv(&snap_key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(snap.sections["1"].item_count, 3);
+        assert_eq!(snap.sections["1"].rating_keys.len(), 3);
+
+        // Mode 1: 1 dropped item on page 0 still fetches page 1 and completes.
+        mode.store(1, Ordering::SeqCst);
+        let rep_drop = sync_library(&client, &db, &mapper, &[]).await.unwrap();
+        assert!(rep_drop.complete);
+        assert_eq!(page2_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(rep_drop.items_synced, 249);
+
+        // Reset server binding allows syncing a different machine_id cleanly.
+        let addr_other = spawn_movie_server("srv-new", "uuid-new", vec![]).await;
+        let client_new = PlexClient::new(
+            &format!("http://{addr_other}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        assert!(sync_library(&client_new, &db, &mapper, &[]).await.is_err());
+        assert!(reset_server_binding(&db, Some("machine:wrong"))
+            .await
+            .is_err());
+        reset_server_binding(&db, Some("machine:srv-plx07"))
+            .await
+            .unwrap();
+        let rep_new = sync_library(&client_new, &db, &mapper, &[]).await.unwrap();
+        assert!(rep_new.complete);
+
+        // Mode 2: infinite totalSize=0 mock terminates at PLEX_MAX_PAGES cleanly as truncated.
+        let db_inf = Database::open_in_memory().unwrap();
+        mode.store(2, Ordering::SeqCst);
+        let rep_inf = sync_library(&client, &db_inf, &mapper, &[]).await.unwrap();
+        assert!(!rep_inf.complete);
+        assert_eq!(rep_inf.truncated_sections, 1);
     }
 }

@@ -2,9 +2,50 @@ use monarr_core::{MediaKind, Result};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 const MAX_DRIFT_BUCKET_LEN: usize = 200;
+const DRIFT_MOUNT_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn mount_anchor(p: &Path, section_roots: &[PathBuf]) -> Option<PathBuf> {
+    if !p.is_absolute() {
+        return None;
+    }
+    if let Some(root) = section_roots.iter().find(|r| p.starts_with(r.as_path())) {
+        return Some(root.clone());
+    }
+    let normal_parts: Vec<_> = p
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    if normal_parts.len() < 2 {
+        return None;
+    }
+    let depth = match normal_parts[0].to_string_lossy().as_ref() {
+        "mnt" | "media" | "volumes" | "Volumes" | "share" | "srv" if normal_parts.len() >= 3 => 2,
+        "var"
+            if normal_parts.len() >= 3
+                && normal_parts[1]
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("folders") =>
+        {
+            2
+        }
+        _ => 1,
+    };
+    let mut anchor = PathBuf::from("/");
+    for part in normal_parts.iter().take(depth) {
+        anchor.push(part);
+    }
+    if anchor == Path::new("/") {
+        return None;
+    }
+    Some(anchor)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriftMissingInPlexItem {
@@ -50,6 +91,24 @@ pub async fn audit_drift(db: &Database) -> Result<PlexDriftReport> {
     let catalog = db.list_catalog_drift_summaries().await?;
     let sample_dir_by_cat = db.list_active_media_sample_dirs().await?;
     let plex_items = db.list_plex_items(None).await?;
+    let sections = db.list_plex_sections().await.unwrap_or_default();
+    let mut section_roots: Vec<PathBuf> = sections
+        .into_iter()
+        .flat_map(|s| s.locations)
+        .filter_map(|loc| {
+            let trimmed = loc.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let pb = PathBuf::from(trimmed);
+            if !pb.is_absolute() || pb.components().count() < 2 {
+                return None;
+            }
+            Some(pb)
+        })
+        .collect();
+    section_roots.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+    section_roots.dedup();
 
     let mut plex_by_cat: HashSet<String> = HashSet::new();
     for p in &plex_items {
@@ -101,31 +160,46 @@ pub async fn audit_drift(db: &Database) -> Result<PlexDriftReport> {
         })
         .collect();
 
-    let stale_indices: HashSet<usize> = tokio::task::spawn_blocking(move || {
+    let stale_task = tokio::task::spawn_blocking(move || {
         let mut stale = HashSet::new();
-        let mut parent_mount_cache: HashMap<PathBuf, bool> = HashMap::new();
+        let mut mount_cache: HashMap<PathBuf, bool> = HashMap::new();
         for (idx, p_str) in paths_to_check {
             let p = Path::new(&p_str);
-            // Only flag stale if an ancestor volume/root exists on this host (avoids false positives
-            // when Monarr and Plex mount paths differently or root isn't locally mounted),
-            // caching ancestor existence per mount prefix instead of re-statting on every item.
-            let parent_mounted = p.ancestors().nth(2).is_some_and(|anc| {
-                if let Some(&cached) = parent_mount_cache.get(anc) {
-                    cached
-                } else {
-                    let exists = anc.exists();
-                    parent_mount_cache.insert(anc.to_path_buf(), exists);
-                    exists
-                }
-            });
+            // Check mapped non-root section roots (or volume mount anchor) instead of
+            // `ancestors().nth(2)` so depth-2 remote paths never collapse to `/` and
+            // deleted TV show folders under a mounted root are still detected.
+            let Some(anchor) = mount_anchor(p, &section_roots) else {
+                continue;
+            };
+            let parent_mounted = if let Some(&cached) = mount_cache.get(&anchor) {
+                cached
+            } else {
+                let exists = anchor.exists();
+                mount_cache.insert(anchor, exists);
+                exists
+            };
             if parent_mounted && !p.exists() {
                 stale.insert(idx);
             }
         }
         stale
-    })
+    });
+    let stale_indices: HashSet<usize> = match tokio::time::timeout(
+        DRIFT_MOUNT_CHECK_TIMEOUT,
+        stale_task,
+    )
     .await
-    .unwrap_or_default();
+    {
+        Ok(Ok(set)) => set,
+        Ok(Err(_)) => HashSet::new(),
+        Err(_) => {
+            tracing::warn!(
+                    timeout_secs = DRIFT_MOUNT_CHECK_TIMEOUT.as_secs(),
+                    "plex drift filesystem check timed out (possible hung mount); skipping stale_in_plex"
+                );
+            HashSet::new()
+        }
+    };
 
     for (idx, p) in plex_items.iter().enumerate() {
         let has_local_agent = p.guids.is_empty()
@@ -485,5 +559,59 @@ mod tests {
             serde_json::to_value(&report_padded).unwrap(),
             serde_json::to_value(&report_absent).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn drift_mount_anchor_handles_depth2_remote_and_deleted_tv_show_folder() {
+        let dir = tempdir().unwrap();
+        let mounted_tv = dir.path().join("mounted_tv");
+        std::fs::create_dir_all(&mounted_tv).unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+
+        db.upsert_plex_sections_batch(&[monarr_db::plex::PlexSectionRow {
+            section_key: "2".into(),
+            title: "TV".into(),
+            section_type: "show".into(),
+            uuid: Some("uuid-tv".into()),
+            locations: vec![mounted_tv.to_string_lossy().into_owned()],
+            item_count: 1,
+            last_synced_at: now,
+        }])
+        .await
+        .unwrap();
+
+        let deleted_ep = mounted_tv
+            .join("DeletedShow")
+            .join("Season 01")
+            .join("Ep1.mkv");
+        db.upsert_plex_items_batch(&[
+            plex_row(
+                "rk-remote-depth2",
+                "movie",
+                "Unmounted Film",
+                None,
+                None,
+                None,
+                Some("/definitely_unmounted_plx11/Film.mkv".into()),
+                vec!["tmdb://1"],
+            ),
+            plex_row(
+                "rk-deleted-show",
+                "episode",
+                "Deleted Episode",
+                None,
+                None,
+                None,
+                Some(deleted_ep.to_string_lossy().into_owned()),
+                vec!["tvdb://2"],
+            ),
+        ])
+        .await
+        .unwrap();
+
+        let report = audit_drift(&db).await.unwrap();
+        assert_eq!(report.counts.stale_in_plex, 1);
+        assert_eq!(report.stale_in_plex[0].rating_key, "rk-deleted-show");
     }
 }

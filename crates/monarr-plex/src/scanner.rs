@@ -168,17 +168,21 @@ impl PathMapper {
     }
 }
 
+const MAX_PENDING_DIRS_PER_SECTION: usize = 256;
+const MAX_SCAN_RETRY_ATTEMPTS: u8 = 3;
+
 #[derive(Debug, Clone)]
 struct PendingScan {
     section_key: String,
     plex_dir: Option<String>,
     batched_files: usize,
     last_enqueued: Instant,
+    attempts: u8,
 }
 
 #[derive(Clone)]
 pub struct ScanCoalescer {
-    debounce: Duration,
+    debounce: Arc<Mutex<Duration>>,
     pending: Arc<Mutex<BTreeMap<(String, String), PendingScan>>>,
     history: Arc<Mutex<VecDeque<PlexScanLogEntry>>>,
     bound_server_scope: Arc<Mutex<Option<String>>>,
@@ -222,11 +226,20 @@ fn normalize_dir_key(plex_dir: Option<&str>) -> String {
 impl ScanCoalescer {
     pub fn new(debounce_secs: u64) -> Self {
         Self {
-            debounce: Duration::from_secs(debounce_secs.max(1)),
+            debounce: Arc::new(Mutex::new(Duration::from_secs(debounce_secs.max(1)))),
             pending: Arc::new(Mutex::new(BTreeMap::new())),
             history: Arc::new(Mutex::new(VecDeque::with_capacity(50))),
             bound_server_scope: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_debounce_secs(&self, debounce_secs: u64) {
+        *self.debounce.lock().unwrap_or_else(|e| e.into_inner()) =
+            Duration::from_secs(debounce_secs.max(1));
+    }
+
+    pub fn debounce(&self) -> Duration {
+        *self.debounce.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn bind_server_scope(&self, server_scope: Option<String>) {
@@ -236,13 +249,13 @@ impl ScanCoalescer {
         *self
             .bound_server_scope
             .lock()
-            .expect("scan server scope lock") = cleaned;
+            .unwrap_or_else(|e| e.into_inner()) = cleaned;
     }
 
     pub fn bound_server_scope(&self) -> Option<String> {
         self.bound_server_scope
             .lock()
-            .expect("scan server scope lock")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -266,34 +279,67 @@ impl ScanCoalescer {
         } else {
             Some(dir_key.clone())
         };
-        let mut guard = self.pending.lock().expect("scan pending lock");
-        let entry = guard
-            .entry((section_key.clone(), dir_key))
-            .or_insert_with(|| PendingScan {
-                section_key,
-                plex_dir: normalized_dir,
-                batched_files: 0,
-                last_enqueued: Instant::now(),
-            });
-        entry.batched_files += 1;
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let section_root_key = (section_key.clone(), String::new());
+        if let Some(root_entry) = guard.get_mut(&section_root_key) {
+            root_entry.batched_files = root_entry.batched_files.saturating_add(1);
+            root_entry.last_enqueued = Instant::now();
+            return;
+        }
+        let target_key = (section_key.clone(), dir_key);
+        if !guard.contains_key(&target_key) {
+            let section_entries = guard.keys().filter(|(sk, _)| sk == &section_key).count();
+            if section_entries >= MAX_PENDING_DIRS_PER_SECTION {
+                let stale_keys: Vec<(String, String)> = guard
+                    .keys()
+                    .filter(|(sk, _)| sk == &section_key)
+                    .cloned()
+                    .collect();
+                let mut total_files = 1usize;
+                for k in stale_keys {
+                    if let Some(old) = guard.remove(&k) {
+                        total_files = total_files.saturating_add(old.batched_files);
+                    }
+                }
+                guard.insert(
+                    section_root_key,
+                    PendingScan {
+                        section_key,
+                        plex_dir: None,
+                        batched_files: total_files,
+                        last_enqueued: Instant::now(),
+                        attempts: 0,
+                    },
+                );
+                return;
+            }
+        }
+        let entry = guard.entry(target_key).or_insert_with(|| PendingScan {
+            section_key,
+            plex_dir: normalized_dir,
+            batched_files: 0,
+            last_enqueued: Instant::now(),
+            attempts: 0,
+        });
+        entry.batched_files = entry.batched_files.saturating_add(1);
         entry.last_enqueued = Instant::now();
     }
 
     pub fn pending_count(&self) -> usize {
-        self.pending.lock().expect("scan pending lock").len()
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn recent_logs(&self) -> Vec<PlexScanLogEntry> {
         self.history
             .lock()
-            .expect("scan history lock")
+            .unwrap_or_else(|e| e.into_inner())
             .iter()
             .cloned()
             .collect()
     }
 
     fn record_log(&self, entry: PlexScanLogEntry) {
-        let mut hist = self.history.lock().expect("scan history lock");
+        let mut hist = self.history.lock().unwrap_or_else(|e| e.into_inner());
         while hist.len() >= 50 {
             hist.pop_back();
         }
@@ -308,11 +354,12 @@ impl ScanCoalescer {
         force_all: bool,
     ) -> Result<usize> {
         let now = Instant::now();
+        let debounce = self.debounce();
         let has_ready = {
-            let guard = self.pending.lock().expect("scan pending lock");
+            let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
-                .any(|p| force_all || now.duration_since(p.last_enqueued) >= self.debounce)
+                .any(|p| force_all || now.duration_since(p.last_enqueued) >= debounce)
         };
         if !has_ready {
             return Ok(0);
@@ -322,10 +369,10 @@ impl ScanCoalescer {
         }
 
         let ready: Vec<PendingScan> = {
-            let mut guard = self.pending.lock().expect("scan pending lock");
+            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let ready_keys: Vec<(String, String)> = guard
                 .iter()
-                .filter(|(_, p)| force_all || now.duration_since(p.last_enqueued) >= self.debounce)
+                .filter(|(_, p)| force_all || now.duration_since(p.last_enqueued) >= debounce)
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut out = Vec::with_capacity(ready_keys.len());
@@ -338,7 +385,7 @@ impl ScanCoalescer {
         };
 
         let mut executed = 0usize;
-        for scan in ready {
+        for mut scan in ready {
             let res = if dry_run {
                 Ok(200)
             } else {
@@ -346,29 +393,56 @@ impl ScanCoalescer {
                     .refresh_section_path(&scan.section_key, scan.plex_dir.as_deref())
                     .await
             };
-            let (status_code, error) = match res {
+            match res {
                 Ok(code) => {
                     executed += 1;
-                    (Some(code), None)
+                    let at = Utc::now();
+                    self.record_log(PlexScanLogEntry {
+                        section_key: scan.section_key.clone(),
+                        plex_path: scan.plex_dir.clone(),
+                        batched_files: scan.batched_files,
+                        dry_run,
+                        status_code: Some(code),
+                        error: None,
+                        at,
+                    });
+                    events.publish(MonarrEvent::PlexScanTriggered {
+                        section_key: scan.section_key,
+                        path: scan.plex_dir,
+                        batched_files: scan.batched_files,
+                        dry_run,
+                        at,
+                    });
                 }
-                Err(e) => (None, Some(redact_embedded_urls(&e.to_string()))),
-            };
-            self.record_log(PlexScanLogEntry {
-                section_key: scan.section_key.clone(),
-                plex_path: scan.plex_dir.clone(),
-                batched_files: scan.batched_files,
-                dry_run,
-                status_code,
-                error,
-                at: Utc::now(),
-            });
-            events.publish(MonarrEvent::PlexScanTriggered {
-                section_key: scan.section_key,
-                path: scan.plex_dir,
-                batched_files: scan.batched_files,
-                dry_run,
-                at: Utc::now(),
-            });
+                Err(e) => {
+                    let is_transient = matches!(e, MonarrError::Network(_));
+                    self.record_log(PlexScanLogEntry {
+                        section_key: scan.section_key.clone(),
+                        plex_path: scan.plex_dir.clone(),
+                        batched_files: scan.batched_files,
+                        dry_run,
+                        status_code: None,
+                        error: Some(redact_embedded_urls(&e.to_string())),
+                        at: Utc::now(),
+                    });
+                    if is_transient && scan.attempts < MAX_SCAN_RETRY_ATTEMPTS {
+                        scan.attempts = scan.attempts.saturating_add(1);
+                        scan.last_enqueued = Instant::now();
+                        let dir_key = normalize_dir_key(scan.plex_dir.as_deref());
+                        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        let key = (scan.section_key.clone(), dir_key);
+                        match guard.get_mut(&key) {
+                            Some(existing) => {
+                                existing.batched_files =
+                                    existing.batched_files.saturating_add(scan.batched_files);
+                            }
+                            None => {
+                                guard.insert(key, scan);
+                            }
+                        }
+                    }
+                }
+            }
         }
         Ok(executed)
     }
@@ -456,14 +530,13 @@ pub fn resolve_sections_for_import_kind(
     let target_type = match kind {
         MediaKind::Movie | MediaKind::Adult => "movie",
         MediaKind::Music => "artist",
-        MediaKind::Tv
-        | MediaKind::ChannelFeed
-        | MediaKind::Book
+        MediaKind::Tv | MediaKind::ChannelFeed => "show",
+        MediaKind::Book
         | MediaKind::Audiobook
         | MediaKind::Comic
         | MediaKind::Manga
         | MediaKind::Subtitle
-        | MediaKind::LiveChannel => "show",
+        | MediaKind::LiveChannel => return Vec::new(),
     };
     let typed: Vec<&PlexSectionRow> = sections
         .iter()
@@ -724,5 +797,80 @@ mod tests {
         let logs = coalescer.recent_logs();
         let err_msg = logs[0].error.as_deref().expect("recorded error");
         assert!(!err_msg.contains("supersecret-tok"));
+    }
+
+    #[tokio::test]
+    async fn coalescer_survives_poisoned_mutex_bounds_queue_and_omits_event_on_http_error() {
+        use axum::{http::StatusCode, routing::get, Router};
+        use monarr_core::SecretString;
+        use tokio::net::TcpListener;
+
+        let coalescer = ScanCoalescer::new(60);
+        // Poison the pending mutex intentionally and assert recovery without panicking.
+        let pending_ref = Arc::clone(&coalescer.pending);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = pending_ref.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        for i in 0..300 {
+            coalescer.enqueue("1".into(), Some(format!("/media/tv/Show{i}")));
+        }
+        assert_eq!(coalescer.pending_count(), 1);
+        let entry = coalescer
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        assert!(entry.plex_dir.is_none());
+        assert_eq!(entry.batched_files, 300);
+
+        // Dynamic debounce update reflects immediately on clones.
+        let clone = coalescer.clone();
+        coalescer.set_debounce_secs(5);
+        assert_eq!(clone.debounce(), Duration::from_secs(5));
+
+        // Non-TV/Movie kinds must not fall back to show sections.
+        let sections = vec![sample_section("2", "TV Shows", "show", &["/media/tv"])];
+        let mapper = PathMapper::new(vec![]);
+        assert!(resolve_sections_for_import_kind(
+            &mapper,
+            Path::new("/books/Dune.epub"),
+            &sections,
+            &[],
+            MediaKind::Book
+        )
+        .is_empty());
+
+        // HTTP 500 publishes zero PlexScanTriggered events and re-enqueues for transient retry.
+        let app = Router::new().route(
+            "/library/sections/{key}/refresh",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        let events = EventBus::new(16);
+        let mut rx = events.subscribe();
+        let flushed = coalescer
+            .flush_ready(&client, &events, false, true)
+            .await
+            .unwrap();
+        assert_eq!(flushed, 0);
+        assert_eq!(coalescer.pending_count(), 1);
+        assert!(
+            rx.try_recv().is_err(),
+            "HTTP 500 must not emit PlexScanTriggered"
+        );
     }
 }

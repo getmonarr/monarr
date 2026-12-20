@@ -13,10 +13,36 @@ use monarr_db::rusqlite::{params, OptionalExtension, Transaction, TransactionBeh
 use monarr_db::Database;
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use url::Url;
 use uuid::Uuid;
+
+const PLEX_ITEM_VISIBLE_SQL: &str = "(
+    NOT (
+        (
+            plex_items.catalog_item_id IS NOT NULL
+            AND TRIM(plex_items.catalog_item_id) != ''
+            AND EXISTS (
+                SELECT 1
+                FROM catalog_items c
+                WHERE TRIM(c.id) = TRIM(plex_items.catalog_item_id)
+                  AND monarr_restricted_kind(c.kind)
+            )
+        )
+        OR (
+            plex_items.catalog_node_id IS NOT NULL
+            AND TRIM(plex_items.catalog_node_id) != ''
+            AND EXISTS (
+                SELECT 1
+                FROM catalog_nodes n
+                JOIN catalog_items c ON TRIM(c.id) = TRIM(n.catalog_item_id)
+                WHERE TRIM(n.id) = TRIM(plex_items.catalog_node_id)
+                  AND monarr_restricted_kind(c.kind)
+            )
+        )
+    )
+)";
 
 const KV_SCOPED_WATERMARK_PREFIX: &str = "plex.history_watermark.v2.";
 const HISTORY_PAGE_SIZE: usize = 200;
@@ -235,7 +261,7 @@ async fn sync_watch_history_bounded_scoped(
             Ok(res) => res,
             Err(e) if start > 0 && !matches!(e, MonarrError::Policy(_)) => {
                 tracing::warn!(
-                    error = %e,
+                    error = %monarr_core::redact_audit_detail(&e.to_string()),
                     start,
                     "plex history page fetch failed after partial progress; marking sync incomplete"
                 );
@@ -249,6 +275,19 @@ async fn sync_watch_history_bounded_scoped(
             break;
         }
         start = start.saturating_add(raw_len);
+    }
+    let page_complete = complete;
+
+    if records.iter().any(|r| r.account_name.trim().is_empty()) {
+        let acct_names = client.list_accounts().await.unwrap_or_default();
+        for rec in &mut records {
+            if rec.account_name.trim().is_empty() {
+                rec.account_name = acct_names
+                    .get(rec.account_id.trim())
+                    .cloned()
+                    .unwrap_or_else(|| "Plex User".to_string());
+            }
+        }
     }
 
     // Pages are requested oldest-first, so a page-capped scan has read every play older than
@@ -271,13 +310,71 @@ async fn sync_watch_history_bounded_scoped(
 
     let mut cat_by_rk: HashMap<String, String> = HashMap::new();
     let mut section_by_rk: HashMap<String, String> = HashMap::new();
-    let mut media_file_by_cat: HashMap<String, Option<String>> = HashMap::new();
+    let mut file_path_by_rk: HashMap<String, String> = HashMap::new();
+    let mut known_plex_only_rks: HashSet<String> = HashSet::new();
+    let mut media_files_by_cat: HashMap<String, Vec<(String, String)>> = HashMap::new();
     if !records.is_empty() {
-        let plex_items = db.list_plex_items(None).await?;
-        for p in plex_items {
-            section_by_rk.insert(p.rating_key.clone(), p.section_key.clone());
-            if let Some(cid) = p.catalog_item_id {
-                cat_by_rk.insert(p.rating_key, cid);
+        let mut needed_rks: Vec<String> = Vec::with_capacity(records.len() * 2);
+        for rec in &records {
+            if !rec.rating_key.trim().is_empty() {
+                needed_rks.push(rec.rating_key.clone());
+            }
+            if let Some(pk) = rec
+                .parent_rating_key
+                .as_ref()
+                .filter(|k| !k.trim().is_empty())
+            {
+                needed_rks.push(pk.clone());
+            }
+        }
+        needed_rks.sort();
+        needed_rks.dedup();
+        if !needed_rks.is_empty() {
+            let lookup_rows = db
+                .with_conn(move |conn| {
+                    let db_err =
+                        |e: monarr_db::rusqlite::Error| MonarrError::Database(e.to_string());
+                    let mut out = Vec::new();
+                    for chunk in needed_rks.chunks(400) {
+                        let placeholders = std::iter::repeat_n("?", chunk.len())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let sql = format!(
+                            "SELECT rating_key, section_key, catalog_item_id, file_path
+                             FROM plex_items
+                             WHERE rating_key IN ({placeholders})
+                               AND {PLEX_ITEM_VISIBLE_SQL}"
+                        );
+                        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+                        let params_iter =
+                            monarr_db::rusqlite::params_from_iter(chunk.iter().map(String::as_str));
+                        let rows = stmt
+                            .query_map(params_iter, |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                    r.get::<_, Option<String>>(3)?,
+                                ))
+                            })
+                            .map_err(db_err)?;
+                        for row in rows {
+                            out.push(row.map_err(db_err)?);
+                        }
+                    }
+                    Ok(out)
+                })
+                .await?;
+            for (rk, sk, cid_opt, fp_opt) in lookup_rows {
+                section_by_rk.insert(rk.clone(), sk);
+                if let Some(fp) = fp_opt.filter(|s| !s.is_empty()) {
+                    file_path_by_rk.insert(rk.clone(), fp);
+                }
+                if let Some(cid) = cid_opt {
+                    cat_by_rk.insert(rk, cid);
+                } else {
+                    known_plex_only_rks.insert(rk);
+                }
             }
         }
         for rec in &records {
@@ -287,14 +384,14 @@ async fn sync_watch_history_bounded_scoped(
                     .and_then(|pk| cat_by_rk.get(pk))
             });
             if let Some(cat_id) = cat_id_opt {
-                if !media_file_by_cat.contains_key(cat_id) {
-                    let id = db
+                if !media_files_by_cat.contains_key(cat_id) {
+                    let entries = db
                         .list_media_files(Some(cat_id.clone()))
                         .await?
                         .into_iter()
-                        .next()
-                        .map(|f| f.id);
-                    media_file_by_cat.insert(cat_id.clone(), id);
+                        .map(|f| (f.id, f.path.to_string_lossy().into_owned()))
+                        .collect();
+                    media_files_by_cat.insert(cat_id.clone(), entries);
                 }
             }
         }
@@ -344,8 +441,18 @@ async fn sync_watch_history_bounded_scoped(
 
                 let Some(cat_id) = cat_id_opt else {
                     report.unlinked += 1;
-                    earliest_uncertain_ts =
-                        Some(earliest_uncertain_ts.map_or(ep_ts, |prev| prev.min(ep_ts)));
+                    let is_known_plex_only = known_plex_only_rks.contains(&rec.rating_key)
+                        || rec
+                            .parent_rating_key
+                            .as_ref()
+                            .is_some_and(|pk| known_plex_only_rks.contains(pk));
+                    // Hold the watermark for transient sync gaps (absent from plex_items on a
+                    // non-page-capped scan), but never let a known Plex-only item or an older
+                    // unlinked play in a page-capped ascending scan permanently freeze ingestion.
+                    if !is_known_plex_only && (page_complete || !ascending) {
+                        earliest_uncertain_ts =
+                            Some(earliest_uncertain_ts.map_or(ep_ts, |prev| prev.min(ep_ts)));
+                    }
                     continue;
                 };
 
@@ -422,10 +529,24 @@ async fn sync_watch_history_bounded_scoped(
                     }
                 }
 
-                let media_file_id = media_file_by_cat
-                    .get(&cat_id)
-                    .and_then(|opt| opt.clone())
-                    .unwrap_or_else(|| format!("plex:{}", rec.rating_key));
+                let media_file_id = if rec.item_type.eq_ignore_ascii_case("episode") {
+                    file_path_by_rk
+                        .get(&rec.rating_key)
+                        .and_then(|ep_fp| {
+                            media_files_by_cat.get(&cat_id).and_then(|files| {
+                                files
+                                    .iter()
+                                    .find(|(_, path)| path == ep_fp)
+                                    .map(|(id, _)| id.clone())
+                            })
+                        })
+                        .unwrap_or_else(|| format!("plex:{}", rec.rating_key))
+                } else {
+                    media_files_by_cat
+                        .get(&cat_id)
+                        .and_then(|files| files.first().map(|(id, _)| id.clone()))
+                        .unwrap_or_else(|| format!("plex:{}", rec.rating_key))
+                };
 
                 let ev = WatchTelemetryEvent {
                     id: Uuid::new_v4().to_string(),
@@ -1619,5 +1740,221 @@ mod tests {
 
         stale_server.abort();
         newer_server.abort();
+    }
+
+    #[tokio::test]
+    async fn plex_only_item_never_freezes_cursor_episodes_match_exact_file_and_accounts_resolve() {
+        let now = Utc::now();
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_catalog_item(&CatalogItem {
+            id: "show-1".into(),
+            kind: MediaKind::Tv,
+            title: "Show".into(),
+            year: Some(2024),
+            external_id: None,
+            monitored: true,
+            quality_profile: "hd".into(),
+            root_path: PathBuf::from("/tv/Show"),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&monarr_db::MediaFileEntry {
+            id: "mf-e1".into(),
+            catalog_item_id: "show-1".into(),
+            path: PathBuf::from("/tv/Show/S01E01.mkv"),
+            size_bytes: 1000,
+            dev: 1,
+            ino: 1,
+            quality_label: "1080p".into(),
+            score: 1,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        db.insert_media_file(&monarr_db::MediaFileEntry {
+            id: "mf-e2".into(),
+            catalog_item_id: "show-1".into(),
+            path: PathBuf::from("/tv/Show/S01E02.mkv"),
+            size_bytes: 1000,
+            dev: 1,
+            ino: 2,
+            quality_label: "1080p".into(),
+            score: 1,
+            source_info_hash: None,
+            imported_at: now,
+        })
+        .await
+        .unwrap();
+        db.upsert_plex_sections_batch(&[PlexSectionRow {
+            section_key: "2".into(),
+            title: "TV".into(),
+            section_type: "show".into(),
+            uuid: Some("uuid-tv".into()),
+            locations: vec!["/tv".into()],
+            item_count: 3,
+            last_synced_at: now,
+        }])
+        .await
+        .unwrap();
+        db.upsert_plex_items_batch(&[
+            PlexItemRow {
+                rating_key: "rk-only".into(),
+                section_key: "2".into(),
+                item_type: "movie".into(),
+                parent_rating_key: None,
+                title: "Plex Only".into(),
+                year: Some(2020),
+                catalog_item_id: None,
+                catalog_node_id: None,
+                match_confidence: None,
+                file_path: None,
+                guids: vec![],
+                thumb_path: None,
+                art_path: None,
+                view_count: 1,
+                last_viewed_at: None,
+                added_at: None,
+                updated_at: now,
+            },
+            PlexItemRow {
+                rating_key: "rk-e1".into(),
+                section_key: "2".into(),
+                item_type: "episode".into(),
+                parent_rating_key: None,
+                title: "E1".into(),
+                year: Some(2024),
+                catalog_item_id: Some("show-1".into()),
+                catalog_node_id: None,
+                match_confidence: Some("path".into()),
+                file_path: Some("/tv/Show/S01E01.mkv".into()),
+                guids: vec![],
+                thumb_path: None,
+                art_path: None,
+                view_count: 1,
+                last_viewed_at: None,
+                added_at: None,
+                updated_at: now,
+            },
+            PlexItemRow {
+                rating_key: "rk-e2".into(),
+                section_key: "2".into(),
+                item_type: "episode".into(),
+                parent_rating_key: None,
+                title: "E2".into(),
+                year: Some(2024),
+                catalog_item_id: Some("show-1".into()),
+                catalog_node_id: None,
+                match_confidence: Some("path".into()),
+                file_path: Some("/tv/Show/S01E02.mkv".into()),
+                guids: vec![],
+                thumb_path: None,
+                art_path: None,
+                view_count: 1,
+                last_viewed_at: None,
+                added_at: None,
+                updated_at: now,
+            },
+        ])
+        .await
+        .unwrap();
+
+        let mut plays = vec![json!({
+            "ratingKey": "rk-only",
+            "title": "Plex Only",
+            "type": "movie",
+            "accountID": 7,
+            "viewedAt": BASE_TS
+        })];
+        for i in 1..=25i64 {
+            let rk = if i % 2 == 0 { "rk-e2" } else { "rk-e1" };
+            plays.push(json!({
+                "ratingKey": rk,
+                "title": "Ep",
+                "type": "episode",
+                "accountID": 7,
+                "viewedAt": BASE_TS + i
+            }));
+        }
+        let plays = Arc::new(plays);
+        let app = Router::new()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({ "MediaContainer": { "machineIdentifier": "srv-plx08" } }))
+                }),
+            )
+            .route(
+                "/accounts",
+                get(|| async {
+                    Json(json!({ "MediaContainer": { "Account": [{ "id": 7, "name": "Bob" }] } }))
+                }),
+            )
+            .route(
+                "/status/sessions/history/all",
+                get(
+                    move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                        let plays = Arc::clone(&plays);
+                        async move {
+                            let start: usize = headers
+                                .get("X-Plex-Container-Start")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0);
+                            let size: usize = headers
+                                .get("X-Plex-Container-Size")
+                                .and_then(|v| v.to_str().ok())
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(200);
+                            let since = q.get("viewedAt>").and_then(|s| s.parse::<i64>().ok());
+                            let slice: Vec<Value> = plays
+                                .iter()
+                                .filter(|p| {
+                                    let ts = p["viewedAt"].as_i64().unwrap();
+                                    since.is_none_or(|s| ts > s)
+                                })
+                                .skip(start)
+                                .take(size)
+                                .cloned()
+                                .collect();
+                            Json(json!({ "MediaContainer": { "Metadata": slice } }))
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        let bus = EventBus::default();
+
+        // Page-capped runs (page_size=5, max_pages=2 => 10 rows/run) must advance past
+        // the Plex-only row at BASE_TS and eventually ingest play BASE_TS + 25.
+        for _ in 0..4 {
+            let _ = sync_watch_history_bounded(&client, &db, &bus, false, 5, 2)
+                .await
+                .unwrap();
+        }
+        let events = db.list_watch_events("show-1").await.unwrap();
+        assert_eq!(events.len(), 25);
+        assert!(events.iter().all(|e| e.profile_name == "Bob"));
+        assert!(events.iter().any(|e| e.media_file_id == "mf-e1"));
+        assert!(events.iter().any(|e| e.media_file_id == "mf-e2"));
+        assert!(events
+            .iter()
+            .any(|e| e.watched_at.timestamp() == BASE_TS + 25));
+
+        server.abort();
     }
 }

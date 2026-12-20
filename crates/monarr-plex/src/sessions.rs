@@ -6,6 +6,7 @@ use monarr_core::{EventBus, MonarrError, MonarrEvent, Result};
 use monarr_db::Database;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -138,12 +139,38 @@ pub async fn refresh_sessions_once(
     Ok(sessions)
 }
 
+fn redact_session_error(msg: &str) -> String {
+    monarr_core::redact_audit_detail(&monarr_core::redact_embedded_urls(msg))
+}
+
+fn is_auth_policy_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    (lower.contains("authentication rejected")
+        || lower.contains("sse rejected")
+        || lower.contains("token rejected")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("http 401")
+        || lower.contains("http 403"))
+        && !lower.contains("byte cap")
+        && !lower.contains("exceed")
+}
+
 pub fn mark_client_error(live: &Arc<RwLock<PlexLiveState>>, err: &MonarrError) -> u64 {
+    mark_client_error_with_base(live, err, 0)
+}
+
+fn mark_client_error_with_base(
+    live: &Arc<RwLock<PlexLiveState>>,
+    err: &MonarrError,
+    base_failures: u32,
+) -> u64 {
     let mut g = live.write().unwrap_or_else(|e| e.into_inner());
+    let sanitized = redact_session_error(&err.to_string());
     match err {
-        MonarrError::Policy(msg) => {
+        MonarrError::Policy(msg) if is_auth_policy_error(msg) => {
             g.health = PlexHealth::AuthFailed {
-                last_error: msg.clone(),
+                last_error: redact_session_error(msg),
             };
             g.active_sessions.clear();
             300
@@ -153,15 +180,15 @@ pub fn mark_client_error(live: &Arc<RwLock<PlexLiveState>>, err: &MonarrError) -
                 PlexHealth::Degraded {
                     consecutive_failures,
                     ..
-                } => *consecutive_failures,
-                _ => 0,
+                } => (*consecutive_failures).max(base_failures),
+                _ => base_failures,
             };
             let next_fail = prev_fail.saturating_add(1);
             let wait_secs = backoff_secs_for_failures(next_fail);
             let next_at = Utc::now() + chrono::Duration::seconds(wait_secs as i64);
             g.health = PlexHealth::Degraded {
                 consecutive_failures: next_fail,
-                last_error: err.to_string(),
+                last_error: sanitized,
                 next_retry_at: Some(next_at),
             };
             g.active_sessions.clear();
@@ -196,7 +223,12 @@ pub async fn pump_plex_sse(
                 let Some(chunk_res) = chunk_opt else {
                     return Ok(());
                 };
-                let chunk = chunk_res.map_err(|e| MonarrError::Network(format!("plex SSE read error: {e}")))?;
+                let chunk = chunk_res.map_err(|e| {
+                    MonarrError::Network(format!(
+                        "plex SSE read error: {}",
+                        monarr_kernel::redact_error(&e.without_url())
+                    ))
+                })?;
                 buf.extend_from_slice(&chunk);
                 if buf.len() > 256 * 1024 {
                     buf.clear();
@@ -282,6 +314,16 @@ pub(crate) async fn run_sse_supervisor_step_with_engine(
     poll_fallback_secs: u64,
     engine: Option<&crate::PlexEngine>,
 ) -> Duration {
+    let prior_failures = {
+        let g = live.read().unwrap_or_else(|e| e.into_inner());
+        match &g.health {
+            PlexHealth::Degraded {
+                consecutive_failures,
+                ..
+            } => *consecutive_failures,
+            _ => 0,
+        }
+    };
     match client.identity().await {
         Ok(id) => {
             let mut g = live.write().unwrap_or_else(|e| e.into_inner());
@@ -293,8 +335,12 @@ pub(crate) async fn run_sse_supervisor_step_with_engine(
             };
         }
         Err(e) => {
-            let wait = mark_client_error(live, &e);
-            warn!(error = %e, retry_secs = wait, "plex identity check failed (circuit breaker)");
+            let wait = mark_client_error_with_base(live, &e, prior_failures);
+            warn!(
+                error = %redact_session_error(&e.to_string()),
+                retry_secs = wait,
+                "plex identity check failed (circuit breaker)"
+            );
             return Duration::from_secs(wait.max(5));
         }
     }
@@ -302,20 +348,100 @@ pub(crate) async fn run_sse_supervisor_step_with_engine(
     if let Err(e) =
         refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await
     {
-        let wait = mark_client_error(live, &e);
+        let wait = mark_client_error_with_base(live, &e, prior_failures);
         return Duration::from_secs(wait.max(5));
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bool>(16);
+    let stop_from_sse = Arc::new(AtomicBool::new(false));
+    let stop_from_sse_tx = Arc::clone(&stop_from_sse);
     let sse_client = client.clone();
     let sse_cancel = cancel.child_token();
     let sse_cancel_clone = sse_cancel.clone();
+    let sse_started = tokio::time::Instant::now();
     let sse_handle = tokio::spawn(async move {
-        let _ = pump_plex_sse(&sse_client, &sse_cancel_clone, |is_stop| {
+        pump_plex_sse(&sse_client, &sse_cancel_clone, |is_stop| {
+            if is_stop {
+                stop_from_sse_tx.store(true, AtomicOrdering::Release);
+            }
             let _ = tx.try_send(is_stop);
         })
-        .await;
+        .await
     });
+
+    // Coalesced asynchronous stop-triggered sync worker so slow syncs never stall
+    // session hydration or drop SSE stop events.
+    let sync_pending = Arc::new(AtomicBool::new(false));
+    let sync_notify = Arc::new(tokio::sync::Notify::new());
+    let sync_cancel = cancel.child_token();
+    let sync_worker = {
+        let sync_pending = Arc::clone(&sync_pending);
+        let sync_notify = Arc::clone(&sync_notify);
+        let sync_cancel = sync_cancel.clone();
+        let eng_opt = engine.cloned();
+        let sync_client = client.clone();
+        let sync_db = db.clone();
+        let sync_events = events.clone();
+        tokio::spawn(async move {
+            loop {
+                let notified = sync_notify.notified();
+                if !sync_pending.swap(false, AtomicOrdering::AcqRel) {
+                    tokio::select! {
+                        _ = sync_cancel.cancelled() => break,
+                        _ = notified => {
+                            if !sync_pending.swap(false, AtomicOrdering::AcqRel) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if sync_cancel.is_cancelled() {
+                    break;
+                }
+                if let Some(ref eng) = eng_opt {
+                    tokio::select! {
+                        _ = sync_cancel.cancelled() => break,
+                        sync_res = eng.sync_now() => {
+                            if let Err(e) = sync_res {
+                                debug!(
+                                    error = %redact_session_error(&e.to_string()),
+                                    "plex stop-triggered sync failed"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        _ = sync_cancel.cancelled() => break,
+                        sync_res = crate::history::sync_watch_history(
+                            &sync_client,
+                            &sync_db,
+                            &sync_events,
+                            mask_usernames,
+                        ) => {
+                            if let Err(e) = sync_res {
+                                debug!(
+                                    error = %redact_session_error(&e.to_string()),
+                                    "plex stop-triggered watch history sync failed"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let shutdown_workers = |sse_cancel: CancellationToken,
+                            sync_cancel: CancellationToken,
+                            sse_handle: tokio::task::JoinHandle<Result<()>>,
+                            sync_worker: tokio::task::JoinHandle<()>| async move {
+        sse_cancel.cancel();
+        sync_cancel.cancel();
+        let sse_res = sse_handle.await;
+        let _ = sync_worker.await;
+        sse_res
+    };
 
     let mut fallback_tick = tokio::time::interval(Duration::from_secs(poll_fallback_secs.max(10)));
     fallback_tick.tick().await;
@@ -324,59 +450,55 @@ pub(crate) async fn run_sse_supervisor_step_with_engine(
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                sse_cancel.cancel();
-                let _ = sse_handle.await;
+                let _ = shutdown_workers(sse_cancel, sync_cancel, sse_handle, sync_worker).await;
                 return Duration::from_secs(0);
             }
             maybe_stop = rx.recv() => {
                 let Some(is_stop) = maybe_stop else {
-                    // SSE stream disconnected; return short backoff to reconnect.
-                    sse_cancel.cancel();
-                    let _ = sse_handle.await;
-                    return Duration::from_secs(5);
-                };
-                if is_stop || last_hydrate.elapsed() >= Duration::from_secs(2) {
-                    last_hydrate = tokio::time::Instant::now();
-                    if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
-                        let wait = mark_client_error(live, &e);
-                        sse_cancel.cancel();
-                        let _ = sse_handle.await;
+                    if stop_from_sse.swap(false, AtomicOrdering::AcqRel) {
+                        sync_pending.store(true, AtomicOrdering::Release);
+                        sync_notify.notify_one();
+                    }
+                    let sse_res = shutdown_workers(sse_cancel, sync_cancel, sse_handle, sync_worker).await;
+                    let base_failures = if sse_started.elapsed() >= Duration::from_secs(30) {
+                        0
+                    } else {
+                        prior_failures
+                    };
+                    if let Ok(Err(e)) = sse_res {
+                        let wait = mark_client_error_with_base(live, &e, base_failures);
+                        warn!(
+                            error = %redact_session_error(&e.to_string()),
+                            retry_secs = wait,
+                            "plex SSE stream failed (circuit breaker)"
+                        );
                         return Duration::from_secs(wait.max(5));
                     }
-                    if is_stop {
-                        if let Some(eng) = engine {
-                            tokio::select! {
-                                _ = cancel.cancelled() => {
-                                    sse_cancel.cancel();
-                                    let _ = sse_handle.await;
-                                    return Duration::from_secs(0);
-                                }
-                                sync_res = eng.sync_now() => {
-                                    if let Err(e) = sync_res {
-                                        debug!(
-                                            error = %monarr_core::redact_audit_detail(&e.to_string()),
-                                            "plex stop-triggered sync failed"
-                                        );
-                                    }
-                                }
-                            }
-                        } else if let Err(e) =
-                            crate::history::sync_watch_history(client, db, events, mask_usernames)
-                                .await
-                        {
-                            debug!(
-                                error = %monarr_core::redact_audit_detail(&e.to_string()),
-                                "plex stop-triggered watch history sync failed"
-                            );
-                        }
+                    let wait = backoff_secs_for_failures(base_failures.saturating_add(1)).max(5);
+                    return Duration::from_secs(wait);
+                };
+                let effective_stop = is_stop || stop_from_sse.swap(false, AtomicOrdering::AcqRel);
+                if effective_stop || last_hydrate.elapsed() >= Duration::from_secs(2) {
+                    last_hydrate = tokio::time::Instant::now();
+                    if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
+                        let wait = mark_client_error_with_base(live, &e, prior_failures);
+                        let _ = shutdown_workers(sse_cancel, sync_cancel, sse_handle, sync_worker).await;
+                        return Duration::from_secs(wait.max(5));
+                    }
+                    if effective_stop {
+                        sync_pending.store(true, AtomicOrdering::Release);
+                        sync_notify.notify_one();
                     }
                 }
             }
-                _ = fallback_tick.tick() => {
+            _ = fallback_tick.tick() => {
+                if stop_from_sse.swap(false, AtomicOrdering::AcqRel) {
+                    sync_pending.store(true, AtomicOrdering::Release);
+                    sync_notify.notify_one();
+                }
                 if let Err(e) = refresh_sessions_once(client, db, live, events, mask_usernames, include_ips).await {
-                    let wait = mark_client_error(live, &e);
-                    sse_cancel.cancel();
-                    let _ = sse_handle.await;
+                    let wait = mark_client_error_with_base(live, &e, prior_failures);
+                    let _ = shutdown_workers(sse_cancel, sync_cancel, sse_handle, sync_worker).await;
                     return Duration::from_secs(wait.max(5));
                 }
             }
@@ -485,5 +607,194 @@ mod tests {
             g.active_sessions.is_empty(),
             "stale active_sessions must be cleared on Degraded network outage"
         );
+    }
+
+    #[test]
+    fn byte_cap_policy_maps_to_degraded_not_auth_failed() {
+        let live = Arc::new(RwLock::new(PlexLiveState::default()));
+        let wait = mark_client_error(
+            &live,
+            &MonarrError::Policy("response payload exceeded 4194304 byte cap".into()),
+        );
+        assert_eq!(wait, 5);
+        assert!(matches!(
+            live.read().unwrap().health,
+            PlexHealth::Degraded { .. }
+        ));
+
+        let auth_wait = mark_client_error(
+            &live,
+            &MonarrError::Policy("plex authentication rejected (HTTP 401)".into()),
+        );
+        assert_eq!(auth_wait, 300);
+        assert!(matches!(
+            live.read().unwrap().health,
+            PlexHealth::AuthFailed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn sse_502_backs_off_exponentially_without_resetting_on_identity_ok() {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        use serde_json::json;
+
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "machineIdentifier": "m-backoff",
+                            "version": "1.41.0"
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/status/sessions",
+                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }),
+            )
+            .route(
+                "/:/eventsource/notifications",
+                get(|| async { StatusCode::BAD_GATEWAY }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let live = Arc::new(RwLock::new(PlexLiveState::default()));
+        let events = EventBus::new(16);
+        let cancel = CancellationToken::new();
+
+        let w1 =
+            run_sse_supervisor_step(&client, &db, &live, &events, false, false, &cancel, 60).await;
+        let w2 =
+            run_sse_supervisor_step(&client, &db, &live, &events, false, false, &cancel, 60).await;
+        let w3 =
+            run_sse_supervisor_step(&client, &db, &live, &events, false, false, &cancel, 60).await;
+        assert_eq!(w1, Duration::from_secs(5));
+        assert_eq!(w2, Duration::from_secs(15));
+        assert_eq!(w3, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn slow_sync_does_not_stall_sse_session_refresh() {
+        use axum::{routing::get, Json, Router};
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sessions_hits = Arc::new(AtomicUsize::new(0));
+        let sessions_hits_srv = Arc::clone(&sessions_hits);
+        let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<
+            std::result::Result<axum::body::Bytes, std::io::Error>,
+        >(16);
+        let sse_rx = Arc::new(tokio::sync::Mutex::new(Some(sse_rx)));
+
+        let app = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({ "MediaContainer": { "machineIdentifier": "m-slow" } }))
+                }),
+            )
+            .route(
+                "/status/sessions",
+                get(move || {
+                    let h = Arc::clone(&sessions_hits_srv);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "MediaContainer": { "Metadata": [] } }))
+                    }
+                }),
+            )
+            .route(
+                "/status/sessions/history/all",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Json(json!({ "MediaContainer": { "Metadata": [] } }))
+                }),
+            )
+            .route(
+                "/:/eventsource/notifications",
+                get({
+                    let sse_rx = Arc::clone(&sse_rx);
+                    move || {
+                        let sse_rx = Arc::clone(&sse_rx);
+                        async move {
+                            let rx = sse_rx.lock().await.take().unwrap();
+                            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(Body::from_stream(stream))
+                                .unwrap()
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = PlexClient::new(
+            &format!("http://{addr}"),
+            SecretString::new("tok"),
+            "cid".into(),
+        )
+        .unwrap();
+        let db = Database::open_in_memory().unwrap();
+        let live = Arc::new(RwLock::new(PlexLiveState::default()));
+        let events = EventBus::new(16);
+        let cancel = CancellationToken::new();
+        let handle = tokio::spawn({
+            let c = cancel.clone();
+            let s = Arc::clone(&sessions_hits);
+            let _ = s;
+            async move {
+                run_sse_supervisor_step(&client, &db, &live, &events, false, false, &c, 60).await
+            }
+        });
+
+        for _ in 0..50 {
+            if sessions_hits.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Trigger a stop (starts 2s history fetch), then send another stop 50ms later;
+        // session refresh must run immediately without waiting 2s.
+        let stop_frame = axum::body::Bytes::from_static(
+            b"data: {\"NotificationContainer\":{\"type\":\"playing\",\"PlaySessionStateNotification\":[{\"state\":\"stopped\"}]}}\n\n",
+        );
+        sse_tx.send(Ok(stop_frame.clone())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = sessions_hits.load(Ordering::SeqCst);
+        sse_tx.send(Ok(stop_frame)).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+        while sessions_hits.load(Ordering::SeqCst) <= before
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            sessions_hits.load(Ordering::SeqCst) > before,
+            "session refresh stalled behind slow stop-triggered sync"
+        );
+        cancel.cancel();
+        let _ = handle.await.unwrap();
     }
 }

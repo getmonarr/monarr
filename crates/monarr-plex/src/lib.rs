@@ -56,6 +56,16 @@ pub struct PlexStatusSnapshot {
     pub sections: Vec<monarr_db::plex::PlexSectionRow>,
     pub recent_scans: Vec<PlexScanLogEntry>,
     pub last_sync: Option<PlexSyncReport>,
+    #[serde(default)]
+    pub last_sessions_at: Option<chrono::DateTime<Utc>>,
+    #[serde(default)]
+    pub history_complete: bool,
+    #[serde(default)]
+    pub retention_stream_hold: bool,
+    #[serde(default)]
+    pub pending_scans: usize,
+    #[serde(default)]
+    pub machine_id: Option<String>,
 }
 
 const PLEX_DRIFT_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -111,11 +121,13 @@ pub struct PlexEngine {
     live: Arc<RwLock<PlexLiveState>>,
     session_observer_since: Arc<AtomicI64>,
     reader_generation: Arc<AtomicU64>,
+    reload_cancel: Arc<RwLock<CancellationToken>>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
     settings_writer: Arc<tokio::sync::Mutex<()>>,
     coalescer: Arc<RwLock<ScanCoalescer>>,
     artwork: Arc<ArtworkCache>,
     client_id: String,
-    drift_cache: Arc<tokio::sync::RwLock<Option<(Instant, PlexDriftReport)>>>,
+    drift_cache: Arc<tokio::sync::RwLock<Option<(u64, Instant, PlexDriftReport)>>>,
     drift_refresh_inflight: Arc<AtomicBool>,
     drift_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     history_state: Arc<RwLock<HistorySyncState>>,
@@ -166,6 +178,8 @@ impl PlexEngine {
             live: Arc::new(RwLock::new(PlexLiveState::default())),
             session_observer_since: Arc::new(AtomicI64::new(0)),
             reader_generation: Arc::new(AtomicU64::new(1)),
+            reload_cancel: Arc::new(RwLock::new(CancellationToken::new())),
+            sync_lock: Arc::new(tokio::sync::Mutex::new(())),
             settings_writer: Arc::new(tokio::sync::Mutex::new(())),
             coalescer: Arc::new(RwLock::new(coalescer)),
             artwork,
@@ -180,16 +194,41 @@ impl PlexEngine {
     pub fn update_config(&self, full_cfg: &MonarrConfig) {
         let eff = full_cfg.effective_plex_config();
         let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-        if !same_reader(&g, &eff) {
+        let reader_changed = !same_reader(&g, &eff);
+        if reader_changed {
             self.session_observer_since
                 .store(0, AtomicOrdering::Release);
             self.reader_generation.fetch_add(1, AtomicOrdering::AcqRel);
             let next_coalescer = ScanCoalescer::new(eff.scan_debounce_secs);
             next_coalescer.bind_server_scope(reader_server_scope(&eff));
             *self.coalescer.write().unwrap_or_else(|e| e.into_inner()) = next_coalescer;
+            {
+                let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
+                live.health = PlexHealth::Unconfigured;
+                live.active_sessions.clear();
+                live.last_sessions_at = None;
+                live.last_sync = None;
+            }
+            if let Ok(mut dc) = self.drift_cache.try_write() {
+                *dc = None;
+            }
+        } else {
+            self.coalescer
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .set_debounce_secs(eff.scan_debounce_secs);
         }
         *g = eff;
+        drop(g);
         self.invalidate_history_sync();
+        if reader_changed {
+            let prev = self
+                .reload_cancel
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            prev.cancel();
+        }
     }
 
     fn current_coalescer(&self) -> ScanCoalescer {
@@ -366,13 +405,17 @@ impl PlexEngine {
 
     /// Trigger a Live TV DVR guide reload on the configured Plex server.
     pub async fn reload_dvr_guide(&self) -> Result<usize> {
-        let client = self.build_client()?;
+        let cfg = self.current_config();
+        if !cfg.enabled {
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
+        let client = self.client_for(&cfg)?;
         client.reload_dvr_guide().await
     }
 
     pub fn should_defer_maintenance(&self) -> Option<String> {
         let cfg = self.current_config();
-        if !cfg.defer_maintenance_during_streams {
+        if !cfg.enabled || !cfg.defer_maintenance_during_streams {
             return None;
         }
         let g = self.live.read().unwrap_or_else(|e| e.into_inner());
@@ -404,16 +447,17 @@ impl PlexEngine {
         let configured = cfg.url.as_ref().is_some_and(|u| !u.trim().is_empty())
             && cfg.token.as_ref().is_some_and(|t| !t.is_empty());
         let sections = self.db.list_plex_sections().await.unwrap_or_default();
-        let (health, active_sessions, last_sync) = {
+        let (health, active_sessions, last_sync, last_sessions_at) = {
             let g = self.live.read().unwrap_or_else(|e| e.into_inner());
             (
-                if configured {
+                if configured && cfg.enabled {
                     g.health.clone()
                 } else {
                     PlexHealth::Unconfigured
                 },
                 g.active_sessions.clone(),
                 g.last_sync.clone(),
+                g.last_sessions_at,
             )
         };
         PlexStatusSnapshot {
@@ -427,6 +471,11 @@ impl PlexEngine {
             sections,
             recent_scans: self.current_coalescer().recent_logs(),
             last_sync,
+            last_sessions_at,
+            history_complete: self.history_complete(),
+            retention_stream_hold: self.retention_stream_hold(),
+            pending_scans: self.current_coalescer().pending_count(),
+            machine_id: cfg.machine_id,
         }
     }
 
@@ -471,16 +520,47 @@ impl PlexEngine {
         let sections = client.sections().await?;
 
         let mapper = PathMapper::new(override_mappings.unwrap_or(cfg.path_mappings));
-        let sample_files = self.db.list_media_files(None).await.unwrap_or_default();
-        let mut samples: Vec<PathBuf> = sample_files.into_iter().take(3).map(|f| f.path).collect();
+        let mut samples: Vec<PathBuf> = self
+            .db
+            .with_conn(|conn| {
+                let mut stmt = conn
+                    .prepare_cached("SELECT path FROM media_files WHERE superseded = 0 LIMIT 3")
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(PathBuf::from(
+                        row.map_err(|e| MonarrError::Database(e.to_string()))?,
+                    ));
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap_or_default();
         if samples.is_empty() {
-            let cat = self.db.list_catalog_items(None).await.unwrap_or_default();
-            samples = cat
-                .into_iter()
-                .filter(|c| !c.root_path.as_os_str().is_empty())
-                .take(3)
-                .map(|c| c.root_path)
-                .collect();
+            samples = self
+                .db
+                .with_conn(|conn| {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT root_path FROM catalog_items WHERE TRIM(root_path) != '' LIMIT 3",
+                        )
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let rows = stmt
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        out.push(PathBuf::from(
+                            row.map_err(|e| MonarrError::Database(e.to_string()))?,
+                        ));
+                    }
+                    Ok(out)
+                })
+                .await
+                .unwrap_or_default();
         }
         let path_previews = mapper.preview_samples(&samples, &sections);
 
@@ -493,11 +573,23 @@ impl PlexEngine {
     }
 
     pub async fn sync_now(&self) -> Result<PlexSyncReport> {
-        let sync_epoch = self.begin_history_sync();
-        let client = self.build_client()?;
+        let _sync_guard = self.sync_lock.lock().await;
         let cfg = self.current_config();
+        if !cfg.enabled {
+            self.invalidate_history_sync();
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
+        let sync_epoch = self.begin_history_sync();
+        let client = self.client_for(&cfg)?;
         let mapper = PathMapper::new(cfg.path_mappings.clone());
-        let report = sync_library(&client, &self.db, &mapper, &cfg.sections).await?;
+        let report = sync::sync_library_for_machine(
+            &client,
+            &self.db,
+            &mapper,
+            &cfg.sections,
+            cfg.machine_id.as_deref(),
+        )
+        .await?;
         {
             let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
             g.last_sync = Some(report.clone());
@@ -595,6 +687,9 @@ impl PlexEngine {
         dry_run: bool,
     ) -> Result<PlexScanLogEntry> {
         let (cfg, generation, coalescer) = self.scan_snapshot();
+        if !cfg.enabled {
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
         let client = self.client_for(&cfg)?;
         let mapper = PathMapper::new(cfg.path_mappings);
         let sections = self.db.list_plex_sections().await?;
@@ -602,7 +697,7 @@ impl PlexEngine {
         let mapped_path = monarr_or_plex_path
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .map(|p| mapper.map_to_plex(std::path::Path::new(p)));
+            .map(|p| normalize_plex_scan_dir(&mapper.map_to_plex(std::path::Path::new(p))));
 
         let allowed = |key: &str| {
             key.parse::<u32>().is_ok_and(|k| {
@@ -670,6 +765,9 @@ impl PlexEngine {
             return;
         }
         let (cfg, generation, coalescer) = self.scan_snapshot();
+        if !cfg.enabled {
+            return;
+        }
         let mapper = PathMapper::new(cfg.path_mappings);
         let sections = self.db.list_plex_sections().await.unwrap_or_default();
         let targets = scanner::resolve_sections_for_import_kind(
@@ -692,6 +790,9 @@ impl PlexEngine {
 
     pub async fn flush_pending_scans(&self, dry_run: bool, force_all: bool) -> Result<usize> {
         let (cfg, generation, coalescer) = self.scan_snapshot();
+        if !cfg.enabled {
+            return Ok(0);
+        }
         if coalescer.pending_count() > 0 {
             self.invalidate_history_sync();
         }
@@ -718,25 +819,33 @@ impl PlexEngine {
         tokio::spawn(async move {
             let _reset = ResetAtomicFlagOnDrop(Arc::clone(&this.drift_refresh_inflight));
             let _guard = this.drift_refresh_lock.lock().await;
+            let gen = this.reader_generation.load(AtomicOrdering::Acquire);
             match audit_drift(&this.db).await {
                 Ok(rep) => {
-                    *this.drift_cache.write().await = Some((Instant::now(), rep));
+                    if this.reader_generation.load(AtomicOrdering::Acquire) == gen {
+                        *this.drift_cache.write().await = Some((gen, Instant::now(), rep));
+                    }
                 }
                 Err(e) => {
-                    debug!(error = %e, "background plex drift refresh failed");
+                    debug!(
+                        error = %monarr_core::redact_audit_detail(&e.to_string()),
+                        "background plex drift refresh failed"
+                    );
                 }
             }
         });
     }
 
     pub async fn drift_report(&self) -> Result<PlexDriftReport> {
+        let cur_gen = self.reader_generation.load(AtomicOrdering::Acquire);
         let stale = {
             let guard = self.drift_cache.read().await;
-            if let Some((at, rep)) = guard.as_ref() {
-                if at.elapsed() < PLEX_DRIFT_CACHE_TTL {
+            if let Some((gen, at, rep)) = guard.as_ref() {
+                if *gen != cur_gen {
+                    None
+                } else if at.elapsed() < PLEX_DRIFT_CACHE_TTL {
                     return Ok(rep.clone());
-                }
-                if at.elapsed() < PLEX_DRIFT_STALE_MAX_AGE {
+                } else if at.elapsed() < PLEX_DRIFT_STALE_MAX_AGE {
                     Some(rep.clone())
                 } else {
                     None
@@ -751,13 +860,16 @@ impl PlexEngine {
         }
 
         let _guard = self.drift_refresh_lock.lock().await;
-        if let Some((at, rep)) = self.drift_cache.read().await.as_ref() {
-            if at.elapsed() < PLEX_DRIFT_CACHE_TTL {
+        let cur_gen = self.reader_generation.load(AtomicOrdering::Acquire);
+        if let Some((gen, at, rep)) = self.drift_cache.read().await.as_ref() {
+            if *gen == cur_gen && at.elapsed() < PLEX_DRIFT_CACHE_TTL {
                 return Ok(rep.clone());
             }
         }
         let rep = audit_drift(&self.db).await?;
-        *self.drift_cache.write().await = Some((Instant::now(), rep.clone()));
+        if self.reader_generation.load(AtomicOrdering::Acquire) == cur_gen {
+            *self.drift_cache.write().await = Some((cur_gen, Instant::now(), rep.clone()));
+        }
         Ok(rep)
     }
 
@@ -893,7 +1005,11 @@ impl PlexEngine {
         item_id: &str,
         kind: &str,
     ) -> Result<(Vec<u8>, String)> {
-        let client = self.build_client()?;
+        let cfg = self.current_config();
+        if !cfg.enabled {
+            return Err(MonarrError::Policy("Plex integration is disabled".into()));
+        }
+        let client = self.client_for(&cfg)?;
         let Some(plex_item) = self.db.get_plex_item_for_catalog(item_id).await? else {
             return Err(MonarrError::NotFound(format!(
                 "no Plex artwork linked for '{item_id}'"
@@ -970,7 +1086,10 @@ impl Module for PlexEngine {
                     _ = flush_tick.tick() => {
                         if eng_scan.current_coalescer().pending_count() > 0 {
                             if let Err(e) = eng_scan.flush_pending_scans(false, false).await {
-                                warn!(error = %e, "plex scan flush failed");
+                                warn!(
+                                    error = %monarr_core::redact_audit_detail(&e.to_string()),
+                                    "plex scan flush failed"
+                                );
                             }
                         }
                     }
@@ -1015,15 +1134,42 @@ impl Module for PlexEngine {
         });
 
         // Main supervisor loop: SSE real-time notifications + session hydration + circuit breaker
+        let mut eof_streak: u32 = 0;
         loop {
             if cancel.is_cancelled() {
                 self.invalidate_history_sync();
                 break;
             }
+            let step_cancel = cancel.child_token();
+            {
+                let mut rc = self
+                    .reload_cancel
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                rc.cancel();
+                *rc = step_cancel.clone();
+            }
             let cfg = self.current_config();
+            if !cfg.enabled {
+                eof_streak = 0;
+                {
+                    let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
+                    g.health = PlexHealth::Unconfigured;
+                    g.active_sessions.clear();
+                    g.last_sessions_at = None;
+                }
+                self.invalidate_history_sync();
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = step_cancel.cancelled() => continue,
+                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                }
+                continue;
+            }
             match self.client_for(&cfg) {
                 Ok(client) => {
                     let observation = self.observe_sessions(&cfg);
+                    let started = Instant::now();
                     let wait = sessions::run_sse_supervisor_step_with_engine(
                         &client,
                         &self.db,
@@ -1031,30 +1177,58 @@ impl Module for PlexEngine {
                         &self.events,
                         cfg.mask_usernames_in_ui,
                         cfg.log_player_ips,
-                        &cancel,
+                        &step_cancel,
                         cfg.session_poll_fallback_secs,
                         Some(self),
                     )
                     .await;
                     drop(observation);
                     self.invalidate_history_sync();
-                    if wait.is_zero() || cancel.is_cancelled() {
+                    if cancel.is_cancelled() {
                         break;
+                    }
+                    if step_cancel.is_cancelled() {
+                        eof_streak = 0;
+                        continue;
+                    }
+                    let sleep_for = {
+                        let is_connected = matches!(
+                            self.live.read().unwrap_or_else(|e| e.into_inner()).health,
+                            PlexHealth::Connected { .. }
+                        );
+                        if is_connected && started.elapsed() < Duration::from_secs(30) {
+                            eof_streak = eof_streak.saturating_add(1);
+                            Duration::from_secs(
+                                sessions::backoff_secs_for_failures(eof_streak).max(5),
+                            )
+                        } else {
+                            if started.elapsed() >= Duration::from_secs(30) {
+                                eof_streak = 0;
+                            }
+                            wait
+                        }
+                    };
+                    if sleep_for.is_zero() {
+                        continue;
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(wait) => {}
+                        _ = step_cancel.cancelled() => continue,
+                        _ = tokio::time::sleep(sleep_for) => {}
                     }
                 }
                 Err(_) => {
+                    eof_streak = 0;
                     {
                         let mut g = self.live.write().unwrap_or_else(|e| e.into_inner());
                         g.health = PlexHealth::Unconfigured;
                         g.active_sessions.clear();
+                        g.last_sessions_at = None;
                     }
                     self.invalidate_history_sync();
                     tokio::select! {
                         _ = cancel.cancelled() => break,
+                        _ = step_cancel.cancelled() => continue,
                         _ = tokio::time::sleep(Duration::from_secs(10)) => {}
                     }
                 }
@@ -1078,6 +1252,42 @@ fn redact_scoped_history_error(err: MonarrError) -> MonarrError {
     }
 }
 
+fn normalize_plex_scan_dir(mapped: &str) -> String {
+    let p = std::path::Path::new(mapped);
+    let is_media_file = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mkv"
+                | "mp4"
+                | "m4v"
+                | "avi"
+                | "ts"
+                | "m2ts"
+                | "mov"
+                | "wmv"
+                | "webm"
+                | "flv"
+                | "iso"
+                | "mpg"
+                | "mpeg"
+                | "srt"
+                | "ass"
+                | "ssa"
+                | "sub"
+                | "idx"
+        )
+    });
+    if is_media_file {
+        if let Some(parent) = p.parent() {
+            let s = parent.to_string_lossy();
+            if !s.is_empty() && s != "/" {
+                return s.into_owned();
+            }
+        }
+    }
+    mapped.to_string()
+}
+
 fn same_url_origin(a: &str, b: &str) -> bool {
     let (Ok(ua), Ok(ub)) = (url::Url::parse(a), url::Url::parse(b)) else {
         return false;
@@ -1086,10 +1296,19 @@ fn same_url_origin(a: &str, b: &str) -> bool {
         u.host_str()
             .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
     };
+    let norm_path = |u: &url::Url| -> String {
+        let trimmed = u.path().trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
     ua.scheme().eq_ignore_ascii_case(ub.scheme())
         && norm_host(&ua).is_some()
         && norm_host(&ua) == norm_host(&ub)
         && ua.port_or_known_default() == ub.port_or_known_default()
+        && norm_path(&ua) == norm_path(&ub)
 }
 
 #[cfg(test)]
@@ -3175,5 +3394,253 @@ mod tests {
 
         cancel.cancel();
         let _ = sse_handle.await.unwrap();
+    }
+
+    #[test]
+    fn same_url_origin_requires_matching_reverse_proxy_base_path() {
+        assert!(same_url_origin(
+            "https://proxy.example/plex",
+            "https://proxy.example/plex/"
+        ));
+        assert!(!same_url_origin(
+            "https://proxy.example/plex-a",
+            "https://proxy.example/plex-b"
+        ));
+        assert!(!same_url_origin(
+            "https://proxy.example/",
+            "https://proxy.example/other"
+        ));
+        assert_eq!(
+            normalize_plex_scan_dir("/share/Media/TV/Show/Season 01/Ep01.mkv"),
+            "/share/Media/TV/Show/Season 01"
+        );
+    }
+
+    #[tokio::test]
+    async fn engine_honors_disabled_restarts_sse_on_config_change_and_serializes_sync() {
+        let dir = tempdir().unwrap();
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_a_srv = Arc::clone(&hits_a);
+        let (sse_a_tx, sse_a_rx) =
+            tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
+        let sse_a_rx = Arc::new(tokio::sync::Mutex::new(Some(sse_a_rx)));
+
+        let app_a = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get({
+                    let h = Arc::clone(&hits_a_srv);
+                    move || {
+                        let h = Arc::clone(&h);
+                        async move {
+                            h.fetch_add(1, Ordering::SeqCst);
+                            Json(json!({ "MediaContainer": { "machineIdentifier": "srv-a" } }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/status/sessions",
+                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }),
+            )
+            .route(
+                "/:/eventsource/notifications",
+                get({
+                    let sse_a_rx = Arc::clone(&sse_a_rx);
+                    move || {
+                        let sse_a_rx = Arc::clone(&sse_a_rx);
+                        async move {
+                            let rx = sse_a_rx.lock().await.take().unwrap();
+                            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from_stream(stream))
+                                .unwrap()
+                        }
+                    }
+                }),
+            );
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_a, app_a).await;
+        });
+
+        let (_sse_b_tx, sse_b_rx) =
+            tokio::sync::mpsc::channel::<std::result::Result<axum::body::Bytes, std::io::Error>>(4);
+        let sse_b_rx = Arc::new(tokio::sync::Mutex::new(Some(sse_b_rx)));
+        let refresh_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let refresh_paths_srv = Arc::clone(&refresh_paths);
+        let app_b = Router::new()
+            .without_v07_checks()
+            .route(
+                "/identity",
+                get(|| async {
+                    Json(json!({ "MediaContainer": { "machineIdentifier": "srv-b" } }))
+                }),
+            )
+            .route(
+                "/status/sessions",
+                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }),
+            )
+            .route(
+                "/status/sessions/history/all",
+                get(|| async { Json(json!({ "MediaContainer": { "Metadata": [] } })) }),
+            )
+            .route(
+                "/library/sections",
+                get(|| async {
+                    Json(json!({
+                        "MediaContainer": {
+                            "Directory": [{
+                                "key": "2",
+                                "title": "TV",
+                                "type": "show",
+                                "uuid": "uuid-b",
+                                "Location": [{ "path": "/share/TV" }]
+                            }]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/all",
+                get(|| async {
+                    Json(json!({ "MediaContainer": { "totalSize": 0, "Metadata": [] } }))
+                }),
+            )
+            .route(
+                "/library/sections/{key}/refresh",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let rp = Arc::clone(&refresh_paths_srv);
+                    async move {
+                        rp.lock()
+                            .unwrap()
+                            .push(q.get("path").cloned().unwrap_or_default());
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/:/eventsource/notifications",
+                get({
+                    let sse_b_rx = Arc::clone(&sse_b_rx);
+                    move || {
+                        let sse_b_rx = Arc::clone(&sse_b_rx);
+                        async move {
+                            let rx = sse_b_rx.lock().await.take().unwrap();
+                            let stream = futures::stream::unfold(rx, |mut rx| async move {
+                                rx.recv().await.map(|item| (item, rx))
+                            });
+                            axum::response::Response::builder()
+                                .header("content-type", "text/event-stream")
+                                .body(axum::body::Body::from_stream(stream))
+                                .unwrap()
+                        }
+                    }
+                }),
+            );
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener_b, app_b).await;
+        });
+
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = MonarrConfig::default();
+        cfg.general.data_dir = dir.path().to_path_buf();
+        cfg.plex.enabled = true;
+        cfg.plex.url = Some(format!("http://{addr_a}"));
+        cfg.plex.token = Some(SecretString::new("tok-a"));
+        cfg.plex.machine_id = Some("srv-a".into());
+        let engine = PlexEngine::new(&cfg, db, EventBus::new(16), vec![8u8; 32])
+            .await
+            .unwrap();
+
+        // Simulate `effective_plex_config()` honoring `enabled = false` (patch noted for monarr-core).
+        engine.cfg.write().unwrap().enabled = false;
+        assert!(!engine.retention_stream_hold());
+        assert!(engine.sync_now().await.is_err());
+        assert!(engine.scan_path_now(None, None, false).await.is_err());
+        assert!(engine.reload_dvr_guide().await.is_err());
+
+        let cancel = CancellationToken::new();
+        let run_handle = tokio::spawn({
+            let eng = engine.clone();
+            let c = cancel.clone();
+            async move { eng.run(c).await }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+        assert!(!engine.retention_stream_hold());
+
+        // Enable Server A by updating config directly while run() is sleeping.
+        // Force reader_changed transition via update_config(&cfg_b) after connecting to A.
+        engine.cfg.write().unwrap().enabled = true;
+        // Re-trigger via a token toggle -> Server A connects.
+        let mut cfg_a_reload = cfg.clone();
+        cfg_a_reload.plex.token = Some(SecretString::new("tok-a-2"));
+        engine.update_config(&cfg_a_reload);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while engine.retention_stream_hold() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!engine.retention_stream_hold());
+        assert!(matches!(
+            engine.status_snapshot().await.health,
+            PlexHealth::Connected { ref machine_id, .. } if machine_id == "srv-a"
+        ));
+
+        // Switch live to Server B -> Server A SSE must close and Server B must connect.
+        let mut cfg_b = cfg.clone();
+        cfg_b.plex.url = Some(format!("http://{addr_b}"));
+        cfg_b.plex.token = Some(SecretString::new("tok-b"));
+        cfg_b.plex.machine_id = Some("srv-b".into());
+        engine.update_config(&cfg_b);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let snap = engine.status_snapshot().await;
+            if matches!(
+                snap.health,
+                PlexHealth::Connected { ref machine_id, .. } if machine_id == "srv-b"
+            ) && !snap.retention_stream_hold
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            sse_a_tx.is_closed(),
+            "Server A SSE must drop on update_config"
+        );
+        let snap = engine.status_snapshot().await;
+        assert!(snap.last_sessions_at.is_some());
+        assert_eq!(snap.machine_id.as_deref(), Some("srv-b"));
+        assert!(!snap.retention_stream_hold);
+
+        // Concurrent sync_now calls serialize cleanly and leave history_complete() == true.
+        let (r1, r2) = tokio::join!(engine.sync_now(), engine.sync_now());
+        assert!(r1.is_ok() && r2.is_ok());
+        assert!(engine.history_complete());
+
+        // scan_path_now strips media file path to its parent directory.
+        engine
+            .scan_path_now(
+                Some("2".into()),
+                Some("/share/TV/Show/Season 01/Ep01.mkv".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *refresh_paths.lock().unwrap(),
+            vec!["/share/TV/Show/Season 01".to_string()]
+        );
+
+        cancel.cancel();
+        let _ = run_handle.await.unwrap();
     }
 }

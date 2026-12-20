@@ -130,9 +130,24 @@ impl PlexAuthClient {
             .trim()
             .trim_end_matches('/')
             .to_string();
-        validate_http_url_with_policy(&base, IpScopePolicy::AllowPrivateButBlockMetadata)
+        let parsed = reqwest::Url::parse(&base)
             .map_err(|e| MonarrError::Config(format!("invalid plex.tv base_url: {e}")))?;
-        let http = HttpClientPool::shared().no_redirect_lan_safe().clone();
+        let is_plex_tv = base_url.is_none()
+            || parsed.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case("plex.tv") || h.to_ascii_lowercase().ends_with(".plex.tv")
+            });
+        let scope = if is_plex_tv {
+            IpScopePolicy::PublicOnly
+        } else {
+            IpScopePolicy::AllowPrivateButBlockMetadata
+        };
+        validate_http_url_with_policy(&base, scope)
+            .map_err(|e| MonarrError::Config(format!("invalid plex.tv base_url: {e}")))?;
+        let http = if is_plex_tv {
+            HttpClientPool::shared().standard().clone()
+        } else {
+            HttpClientPool::shared().no_redirect_lan_safe().clone()
+        };
         Ok(Self {
             base_url: base,
             http,
