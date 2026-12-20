@@ -124,29 +124,20 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                 let (index, name) = line.split_once(':').ok_or("invalid symbol map")?;
                 let index: usize = index.parse().map_err(|_| "invalid function index")?;
                 let size = *sizes.get(index).ok_or("symbol outside function table")?;
-                if size < 512 || !name.contains("::{{closure}}") {
+                if size < 512 {
                     continue;
                 }
                 let Some(view) = name.strip_prefix("monarr_ui::views::") else {
                     continue;
                 };
-                // Pipeline waits for the admin module. Defer queue-specific views
-                // with it, keeping activity_nav and inspection::transfer_preview
-                // available to the requester and library routes on cold links.
-                let transfer_view = view.strip_prefix("pipeline::").is_some_and(|path| {
-                    matches!(
-                        path.split("::").next(),
-                        Some(
-                            "columns"
-                                | "filters"
-                                | "grid"
-                                | "transfers_workspace"
-                                | "transfer_inspector_drawer"
-                        )
-                    )
-                });
-                if matches!(
-                    view.split("::").next(),
+                let is_closure = name.contains("::{{closure}}");
+                let mut parts = view.split("::");
+                let module = parts.next();
+                let item = parts.next();
+                // Tier 2: allow non-closure helpers >= 512 B in strictly admin-private
+                // modules gated by main.rs (wasm-split shims direct calls cleanly).
+                let is_admin_module = matches!(
+                    module,
                     Some(
                         "ops"
                             | "livetv"
@@ -155,8 +146,23 @@ pub(super) fn admin_functions<'a>(bytes: &[u8], symbols: &'a str) -> Result<Vec<
                             | "settings_system"
                             | "transition"
                     )
-                ) || transfer_view
-                {
+                );
+                // Pipeline waits for the admin module. Defer queue and admin
+                // subviews with it, keeping activity_nav, inspection::*, and
+                // its small preview helpers available to requester and library
+                // routes on cold links.
+                let is_pipeline_admin = module == Some("pipeline")
+                    && !matches!(
+                        item,
+                        Some("activity_nav" | "inspection" | "transfer_ep" | "norm_pct")
+                    );
+                // Tier 1: qbit_drawers (only used by pipeline/settings_setup),
+                // settings, and settings_setup::setup_workspace are already
+                // gated by main.rs; keep settings_setup shell helpers primary.
+                let is_tier1_closure = is_closure
+                    && (matches!(module, Some("qbit_drawers" | "settings"))
+                        || (module == Some("settings_setup") && item == Some("setup_workspace")));
+                if is_admin_module || is_pipeline_admin || is_tier1_closure {
                     names.push(name);
                 }
             }
