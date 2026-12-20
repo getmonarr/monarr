@@ -349,16 +349,39 @@ def determine_checks(changed_files):
     run_assistant_py = False
     run_verifier_py = False
     run_unraid_xml = False
+    run_ui_fmt_and_host_tests = False
+    run_tear_fmt_check = False
+    run_root_deny = False
+    run_ui_deny = False
+    run_xtask_tests = False
+    run_rust_fmt_check = False
+    run_secret_scan = False
     root_touched = False
 
     for path in changed_files:
         p = path.strip()
         if not p:
             continue
-        if p in QBIT_CLIENT_TRIGGER_FILES:
+        if p == "deny.toml":
+            run_root_deny = True
+            run_ui_deny = True
+        elif p in QBIT_CLIENT_TRIGGER_FILES:
             root_touched = True
             run_nas_feature_check = True
             run_qbit_client_checks = True
+            run_root_deny = True
+            run_rust_fmt_check = True
+        elif p in ("crates/monarr-ui/Cargo.toml", "crates/monarr-ui/Cargo.lock"):
+            run_ui_wasm_build = True
+            run_ui_dist_checks = True
+            run_ui_fmt_and_host_tests = True
+            run_ui_deny = True
+            run_rust_fmt_check = True
+        elif p in ("crates/monarr-web/build.rs", "crates/monarr-web/ui_bundle.rs", "crates/monarr-web/src/ui_bundle.rs"):
+            crates.add("monarr-web")
+            run_ui_dist_checks = True
+            run_nas_feature_check = True
+            run_rust_fmt_check = True
         elif p in ("scripts/build_ui_wasm.sh", "scripts/monarr_css.rs",
                    "scripts/monarr_js.rs", "scripts/monarr_wasm.rs"):
             run_ui_wasm_build = True
@@ -367,14 +390,23 @@ def determine_checks(changed_files):
             run_verifier_py = True
         elif p == "docker/unraid/my-monarr.xml":
             run_unraid_xml = True
+        elif p.startswith("tools/tear/"):
+            run_tear_fmt_check = True
+            run_secret_scan = True
+        elif p.startswith("bin/xtask/"):
+            run_xtask_tests = True
+            run_rust_fmt_check = True
         elif p.startswith("crates/monarr-ui/"):
             run_ui_wasm_build = True
             run_ui_dist_checks = True
+            run_ui_fmt_and_host_tests = True
+            run_rust_fmt_check = True
         elif p.startswith("crates/"):
             parts = p.split("/")
             if len(parts) >= 2 and parts[1] != "monarr-ui":
                 crates.add(parts[1])
                 run_nas_feature_check = True
+                run_rust_fmt_check = True
             if p.startswith(QBIT_CLIENT_TRIGGER_PREFIXES):
                 run_qbit_client_checks = True
             if p.startswith("crates/monarr-transition/") or p.startswith("crates/monarr-db/"):
@@ -387,11 +419,14 @@ def determine_checks(changed_files):
         elif p.startswith("bin/monarr/"):
             crates.add("monarr-bin")
             run_nas_feature_check = True
+            run_rust_fmt_check = True
             if p == "bin/monarr/src/transition.rs":
                 run_transition_checks = True
                 run_transition_web_tests = True
         elif p.startswith("docker/assistant/"):
             run_assistant_py = True
+        if p.endswith((".rs", ".toml", ".lock", ".js", ".mjs", ".cjs", ".py", ".yml", ".yaml", ".sh")):
+            run_secret_scan = True
 
     commands = []
     seen_cmds = set()
@@ -402,6 +437,29 @@ def determine_checks(changed_files):
             seen_cmds.add(key)
             commands.append((label, cmd))
 
+    if run_secret_scan:
+        add_cmd("gitleaks detect", ["gitleaks", "detect", "--no-banner", "--redact"])
+    if run_rust_fmt_check:
+        add_cmd("cargo fmt --all --check", ["cargo", "fmt", "--all", "--", "--check"])
+    if run_ui_fmt_and_host_tests:
+        add_cmd(
+            "cargo fmt monarr-ui --check",
+            ["cargo", "fmt", "--manifest-path", "crates/monarr-ui/Cargo.toml", "--", "--check"],
+        )
+    if run_tear_fmt_check:
+        add_cmd(
+            "cargo fmt tools/tear --check",
+            ["cargo", "fmt", "--manifest-path", "tools/tear/Cargo.toml", "--", "--check"],
+        )
+    if run_root_deny:
+        add_cmd("cargo deny --offline check (root)", ["cargo", "deny", "--offline", "check"])
+    if run_ui_deny:
+        add_cmd(
+            "cargo deny --offline check (monarr-ui)",
+            ["cargo", "deny", "--offline", "--manifest-path", "crates/monarr-ui/Cargo.toml", "check"],
+        )
+    if run_xtask_tests:
+        add_cmd("cargo test -p xtask", ["cargo", "test", "-p", "xtask"])
     if run_assistant_py:
         add_cmd(
             "python unittest",
@@ -423,6 +481,11 @@ def determine_checks(changed_files):
         )
     if run_globe_js:
         add_cmd("node --check globe.js", ["node", "--check", "crates/monarr-web/src/ui/globe.js"])
+    if run_ui_fmt_and_host_tests:
+        add_cmd(
+            "cargo test monarr-ui (host)",
+            ["cargo", "test", "--manifest-path", "crates/monarr-ui/Cargo.toml"],
+        )
     if run_ui_dist_checks:
         add_cmd(
             "cargo clippy monarr-ui (wasm32)",
@@ -477,6 +540,7 @@ def determine_checks(changed_files):
         add_cmd("cargo check --workspace --tests", ["cargo", "check", "--workspace", "--tests"])
     for pkg in cargo_packages:
         add_cmd(f"cargo test -p {pkg}", ["cargo", "test", "-p", pkg, "--lib"])
+        add_cmd(f"cargo test -p {pkg} (integration)", ["cargo", "test", "-p", pkg, "--tests"])
     if shared_core_touched:
         for downstream in SHARED_DOWNSTREAM_CRATES:
             add_cmd(f"cargo test -p {downstream}", ["cargo", "test", "-p", downstream, "--lib"])

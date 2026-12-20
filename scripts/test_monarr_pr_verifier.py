@@ -85,6 +85,43 @@ class TestDetermineChecks(unittest.TestCase):
                     cmds,
                 )
 
+    def test_gate04_fmt_host_ui_deny_gitleaks_xtask_ui_bundle_and_integration(self):
+        cmds_ui = self._cmds(["crates/monarr-ui/src/lib.rs", "crates/monarr-ui/Cargo.lock"])
+        self.assertIn(["gitleaks", "detect", "--no-banner", "--redact"], cmds_ui)
+        self.assertIn(["cargo", "fmt", "--all", "--", "--check"], cmds_ui)
+        self.assertIn(
+            ["cargo", "fmt", "--manifest-path", "crates/monarr-ui/Cargo.toml", "--", "--check"],
+            cmds_ui,
+        )
+        self.assertIn(["cargo", "test", "--manifest-path", "crates/monarr-ui/Cargo.toml"], cmds_ui)
+        self.assertIn(
+            ["cargo", "deny", "--offline", "--manifest-path", "crates/monarr-ui/Cargo.toml", "check"],
+            cmds_ui,
+        )
+
+        cmds_bundle = self._cmds(["crates/monarr-web/build.rs"])
+        self.assertIn(["cargo", "test", "-p", "monarr-web", "--lib", "wasm_ui_bundle_and_csp_invariants_hold"], cmds_bundle)
+        self.assertIn(["cargo", "test", "-p", "monarr-web", "--tests"], cmds_bundle)
+
+        cmds_bundle_rs = self._cmds(["crates/monarr-web/ui_bundle.rs"])
+        self.assertIn(["cargo", "test", "-p", "monarr-web", "--lib", "wasm_ui_bundle_and_csp_invariants_hold"], cmds_bundle_rs)
+
+        cmds_deny = self._cmds(["deny.toml"])
+        self.assertIn(["cargo", "deny", "--offline", "check"], cmds_deny)
+        self.assertIn(
+            ["cargo", "deny", "--offline", "--manifest-path", "crates/monarr-ui/Cargo.toml", "check"],
+            cmds_deny,
+        )
+
+        cmds_xtask = self._cmds(["bin/xtask/src/bundle.rs"])
+        self.assertIn(["cargo", "test", "-p", "xtask"], cmds_xtask)
+
+        cmds_tear = self._cmds(["tools/tear/src/main.rs"])
+        self.assertIn(
+            ["cargo", "fmt", "--manifest-path", "tools/tear/Cargo.toml", "--", "--check"],
+            cmds_tear,
+        )
+
 
 class TestWasmGzipCapWithGlobeJs(unittest.TestCase):
     def _write_assets(self, root_dir, asset_payloads, globe_payload):
