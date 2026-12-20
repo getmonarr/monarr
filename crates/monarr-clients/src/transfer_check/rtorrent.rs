@@ -173,15 +173,29 @@ fn parse_flag(val: XmlRpcValue) -> monarr_core::Result<bool> {
     }
 }
 
-fn build_xml_rpc_call(method: &str, params: &[&str]) -> String {
+enum XmlRpcParam<'a> {
+    Str(&'a str),
+    Base64(&'a str),
+}
+
+fn build_xml_rpc_call_typed(method: &str, params: &[XmlRpcParam<'_>]) -> String {
     let mut out = String::with_capacity(192);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><methodCall><methodName>");
     push_xml_escaped(&mut out, method);
     out.push_str("</methodName><params>");
     for param in params {
-        out.push_str("<param><value><string>");
-        push_xml_escaped(&mut out, param);
-        out.push_str("</string></value></param>");
+        match param {
+            XmlRpcParam::Str(s) => {
+                out.push_str("<param><value><string>");
+                push_xml_escaped(&mut out, s);
+                out.push_str("</string></value></param>");
+            }
+            XmlRpcParam::Base64(b64) => {
+                out.push_str("<param><value><base64>");
+                push_xml_escaped(&mut out, b64);
+                out.push_str("</base64></value></param>");
+            }
+        }
     }
     out.push_str("</params></methodCall>");
     out
@@ -198,15 +212,15 @@ fn push_xml_escaped(out: &mut String, raw: &str) {
     }
 }
 
-async fn rpc_call(
+async fn rpc_call_typed(
     http: &reqwest::Client,
     endpoint: &url::Url,
     account: &str,
     secret: &str,
     method: &str,
-    params: &[&str],
+    params: &[XmlRpcParam<'_>],
 ) -> monarr_core::Result<XmlRpcValue> {
-    let payload = build_xml_rpc_call(method, params);
+    let payload = build_xml_rpc_call_typed(method, params);
     let resp = http
         .post(endpoint.clone())
         .basic_auth(account, Some(secret))
@@ -218,6 +232,18 @@ async fn rpc_call(
     let bytes = super::body(resp).await?;
     let text = std::str::from_utf8(&bytes).map_err(|_| super::held())?;
     parse_xml_rpc_response(text)
+}
+
+async fn rpc_call(
+    http: &reqwest::Client,
+    endpoint: &url::Url,
+    account: &str,
+    secret: &str,
+    method: &str,
+    params: &[&str],
+) -> monarr_core::Result<XmlRpcValue> {
+    let typed: Vec<XmlRpcParam<'_>> = params.iter().copied().map(XmlRpcParam::Str).collect();
+    rpc_call_typed(http, endpoint, account, secret, method, &typed).await
 }
 
 fn parse_xml_rpc_response(xml: &str) -> monarr_core::Result<XmlRpcValue> {
@@ -490,21 +516,89 @@ fn validate_rtorrent_creds_and_hash(
     Ok((account, secret, req.job_id.to_ascii_uppercase()))
 }
 
+fn encode_and_validate_rtorrent_payload(raw: &str) -> monarr_core::Result<String> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(super::held());
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+    {
+        return Err(monarr_core::MonarrError::Policy(
+            "rtorrent load.raw requires raw .torrent bytes (magnets refused)".into(),
+        ));
+    }
+    let bytes = if trimmed.len().is_multiple_of(2) && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        hex::decode(trimmed).map_err(|_| super::held())?
+    } else {
+        base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .map_err(|_| super::held())?
+    };
+    if let Ok(meta) = monarr_metainfo::metainfo::TorrentMetainfo::from_bytes(&bytes) {
+        let strict_hosts: Vec<String> = meta
+            .all_announce_urls()
+            .into_iter()
+            .filter_map(|u| crate::extract_tracker_host(&u))
+            .filter(|h| crate::is_strict_whitelist_tracker_domain(h))
+            .collect();
+        if !strict_hosts.is_empty() {
+            if !meta.is_private {
+                return Err(monarr_core::MonarrError::Policy(
+                    "refusing non-private strict-tracker torrent in rtorrent scoped submit".into(),
+                ));
+            }
+            if let Some(first) = strict_hosts.first() {
+                for ann in meta.all_announce_urls() {
+                    let h = crate::extract_tracker_host(&ann).ok_or_else(super::held)?;
+                    if !crate::tracker_hosts_same_family(&h, first) {
+                        return Err(monarr_core::MonarrError::Policy(
+                            "refusing mixed/rogue tracker in rtorrent scoped submit".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
 pub async fn scoped_submit_paused_and_verify(
     req: &super::ScopedHandoffRequest,
 ) -> monarr_core::Result<super::ScopedHandoffReceipt> {
+    let payload_b64 = encode_and_validate_rtorrent_payload(&req.payload_uri_or_hex)?;
     let (endpoint, http) = super::validate_scoped_request_common(super::Provider::Rtorrent, req)?;
     let (account, secret, expected_hash) = validate_rtorrent_creds_and_hash(req)?;
-    // Always submit paused (`load.raw`), never `load.raw_start`.
-    let _ = rpc_call(
+    // Fail closed if torrent already exists so we never hijack custom1 or erase an unrelated torrent.
+    if let Ok(XmlRpcValue::String(existing)) = rpc_call(
+        &http,
+        &endpoint,
+        account,
+        secret,
+        "d.hash",
+        &[&expected_hash],
+    )
+    .await
+    {
+        if existing.eq_ignore_ascii_case(&expected_hash) {
+            return Err(monarr_core::MonarrError::Policy(format!(
+                "rtorrent refuses submit: info_hash '{expected_hash}' already exists"
+            )));
+        }
+    }
+    // Always submit paused (`load.raw` with `<base64>`), never `load.raw_start`.
+    let _ = rpc_call_typed(
         &http,
         &endpoint,
         account,
         secret,
         "load.raw",
-        &["", &req.payload_uri_or_hex],
+        &[XmlRpcParam::Str(""), XmlRpcParam::Base64(&payload_b64)],
     )
-    .await;
+    .await?;
     let _ = rpc_call(
         &http,
         &endpoint,
@@ -513,7 +607,7 @@ pub async fn scoped_submit_paused_and_verify(
         "d.custom1.set",
         &[&expected_hash, &req.marker],
     )
-    .await;
+    .await?;
     verify_slots_and_stopped_state(&http, &endpoint, account, secret, req, &expected_hash, true)
         .await
 }

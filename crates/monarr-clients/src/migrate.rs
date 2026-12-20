@@ -796,12 +796,11 @@ async fn run(
     db: Option<&Database>,
     req: &TransferMigrationRequest,
 ) -> Result<TransferMigrationReport> {
-    if !req.dry_run
-        && (db.is_none()
-            || req.remove_source
-            || req.skip_hash_check
-            || req.flip_tracker_route
-            || !req.start_paused)
+    if req.remove_source
+        || req.skip_hash_check
+        || req.flip_tracker_route
+        || !req.start_paused
+        || (!req.dry_run && db.is_none())
     {
         return Err(hold("live handoff requires durable stopped staging, checking, original routing and source retention"));
     }

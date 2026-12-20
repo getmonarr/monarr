@@ -284,6 +284,7 @@ pub(crate) struct QbitSyncState {
     pub trackers: HashMap<String, Vec<String>>,
     pub server_state: GlobalSpeedLimits,
     pub full_server_state: QbitServerState,
+    pub free_space_observed: bool,
     pub peer_sync: HashMap<String, QbitPeerSyncEntry>,
 }
 
@@ -303,6 +304,7 @@ impl QbitSyncState {
         self.trackers.clear();
         self.server_state = GlobalSpeedLimits::default();
         self.full_server_state = QbitServerState::default();
+        self.free_space_observed = false;
         self.peer_sync.clear();
     }
 
@@ -925,8 +927,15 @@ impl QbittorrentBackend {
         path: &str,
         prefer_cookie_session: bool,
     ) -> Result<Vec<u8>> {
-        let url = self.endpoint(path);
+        self.flush_stale_config_caches().await;
         let has_creds = self.has_cookie_credentials();
+        if prefer_cookie_session && has_creds {
+            self.ensure_cookie_auth_with_timeout(crate::QBIT_GET_REQUEST_TIMEOUT)
+                .await?;
+        } else {
+            self.ensure_auth().await?;
+        }
+        let url = self.endpoint(path);
         let api_key = if prefer_cookie_session && has_creds {
             None
         } else {
@@ -937,11 +946,14 @@ impl QbittorrentBackend {
         let mut auth_retried = false;
 
         loop {
-            let client = if using_api_key {
-                &self.http_stateless
+            self.flush_stale_config_caches().await;
+            let failed_epoch = self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst);
+            let cookie_client = if !using_api_key {
+                Some(self.cookie_client(false))
             } else {
-                &self.http
+                None
             };
+            let client = cookie_client.as_ref().unwrap_or(&self.http_stateless);
             let mut req = client.get(&url);
             if using_api_key {
                 if let Some(ref key) = api_key {
@@ -962,16 +974,16 @@ impl QbittorrentBackend {
                 if using_api_key && has_creds && !auth_retried {
                     using_api_key = false;
                     auth_retried = true;
-                    self.authenticated
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                    self.login().await?;
+                    let _ = self
+                        .relogin_if_stale(failed_epoch, crate::QBIT_GET_REQUEST_TIMEOUT)
+                        .await?;
                     continue;
                 }
                 if !using_api_key && !auth_retried && has_creds {
                     auth_retried = true;
-                    self.authenticated
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                    self.login().await?;
+                    let _ = self
+                        .relogin_if_stale(failed_epoch, crate::QBIT_GET_REQUEST_TIMEOUT)
+                        .await?;
                     continue;
                 }
                 if using_api_key && !has_creds {
@@ -1078,6 +1090,11 @@ impl QbittorrentBackend {
             }
             let was_initialized = st.initialized;
             let was_full_update = parsed.full_update;
+            let prev_hashes: HashSet<String> = if was_full_update && was_initialized {
+                st.torrents.keys().cloned().collect()
+            } else {
+                HashSet::new()
+            };
             if was_full_update {
                 st.torrents.clear();
                 st.categories.clear();
@@ -1119,6 +1136,11 @@ impl QbittorrentBackend {
                         | "checking"
                         | "moving"
                         | "allocating"
+                        | "error"
+                        | "missingFiles"
+                        | "metaDL"
+                        | "forcedMetaDL"
+                        | "unknown"
                 );
                 let entry_ready = new_progress >= 1.0 && state_ready;
                 if !was_initialized {
@@ -1195,6 +1217,11 @@ impl QbittorrentBackend {
             }
 
             if was_full_update && was_initialized {
+                for h in prev_hashes.difference(&full_seen_hashes) {
+                    st.completed_emitted.remove(h);
+                    st.completed_generations.remove(h);
+                    removed_hashes.insert(h.clone());
+                }
                 let vanished: Vec<String> = st
                     .completed_emitted
                     .iter()
@@ -1204,6 +1231,7 @@ impl QbittorrentBackend {
                 for h in vanished {
                     st.completed_emitted.remove(&h);
                     st.completed_generations.remove(&h);
+                    removed_hashes.insert(h);
                 }
             }
 
@@ -1236,15 +1264,8 @@ impl QbittorrentBackend {
                     entry.save_path = sp.to_string();
                 }
                 if let Some(dp_val) = obj.get("download_path") {
-                    if let Some(dp) = dp_val.as_str() {
-                        entry.download_path = if dp.is_empty() {
-                            None
-                        } else {
-                            Some(dp.to_string())
-                        };
-                    } else if dp_val.is_null() || dp_val.as_bool() == Some(false) {
-                        entry.download_path = None;
-                    }
+                    entry.download_path =
+                        crate::qbit_control::parse_qbit_category_download_path(dp_val);
                 }
                 if let Some(r) = obj.get("ratio_limit").and_then(|v| v.as_f64()) {
                     entry.ratio_limit = Some(r);
@@ -1286,6 +1307,12 @@ impl QbittorrentBackend {
             }
 
             if let Some(srv) = parsed.server_state.as_ref() {
+                if srv
+                    .get("free_space_on_disk")
+                    .is_some_and(|v| v.as_u64().is_some() || v.as_i64().is_some())
+                {
+                    st.free_space_observed = true;
+                }
                 let mut full_srv = st.full_server_state.clone();
                 let mut legacy_srv = st.server_state.clone();
                 apply_server_state_patch(&mut full_srv, &mut legacy_srv, &instance_id, srv);
@@ -1383,6 +1410,7 @@ impl QbittorrentBackend {
     }
 
     pub(crate) async fn cached_transfers(&self, max_age: Duration) -> Option<Vec<TransferInfo>> {
+        self.flush_stale_config_caches().await;
         let st = self.sync_state.read().await;
         if !st.initialized {
             return None;
@@ -1433,6 +1461,7 @@ impl QbittorrentBackend {
     }
 
     pub(crate) async fn cached_tags(&self, max_age: Duration) -> Option<Vec<String>> {
+        self.flush_stale_config_caches().await;
         let st = self.sync_state.read().await;
         if !st.initialized {
             return None;
@@ -2399,7 +2428,6 @@ mod tests {
             routing::{get, post},
             Router,
         };
-        use monarr_core::config::QbittorrentConfig;
         use serde_json::json;
         use std::sync::{Arc, Mutex};
 
@@ -2454,7 +2482,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let qb = QbittorrentBackend::new(QbittorrentConfig {
+        let qb = QbittorrentBackend::new(crate::QbittorrentConfig {
             url: format!("http://{addr}"),
             ..Default::default()
         })
@@ -2486,7 +2514,6 @@ mod tests {
             routing::{get, post},
             Router,
         };
-        use monarr_core::config::QbittorrentConfig;
         use serde_json::json;
         use std::sync::{Arc, Mutex};
 
@@ -2536,7 +2563,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let qb = QbittorrentBackend::new(QbittorrentConfig {
+        let qb = QbittorrentBackend::new(crate::QbittorrentConfig {
             url: format!("http://{addr}"),
             ..Default::default()
         })
@@ -2554,5 +2581,76 @@ mod tests {
         assert!(qb.sync_maindata().await.unwrap().is_empty());
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cli20_cli31_error_completion_suppression_full_update_removals_and_v5_download_path() {
+        let qb = QbittorrentBackend::new(crate::QbittorrentConfig {
+            url: "http://127.0.0.1:9".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        // Poll 1: initial full_update with h1 downloading and h2 seeding.
+        let init = serde_json::json!({
+            "rid": 1,
+            "full_update": true,
+            "torrents": {
+                "1111111111111111111111111111111111111111": {
+                    "name": "One", "state": "downloading", "progress": 0.5, "save_path": "/dl"
+                },
+                "2222222222222222222222222222222222222222": {
+                    "name": "Two", "state": "uploading", "progress": 1.0, "save_path": "/dl"
+                }
+            },
+            "categories": {
+                "tv": { "name": "tv", "savePath": "/dl/tv", "download_path": { "enabled": true, "path": "/incomplete/tv" } },
+                "off": { "name": "off", "savePath": "/dl/off", "download_path": { "enabled": false, "path": "/incomplete/off" } }
+            },
+            "server_state": { "free_space_on_disk": 0 }
+        });
+        let out1 = qb.apply_maindata_body(&init.to_string()).await.unwrap();
+        assert!(out1.completions.is_empty());
+        assert!(qb.sync_state.read().await.free_space_observed);
+        assert_eq!(
+            qb.sync_state.read().await.categories["tv"]
+                .download_path
+                .as_deref(),
+            Some("/incomplete/tv")
+        );
+        assert_eq!(
+            qb.sync_state.read().await.categories["off"].download_path,
+            None
+        );
+
+        // Poll 2: h1 jumps to 100% with state="missingFiles" -> zero completions!
+        let missing = serde_json::json!({
+            "rid": 2,
+            "torrents": {
+                "1111111111111111111111111111111111111111": {
+                    "state": "missingFiles", "progress": 1.0
+                }
+            }
+        });
+        let out2 = qb.apply_maindata_body(&missing.to_string()).await.unwrap();
+        assert!(out2.completions.is_empty());
+
+        // Poll 3: full_update drops h2 -> emitted in removed.
+        let full_drop = serde_json::json!({
+            "rid": 3,
+            "full_update": true,
+            "torrents": {
+                "1111111111111111111111111111111111111111": {
+                    "name": "One", "state": "missingFiles", "progress": 1.0, "save_path": "/dl"
+                }
+            }
+        });
+        let out3 = qb
+            .apply_maindata_body(&full_drop.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            out3.removed,
+            vec!["2222222222222222222222222222222222222222".to_string()]
+        );
     }
 }

@@ -703,8 +703,10 @@ impl QbitTuner {
                     }
                     self.active_trial = None;
                     self.window = None;
-                    self.last_rollback = None;
-                    self.rolled_back_trials = self.rolled_back_trials.saturating_add(1);
+                    if rollback_to_fixed_patch.is_some() {
+                        self.rolled_back_trials = self.rolled_back_trials.saturating_add(1);
+                        self.consecutive_regressions = 0;
+                    }
                 }
             } else {
                 self.consecutive_regressions = 0;
@@ -1035,9 +1037,6 @@ impl QbitTuner {
         };
         if rollback {
             self.rolled_back_trials = self.rolled_back_trials.saturating_add(1);
-            if !trial.dry_run {
-                self.last_rollback = None;
-            }
         } else {
             self.kept_trials = self.kept_trials.saturating_add(1);
         }
@@ -1045,6 +1044,12 @@ impl QbitTuner {
         self.window = None;
         self.last_evaluation = Some(evaluation.clone());
         evaluation
+    }
+
+    /// Clear `last_rollback` only AFTER the caller confirms the rollback patch was applied.
+    pub fn acknowledge_rollback(&mut self) {
+        self.last_rollback = None;
+        self.recovery_required = false;
     }
 
     /// Consume a live rollback once. Dry-run proposals never supply writes.

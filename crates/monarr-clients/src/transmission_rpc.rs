@@ -192,7 +192,10 @@ impl Reply {
             let response: Legacy = serde_json::from_slice(&self.bytes)
                 .map_err(|_| failure("invalid Transmission RPC reply"))?;
             if response.result != "success" {
-                return Err(failure("Transmission RPC operation failed"));
+                let safe_reason = monarr_core::redact_embedded_urls(&response.result);
+                return Err(failure(&format!(
+                    "Transmission RPC operation failed: {safe_reason}"
+                )));
             }
             response.arguments
         };
@@ -252,21 +255,21 @@ impl TransmissionBackend {
                     .then(|| session.next_id.fetch_add(1, AtomicOrdering::Relaxed) + 1);
                 (session.token.clone(), id)
             };
+            let cfg = self.cfg();
             let mut req = self
                 .http
-                .post(&self.cfg().url)
+                .post(&cfg.url)
                 .json(&request(method, &arguments, id)?);
             if !sid.is_empty() {
                 req = req.header("X-Transmission-Session-Id", sid.as_str());
             }
-            let cfg = self.cfg();
             if let Some(user) = &cfg.username {
                 req = req.basic_auth(user, cfg.password.as_ref().map(|p| p.expose_secret()));
             }
-            let response = req
-                .send()
-                .await
-                .map_err(|_| failure("Transmission RPC request failed"))?;
+            let response = req.send().await.map_err(|e| {
+                let safe_err = monarr_core::redact_embedded_urls(&e.without_url().to_string());
+                failure(&format!("Transmission RPC request failed: {safe_err}"))
+            })?;
             if response.status() == StatusCode::CONFLICT && attempt == 0 {
                 let replacement = response
                     .headers()
@@ -294,9 +297,8 @@ impl TransmissionBackend {
                     if session.modern && advertised == Some(false) {
                         return Err(failure("Transmission protocol downgrade refused"));
                     }
-                    let mut rotated = false;
+                    let rotated = !sid.is_empty() && (session.token != sid || sid != replacement);
                     if session.token == sid {
-                        rotated = !sid.is_empty() && sid != replacement;
                         session.token = replacement.to_owned();
                         session.modern |= advertised.unwrap_or(false);
                     }

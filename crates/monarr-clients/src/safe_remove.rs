@@ -98,7 +98,54 @@ fn stat_mount_and_ids(path: &Path) -> Option<MountAndIds> {
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
+    // Walk existing components to reject symlinks before creating or chmod'ing.
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp.as_os_str());
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(MonarrError::Policy(format!(
+                "refusing parent-dir traversal in private directory '{}'",
+                path.display()
+            )));
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing symlink in private directory path '{}'",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(MonarrError::Policy(format!(
+                        "expected directory at '{}'",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new().mode(0o700).create(&cur)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(&cur)?;
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    check_dir_nofollow(path).map_err(MonarrError::Policy)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -107,26 +154,110 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn ensure_private_dir_under_root(root: &Path, target: &Path) -> Result<PathBuf> {
+    check_dir_nofollow(root).map_err(MonarrError::Policy)?;
+    let canon_root = std::fs::canonicalize(root)?;
+    let rel = target.strip_prefix(root).map_err(|_| {
+        MonarrError::Policy(format!(
+            "private directory '{}' is outside root '{}'",
+            target.display(),
+            root.display()
+        ))
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(MonarrError::Policy(format!(
+                                "refusing symlink or non-directory '{}'",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::DirBuilderExt;
+                            std::fs::DirBuilder::new().mode(0o700).create(&cur)?;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            std::fs::create_dir(&cur)?;
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ => {
+                return Err(MonarrError::Policy(format!(
+                    "unsafe path component in '{}' under root '{}'",
+                    target.display(),
+                    root.display()
+                )));
+            }
+        }
+    }
+    check_dir_nofollow(target).map_err(MonarrError::Policy)?;
+    let canon_target = std::fs::canonicalize(target)?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(MonarrError::Policy(format!(
+            "canonical directory '{}' escaped root '{}'",
+            canon_target.display(),
+            canon_root.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&canon_target, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(canon_target)
+}
+
 pub fn write_staging_receipt_atomic(path: &Path, receipt: &StagingRestoreReceipt) -> Result<()> {
+    use ring::rand::{SecureRandom, SystemRandom};
     use std::io::Write;
     let parent = path
         .parent()
         .ok_or_else(|| MonarrError::Storage("receipt path missing parent".into()))?;
     ensure_private_dir(parent)?;
+    let mut rand_bytes = [0u8; 8];
+    SystemRandom::new().fill(&mut rand_bytes).map_err(|_| {
+        MonarrError::Internal("CSPRNG failure generating staging receipt temp name".into())
+    })?;
     let tmp = parent.join(format!(
-        ".{}.tmp",
+        ".{}.{}.{}.tmp",
         path.file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("receipt")
+            .unwrap_or("receipt"),
+        std::process::id(),
+        hex::encode(rand_bytes)
     ));
     let bytes = serde_json::to_vec_pretty(receipt)
         .map_err(|e| MonarrError::Internal(format!("serialize staging receipt: {e}")))?;
-    {
-        let mut f = std::fs::File::create(&tmp)?;
+    let write_res: Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
+    write_res?;
     #[cfg(unix)]
     if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();
@@ -176,21 +307,26 @@ fn verify_no_symlink_components_under_root(
     target_dir: &Path,
 ) -> std::result::Result<(), String> {
     let _ = check_dir_nofollow(root)?;
-    if let Ok(rel) = target_dir.strip_prefix(root) {
-        let mut cur = root.to_path_buf();
-        for comp in rel.components() {
-            match comp {
-                std::path::Component::CurDir => {}
-                std::path::Component::Normal(part) => {
-                    cur.push(part);
-                    let _ = check_dir_nofollow(&cur)?;
-                }
-                _ => {
-                    return Err(format!(
-                        "unsafe path component under mount '{}'",
-                        root.display()
-                    ))
-                }
+    let rel = target_dir.strip_prefix(root).map_err(|_| {
+        format!(
+            "target directory '{}' is outside mount root '{}'",
+            target_dir.display(),
+            root.display()
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                let _ = check_dir_nofollow(&cur)?;
+            }
+            _ => {
+                return Err(format!(
+                    "unsafe path component under mount '{}'",
+                    root.display()
+                ))
             }
         }
     }
@@ -1513,8 +1649,12 @@ impl TransferRouter {
                 subset_facts
                     .files
                     .retain(|f| queued_paths.contains(&f.path));
-                for sib in &mut subset_facts.siblings {
-                    sib.shares_payload = false;
+                // Only clear `shares_payload` on router-verified siblings when we actually found
+                // matching shared-sibling hits; never wipe caller-supplied external sibling protection.
+                if shared_sibling_hits > 0 {
+                    for sib in &mut subset_facts.siblings {
+                        sib.shares_payload = false;
+                    }
                 }
                 !subset_facts.files.is_empty()
                     && SafetyDecision::evaluate(subset_facts, now)
@@ -1864,83 +2004,120 @@ impl TransferRouter {
                 }
 
                 if fail_staging_after.is_some_and(|limit| staged_count >= limit) {
-                    rollback_staged_batch(&mut staged_this_batch);
+                    let mut to_rollback = std::mem::take(&mut staged_this_batch);
+                    let restored = tokio::task::spawn_blocking(move || {
+                        rollback_staged_batch(&mut to_rollback);
+                        to_rollback.len()
+                    })
+                    .await
+                    .unwrap_or(0);
                     return Err(MonarrError::Storage(format!(
-                        "interrupted while staging '{}'; restored {} staged file(s)",
-                        path.display(),
-                        staged_this_batch.len()
+                        "interrupted while staging '{}'; restored {restored} staged file(s)",
+                        path.display()
                     )));
                 }
 
-                let recycle_root = root.join(".RecycleBin");
-                let stage_dir = recycle_root.join(".monarr-stage");
-                let receipts_dir = recycle_root.join(".monarr-receipts");
-                ensure_private_dir(&recycle_root)?;
-                ensure_private_dir(&stage_dir)?;
-                ensure_private_dir(&receipts_dir)?;
-                let canon_stage_dir = std::fs::canonicalize(&stage_dir)?;
-
                 let seq = RECEIPT_SEQ.fetch_add(1, Ordering::Relaxed);
-                let receipt_id = format!("rm-{}-{seq}", now.timestamp_millis(),);
+                let receipt_id = format!("rm-{}-{seq}", now.timestamp_millis());
                 let staged_name = safe_stage_filename(&receipt_id, path);
-                let receipt_path = receipts_dir.join(format!("{receipt_id}.json"));
-                let (mut receipt, staged_path, verified_id) = prepare_pending_staging_receipt(
-                    receipt_id.clone(),
-                    "safe_remove",
-                    path,
-                    &canon_stage_dir,
-                    std::ffi::OsStr::new(&staged_name),
-                    Some(root.as_path()),
-                    None,
-                )?;
-                let canon_src = PathBuf::from(&receipt.original_path);
-                if verified_id != *expected
-                    || (receipt.uid, receipt.gid, receipt.mode) != (*uid, *gid, *mode)
-                {
-                    rollback_staged_batch(&mut staged_this_batch);
-                    return Err(MonarrError::Policy(
-                        "file identity changed before staging".into(),
-                    ));
-                }
-                write_receipt_atomic(&receipt_path, &receipt)?;
+                let root_cl = root.clone();
+                let path_cl = path.clone();
+                let expected_cl = expected.clone();
+                let expected_meta = (*uid, *gid, *mode);
+                let receipt_id_cl = receipt_id.clone();
+                let staged_name_cl = staged_name.clone();
+                let batch_for_rollback = staged_this_batch.clone();
 
-                let parent_id = receipt.parent_dev.zip(receipt.parent_ino);
-                match StorageEngine::recycle_file_under_parent(
-                    &canon_src,
-                    &staged_path,
-                    &verified_id,
-                    parent_id,
-                    true,
-                ) {
-                    Ok(_) => {
-                        receipt.state = StagingReceiptState::Staged;
+                let stage_res = tokio::task::spawn_blocking(move || -> Result<(StagingRestoreReceipt, PathBuf, FileIdentity, PathBuf)> {
+                    let mut moved_pair: Option<(StagingRestoreReceipt, PathBuf)> = None;
+                    let inner: Result<(StagingRestoreReceipt, PathBuf, FileIdentity, PathBuf)> = (|| {
+                        let recycle_root = root_cl.join(".RecycleBin");
+                        let stage_dir = recycle_root.join(".monarr-stage");
+                        let receipts_dir = recycle_root.join(".monarr-receipts");
+                        ensure_private_dir_under_root(&root_cl, &recycle_root)?;
+                        let canon_stage_dir = ensure_private_dir_under_root(&root_cl, &stage_dir)?;
+                        let canon_receipts_dir = ensure_private_dir_under_root(&root_cl, &receipts_dir)?;
+                        let receipt_path = canon_receipts_dir.join(format!("{receipt_id_cl}.json"));
+                        let (mut receipt, staged_path, verified_id) = prepare_pending_staging_receipt(
+                            receipt_id_cl,
+                            "safe_remove",
+                            &path_cl,
+                            &canon_stage_dir,
+                            std::ffi::OsStr::new(&staged_name_cl),
+                            Some(root_cl.as_path()),
+                            None,
+                        )?;
+                        let canon_src = PathBuf::from(&receipt.original_path);
+                        if verified_id != expected_cl
+                            || (receipt.uid, receipt.gid, receipt.mode) != expected_meta
+                        {
+                            return Err(MonarrError::Policy(
+                                "file identity changed before staging".into(),
+                            ));
+                        }
                         write_receipt_atomic(&receipt_path, &receipt)?;
-                        staged_count += 1;
-                        staged_this_batch.push((receipt.clone(), receipt_path));
-                        report.deleted_files += 1;
-                        report.staging_receipts.push(receipt);
-                        report.file_results.push(RemovalFileOutcome {
-                            path: path.to_string_lossy().into_owned(),
-                            dev: verified_id.dev,
-                            ino: verified_id.ino,
-                            action: "staged".into(),
-                            staged_path: Some(staged_path.to_string_lossy().into_owned()),
-                            receipt_id: Some(receipt_id),
-                            detail: None,
-                        });
-                        // Preserve original parent directories on reversible staging so
-                        // restore never needs to recreate unverified directories.
-                    }
-                    Err(error) => {
-                        receipt.state = StagingReceiptState::Failed;
-                        let _ = write_receipt_atomic(&receipt_path, &receipt);
-                        rollback_staged_batch(&mut staged_this_batch);
-                        return Err(MonarrError::Storage(format!(
+
+                        let parent_id = receipt.parent_dev.zip(receipt.parent_ino);
+                        if let Err(error) = StorageEngine::recycle_file_under_parent(
+                            &canon_src,
+                            &staged_path,
+                            &verified_id,
+                            parent_id,
+                            true,
+                        ) {
+                            receipt.state = StagingReceiptState::Failed;
+                            let _ = write_receipt_atomic(&receipt_path, &receipt);
+                            return Err(MonarrError::Storage(format!(
                                 "failed same-mount staging for '{}': {error}; restored prior staged files",
-                                path.display()
+                                path_cl.display()
                             )));
+                        }
+                        receipt.state = StagingReceiptState::Staged;
+                        moved_pair = Some((receipt.clone(), receipt_path.clone()));
+                        write_receipt_atomic(&receipt_path, &receipt)?;
+                        Ok((receipt, staged_path, verified_id, receipt_path))
+                    })();
+                    if inner.is_err() {
+                        let mut rb = batch_for_rollback;
+                        if let Some(pair) = moved_pair {
+                            rb.push(pair);
+                        }
+                        rollback_staged_batch(&mut rb);
                     }
-                }
+                    inner
+                })
+                .await
+                .map_err(|e| MonarrError::Internal(format!("safe_remove staging task failed: {e}")));
+
+                let (receipt, staged_path, verified_id, receipt_path) = match stage_res {
+                    Ok(Ok(tuple)) => tuple,
+                    Ok(Err(e)) => {
+                        staged_this_batch.clear();
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        let mut to_rb = std::mem::take(&mut staged_this_batch);
+                        let _ =
+                            tokio::task::spawn_blocking(move || rollback_staged_batch(&mut to_rb))
+                                .await;
+                        return Err(e);
+                    }
+                };
+                staged_count += 1;
+                staged_this_batch.push((receipt.clone(), receipt_path));
+                report.deleted_files += 1;
+                report.staging_receipts.push(receipt);
+                report.file_results.push(RemovalFileOutcome {
+                    path: path.to_string_lossy().into_owned(),
+                    dev: verified_id.dev,
+                    ino: verified_id.ino,
+                    action: "staged".into(),
+                    staged_path: Some(staged_path.to_string_lossy().into_owned()),
+                    receipt_id: Some(receipt_id),
+                    detail: None,
+                });
+                // Preserve original parent directories on reversible staging so
+                // restore never needs to recreate unverified directories.
             }
         }
         Ok(report)
@@ -3676,5 +3853,24 @@ mod tests {
         assert!(!f_hold.exists() && dest_hold.exists());
 
         Ok(())
+    }
+
+    #[test]
+    fn cli11_symlink_dir_and_outside_root_fail_closed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        #[cfg(unix)]
+        {
+            let link = root.join(".RecycleBin");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(ensure_private_dir(&link).is_err());
+            assert!(ensure_private_dir_under_root(&root, &link).is_err());
+        }
+        assert!(verify_no_symlink_components_under_root(&root, &other).is_err());
     }
 }

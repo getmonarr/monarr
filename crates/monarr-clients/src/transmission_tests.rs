@@ -284,7 +284,13 @@ async fn transmission_named_instances_isolate_hash_sessions_and_writes() -> Resu
         )))
     };
     assert!(router.prepare_transfer(&request("absent")).await.is_err());
-    let added = router.add_bound_transfer(request("stage")).await.unwrap();
+    // CLI-04: Named route `stage` rejects `HASH` because `archive` already holds it on the same IP.
+    assert!(matches!(
+        router.add_bound_transfer(request("stage")).await,
+        Err(TransferSubmissionError::Rejected(MonarrError::Policy(_)))
+    ));
+    let stage = router.backend_for_instance("stage").await.unwrap();
+    let added = stage.add_bound_transfer(request("stage")).await.unwrap();
     assert_eq!(added.instance_id, "stage");
     assert_eq!(added.info_hash, HASH);
     assert_eq!(added.state, TransferState::Paused);

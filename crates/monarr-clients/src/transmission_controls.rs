@@ -9,6 +9,7 @@ fn held(reason: &str) -> MonarrError {
 
 impl TransmissionBackend {
     pub(super) fn check_writer(&self, hash: &str) -> Result<()> {
+        crate::retained::check_write(hash)?;
         if self.cfg().read_only {
             return Err(held("read_only client"));
         }
@@ -93,6 +94,30 @@ impl TransmissionBackend {
                 .any(|&i| before.files.get(i).is_none_or(|file| file.index != i))
         {
             return Err(held("missing metadata or unknown file slot"));
+        }
+        if priority == TransferFilePriority::DoNotDownload
+            && before.is_private
+            && before.files.len() > 1
+        {
+            let total_bytes: u64 = before.files.iter().map(|f| f.size_bytes).sum();
+            let selected_bytes: u64 = before
+                .files
+                .iter()
+                .enumerate()
+                .filter(|(idx, f)| {
+                    !selected.contains(idx) && f.priority != TransferFilePriority::DoNotDownload
+                })
+                .map(|(_, f)| f.size_bytes)
+                .sum();
+            if total_bytes > 0 && selected_bytes > 0 && selected_bytes < total_bytes {
+                let ratio = selected_bytes as f64 / total_bytes as f64;
+                if (0.10..1.0).contains(&ratio) {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing partial file deselection ({:.1}% selected) on private multi-file torrent '{hash}': BTN requires 100% seeding (>=10% and <100% accrues zero seed time)",
+                        ratio * 100.0
+                    )));
+                }
+            }
         }
         self.rpc_call("torrent-set", args).await?;
         let row = self.control_observation(&before, true).await?;

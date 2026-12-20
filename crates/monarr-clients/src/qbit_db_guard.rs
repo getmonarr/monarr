@@ -353,11 +353,12 @@ pub(crate) fn backup_torrents_db_with_free_override(
 
     let src_total = file_len_or_zero(&canonical_db)
         .saturating_add(file_len_or_zero(&sidecar_path(&canonical_db, "-wal")));
+    let required_free = src_total.saturating_mul(2);
     let free = free_bytes_override
         .unwrap_or_else(|| StorageEngine::disk_space(&canonical_dest_parent).free_space_bytes);
-    if free == 0 || free < src_total {
+    if free == 0 || free < required_free {
         return Err(MonarrError::Storage(format!(
-            "insufficient free disk space in '{}' for hot backup (free={free} B, need >= {src_total} B)",
+            "insufficient free disk space in '{}' for hot backup (free={free} B, need >= {required_free} B for 2x DB+WAL VACUUM)",
             dest_parent.display()
         )));
     }
@@ -501,6 +502,9 @@ pub(crate) fn compact_torrents_db_offline_with_free_override(
     }
 
     if dry_run {
+        let ro_conn = open_readonly_live(db_path)?;
+        let (quick_check_ok, _detail) = run_quick_check(&ro_conn)?;
+        drop(ro_conn);
         return Ok(QbitDbCompactReport {
             db_path: db_path.to_path_buf(),
             dry_run: true,
@@ -512,7 +516,7 @@ pub(crate) fn compact_torrents_db_offline_with_free_override(
             reclaimed_bytes: 0,
             free_disk_bytes,
             required_free_bytes,
-            quick_check_ok: true,
+            quick_check_ok,
             completed_at: Utc::now(),
         });
     }

@@ -411,12 +411,14 @@ pub fn render_qbit_config(opts: &QbitProvisionOptions) -> Result<QbitRenderedCon
             ));
         }
         validate_clean_path_str(bin, "monarr_binary_path")?;
-        if bin
-            .chars()
-            .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\'' | '"'))
-        {
+        if bin.chars().any(|c| {
+            matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '<' | '>' | '\'' | '"' | '%' | '\t' | '\\'
+            )
+        }) {
             return Err(MonarrError::Policy(
-                "monarr_binary_path contains forbidden shell metacharacters".into(),
+                "monarr_binary_path contains forbidden shell, macro, or escape characters".into(),
             ));
         }
         // Immutable no-shell command; secret is loaded from 0o600 file by `monarr qbit-hook`, NEVER argv.
@@ -547,11 +549,34 @@ pub fn provision_profile_dir(
     let rendered = render_qbit_config(opts)?;
     let qbit_dir = profile_dir.join("qBittorrent");
     let cfg_dir = qbit_dir.join("config");
+    for dir in [profile_dir, qbit_dir.as_path(), cfg_dir.as_path()] {
+        if let Ok(meta) = fs::symlink_metadata(dir) {
+            if meta.file_type().is_symlink() {
+                return Err(MonarrError::Policy(format!(
+                    "refusing symlink in qBittorrent profile directory '{}'",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(MonarrError::Policy(format!(
+                    "expected directory at qBittorrent profile path '{}'",
+                    dir.display()
+                )));
+            }
+        }
+    }
     fs::create_dir_all(&cfg_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         for dir in [profile_dir, qbit_dir.as_path(), cfg_dir.as_path()] {
+            let meta = fs::symlink_metadata(dir)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(MonarrError::Policy(format!(
+                    "refusing symlink or non-directory at '{}'",
+                    dir.display()
+                )));
+            }
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
     }

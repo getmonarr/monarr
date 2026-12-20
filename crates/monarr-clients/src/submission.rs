@@ -465,15 +465,11 @@ mod tests {
         let inventory = client.list_transfers().await.unwrap();
         assert_eq!(inventory[0].tags, ["indexer", "monarr-owned"]);
         assert_eq!(inventory[0].info_hash, accepted.info_hash);
-        // Existing unbound callers retain duplicate-idempotent semantics.
-        assert_eq!(
-            client
-                .add_transfer(request("ordinary"))
-                .await
-                .unwrap()
-                .info_hash,
-            HASH
-        );
+        // CLI-18: Unbound callers must also reject torrent-duplicate responses.
+        assert!(matches!(
+            client.add_transfer(request("ordinary")).await,
+            Err(MonarrError::Policy(_))
+        ));
         assert_eq!(labels.lock().unwrap().len(), 8);
     }
 

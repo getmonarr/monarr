@@ -89,6 +89,8 @@ struct QbitFilePrioCheckJson {
 #[derive(Debug, Default, Deserialize)]
 struct QbitRawTorrentFlags {
     #[serde(default)]
+    hash: String,
+    #[serde(default)]
     dl_limit: i64,
     #[serde(default)]
     up_limit: i64,
@@ -496,6 +498,92 @@ impl Drop for ProbeFileGuard {
     }
 }
 
+pub(crate) fn parse_qbit_category_download_path(val: &serde_json::Value) -> Option<String> {
+    if let Some(dp) = val.as_str() {
+        let trimmed = dp.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(obj) = val.as_object() {
+        if obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            return None;
+        }
+        return obj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    None
+}
+
+fn validate_relative_rename_path(raw: &str, label: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Parse(format!("{label} cannot be empty")));
+    }
+    validate_remote_path_segment(trimmed, label)?;
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || is_windows_style_path(trimmed) {
+        return Err(MonarrError::Policy(format!(
+            "{label} must be a relative path inside the torrent"
+        )));
+    }
+    if trimmed
+        .split(['/', '\\'])
+        .any(|seg| seg == "." || seg == "..")
+    {
+        return Err(MonarrError::Policy(format!(
+            "{label} contains forbidden relative traversal segment"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_metadata_source(source: &str) -> Result<()> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(MonarrError::Parse("metadata source cannot be empty".into()));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(MonarrError::Policy(
+            "metadata source contains forbidden control characters".into(),
+        ));
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+    {
+        let parsed = url::Url::parse(trimmed)
+            .map_err(|_| MonarrError::Parse("invalid magnet URI".into()))?;
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("tr") {
+                if let Some(host) = crate::extract_tracker_host(&v) {
+                    if crate::is_strict_whitelist_tracker_domain(&host) {
+                        return Err(MonarrError::Policy(format!(
+                            "refusing magnet metadata operation on strict private tracker '{host}'"
+                        )));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let parsed = monarr_kernel::http::validate_http_url_with_policy(
+        trimmed,
+        monarr_kernel::http::IpScopePolicy::PublicOnly,
+    )?;
+    if let Some(host) = parsed.host_str().and_then(crate::extract_tracker_host) {
+        if monarr_core::is_immutable_btn_tracker_domain(&host) {
+            monarr_core::assert_safe_btn_download_url(trimmed)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_share_limit_action(raw: &str) -> bool {
+    is_valid_share_limit_action(raw) && !matches!(raw.trim(), "Remove" | "RemoveWithContent")
+}
+
 fn validate_no_traversal(raw: &str, label: &str) -> Result<()> {
     if raw.contains('\0') {
         return Err(MonarrError::Policy(format!(
@@ -588,6 +676,7 @@ impl QbittorrentBackend {
         prefer_cookie_session: bool,
     ) -> Result<String> {
         let has_creds = self.has_cookie_credentials();
+        self.flush_stale_config_caches().await;
         if prefer_cookie_session && has_creds {
             self.ensure_cookie_auth_with_timeout(crate::QBIT_GET_REQUEST_TIMEOUT)
                 .await?;
@@ -604,11 +693,14 @@ impl QbittorrentBackend {
         let mut auth_retried = false;
 
         loop {
-            let client = if using_api_key {
-                &self.http_stateless
+            self.flush_stale_config_caches().await;
+            let failed_epoch = self.auth_epoch.load(std::sync::atomic::Ordering::SeqCst);
+            let cookie_client = if !using_api_key {
+                Some(self.cookie_client(false))
             } else {
-                &self.http
+                None
             };
+            let client = cookie_client.as_ref().unwrap_or(&self.http_stateless);
             let mut req = client.post(self.endpoint(path)).form(params);
             if using_api_key {
                 if let Some(ref key) = api_key {
@@ -629,16 +721,16 @@ impl QbittorrentBackend {
                 if using_api_key && has_creds && !auth_retried {
                     using_api_key = false;
                     auth_retried = true;
-                    self.authenticated
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                    self.login().await?;
+                    let _ = self
+                        .relogin_if_stale(failed_epoch, crate::QBIT_GET_REQUEST_TIMEOUT)
+                        .await?;
                     continue;
                 }
                 if !using_api_key && !auth_retried && has_creds {
                     auth_retried = true;
-                    self.authenticated
-                        .store(false, std::sync::atomic::Ordering::SeqCst);
-                    self.login().await?;
+                    let _ = self
+                        .relogin_if_stale(failed_epoch, crate::QBIT_GET_REQUEST_TIMEOUT)
+                        .await?;
                     continue;
                 }
                 if using_api_key && !has_creds {
@@ -689,6 +781,7 @@ impl QbittorrentBackend {
 
     /// Negotiate and cache qBittorrent 4.x / 5.x WebUI API v2 capabilities once per session.
     pub async fn ensure_capabilities(&self) -> Result<QbitCapabilities> {
+        self.flush_stale_config_caches().await;
         {
             let guard = self.capabilities_cache.read().await;
             if let Some((at, caps)) = guard.as_ref() {
@@ -736,6 +829,7 @@ impl QbittorrentBackend {
     }
 
     pub async fn cached_capabilities(&self) -> Option<QbitCapabilities> {
+        self.flush_stale_config_caches().await;
         self.capabilities_cache
             .read()
             .await
@@ -1252,7 +1346,7 @@ impl QbittorrentBackend {
             .await?;
         }
         if let Some(want_seq) = patch.sequential_download {
-            if want_seq && self.is_torrent_private_impl(info_hash).await {
+            if want_seq && self.is_torrent_private_impl(info_hash).await? {
                 return Err(MonarrError::Policy(
                     "refusing to enable sequential download on a private torrent".into(),
                 ));
@@ -1281,7 +1375,7 @@ impl QbittorrentBackend {
         Ok(())
     }
 
-    pub(crate) async fn is_torrent_private_impl(&self, info_hash: &str) -> bool {
+    pub(crate) async fn is_torrent_private_impl(&self, info_hash: &str) -> Result<bool> {
         let lower = info_hash.to_ascii_lowercase();
         if let Some(is_priv) = self
             .sync_state
@@ -1292,20 +1386,44 @@ impl QbittorrentBackend {
             .and_then(|t| t.is_private)
         {
             if is_priv {
-                return true;
+                return Ok(true);
             }
         }
-        if let Ok(body) = self
+        let body = self
             .get_json_or_text_with_retry(&format!("/api/v2/torrents/properties?hash={info_hash}"))
-            .await
-        {
-            if let Ok(props) = serde_json::from_str::<QbitPropertiesJson>(&body) {
-                if props.is_private == Some(true) {
-                    return true;
-                }
+            .await?;
+        let props = serde_json::from_str::<QbitPropertiesJson>(&body).map_err(|e| {
+            MonarrError::Transfer {
+                backend: "qbittorrent".into(),
+                message: format!("invalid /torrents/properties JSON for '{info_hash}': {e}"),
+            }
+        })?;
+        if let Some(is_priv) = props.is_private {
+            return Ok(is_priv);
+        }
+        // When `is_private` is absent in `/torrents/properties`, fail closed by checking
+        // tracker domains and exported `.torrent` metainfo `private=1`.
+        if let Ok((Some(domain), _)) = self.fetch_tracker_details(info_hash).await {
+            if crate::is_strict_whitelist_tracker_domain(&domain) {
+                return Ok(true);
             }
         }
-        false
+        let raw_torrent = self
+            .get_bytes_with_retry(&format!("/api/v2/torrents/export?hash={info_hash}"))
+            .await
+            .map_err(|e| {
+                MonarrError::Policy(format!(
+                    "cannot verify torrent privacy for '{info_hash}' (is_private missing and export failed: {e}); failing closed"
+                ))
+            })?;
+        let meta = monarr_metainfo::metainfo::TorrentMetainfo::from_bytes(&raw_torrent).map_err(
+            |e| {
+                MonarrError::Policy(format!(
+                    "cannot verify torrent privacy for '{info_hash}' (invalid exported .torrent: {e}); failing closed"
+                ))
+            },
+        )?;
+        Ok(meta.is_private)
     }
 
     pub(crate) async fn set_location_impl(&self, info_hash: &str, new_path: &Path) -> Result<()> {
@@ -1336,31 +1454,33 @@ impl QbittorrentBackend {
             ));
         }
         if priority == TransferFilePriority::DoNotDownload
-            && self.is_torrent_private_impl(info_hash).await
+            && self.is_torrent_private_impl(info_hash).await?
         {
-            if let Ok(body) = self
+            let body = self
                 .get_json_or_text_with_retry(&format!("/api/v2/torrents/files?hash={info_hash}"))
-                .await
-            {
-                if let Ok(files) = serde_json::from_str::<Vec<QbitFilePrioCheckJson>>(&body) {
-                    if files.len() > 1 {
-                        let total_bytes: u64 = files.iter().map(|f| f.size).sum();
-                        let selected_bytes: u64 = files
-                            .iter()
-                            .enumerate()
-                            .filter(|(idx, f)| !file_ids.contains(idx) && f.priority > 0)
-                            .map(|(_, f)| f.size)
-                            .sum();
-                        if total_bytes > 0 && selected_bytes > 0 && selected_bytes < total_bytes {
-                            let ratio = selected_bytes as f64 / total_bytes as f64;
-                            if (0.10..1.0).contains(&ratio) {
-                                return Err(MonarrError::Policy(format!(
-                                    "refusing partial file deselection ({:.1}% selected) on private multi-file torrent '{}': BTN requires 100% seeding (>=10% and <100% accrues zero seed time)",
-                                    ratio * 100.0,
-                                    info_hash
-                                )));
-                            }
-                        }
+                .await?;
+            let files = serde_json::from_str::<Vec<QbitFilePrioCheckJson>>(&body).map_err(|e| {
+                MonarrError::Transfer {
+                    backend: "qbittorrent".into(),
+                    message: format!("invalid /torrents/files JSON for '{info_hash}': {e}"),
+                }
+            })?;
+            if files.len() > 1 {
+                let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+                let selected_bytes: u64 = files
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, f)| !file_ids.contains(idx) && f.priority > 0)
+                    .map(|(_, f)| f.size)
+                    .sum();
+                if total_bytes > 0 && selected_bytes > 0 && selected_bytes < total_bytes {
+                    let ratio = selected_bytes as f64 / total_bytes as f64;
+                    if (0.10..1.0).contains(&ratio) {
+                        return Err(MonarrError::Policy(format!(
+                            "refusing partial file deselection ({:.1}% selected) on private multi-file torrent '{}': BTN requires 100% seeding (>=10% and <100% accrues zero seed time)",
+                            ratio * 100.0,
+                            info_hash
+                        )));
                     }
                 }
             }
@@ -1392,7 +1512,7 @@ impl QbittorrentBackend {
     ) -> Result<()> {
         self.ensure_hash_mutation_allowed(info_hash).await?;
         if !add.is_empty() {
-            if self.is_torrent_private_impl(info_hash).await {
+            if self.is_torrent_private_impl(info_hash).await? {
                 return Err(MonarrError::Policy(format!(
                     "refusing to merge/add tracker URLs onto private torrent '{info_hash}' (BEP-27 / BTN isolation)"
                 )));
@@ -1904,12 +2024,7 @@ impl QbittorrentBackend {
             .map(|(k, v)| QbitCategory {
                 name: if v.name.is_empty() { k } else { v.name },
                 save_path: v.save_path,
-                download_path: v
-                    .download_path
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                download_path: parse_qbit_category_download_path(&v.download_path),
                 ratio_limit: v.ratio_limit,
                 seeding_time_limit: v.seeding_time_limit,
                 inactive_seeding_time_limit: v.inactive_seeding_time_limit,
@@ -2274,6 +2389,11 @@ impl QbittorrentBackend {
     pub async fn edit_category(&self, category: &str, save_path: &str) -> Result<()> {
         self.check_retained_labels(&[category.to_owned()], false)
             .await?;
+        if monarr_core::movie_owner::current()?
+            .is_some_and(|o| o.reserved(category) || o.overlaps(Path::new(save_path.trim())))
+        {
+            return Err(monarr_core::movie_owner::denied());
+        }
         if !save_path.is_empty() {
             validate_no_traversal(save_path, "category save_path")?;
         }
@@ -2401,13 +2521,8 @@ impl QbittorrentBackend {
 
     pub async fn rename_file_impl(&self, hash: &str, old_path: &str, new_path: &str) -> Result<()> {
         self.ensure_hash_mutation_allowed(hash).await?;
-        validate_no_traversal(old_path, "old_path")?;
-        validate_no_traversal(new_path, "new_path")?;
-        if old_path.trim().is_empty() || new_path.trim().is_empty() {
-            return Err(MonarrError::Parse(
-                "old_path and new_path cannot be empty".into(),
-            ));
-        }
+        validate_relative_rename_path(old_path, "old_path")?;
+        validate_relative_rename_path(new_path, "new_path")?;
         self.post_form_with_retry_checked(
             "/api/v2/torrents/renameFile",
             &[("hash", hash), ("oldPath", old_path), ("newPath", new_path)],
@@ -2424,13 +2539,8 @@ impl QbittorrentBackend {
         new_path: &str,
     ) -> Result<()> {
         self.ensure_hash_mutation_allowed(hash).await?;
-        validate_no_traversal(old_path, "old_path")?;
-        validate_no_traversal(new_path, "new_path")?;
-        if old_path.trim().is_empty() || new_path.trim().is_empty() {
-            return Err(MonarrError::Parse(
-                "old_path and new_path cannot be empty".into(),
-            ));
-        }
+        validate_relative_rename_path(old_path, "old_path")?;
+        validate_relative_rename_path(new_path, "new_path")?;
         self.post_form_with_retry_checked(
             "/api/v2/torrents/renameFolder",
             &[("hash", hash), ("oldPath", old_path), ("newPath", new_path)],
@@ -2599,25 +2709,17 @@ impl QbittorrentBackend {
                 share_limit_action,
                 share_limits_mode,
             } => {
-                let ratio_s = ratio_limit
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-2".into());
-                let seed_s = seeding_time_limit_mins
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-2".into());
-                let inact_s = inactive_seeding_time_limit_mins
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "-2".into());
-                let mut params = vec![
-                    ("hashes", joined.as_str()),
-                    ("ratioLimit", ratio_s.as_str()),
-                    ("seedingTimeLimit", seed_s.as_str()),
-                    ("inactiveSeedingTimeLimit", inact_s.as_str()),
-                ];
                 let action_clean = share_limit_action
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                if let Some(act) = action_clean {
+                    if !is_safe_share_limit_action(act) {
+                        return Err(MonarrError::Policy(format!(
+                            "refusing invalid or destructive share_limit_action '{act}' (Remove/RemoveWithContent are forbidden)"
+                        )));
+                    }
+                }
                 let mode_clean = share_limits_mode
                     .as_deref()
                     .map(str::trim)
@@ -2630,18 +2732,112 @@ impl QbittorrentBackend {
                     }
                 }
                 let caps = self.ensure_capabilities().await.ok();
-                if caps.as_ref().is_some_and(|c| c.requires_share_limit_action) {
-                    params.push(("shareLimitAction", action_clean.unwrap_or("Default")));
-                } else if let Some(act) = action_clean {
-                    if caps.as_ref().is_none_or(|c| c.supports_share_limit_action) {
-                        params.push(("shareLimitAction", act));
+                let needs_existing = ratio_limit.is_none()
+                    || seeding_time_limit_mins.is_none()
+                    || inactive_seeding_time_limit_mins.is_none()
+                    || (caps.as_ref().is_some_and(|c| c.requires_share_limit_action)
+                        && action_clean.is_none())
+                    || (caps.as_ref().is_some_and(|c| c.requires_share_limits_mode)
+                        && mode_clean.is_none());
+                if needs_existing {
+                    // Preserve each torrent's own existing limits instead of clobbering omitted fields with "-2".
+                    for h in hashes {
+                        let body = self
+                            .get_json_or_text_with_retry(&format!(
+                                "/api/v2/torrents/info?hashes={h}"
+                            ))
+                            .await?;
+                        let rows: Vec<QbitRawTorrentFlags> =
+                            serde_json::from_str(&body).map_err(|e| MonarrError::Transfer {
+                                backend: "qbittorrent".into(),
+                                message: format!("invalid /torrents/info JSON for '{h}': {e}"),
+                            })?;
+                        let ex = rows
+                            .into_iter()
+                            .find(|r| r.hash.eq_ignore_ascii_case(h))
+                            .ok_or_else(|| {
+                                MonarrError::NotFound(format!(
+                                    "torrent '{h}' not found while preserving existing share limits"
+                                ))
+                            })?;
+                        let ratio_s = ratio_limit
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| ex.ratio_limit.to_string());
+                        let seed_s = seeding_time_limit_mins
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| ex.seeding_time_limit.to_string());
+                        let inact_s = inactive_seeding_time_limit_mins
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| ex.inactive_seeding_time_limit.to_string());
+                        let mut params = vec![
+                            ("hashes", h.as_str()),
+                            ("ratioLimit", ratio_s.as_str()),
+                            ("seedingTimeLimit", seed_s.as_str()),
+                            ("inactiveSeedingTimeLimit", inact_s.as_str()),
+                        ];
+                        let existing_action = ex
+                            .share_limit_action
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if caps.as_ref().is_some_and(|c| c.requires_share_limit_action) {
+                            params.push((
+                                "shareLimitAction",
+                                action_clean.or(existing_action).unwrap_or("Default"),
+                            ));
+                        } else if let Some(act) = action_clean {
+                            if caps.as_ref().is_none_or(|c| c.supports_share_limit_action) {
+                                params.push(("shareLimitAction", act));
+                            }
+                        }
+                        let existing_mode = ex
+                            .share_limits_mode
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| is_valid_share_limits_mode(s));
+                        if caps.as_ref().is_some_and(|c| c.requires_share_limits_mode) {
+                            params.push((
+                                "shareLimitsMode",
+                                mode_clean.or(existing_mode).unwrap_or("Default"),
+                            ));
+                        } else if let Some(mode) = mode_clean {
+                            if caps.as_ref().is_none_or(|c| c.requires_share_limits_mode) {
+                                params.push(("shareLimitsMode", mode));
+                            }
+                        }
+                        self.post_form_with_retry_checked(
+                            "/api/v2/torrents/setShareLimits",
+                            &params,
+                        )
+                        .await?;
                     }
+                } else {
+                    let ratio_s = ratio_limit.unwrap_or(-2.0).to_string();
+                    let seed_s = seeding_time_limit_mins.unwrap_or(-2).to_string();
+                    let inact_s = inactive_seeding_time_limit_mins.unwrap_or(-2).to_string();
+                    let mut params = vec![
+                        ("hashes", joined.as_str()),
+                        ("ratioLimit", ratio_s.as_str()),
+                        ("seedingTimeLimit", seed_s.as_str()),
+                        ("inactiveSeedingTimeLimit", inact_s.as_str()),
+                    ];
+                    if caps.as_ref().is_some_and(|c| c.requires_share_limit_action) {
+                        params.push(("shareLimitAction", action_clean.unwrap_or("Default")));
+                    } else if let Some(act) = action_clean {
+                        if caps.as_ref().is_none_or(|c| c.supports_share_limit_action) {
+                            params.push(("shareLimitAction", act));
+                        }
+                    }
+                    if caps.as_ref().is_some_and(|c| c.requires_share_limits_mode) {
+                        params.push(("shareLimitsMode", mode_clean.unwrap_or("Default")));
+                    } else if let Some(mode) = mode_clean {
+                        if caps.as_ref().is_none_or(|c| c.requires_share_limits_mode) {
+                            params.push(("shareLimitsMode", mode));
+                        }
+                    }
+                    self.post_form_with_retry_checked("/api/v2/torrents/setShareLimits", &params)
+                        .await?;
                 }
-                if caps.as_ref().is_some_and(|c| c.requires_share_limits_mode) {
-                    params.push(("shareLimitsMode", mode_clean.unwrap_or("Default")));
-                }
-                self.post_form_with_retry_checked("/api/v2/torrents/setShareLimits", &params)
-                    .await?;
             }
             QbitBatchTransferAction::SetSpeedLimits {
                 download_limit_bps,
@@ -3327,7 +3523,8 @@ impl QbittorrentBackend {
             }
         }
 
-        if server_state.free_space_on_disk > 0 {
+        let free_space_observed = self.sync_state.read().await.free_space_observed;
+        if server_state.free_space_on_disk > 0 || free_space_observed {
             const TEN_GIB: u64 = 10 * 1024 * 1024 * 1024;
             if server_state.free_space_on_disk < crate::qbit_tuner::CRITICAL_FREE_BYTES {
                 issues.push(QbitDiagnosticIssue {
@@ -3450,7 +3647,14 @@ impl QbittorrentBackend {
         QbitInstanceSnapshot {
             instance_id: cfg.effective_instance_id(),
             display_name: cfg.effective_display_name(),
-            url: cfg.url,
+            url: {
+                let red = monarr_core::redact_url_secrets(&cfg.url);
+                if !cfg.url.ends_with('/') {
+                    red.trim_end_matches('/').to_string()
+                } else {
+                    red
+                }
+            },
             mode: cfg.mode,
             read_only: cfg.read_only,
             allowed_write_categories: cfg.allowed_write_categories,
@@ -3701,10 +3905,13 @@ impl QbittorrentBackend {
 
     /// Queue magnet/URL metadata pre-fetch inside the dedicated cookie session (`WebAPI >= 2.11.9`).
     pub async fn fetch_metadata(&self, source: &str) -> Result<()> {
-        let trimmed = source.trim();
-        if trimmed.is_empty() {
-            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
+        if self.cfg().read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; fetch_metadata refused".into(),
+            ));
         }
+        let trimmed = source.trim();
+        validate_metadata_source(trimmed)?;
         self.post_form_inner(
             "/api/v2/torrents/fetchMetadata",
             &[("source", trimmed)],
@@ -3717,9 +3924,7 @@ impl QbittorrentBackend {
     /// Parse cached metadata inside the same session (`WebAPI >= 2.11.9`; returns JSON array on `>= 2.13.0`).
     pub async fn parse_metadata(&self, source: &str) -> Result<serde_json::Value> {
         let trimmed = source.trim();
-        if trimmed.is_empty() {
-            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
-        }
+        validate_metadata_source(trimmed)?;
         let body = self
             .post_form_inner(
                 "/api/v2/torrents/parseMetadata",
@@ -3736,9 +3941,7 @@ impl QbittorrentBackend {
     /// Export cached metadata as raw `.torrent` bytes (`torrents/saveMetadata`, `WebAPI >= 2.11.9`).
     pub async fn save_metadata(&self, source: &str) -> Result<Vec<u8>> {
         let trimmed = source.trim();
-        if trimmed.is_empty() {
-            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
-        }
+        validate_metadata_source(trimmed)?;
         let enc: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
         let bytes = self
             .get_bytes_inner(&format!("/api/v2/torrents/saveMetadata?source={enc}"), true)
@@ -3748,6 +3951,11 @@ impl QbittorrentBackend {
 
     /// Cancel an in-flight metadata fetch (`torrents/cancelFetchMetadata`, `WebAPI >= 2.17.0` / `v5.4+`).
     pub async fn cancel_fetch_metadata(&self, source: &str) -> Result<()> {
+        if self.cfg().read_only {
+            return Err(MonarrError::Policy(
+                "backend is configured read_only; cancel_fetch_metadata refused".into(),
+            ));
+        }
         let caps = self.ensure_capabilities().await?;
         if !caps.supports_cancel_fetch_metadata {
             return Err(MonarrError::Transfer {
@@ -3759,9 +3967,7 @@ impl QbittorrentBackend {
             });
         }
         let trimmed = source.trim();
-        if trimmed.is_empty() {
-            return Err(MonarrError::Parse("metadata source cannot be empty".into()));
-        }
+        validate_metadata_source(trimmed)?;
         self.post_form_inner(
             "/api/v2/torrents/cancelFetchMetadata",
             &[("source", trimmed)],
@@ -3955,8 +4161,8 @@ impl QbittorrentBackend {
             let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             g.api_key = Some(secret.clone());
         }
-        self.authenticated
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.auth_epoch
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         self.invalidate_trust_caches().await;
         Ok(secret)
     }
@@ -3969,8 +4175,8 @@ impl QbittorrentBackend {
             let mut g = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             g.api_key = None;
         }
-        self.authenticated
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.auth_epoch
+            .store(0, std::sync::atomic::Ordering::SeqCst);
         self.invalidate_trust_caches().await;
         Ok(())
     }
@@ -4010,6 +4216,41 @@ impl QbittorrentBackend {
             if !tfp.trim().is_empty() {
                 validate_no_traversal(tfp.trim(), "torrent_file_path")?;
             }
+        }
+        if monarr_core::movie_owner::current()?.is_some_and(|o| {
+            o.overlaps(Path::new(src))
+                || req
+                    .torrent_file_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|p| o.overlaps(Path::new(p)))
+        }) {
+            return Err(monarr_core::movie_owner::denied());
+        }
+        for tr in &req.trackers {
+            let trimmed = tr.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(MonarrError::Policy("invalid creator tracker URL".into()));
+            }
+            let scheme_ok = trimmed.split_once("://").is_some_and(|(s, _)| {
+                matches!(s.to_ascii_lowercase().as_str(), "http" | "https" | "udp")
+            });
+            if !scheme_ok || crate::extract_tracker_host(trimmed).is_none() {
+                return Err(MonarrError::Policy(
+                    "invalid creator tracker URL scheme or host".into(),
+                ));
+            }
+        }
+        for ws in &req.url_seeds {
+            let trimmed = ws.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                return Err(MonarrError::Policy("invalid creator url_seed".into()));
+            }
+            monarr_kernel::http::validate_http_url_with_policy(
+                trimmed,
+                monarr_kernel::http::IpScopePolicy::PublicOnly,
+            )?;
         }
         if let Some(ref fmt) = req.format {
             if !matches!(fmt.trim(), "v1" | "v2" | "hybrid") {

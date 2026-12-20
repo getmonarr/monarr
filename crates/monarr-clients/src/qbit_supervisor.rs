@@ -20,7 +20,7 @@ use crate::{
 };
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use monarr_core::{is_prerelease_version, MonarrError, Result};
+use monarr_core::{MonarrError, Result};
 use monarr_kernel::http::{validate_http_url_with_policy, IpScopePolicy};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
@@ -252,20 +252,18 @@ pub fn evaluate_upgrade_guard(
     manifest_approved_versions: &[&str],
     binary_path: Option<&Path>,
 ) -> QbitUpgradeDecision {
-    let normalized = target_version
-        .trim()
-        .trim_start_matches(['v', 'V'])
-        .split([' ', '('])
-        .next()
-        .unwrap_or("")
+    let trimmed = target_version.trim();
+    let normalized = trimmed
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(trimmed)
         .to_string();
     let mut blocking_reasons = Vec::new();
 
     if normalized.is_empty() {
         blocking_reasons.push("target qBittorrent version cannot be empty".into());
-    } else if is_prerelease_version(target_version) {
+    } else if crate::is_strict_prerelease_version(trimmed) {
         blocking_reasons.push(format!(
-            "prerelease/development version '{target_version}' is strictly blocked by upgrade guard"
+            "prerelease/development or malformed version '{target_version}' is strictly blocked by upgrade guard"
         ));
     }
 
@@ -281,7 +279,11 @@ pub fn evaluate_upgrade_guard(
         ));
     }
 
-    if active_strict_trackers.is_empty() {
+    let has_strict_tracker = active_strict_trackers.iter().any(|t| {
+        crate::extract_tracker_host(t)
+            .is_some_and(|h| crate::is_strict_whitelist_tracker_domain(&h))
+    });
+    if !has_strict_tracker {
         if let Err(e) = validate_btn_external_client("qBittorrent", target_version) {
             blocking_reasons.push(format!("BTN whitelist check failed: {e}"));
         }
@@ -437,21 +439,25 @@ async fn download_and_verify_binary_inner(
 
     validate_path_clean(dest_path, "binary_path")?;
     let (expected_clean, expected_bytes) = parse_expected_sha256_hex(expected_sha256)?;
-    let parsed_url =
-        validate_http_url_with_policy(url, IpScopePolicy::AllowPrivateButBlockMetadata)?;
-    let is_loopback_http = allow_loopback_http
-        && parsed_url.scheme() == "http"
-        && parsed_url
-            .host_str()
-            .map(|h| h.trim_matches(['[', ']']))
-            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| ip.is_loopback());
-    if parsed_url.scheme() != "https" && !is_loopback_http {
-        return Err(MonarrError::Policy(format!(
-            "refusing binary download with unsupported scheme '{}'; https:// is required",
-            parsed_url.scheme()
-        )));
-    }
+    let validate_download_url = |raw: &str| -> Result<reqwest::Url> {
+        let parsed =
+            validate_http_url_with_policy(raw, IpScopePolicy::AllowPrivateButBlockMetadata)?;
+        let is_loopback_http = allow_loopback_http
+            && parsed.scheme() == "http"
+            && parsed
+                .host_str()
+                .map(|h| h.trim_matches(['[', ']']))
+                .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.is_loopback());
+        if parsed.scheme() != "https" && !is_loopback_http {
+            return Err(MonarrError::Policy(format!(
+                "refusing binary download with unsupported scheme '{}'; https:// is required",
+                parsed.scheme()
+            )));
+        }
+        Ok(parsed)
+    };
+    let mut current_url = validate_download_url(url)?;
 
     let max_download_bytes = expected_size.unwrap_or(DEFAULT_MAX_BINARY_DOWNLOAD_BYTES);
 
@@ -483,11 +489,41 @@ async fn download_and_verify_binary_inner(
     }
     let mut guard = CleanupPart(part_path.clone(), true);
 
-    let resp = client
-        .get(parsed_url)
-        .send()
-        .await
-        .map_err(|e| MonarrError::Network(format!("qbit binary download failed: {e}")))?;
+    let resp = {
+        const MAX_REDIRECTS: usize = 5;
+        let mut hops = 0usize;
+        loop {
+            let r =
+                client.get(current_url.clone()).send().await.map_err(|e| {
+                    MonarrError::Network(format!("qbit binary download failed: {e}"))
+                })?;
+            // Re-validate final URL even if caller passed a redirect-following client.
+            let _ = validate_download_url(r.url().as_str())?;
+            if r.status().is_redirection() {
+                if hops >= MAX_REDIRECTS {
+                    return Err(MonarrError::Policy(
+                        "qbit binary download exceeded maximum redirect hops".into(),
+                    ));
+                }
+                let loc = r
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        MonarrError::Policy(
+                            "qbit binary download redirect missing Location header".into(),
+                        )
+                    })?;
+                let next = current_url.join(loc).map_err(|_| {
+                    MonarrError::Policy("qbit binary download invalid redirect URL".into())
+                })?;
+                current_url = validate_download_url(next.as_str())?;
+                hops += 1;
+                continue;
+            }
+            break r;
+        }
+    };
     if !resp.status().is_success() {
         return Err(MonarrError::Network(format!(
             "qbit binary download HTTP {}",
@@ -553,14 +589,57 @@ async fn download_and_verify_binary_inner(
             }
 
             let mut rollback = None;
-            if dest_for_install.exists() {
-                let prev = rollback_path_for(&dest_for_install);
-                fs::copy(&dest_for_install, &prev)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&prev, fs::Permissions::from_mode(0o755))?;
+            if let Ok(meta) = fs::symlink_metadata(&dest_for_install) {
+                if meta.file_type().is_symlink() {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing to overwrite symlink binary '{}'",
+                        dest_for_install.display()
+                    )));
                 }
+                let prev = rollback_path_for(&dest_for_install);
+                if let Ok(pmeta) = fs::symlink_metadata(&prev) {
+                    if pmeta.file_type().is_symlink() {
+                        return Err(MonarrError::Policy(format!(
+                            "refusing symlink rollback target '{}'",
+                            prev.display()
+                        )));
+                    }
+                }
+                let mut rbytes = [0u8; 8];
+                SystemRandom::new().fill(&mut rbytes).map_err(|_| {
+                    MonarrError::Internal("CSPRNG failure generating rollback temp name".into())
+                })?;
+                let mut prev_tmp_os = prev.as_os_str().to_os_string();
+                prev_tmp_os.push(format!(
+                    ".tmp-{}-{}",
+                    std::process::id(),
+                    hex::encode(rbytes)
+                ));
+                let prev_tmp = PathBuf::from(prev_tmp_os);
+                let copy_res: Result<()> = (|| {
+                    let mut src = fs::File::open(&dest_for_install)?;
+                    let mut opts = OpenOptions::new();
+                    opts.create_new(true).write(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o755);
+                    }
+                    let mut dst = opts.open(&prev_tmp)?;
+                    std::io::copy(&mut src, &mut dst)?;
+                    dst.sync_all()?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&prev_tmp, fs::Permissions::from_mode(0o755))?;
+                    }
+                    fs::rename(&prev_tmp, &prev)?;
+                    Ok(())
+                })();
+                if copy_res.is_err() {
+                    let _ = fs::remove_file(&prev_tmp);
+                }
+                copy_res?;
                 rollback = Some(prev);
             }
 
@@ -670,27 +749,53 @@ pub fn read_pid_record(profile_dir: &Path) -> Option<QbitPidRecord> {
 
 pub fn write_pid_record(profile_dir: &Path, record: &QbitPidRecord) -> Result<()> {
     validate_path_clean(profile_dir, "profile_dir")?;
+    if let Ok(meta) = fs::symlink_metadata(profile_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(MonarrError::Policy(format!(
+                "refusing symlink or non-directory profile_dir '{}'",
+                profile_dir.display()
+            )));
+        }
+    }
     fs::create_dir_all(profile_dir)?;
     let path = pid_file_path(profile_dir);
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(MonarrError::Policy(format!(
+                "refusing symlink pid file '{}'",
+                path.display()
+            )));
+        }
+    }
     let data =
         serde_json::to_vec_pretty(record).map_err(|e| MonarrError::Internal(e.to_string()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?;
+    let mut rbytes = [0u8; 8];
+    SystemRandom::new().fill(&mut rbytes).map_err(|_| {
+        MonarrError::Internal("CSPRNG failure generating pid file temp name".into())
+    })?;
+    let tmp = profile_dir.join(format!(
+        ".monarr-qbit.pid.{}.{}.tmp",
+        std::process::id(),
+        hex::encode(rbytes)
+    ));
+    let write_res: Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(&data)?;
         f.sync_all()?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    #[cfg(not(unix))]
-    {
-        fs::write(&path, &data)?;
-    }
+    write_res?;
     Ok(())
 }
 
@@ -730,6 +835,24 @@ fn ps_command_line_matches_marker(cmdline: &str, marker: &str) -> bool {
     false
 }
 
+fn find_system_binary(candidates: &[&str]) -> Option<PathBuf> {
+    for candidate in candidates {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn is_setsid_wrapper_cmdline(cmdline: &str) -> bool {
+    let first = cmdline.split_whitespace().next().unwrap_or("");
+    Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "setsid")
+}
+
 /// Safe (`#![forbid(unsafe_code)]`) check whether `pid` is alive and its cmdline contains `marker`
 /// as an exact token (never prefix-matching `--profile=/a/foo` against `--profile=/a/foobar`).
 pub fn is_pid_matching_process(pid: u32, marker: &str) -> bool {
@@ -742,34 +865,93 @@ pub fn is_pid_matching_process(pid: u32, marker: &str) -> bool {
     }
     #[cfg(unix)]
     {
-        if let Ok(out) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "command="])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                return ps_command_line_matches_marker(text.trim(), marker);
+        if let Some(ps_bin) = find_system_binary(&["/bin/ps", "/usr/bin/ps"]) {
+            if let Ok(out) = Command::new(ps_bin)
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    return ps_command_line_matches_marker(text.trim(), marker);
+                }
             }
         }
     }
     false
 }
 
-fn find_setsid_binary() -> Option<PathBuf> {
-    for candidate in ["/usr/bin/setsid", "/bin/setsid", "/usr/local/bin/setsid"] {
-        let p = Path::new(candidate);
-        if p.is_file() {
-            return Some(p.to_path_buf());
+fn find_pid_by_cmdline_marker(marker: &str) -> Option<u32> {
+    if marker.is_empty() {
+        return None;
+    }
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid == 0 {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(entry.path().join("cmdline")) {
+                if !cmdline_bytes_matches_marker(&bytes, marker) {
+                    continue;
+                }
+                let joined = bytes
+                    .split(|&b| b == 0)
+                    .map(|t| String::from_utf8_lossy(t))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !is_setsid_wrapper_cmdline(&joined) {
+                    return Some(pid);
+                }
+            }
+        }
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        if let Some(ps_bin) = find_system_binary(&["/bin/ps", "/usr/bin/ps"]) {
+            if let Ok(out) = Command::new(ps_bin)
+                .args(["-ax", "-o", "pid=,command="])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    for line in text.lines() {
+                        let trimmed = line.trim();
+                        let Some((pid_s, cmd)) = trimmed.split_once(char::is_whitespace) else {
+                            continue;
+                        };
+                        let Ok(pid) = pid_s.trim().parse::<u32>() else {
+                            continue;
+                        };
+                        let cmd = cmd.trim();
+                        if pid > 0
+                            && !is_setsid_wrapper_cmdline(cmd)
+                            && ps_command_line_matches_marker(cmd, marker)
+                        {
+                            return Some(pid);
+                        }
+                    }
+                }
+            }
         }
     }
     None
 }
 
-/// Adopt an already-running `qbittorrent-nox` for `profile_dir` if its PID file matches an alive
-/// process, otherwise launch a detached instance using the safe `setsid` executable wrapper
-/// (when available) or direct `std::process::Command` with null stdio — ZERO `unsafe` code!
+fn find_setsid_binary() -> Option<PathBuf> {
+    find_system_binary(&["/usr/bin/setsid", "/bin/setsid", "/usr/local/bin/setsid"])
+}
+
+/// Adopt an already-running `qbittorrent-nox` for `profile_dir` if its PID file (or live process
+/// cmdline scan) matches an alive process, otherwise launch a detached instance using the safe
+/// `setsid` executable wrapper (when available) or direct `std::process::Command` with null stdio.
 pub fn start_or_adopt_managed(
     binary_path: &Path,
     profile_dir: &Path,
@@ -793,11 +975,25 @@ pub fn start_or_adopt_managed(
             return Ok(existing);
         }
     }
+    if let Some(live_pid) = find_pid_by_cmdline_marker(&marker) {
+        let adopted = QbitPidRecord {
+            pid: live_pid,
+            binary_path: binary_path.to_path_buf(),
+            profile_dir: profile_dir.to_path_buf(),
+            webui_port,
+            adopted: true,
+            started_at: Utc::now(),
+            cmdline_marker: marker,
+        };
+        write_pid_record(profile_dir, &adopted)?;
+        return Ok(adopted);
+    }
     // Previous process is not alive; remove any stale drain marker before launching a new PID.
     let _ = fs::remove_file(sigterm_marker_path(profile_dir));
 
     let args = build_launch_args(profile_dir, webui_port, torrenting_port, true);
-    let mut cmd = if let Some(setsid_bin) = find_setsid_binary() {
+    let used_setsid = find_setsid_binary();
+    let mut cmd = if let Some(ref setsid_bin) = used_setsid {
         let mut c = Command::new(setsid_bin);
         c.arg(binary_path);
         c.args(&args);
@@ -807,14 +1003,31 @@ pub fn start_or_adopt_managed(
         c.args(&args);
         c
     };
-    let child = cmd
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
 
+    let tracked_pid = if used_setsid.is_some() {
+        // `setsid` forks and exits immediately when the parent is a process group leader.
+        // Reap the wrapper if exited and resolve the actual child PID matching `--profile=`.
+        let mut resolved = None;
+        for _ in 0..30 {
+            let _ = child.try_wait();
+            if let Some(real_pid) = find_pid_by_cmdline_marker(&marker) {
+                resolved = Some(real_pid);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        resolved.unwrap_or_else(|| child.id())
+    } else {
+        child.id()
+    };
+
     let record = QbitPidRecord {
-        pid: child.id(),
+        pid: tracked_pid,
         binary_path: binary_path.to_path_buf(),
         profile_dir: profile_dir.to_path_buf(),
         webui_port,
@@ -823,7 +1036,7 @@ pub fn start_or_adopt_managed(
         cmdline_marker: marker,
     };
     write_pid_record(profile_dir, &record)?;
-    // Deliberately drop `Child` without waiting/killing so seeding survives `monarr` restarts.
+    // Deliberately drop `Child` without killing so seeding survives `monarr` restarts.
     Ok(record)
 }
 
@@ -1057,7 +1270,13 @@ impl SingleSigtermTracker {
         }
         #[cfg(unix)]
         {
-            let status = Command::new("kill")
+            let Some(kill_bin) = find_system_binary(&["/bin/kill", "/usr/bin/kill"]) else {
+                self.clear_pid_for_marker(pid, cmdline_marker);
+                return Err(MonarrError::Internal(
+                    "system kill binary not found at /bin/kill or /usr/bin/kill".into(),
+                ));
+            };
+            let status = Command::new(kill_bin)
                 .args(["-TERM", &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

@@ -600,11 +600,49 @@ fn aria2_token(req: &super::ScopedHandoffRequest) -> monarr_core::Result<String>
     Ok(format!("token:{secret}"))
 }
 
+fn validate_aria2_payload(raw: &str) -> monarr_core::Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(super::held());
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+    {
+        let parsed = url::Url::parse(trimmed).map_err(|_| super::held())?;
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("tr") {
+                if let Some(host) = crate::extract_tracker_host(&v) {
+                    if crate::is_strict_whitelist_tracker_domain(&host) {
+                        return Err(monarr_core::MonarrError::Policy(format!(
+                            "aria2 is banned on strict private tracker '{host}'"
+                        )));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let parsed = monarr_kernel::http::validate_http_url_with_policy(
+        trimmed,
+        monarr_kernel::http::IpScopePolicy::PublicOnly,
+    )?;
+    if let Some(host) = parsed.host_str().and_then(crate::extract_tracker_host) {
+        if crate::is_strict_whitelist_tracker_domain(&host) {
+            return Err(monarr_core::MonarrError::Policy(format!(
+                "aria2 is banned on strict private tracker '{host}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn scoped_submit_paused_and_verify(
     req: &super::ScopedHandoffRequest,
 ) -> monarr_core::Result<super::ScopedHandoffReceipt> {
+    validate_aria2_payload(&req.payload_uri_or_hex)?;
     let (endpoint, http) = super::validate_scoped_request_common(super::Provider::Aria2, req)?;
-    if !is_valid_gid(&req.job_id) || req.payload_uri_or_hex.trim().is_empty() {
+    if !is_valid_gid(&req.job_id) {
         return Err(super::held());
     }
     let token = aria2_token(req)?;
@@ -623,14 +661,26 @@ pub async fn scoped_submit_paused_and_verify(
     if !selected_indices.is_empty() {
         opts["select-file"] = json!(selected_indices.join(","));
     }
-    let _ = rpc_call(
+    match rpc_call(
         &http,
         &endpoint,
         "monarr-aria2-add",
         "aria2.addUri",
         json!([token, [req.payload_uri_or_hex], opts]),
     )
-    .await;
+    .await
+    {
+        Ok(_) => {}
+        Err(add_err) => {
+            // Only recover a lost transport reply when tellStatus confirms the exact paused manifest.
+            // (BTN/PTP/SSRF rejections already fail closed in validate_aria2_payload before RPC.)
+            if let Ok(rec) = verify_aria2_paused_manifest(&http, &endpoint, &token, req, true).await
+            {
+                return Ok(rec);
+            }
+            return Err(add_err);
+        }
+    }
     verify_aria2_paused_manifest(&http, &endpoint, &token, req, true).await
 }
 
@@ -675,11 +725,44 @@ pub async fn scoped_rollback_attempt(
     req: &super::ScopedHandoffRequest,
     receipt: &super::ScopedHandoffReceipt,
 ) -> monarr_core::Result<()> {
-    if !receipt.created_by_attempt || !is_valid_gid(&req.job_id) {
+    if receipt.workflow_key != "aria2.transfer"
+        || !receipt.created_by_attempt
+        || !receipt.instance.eq_ignore_ascii_case(&req.instance)
+        || !is_valid_gid(&req.job_id)
+    {
         return Err(super::held());
     }
     let (endpoint, http) = super::validate_scoped_request_common(super::Provider::Aria2, req)?;
     let token = aria2_token(req)?;
+    // Re-verify GID, paused state, and slot path membership before forceRemove.
+    let status = rpc_call(
+        &http,
+        &endpoint,
+        "monarr-aria2-verify-rollback",
+        "aria2.tellStatus",
+        json!([token, req.job_id, ["gid", "status", "files"]]),
+    )
+    .await?;
+    if status["gid"].as_str() != Some(req.job_id.as_str())
+        || status["status"].as_str() != Some("paused")
+    {
+        return Err(monarr_core::MonarrError::Policy(
+            "aria2 rollback refused: job identity or paused state mismatch".into(),
+        ));
+    }
+    let files = status["files"].as_array().ok_or_else(super::held)?;
+    if files.len() != req.expected_slots.len()
+        || files.iter().zip(&req.expected_slots).any(|(obs, exp)| {
+            obs["path"]
+                .as_str()
+                .and_then(|p| super::normalize_manifest_path(p).ok())
+                != super::normalize_manifest_path(&exp.path).ok()
+        })
+    {
+        return Err(monarr_core::MonarrError::Policy(
+            "aria2 rollback refused: manifest slot paths changed".into(),
+        ));
+    }
     let _ = rpc_call(
         &http,
         &endpoint,

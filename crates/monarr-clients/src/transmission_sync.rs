@@ -339,6 +339,7 @@ pub(crate) struct TransmissionSyncController {
     sync_lock: Arc<AsyncMutex<()>>,
     state: Arc<RwLock<TransmissionSyncState>>,
     checkpoint_db: Arc<StdRwLock<Option<Database>>>,
+    db_attach_pending_hydrate: Arc<std::sync::atomic::AtomicBool>,
     completion_events: Arc<StdRwLock<Option<EventBus>>>,
 }
 
@@ -348,6 +349,7 @@ impl Default for TransmissionSyncController {
             sync_lock: Arc::new(AsyncMutex::new(())),
             state: Arc::new(RwLock::new(TransmissionSyncState::default())),
             checkpoint_db: Arc::new(StdRwLock::new(None)),
+            db_attach_pending_hydrate: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             completion_events: Arc::new(StdRwLock::new(None)),
         }
     }
@@ -359,6 +361,13 @@ impl TransmissionSyncController {
             .checkpoint_db
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(db);
+        self.db_attach_pending_hydrate
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut st) = self.state.try_write() {
+            st.hydrated_from_db = false;
+            self.db_attach_pending_hydrate
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     pub(crate) fn attach_completion_events(&self, events: EventBus) {
@@ -383,6 +392,12 @@ impl TransmissionSyncController {
         let db_opt = self.db_handle();
 
         // Hydrate persisted checkpoints before touching network RPC (never hold SQLite across network calls).
+        if self
+            .db_attach_pending_hydrate
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.state.write().await.hydrated_from_db = false;
+        }
         let needs_hydrate = !self.state.read().await.hydrated_from_db;
         if needs_hydrate {
             if let Some(ref db) = db_opt {
@@ -402,8 +417,6 @@ impl TransmissionSyncController {
                         self.state.write().await.hydrated_from_db = true;
                     }
                 }
-            } else {
-                self.state.write().await.hydrated_from_db = true;
             }
         }
 
@@ -458,9 +471,22 @@ impl TransmissionSyncController {
 
         let session_id = backend.rpc_session.read().await.session_token().to_string();
 
+        let mappings = backend.path_mappings();
         let (completions, dirty_entries, removed_hashes) = {
             let mut st = self.state.write().await;
             st.reconcile_rows(rows, &session_id, backend.instance_id(), |p| {
+                if !mappings.is_empty() {
+                    let matched = mappings.iter().any(|m| {
+                        let rp = m.remote_prefix.trim();
+                        !rp.is_empty() && p.starts_with(std::path::Path::new(rp))
+                    });
+                    if !matched {
+                        return Err(MonarrError::Policy(format!(
+                            "unmapped remote Transmission path '{}' with active path_mappings",
+                            p.display()
+                        )));
+                    }
+                }
                 backend.translate_remote_to_local(p)
             })?
         };

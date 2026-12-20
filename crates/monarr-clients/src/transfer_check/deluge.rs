@@ -287,13 +287,64 @@ fn map_state(paused: bool, state: &str) -> Result<State> {
     }
 }
 
+fn validate_deluge_payload(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err(held());
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("magnet:"))
+    {
+        let parsed = url::Url::parse(trimmed).map_err(|_| held())?;
+        for (k, v) in parsed.query_pairs() {
+            if k.eq_ignore_ascii_case("tr") {
+                if let Some(host) = crate::extract_tracker_host(&v) {
+                    if crate::is_strict_whitelist_tracker_domain(&host) {
+                        return Err(monarr_core::MonarrError::Policy(format!(
+                            "deluge scoped submit refuses magnet on strict private tracker '{host}'"
+                        )));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let _ = monarr_kernel::http::validate_http_url_with_policy(
+        trimmed,
+        monarr_kernel::http::IpScopePolicy::PublicOnly,
+    )?;
+    Ok(())
+}
+
 pub async fn scoped_submit_paused_and_verify(
     req: &super::ScopedHandoffRequest,
 ) -> Result<super::ScopedHandoffReceipt> {
+    validate_deluge_payload(&req.payload_uri_or_hex)?;
     let (endpoint, http) = super::validate_scoped_request_common(super::Provider::Deluge, req)?;
     let expected_hash = normalize_infohash(&req.job_id)?;
     let sid = open_scoped_session(&http, &endpoint, req).await?;
     let res = async {
+        // Pre-check that the target info_hash does not already exist (never hijack existing torrent).
+        if let Ok((existing, _)) = rpc_call(
+            &http,
+            &endpoint,
+            Some(&sid),
+            2,
+            "core.get_torrents_status",
+            json!([{"id": [expected_hash]}, ["hash"]]),
+        )
+        .await
+        {
+            if existing
+                .as_object()
+                .is_some_and(|m| m.keys().any(|k| k.eq_ignore_ascii_case(&expected_hash)))
+            {
+                return Err(monarr_core::MonarrError::Policy(format!(
+                    "deluge refuses submit: info_hash '{expected_hash}' already exists"
+                )));
+            }
+        }
         let prios: Vec<u8> = req
             .expected_slots
             .iter()
@@ -316,6 +367,7 @@ pub async fn scoped_submit_paused_and_verify(
         .await;
         if add_res.is_err() {
             // Lost-response recovery on selected instance before declaring failure.
+            // (BTN/PTP/SSRF/existence checks already fail closed before calling add_torrent_magnet.)
             return recover_selected_paused(&http, &endpoint, &sid, req, &expected_hash).await;
         }
         verify_selected_single_match(&http, &endpoint, &sid, req, &expected_hash, true).await
