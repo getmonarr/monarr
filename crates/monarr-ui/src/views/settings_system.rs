@@ -461,7 +461,7 @@ fn render_mcp_card(
                 ],
             ),
             d::pre_dyn(
-                "code-block scroll-xs",
+                "code-block scroll-xs sensitive-text",
                 Box::new(move || mcp_snippet(mcp_tab.get().as_str(), &mcp_url_for(&cfg.get()))),
             ),
             d::el(
@@ -525,7 +525,15 @@ fn render_mcp_card(
                         d::td_t("", action),
                         d::td_v("", d::el("flex wrap g-4", mode_kids)),
                         d::td_v("", d::status_badge(tone, outcome)),
-                        d::td_t_title("trunc sensitive-text maxw-280", detail_title, detail),
+                        d::td_v(
+                            "maxw-280",
+                            crate::views::ops::div_safe_title(
+                                app,
+                                "trunc sensitive-text",
+                                detail_title,
+                                detail,
+                            ),
+                        ),
                     ])
                 })
                 .collect();
@@ -561,6 +569,9 @@ fn render_config_editor_card(
     cfg_error: RwSignal<Option<String>>,
 ) -> AnyView {
     let save_cfg = move || {
+        if cfg_saving.get_untracked() {
+            return;
+        }
         let a_url =
             match validate_optional_url("Assistant URL", &form.assistant_url.get_untracked()) {
                 Ok(v) => v,
@@ -577,13 +588,24 @@ fn render_config_editor_card(
                     return;
                 }
             };
+        let next_dry = form.guardian_dry_run.get_untracked();
+        let next_disable_limits = form.disable_qbt_limits.get_untracked();
+        let cur = cfg.get_untracked();
+        let prev_dry = cur
+            .pointer("/guardian/dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let prev_disable_limits = cur
+            .pointer("/guardian/disable_qbt_default_share_limits")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let patch = json!({
             "general": {
                 "lock_runtime_mutations": form.lock_mutations.get_untracked(),
             },
             "guardian": {
-                "dry_run": form.guardian_dry_run.get_untracked(),
-                "disable_qbt_default_share_limits": form.disable_qbt_limits.get_untracked(),
+                "dry_run": next_dry,
+                "disable_qbt_default_share_limits": next_disable_limits,
             },
             "web": {
                 "enable_torznab_proxy": form.torznab_proxy.get_untracked(),
@@ -599,23 +621,49 @@ fn render_config_editor_card(
                 "artwork_sidecar_write": form.sidecar_write.get_untracked(),
             }
         });
+        let weakening_dry = prev_dry && !next_dry;
+        let weakening_limits = !prev_disable_limits && next_disable_limits;
+        if weakening_dry || weakening_limits {
+            let mut impacts = Vec::new();
+            if weakening_dry {
+                impacts.push("Guardian dry-run will turn OFF, enabling live automated torrent pruning/actions.");
+            }
+            if weakening_limits {
+                impacts.push("Default qBittorrent share limits will be disabled.");
+            }
+            app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                title: "Weaken Guardian safety guardrails?".to_string(),
+                subtitle: "PATCH /api/v1/config".to_string(),
+                blast_summary: impacts.join(" "),
+                confirm_label: "Apply Live Guardrail Change".to_string(),
+                ack_label: Some(
+                    "I understand this enables live enforcement or removes default share limits."
+                        .to_string(),
+                ),
+                endpoint: "/api/v1/config".to_string(),
+                method: "PATCH".to_string(),
+                payload: patch,
+                on_done_msg: "Runtime configuration saved".to_string(),
+            }));
+            return;
+        }
         cfg_error.set(None);
         cfg_saving.set(true);
         spawn_local(async move {
             match api_patch("/api/v1/config", patch).await {
                 Ok(updated) => {
                     form.hydrate(&updated);
-                    cfg.set(updated);
+                    let _ = cfg.try_set(updated);
                     app.toast("ok", "Runtime configuration saved");
                     app.trigger_refresh();
                 }
                 Err(e) => {
                     let msg = e.to_string();
-                    cfg_error.set(Some(msg.clone()));
+                    let _ = cfg_error.try_set(Some(msg.clone()));
                     app.toast("danger", msg);
                 }
             }
-            cfg_saving.set(false);
+            let _ = cfg_saving.try_set(false);
         });
     };
 
@@ -744,19 +792,25 @@ fn render_config_editor_card(
                 form.torznab_proxy,
                 form.dirty,
             ),
-            cfg_url_field(
-                "cfg-assistant-url",
-                "Assistant Sidecar URL",
-                "http://127.0.0.1:8788",
-                form.assistant_url,
-                form.dirty,
+            d::el(
+                "sensitive-text",
+                vec![cfg_url_field(
+                    "cfg-assistant-url",
+                    "Assistant Sidecar URL",
+                    "http://127.0.0.1:8788",
+                    form.assistant_url,
+                    form.dirty,
+                )],
             ),
-            cfg_url_field(
-                "cfg-tv-gateway-url",
-                "TV Gateway URL",
-                "http://127.0.0.1:8765",
-                form.tv_gateway_url,
-                form.dirty,
+            d::el(
+                "sensitive-text",
+                vec![cfg_url_field(
+                    "cfg-tv-gateway-url",
+                    "TV Gateway URL",
+                    "http://127.0.0.1:8765",
+                    form.tv_gateway_url,
+                    form.dirty,
+                )],
             ),
         ],
     );
@@ -998,6 +1052,7 @@ fn render_errors_panel(
     errors_unavail: RwSignal<bool>,
     busy_fp: RwSignal<Option<String>>,
 ) -> AnyView {
+    let auto_rem_busy = d::sig_bool(false);
     let auto_rem_chk = d::check_ex(
         "Auto-Remediate",
         Box::new(move || {
@@ -1008,8 +1063,12 @@ fn render_errors_panel(
                 .and_then(Value::as_bool)
                 .unwrap_or_else(|| b_field(&t, &["auto_remediate_enabled"]))
         }),
-        Box::new(move || errors_unavail.get()),
+        Box::new(move || errors_unavail.get() || auto_rem_busy.get()),
         Box::new(move |next| {
+            if auto_rem_busy.get_untracked() {
+                return;
+            }
+            auto_rem_busy.set(true);
             spawn_local(async move {
                 match api_post(
                     "/api/v1/web/errors/config",
@@ -1018,7 +1077,7 @@ fn render_errors_panel(
                 .await
                 {
                     Ok(v) => {
-                        web_errors.set(v);
+                        let _ = web_errors.try_set(v);
                         app.toast(
                             "ok",
                             if next {
@@ -1033,6 +1092,7 @@ fn render_errors_panel(
                         app.trigger_refresh();
                     }
                 }
+                let _ = auto_rem_busy.try_set(false);
             });
         }),
     );
@@ -1101,6 +1161,7 @@ fn render_errors_panel(
                             };
                             let fp_rem = fp.clone();
                             let fp_dis = fp.clone();
+                            let fp_dis_cmp = fp.clone();
                             let fp_cmp = fp;
 
                             let mut badges = vec![d::status_badge(
@@ -1133,7 +1194,7 @@ fn render_errors_panel(
                                 d::sensitive(msg),
                             ];
                             if !summary.is_empty() {
-                                card_kids.push(d::div_t("field-hint", summary));
+                                card_kids.push(d::div_t("field-hint sensitive-text", summary));
                             }
                             card_kids.push(d::el(
                                 "flex wrap",
@@ -1146,6 +1207,9 @@ fn render_errors_panel(
                                         }),
                                         "",
                                         Box::new(move || {
+                                            if busy_fp.get_untracked().is_some() {
+                                                return;
+                                            }
                                             let f = fp_rem.clone();
                                             busy_fp.set(Some(f.clone()));
                                             spawn_local(async move {
@@ -1165,16 +1229,23 @@ fn render_errors_panel(
                                                     }
                                                     Err(e) => app.toast("danger", e.to_string()),
                                                 }
-                                                busy_fp.set(None);
+                                                let _ = busy_fp.try_set(None);
                                             });
                                         }),
                                     ),
-                                    d::btn_boxed(
+                                    d::btn_dis_fn(
                                         "btn xs",
-                                        "Dismiss".to_string(),
-                                        false,
+                                        "Dismiss",
                                         Box::new(move || {
+                                            busy_fp.get().as_deref() == Some(fp_dis_cmp.as_str())
+                                        }),
+                                        "",
+                                        Box::new(move || {
+                                            if busy_fp.get_untracked().is_some() {
+                                                return;
+                                            }
                                             let f = fp_dis.clone();
+                                            busy_fp.set(Some(f.clone()));
                                             spawn_local(async move {
                                                 match api_post(
                                                     &crate::api::fmt_wrap(
@@ -1187,12 +1258,13 @@ fn render_errors_panel(
                                                 .await
                                                 {
                                                     Ok(v) => {
-                                                        web_errors.set(v);
+                                                        let _ = web_errors.try_set(v);
                                                         app.toast("ok", "Error dismissed");
                                                         app.trigger_refresh();
                                                     }
                                                     Err(e) => app.toast("danger", e.to_string()),
                                                 }
+                                                let _ = busy_fp.try_set(None);
                                             });
                                         }),
                                     ),
@@ -1219,34 +1291,74 @@ pub fn system_workspace() -> AnyView {
     let route_filter = d::sig_str("");
     let cfg_saving = d::sig_bool(false);
     let cfg_error = d::sig_opt_str();
+    let cfg_load_err = d::sig_opt_str();
+    let tel_load_err = d::sig_opt_str();
+    let sys_seq = RwSignal::new(0u64);
     let busy_fp = d::sig_opt_str();
     let form = CfgForm::new();
 
     Effect::new(move |_| {
         let _tick = app.refresh_tick.get();
+        let seq = sys_seq.get_untracked().wrapping_add(1);
+        sys_seq.set(seq);
         leptos::task::spawn_local_scoped_with_cancellation(async move {
-            if let Ok(v) = api_get("/api/v1/config").await {
-                if !form.dirty.get_untracked() {
-                    form.hydrate(&v);
+            match api_get("/api/v1/config").await {
+                Ok(v) => {
+                    if sys_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    if !form.dirty.try_get_untracked().unwrap_or(true) {
+                        form.hydrate(&v);
+                    }
+                    let _ = cfg.try_set(v);
+                    let _ = cfg_load_err.try_set(None);
                 }
-                cfg.set(v);
+                Err(e) => {
+                    if sys_seq.try_get_untracked() == Some(seq) {
+                        let _ = cfg_load_err.try_set(Some(e.to_string()));
+                    }
+                }
             }
-            if let Ok(v) = api_get("/api/v1/web/telemetry").await {
-                tel.set(v);
+            match api_get("/api/v1/web/telemetry").await {
+                Ok(v) => {
+                    if sys_seq.try_get_untracked() == Some(seq) {
+                        let _ = tel.try_set(v);
+                        let _ = tel_load_err.try_set(None);
+                    }
+                }
+                Err(e) => {
+                    if sys_seq.try_get_untracked() == Some(seq) {
+                        let _ = tel_load_err.try_set(Some(e.to_string()));
+                    }
+                }
             }
             match api_get("/api/v1/web/errors").await {
                 Ok(v) => {
-                    web_errors.set(v);
-                    errors_unavail.set(false);
+                    if sys_seq.try_get_untracked() == Some(seq) {
+                        let _ = web_errors.try_set(v);
+                        let _ = errors_unavail.try_set(false);
+                    }
                 }
-                Err(_) => errors_unavail.set(true),
+                Err(_) => {
+                    if sys_seq.try_get_untracked() == Some(seq) {
+                        let _ = errors_unavail.try_set(true);
+                    }
+                }
             }
             match api_get("/api/v1/mcp/audit?limit=50").await {
                 Ok(v) => {
-                    mcp_audit.set(arr_field(&v, &["items", "audit", "rows", "entries"]).to_vec());
-                    audit_unavail.set(false);
+                    if sys_seq.try_get_untracked() == Some(seq) {
+                        let _ = mcp_audit.try_set(
+                            arr_field(&v, &["items", "audit", "rows", "entries"]).to_vec(),
+                        );
+                        let _ = audit_unavail.try_set(false);
+                    }
                 }
-                Err(_) => audit_unavail.set(true),
+                Err(_) => {
+                    if sys_seq.try_get_untracked() == Some(seq) {
+                        let _ = audit_unavail.try_set(true);
+                    }
+                }
             }
         });
     });
@@ -1257,6 +1369,44 @@ pub fn system_workspace() -> AnyView {
     d::el(
         "page-wrap",
         vec![
+            d::dyn_v_boxed(Box::new(move || {
+                let mut banners = Vec::new();
+                if let Some(err) = cfg_load_err.get() {
+                    banners.push(d::el_role(
+                        "banner danger",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            d::span_t(
+                                "sensitive-text",
+                                crate::api::fmt_pre("Could not load /api/v1/config: ", &err),
+                            ),
+                            d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                        ],
+                    ));
+                }
+                if let Some(err) = tel_load_err.get() {
+                    banners.push(d::el_role(
+                        "banner warn",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            d::span_t(
+                                "sensitive-text",
+                                crate::api::fmt_pre("Could not load /api/v1/web/telemetry: ", &err),
+                            ),
+                            d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                        ],
+                    ));
+                }
+                if banners.is_empty() {
+                    d::empty()
+                } else {
+                    d::el("stack g-8", banners)
+                }
+            })),
             d::dyn_v_boxed(Box::new(move || {
                 render_health_kpis(&tel.get(), &readiness.get())
             })),

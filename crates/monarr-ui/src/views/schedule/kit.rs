@@ -6,12 +6,51 @@ pub fn empty() -> AnyView {
     dom::empty()
 }
 
+fn apply_cssom_style(el: &web_sys::HtmlElement, style: &str) {
+    let decl = el.style();
+    for part in style.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_prop, raw_val)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let prop = raw_prop.trim();
+        let val = raw_val.trim();
+        if prop.is_empty() || val.is_empty() {
+            continue;
+        }
+        if let Some(stripped) = val.strip_suffix("!important") {
+            let _ = decl.set_property_with_priority(prop, stripped.trim(), "important");
+        } else {
+            let _ = decl.set_property(prop, val);
+        }
+    }
+}
+
 pub fn el_s(cls: &'static str, style: &'static str, kids: Vec<AnyView>) -> AnyView {
-    view! { <div class=cls style=style>{kids}</div> }.into_any()
+    if style.is_empty() {
+        return view! { <div class=cls>{kids}</div> }.into_any();
+    }
+    let node_ref = NodeRef::<leptos::html::Div>::new();
+    node_ref.on_load(move |el| {
+        let html: &web_sys::HtmlElement = el.as_ref();
+        apply_cssom_style(html, style);
+    });
+    view! { <div class=cls node_ref=node_ref>{kids}</div> }.into_any()
 }
 
 pub fn div_ts(cls: &'static str, style: &'static str, text: String) -> AnyView {
-    view! { <div class=cls style=style>{text}</div> }.into_any()
+    if style.is_empty() {
+        return view! { <div class=cls>{text}</div> }.into_any();
+    }
+    let node_ref = NodeRef::<leptos::html::Div>::new();
+    node_ref.on_load(move |el| {
+        let html: &web_sys::HtmlElement = el.as_ref();
+        apply_cssom_style(html, style);
+    });
+    view! { <div class=cls node_ref=node_ref>{text}</div> }.into_any()
 }
 
 pub fn span_kids(cls: &'static str, kids: Vec<AnyView>) -> AnyView {
@@ -106,11 +145,16 @@ pub fn input_sig(
     if style.is_empty() {
         return dom::input_sig(kind, cls, placeholder, sig);
     }
+    let node_ref = NodeRef::<leptos::html::Input>::new();
+    node_ref.on_load(move |el| {
+        let html: &web_sys::HtmlElement = el.as_ref();
+        apply_cssom_style(html, style);
+    });
     view! {
         <input
             type=kind
             class=cls
-            style=style
+            node_ref=node_ref
             placeholder=placeholder
             prop:value=move || sig.get()
             on:input=move |ev| sig.set(event_target_value(&ev))

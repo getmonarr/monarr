@@ -135,13 +135,19 @@ fn plex_field(
     )
 }
 
-fn plex_path_cell(path: String, max_w_cls: &'static str, row: &Value, file: bool) -> AnyView {
+fn plex_path_cell(
+    app: AppState,
+    path: String,
+    max_w_cls: &'static str,
+    row: &Value,
+    file: bool,
+) -> AnyView {
     let has_file = file && !path.is_empty();
     let path_view = if path.is_empty() {
         d::span_t("field-hint", "—".to_string())
     } else {
         let t = path.clone();
-        d::div_t_title(max_w_cls, t, path)
+        super::div_safe_title(app, max_w_cls, t, path)
     };
     let mut parts = vec![path_view];
     if has_file {
@@ -494,8 +500,11 @@ struct PlexDriftState {
     drift_search: RwSignal<String>,
     syncing: RwSignal<bool>,
     dry_run_scanning: RwSignal<bool>,
+    scan_progress: RwSignal<Option<(usize, usize)>>,
+    scan_cancel: RwSignal<bool>,
     scanning_key: RwSignal<Option<String>>,
     scan_callout: RwSignal<Option<ScanCallout>>,
+    drift_err: RwSignal<Option<String>>,
 }
 
 pub fn plex_workspace() -> AnyView {
@@ -504,7 +513,9 @@ pub fn plex_workspace() -> AnyView {
     let status = d::sig_null();
     let status_err = RwSignal::new(Option::<String>::None);
     let sessions_val = d::sig_null();
+    let sessions_err = RwSignal::new(Option::<String>::None);
     let drift = d::sig_null();
+    let drift_err = RwSignal::new(Option::<String>::None);
     let drift_bucket = RwSignal::new(DriftBucket::MissingInPlex);
     let drift_search = d::sig_str("");
 
@@ -518,6 +529,8 @@ pub fn plex_workspace() -> AnyView {
     let pin_creating = d::sig_bool(false);
     let pin_checking = d::sig_bool(false);
     let dry_run_scanning = d::sig_bool(false);
+    let scan_progress = RwSignal::new(Option::<(usize, usize)>::None);
+    let scan_cancel = d::sig_bool(false);
     let scanning_key = RwSignal::new(Option::<String>::None);
 
     let test_result = RwSignal::new(Option::<Value>::None);
@@ -547,7 +560,9 @@ pub fn plex_workspace() -> AnyView {
             status.set(Value::Null);
             status_err.set(None);
             sessions_val.set(Value::Null);
+            sessions_err.set(None);
             drift.set(Value::Null);
+            drift_err.set(None);
             return;
         }
 
@@ -581,9 +596,16 @@ pub fn plex_workspace() -> AnyView {
             "/api/v1/plex/sessions".to_string(),
             None,
             Box::new(move |res| {
-                if let Ok(v) = res {
-                    if fetch_seq.try_get_untracked() == Some(seq) {
+                if fetch_seq.try_get_untracked() != Some(seq) {
+                    return;
+                }
+                match res {
+                    Ok(v) => {
+                        let _ = sessions_err.try_set(None);
                         let _ = sessions_val.try_set(v);
+                    }
+                    Err(e) => {
+                        let _ = sessions_err.try_set(Some(e.to_string()));
                     }
                 }
             }),
@@ -593,9 +615,16 @@ pub fn plex_workspace() -> AnyView {
             "/api/v1/plex/drift".to_string(),
             None,
             Box::new(move |res| {
-                if let Ok(v) = res {
-                    if fetch_seq.try_get_untracked() == Some(seq) {
+                if fetch_seq.try_get_untracked() != Some(seq) {
+                    return;
+                }
+                match res {
+                    Ok(v) => {
+                        let _ = drift_err.try_set(None);
                         let _ = drift.try_set(v);
+                    }
+                    Err(e) => {
+                        let _ = drift_err.try_set(Some(e.to_string()));
                     }
                 }
             }),
@@ -764,8 +793,11 @@ pub fn plex_workspace() -> AnyView {
         drift_search,
         syncing,
         dry_run_scanning,
+        scan_progress,
+        scan_cancel,
         scanning_key,
         scan_callout,
+        drift_err,
     };
 
     let raw_json = d::dyn_v_boxed(Box::new(move || {
@@ -792,7 +824,7 @@ pub fn plex_workspace() -> AnyView {
             header_bar,
             render_connection_panel(app, conn_state),
             render_kpi_strip(app, status, drift),
-            render_sessions_card(app, sessions_val),
+            render_sessions_card(app, sessions_val, sessions_err),
             render_drift_workbench(app, drift_state),
             raw_json,
         ],
@@ -818,7 +850,10 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                     d::btn(
                         "btn xs ghost",
                         "Collapse",
-                        Box::new(move || s.settings_override.set(Some(false))),
+                        Box::new(move || {
+                            s.plex_tok.set(String::new());
+                            s.settings_override.set(Some(false));
+                        }),
                     ),
                 ],
             );
@@ -861,12 +896,15 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
             let fields = d::el(
                 "two-col",
                 vec![
-                    plex_field(
-                        "plex-server-url",
-                        "Plex Server URL",
-                        "url",
-                        "http://192.168.1.50:32400",
-                        s.plex_url,
+                    d::el(
+                        "sensitive-text",
+                        vec![plex_field(
+                            "plex-server-url",
+                            "Plex Server URL",
+                            "url",
+                            "http://192.168.1.50:32400",
+                            s.plex_url,
+                        )],
                     ),
                     plex_field(
                         "plex-server-token",
@@ -941,57 +979,69 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                                 app.toast("warn", "Enter a Plex server URL");
                                 return;
                             }
-                            let save_cfg = move || {
-                                spawn_req_res(
-                                    "PATCH",
-                                    "/api/v1/config".to_string(),
-                                    Some(json!({ "plex": { "url": u, "enabled": true } })),
-                                    Box::new(move |res| {
-                                        let _ = s.saving.try_set(false);
-                                        match res {
-                                            Ok(_) => {
-                                                app.toast("ok", "Plex settings saved");
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => {
-                                                app.toast(
-                                                    "danger",
-                                                    format_plex_mutation_err(
-                                                        "Save Plex settings",
-                                                        &e,
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    }),
+                            if !u.starts_with("http://") && !u.starts_with("https://") {
+                                app.toast(
+                                    "warn",
+                                    "Plex server URL must start with http:// or https://",
                                 );
-                            };
-                            s.saving.set(true);
-                            if !t.is_empty() {
-                                spawn_req_res(
-                                    "POST",
-                                    crate::api::fmt_pre(
-                                        "/api/v1/secrets/",
-                                        &(url_encode("plex.token")),
-                                    ),
-                                    Some(json!({ "value": t })),
-                                    Box::new(move |res| match res {
-                                        Ok(_) => {
-                                            let _ = s.plex_tok.try_set(String::new());
-                                            save_cfg();
-                                        }
-                                        Err(e) => {
-                                            app.toast(
-                                                "danger",
-                                                format_plex_mutation_err("Save Plex token", &e),
-                                            );
-                                            let _ = s.saving.try_set(false);
-                                        }
-                                    }),
-                                );
-                            } else {
-                                save_cfg();
+                                return;
                             }
+                            // Persist URL config BEFORE sealing plex.token so fresh installs do not trip
+                            // backend policy rejecting URL changes while a token is already stored (UI-14).
+                            s.saving.set(true);
+                            spawn_req_res(
+                                "PATCH",
+                                "/api/v1/config".to_string(),
+                                Some(json!({ "plex": { "url": u, "enabled": true } })),
+                                Box::new(move |res| match res {
+                                    Ok(_) => {
+                                        if t.is_empty() {
+                                            let _ = s.saving.try_set(false);
+                                            app.toast("ok", "Plex settings saved");
+                                            app.trigger_refresh();
+                                        } else {
+                                            spawn_req_res(
+                                                "POST",
+                                                crate::api::fmt_pre(
+                                                    "/api/v1/secrets/",
+                                                    &(url_encode("plex.token")),
+                                                ),
+                                                Some(json!({ "value": t })),
+                                                Box::new(move |tok_res| {
+                                                    let _ = s.saving.try_set(false);
+                                                    match tok_res {
+                                                        Ok(_) => {
+                                                            let _ =
+                                                                s.plex_tok.try_set(String::new());
+                                                            app.toast(
+                                                                "ok",
+                                                                "Plex settings and token saved",
+                                                            );
+                                                            app.trigger_refresh();
+                                                        }
+                                                        Err(e) => {
+                                                            app.toast(
+                                                                "danger",
+                                                                format_plex_mutation_err(
+                                                                    "Plex URL saved, but save Plex token",
+                                                                    &e,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = s.saving.try_set(false);
+                                        app.toast(
+                                            "danger",
+                                            format_plex_mutation_err("Save Plex settings", &e),
+                                        );
+                                    }
+                                }),
+                            );
                         }),
                     ),
                     d::btn_busy_dis(
@@ -1048,52 +1098,77 @@ fn render_connection_panel(app: AppState, s: PlexConnState) -> AnyView {
                     Box::new(move || s.pin_checking.get() || pin_id <= 0),
                     Box::new(move || {
                         let u = s.plex_url.get_untracked().trim().to_string();
-                        let mut ep = crate::api::fmt_wrap("/api/v1/plex/auth/pin/", &(pin_id), "?apply=true");
-                        if !u.is_empty() {
-                            ep.push_str(&crate::api::fmt_pre("&server_url=", &(url_encode(&u))));
-                        }
+                        let poll_ep = crate::api::fmt_pre("/api/v1/plex/auth/pin/", &(pin_id));
+                        let apply_ep = crate::api::fmt_wrap("/api/v1/plex/auth/pin/", &(pin_id), "/apply");
                         s.pin_checking.set(true);
+                        // Read-only GET poll, followed by explicit POST /apply when claimed (UI-23).
                         spawn_req_res(
                             "GET",
-                            ep,
+                            poll_ep,
                             None,
-                            Box::new(move |res| {
-                                let _ = s.pin_checking.try_set(false);
-                                match res {
-                                    Ok(res) => {
-                                        let authed = b_field(&res, &["authenticated"]);
-                                        let applied = b_field(&res, &["applied"]);
-                                        let applied_url =
-                                            s_field(&res, &["applied_url"]).trim().to_string();
-                                        let _ = s.pin_check_out.try_set(Some(res));
-                                        if !authed {
-                                            app.toast(
-                                                "info",
-                                                "PIN not authorized yet — authorize at plex.tv/link and check again.",
-                                            );
-                                        } else if applied {
-                                            if !applied_url.is_empty() {
-                                                let _ = s.plex_url.try_set(applied_url);
-                                            }
-                                            let _ = s.pin_info.try_set(None);
-                                            app.toast(
-                                                "ok",
-                                                "Plex PIN authorized and token saved to Vault",
-                                            );
-                                            app.trigger_refresh();
-                                        } else {
-                                            app.toast(
-                                                "warn",
-                                                "PIN authorized, but no token was returned to apply.",
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
+                            Box::new(move |res| match res {
+                                Ok(chk) => {
+                                    let authed = b_field(&chk, &["authenticated"]);
+                                    if !authed {
+                                        let _ = s.pin_checking.try_set(false);
+                                        let _ = s.pin_check_out.try_set(Some(chk));
                                         app.toast(
-                                            "danger",
-                                            format_plex_mutation_err("Check & apply Plex PIN", &e),
+                                            "info",
+                                            "PIN not authorized yet — authorize at plex.tv/link and check again.",
                                         );
+                                        return;
                                     }
+                                    let apply_body = if u.is_empty() {
+                                        json!({})
+                                    } else {
+                                        json!({ "server_url": u })
+                                    };
+                                    spawn_req_res(
+                                        "POST",
+                                        apply_ep,
+                                        Some(apply_body),
+                                        Box::new(move |apply_res| {
+                                            let _ = s.pin_checking.try_set(false);
+                                            match apply_res {
+                                                Ok(applied_v) => {
+                                                    let applied = b_field(&applied_v, &["applied"]);
+                                                    let applied_url = s_field(&applied_v, &["applied_url"])
+                                                        .trim()
+                                                        .to_string();
+                                                    let _ = s.pin_check_out.try_set(Some(applied_v));
+                                                    if applied {
+                                                        if !applied_url.is_empty() {
+                                                            let _ = s.plex_url.try_set(applied_url);
+                                                        }
+                                                        let _ = s.pin_info.try_set(None);
+                                                        app.toast(
+                                                            "ok",
+                                                            "Plex PIN authorized and token saved to Vault",
+                                                        );
+                                                        app.trigger_refresh();
+                                                    } else {
+                                                        app.toast(
+                                                            "warn",
+                                                            "PIN authorized, but no token was returned to apply.",
+                                                        );
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    app.toast(
+                                                        "danger",
+                                                        format_plex_mutation_err("Apply Plex PIN", &e),
+                                                    );
+                                                }
+                                            }
+                                        }),
+                                    );
+                                }
+                                Err(e) => {
+                                    let _ = s.pin_checking.try_set(false);
+                                    app.toast(
+                                        "danger",
+                                        format_plex_mutation_err("Check Plex PIN", &e),
+                                    );
                                 }
                             }),
                         );
@@ -1472,11 +1547,16 @@ fn render_kpi_strip(app: AppState, status: RwSignal<Value>, drift: RwSignal<Valu
     )
 }
 
-fn render_sessions_card(app: AppState, sessions_val: RwSignal<Value>) -> AnyView {
+fn render_sessions_card(
+    app: AppState,
+    sessions_val: RwSignal<Value>,
+    sessions_err: RwSignal<Option<String>>,
+) -> AnyView {
     d::el(
         "card",
         vec![d::dyn_v_boxed(Box::new(move || {
             let sv = sessions_val.get();
+            let err_opt = sessions_err.get();
             let list = arr_field(&sv, &["sessions", "items"]).to_vec();
             let transcode_count = i_field(&sv, &["transcode_count"]).max(0) as usize;
             let defer_msg = s_field(&sv, &["defer_maintenance"]).trim().to_string();
@@ -1501,6 +1581,21 @@ fn render_sessions_card(app: AppState, sessions_val: RwSignal<Value>) -> AnyView
             }
 
             let mut card_kids = vec![d::el("card-head", head_kids)];
+            if let Some(err) = err_opt.clone() {
+                card_kids.push(d::el_role(
+                    "banner danger",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        d::span_t(
+                            "sensitive-text",
+                            crate::api::fmt_pre("Failed to load Plex sessions: ", &err),
+                        ),
+                        d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                    ],
+                ));
+            }
             if !list.is_empty() && !defer_msg.is_empty() {
                 card_kids.push(d::el_role(
                     "ops-callout warn",
@@ -1518,10 +1613,12 @@ fn render_sessions_card(app: AppState, sessions_val: RwSignal<Value>) -> AnyView
             }
 
             if list.is_empty() {
-                card_kids.push(d::empty_state(
-                    "No active streams",
-                    "Direct Play and transcodes on Plex will appear here live.",
-                ));
+                if err_opt.is_none() {
+                    card_kids.push(d::empty_state(
+                        "No active streams",
+                        "Direct Play and transcodes on Plex will appear here live.",
+                    ));
+                }
             } else {
                 let cards: Vec<AnyView> = list
                     .into_iter()
@@ -1559,7 +1656,7 @@ fn render_sessions_card(app: AppState, sessions_val: RwSignal<Value>) -> AnyView
                             s_field(&s, &["transcode_detail"]).trim().to_string();
                         let (dec_tone, dec_label) = if is_transcode {
                             ("warn", "Transcode".to_string())
-                        } else if decision == "copy" || decision == "directstream" {
+                        } else if super::plex_is_direct_stream(&decision) {
                             ("info", "Direct Stream".to_string())
                         } else {
                             ("ok", "Direct Play".to_string())
@@ -1727,23 +1824,31 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                     if bucket == DriftBucket::MissingInPlex && !raw_items.is_empty() {
                         let items_for_dry = raw_items.clone();
                         let sec_map_dry = sec_map.clone();
-                        buttons.push(d::btn_busy_dis(
-                            "btn sm primary",
-                            "Scan All Missing (Dry-Run)",
-                            "Previewing...",
-                            Box::new(move || s.dry_run_scanning.get()),
-                            Box::new(move || {
+                        buttons.push(d::btn_dyn(
+                            || "btn sm primary",
+                            move || {
                                 !app.module_active("plex")
                                     || s.dry_run_scanning.get()
                                     || s.scanning_key.get().is_some()
-                            }),
-                            Box::new(move || {
+                            },
+                            move || {
+                                if let Some((done, total)) = s.scan_progress.get() {
+                                    format!("Scanning {done} / {total}...")
+                                } else if s.dry_run_scanning.get() {
+                                    "Previewing...".to_string()
+                                } else {
+                                    "Scan All Missing (Dry-Run)".to_string()
+                                }
+                            },
+                            move || {
                                 if s.dry_run_scanning.get_untracked() {
                                     return;
                                 }
                                 let items = items_for_dry.clone();
                                 let sec_lookup = sec_map_dry.clone();
+                                s.scan_cancel.set(false);
                                 s.dry_run_scanning.set(true);
+                                s.scan_progress.set(None);
                                 spawn_local(async move {
                                     let mut seen_paths = BTreeSet::new();
                                     let mut unique_targets: Vec<(String, String)> = Vec::new();
@@ -1756,13 +1861,20 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                                     }
                                     let total_unique = unique_targets.len();
                                     let batch_limit = 25usize;
+                                    let planned = total_unique.min(batch_limit);
                                     let mut lines = Vec::new();
                                     let mut ok_cnt = 0usize;
                                     let mut err_cnt = 0usize;
+                                    let mut cancelled = false;
 
-                                    for (title, path) in
-                                        unique_targets.into_iter().take(batch_limit)
+                                    for (idx, (title, path)) in
+                                        unique_targets.into_iter().take(batch_limit).enumerate()
                                     {
+                                        if s.scan_cancel.try_get_untracked() == Some(true) {
+                                            cancelled = true;
+                                            break;
+                                        }
+                                        let _ = s.scan_progress.try_set(Some((idx + 1, planned)));
                                         match api_post(
                                             "/api/v1/plex/scan",
                                             json!({ "path": path, "dry_run": true }),
@@ -1811,7 +1923,9 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                                         }
                                     }
 
-                                    let truncated_note = if total_unique > batch_limit {
+                                    let truncated_note = if cancelled {
+                                        " (cancelled by operator)".to_string()
+                                    } else if total_unique > batch_limit {
                                         crate::api::sbuf!(
                                             " (previewed first ",
                                             batch_limit,
@@ -1822,7 +1936,11 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                                     } else {
                                         String::new()
                                     };
-                                    let tone = if err_cnt > 0 { "warn" } else { "info" };
+                                    let tone = if cancelled || err_cnt > 0 {
+                                        "warn"
+                                    } else {
+                                        "info"
+                                    };
                                     let _ = s.scan_callout.try_set(Some(ScanCallout {
                                         tone,
                                         title: crate::api::sbuf!(
@@ -1842,17 +1960,28 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                                     app.toast(
                                         tone,
                                         crate::api::sbuf!(
-                                            "Dry-run resolved ",
+                                            if cancelled {
+                                                "Dry-run cancelled: "
+                                            } else {
+                                                "Dry-run resolved "
+                                            },
                                             ok_cnt,
                                             " path(s), ",
                                             err_cnt,
                                             " error(s)"
                                         ),
                                     );
+                                    let _ = s.scan_progress.try_set(None);
+                                    let _ = s.scan_cancel.try_set(false);
                                     let _ = s.dry_run_scanning.try_set(false);
                                 });
-                            }),
+                            },
                         ));
+                        if s.dry_run_scanning.get() {
+                            buttons.push(d::btn("btn sm danger", "Cancel", move || {
+                                s.scan_cancel.set(true);
+                            }));
+                        }
                     }
 
                     let mut bucket_sections: BTreeSet<String> = BTreeSet::new();
@@ -1878,7 +2007,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                         let title_send = lbl;
                         let sec_map_send = sec_map.clone();
                         buttons.push(d::btn_dyn(
-                            || "btn sm",
+                            || "btn sm sensitive-text",
                             move || !app.module_active("plex") || s.scanning_key.get().is_some(),
                             move || {
                                 if s.scanning_key.get().as_deref() == Some(row_k_cmp.as_str()) {
@@ -1921,9 +2050,15 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
         let Some(callout) = s.scan_callout.get() else {
             return d::empty();
         };
+        let resolved_paths: Vec<String> = callout
+            .lines
+            .iter()
+            .filter(|ln| ln.error.is_none() && !ln.plex_path.is_empty())
+            .map(|ln| ln.plex_path.clone())
+            .collect();
         let mut left = vec![
-            d::strong_t(callout.title),
-            d::div_t("field-hint", callout.summary),
+            d::strong_cls("sensitive-text", callout.title),
+            d::div_t("field-hint sensitive-text", callout.summary),
         ];
         if !callout.lines.is_empty() {
             let line_views: Vec<AnyView> = callout
@@ -1935,26 +2070,81 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                     let plex_title = ln.plex_path.clone();
                     let mut ln_left = vec![
                         d::el("fw-600", vec![d::span_t("sensitive-text trunc", ln.label)]),
-                        d::div_t_title(
+                        super::div_safe_title(
+                            app,
                             "mono trunc sensitive-text field-hint",
                             plex_title,
                             ln.plex_path,
                         ),
                     ];
                     if has_err {
-                        ln_left.push(d::div_t("field-hint", err_msg));
+                        ln_left.push(d::div_t("field-hint sensitive-text", err_msg));
                     }
                     d::el(
                         "subbox row p-6-10 g-8 fs-12",
                         vec![
                             d::el("mw-0 f-220", ln_left),
-                            d::status_badge(if has_err { "warn" } else { "ok" }, ln.section_key),
+                            d::span_t(
+                                if has_err {
+                                    "badge warn sensitive-text"
+                                } else {
+                                    "badge ok sensitive-text"
+                                },
+                                ln.section_key,
+                            ),
                         ],
                     )
                 })
                 .collect();
             left.push(d::el("ops-scroll-list scroll-xs", line_views));
         }
+        let mut right_btns = Vec::new();
+        if !resolved_paths.is_empty() {
+            let apply_cnt = resolved_paths.len();
+            right_btns.push(d::btn_dyn(
+                || "btn xs primary",
+                move || !app.module_active("plex") || s.dry_run_scanning.get(),
+                move || format!("Apply Preview ({apply_cnt})"),
+                move || {
+                    let paths = resolved_paths.clone();
+                    let n = paths.len();
+                    s.scan_cancel.set(false);
+                    s.dry_run_scanning.set(true);
+                    spawn_local(async move {
+                        let mut ok_c = 0usize;
+                        let mut err_c = 0usize;
+                        for (idx, p) in paths.into_iter().enumerate() {
+                            if s.scan_cancel.try_get_untracked() == Some(true) {
+                                break;
+                            }
+                            let _ = s.scan_progress.try_set(Some((idx + 1, n)));
+                            match api_post(
+                                "/api/v1/plex/scan",
+                                json!({ "path": p, "dry_run": false }),
+                            )
+                            .await
+                            {
+                                Ok(_) => ok_c += 1,
+                                Err(_) => err_c += 1,
+                            }
+                        }
+                        app.toast(
+                            if err_c > 0 { "warn" } else { "ok" },
+                            format!("Live Plex scan applied: {ok_c} sent, {err_c} error(s)"),
+                        );
+                        let _ = s.scan_progress.try_set(None);
+                        let _ = s.scan_cancel.try_set(false);
+                        let _ = s.dry_run_scanning.try_set(false);
+                        app.trigger_refresh();
+                    });
+                },
+            ));
+        }
+        right_btns.push(d::btn(
+            "btn xs ghost",
+            "Dismiss",
+            Box::new(move || s.scan_callout.set(None)),
+        ));
         d::el_role(
             callout_cls(callout.tone),
             "status",
@@ -1962,11 +2152,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
             false,
             vec![
                 d::el("stack g-6 f-280 mw-0", left),
-                d::btn(
-                    "btn xs ghost",
-                    "Dismiss",
-                    Box::new(move || s.scan_callout.set(None)),
-                ),
+                d::el("flex wrap g-6", right_btns),
             ],
         )
     }));
@@ -1980,6 +2166,21 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
         }
         let dr = s.drift.get();
         if dr.is_null() {
+            if let Some(err) = s.drift_err.get() {
+                return d::el_role(
+                    "banner danger",
+                    "alert",
+                    String::new(),
+                    false,
+                    vec![
+                        d::span_t(
+                            "sensitive-text",
+                            crate::api::fmt_pre("Failed to load Plex drift report: ", &err),
+                        ),
+                        d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                    ],
+                );
+            }
             return d::empty_state(
                 "Drift report not loaded yet",
                 "Click Refresh or Sync Plex Index to audit Disk ↔ Monarr ↔ Plex.",
@@ -2102,6 +2303,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             "",
                             String::new(),
                             vec![plex_path_cell(
+                                app,
                                 scan_path,
                                 "mono trunc sensitive-text maxw-340",
                                 &it,
@@ -2151,13 +2353,14 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                 let row_key_cmp = row_key.clone();
                 let has_section = !section_key.is_empty();
                 let sec_send = section_key;
-                let path_send = (!file_path.is_empty()).then(|| file_path.clone());
+                let dir_path = super::parent_dir_for_plex_scan(&file_path);
+                let path_send = (!dir_path.is_empty()).then_some(dir_path);
                 let title_send = title_disp.clone();
                 let sec_map_send = sec_map.clone();
 
                 let mut reason_kids = vec![d::el("", vec![d::status_badge(c_tone, c_label)])];
                 if !reason.is_empty() {
-                    reason_kids.push(d::div_t("field-hint", reason));
+                    reason_kids.push(d::div_t("field-hint sensitive-text", reason));
                 }
 
                 let mut act_btns = vec![d::btn_busy_dis(
@@ -2192,7 +2395,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                             "flex wrap g-4",
                             vec![
                                 d::badge_icon(t_tone, t_label, t_icon),
-                                d::span_t("badge mono", sec_label),
+                                d::span_t("badge mono sensitive-text", sec_label),
                             ],
                         )],
                     ),
@@ -2200,6 +2403,7 @@ fn render_drift_workbench(app: AppState, s: PlexDriftState) -> AnyView {
                         "",
                         String::new(),
                         vec![plex_path_cell(
+                            app,
                             file_path,
                             "mono trunc sensitive-text maxw-300",
                             &it,

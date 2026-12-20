@@ -180,12 +180,15 @@ fn any_global_overlay_open(app: AppState, radar_drawer_open: RwSignal<bool>) -> 
         || app.shortcuts_open.get_untracked()
         || app.modules_popover_open.get_untracked()
         || app.speed_popover_open.get_untracked()
+        || app.display_popover_open.get_untracked()
         || app.detail_target.get_untracked().is_some()
         || app.isearch_target.get_untracked().is_some()
+        || app.find_add_open.get_untracked().is_some()
         || app.danger_confirm.get_untracked().is_some()
         || app.delete_target.get_untracked().is_some()
         || app.transfer_remove_target.get_untracked().is_some()
         || app.transfer_add_open.get_untracked()
+        || app.torrent_create_open.get_untracked()
         || app.qbit_drawer_open.get_untracked()
         || app.qbit_cats_open.get_untracked()
         || app.help_ctx.get_untracked().is_some()
@@ -358,7 +361,8 @@ pub fn schedule_view() -> AnyView {
     let events = RwSignal::new(Vec::<CalendarEvent>::new());
     let premieres = RwSignal::new(PremieresGroups::default());
     let fetch_state = RwSignal::new(FetchState::Loading);
-    let has_loaded_once = RwSignal::new(false);
+    let calendar_loaded = RwSignal::new(false);
+    let premieres_loaded = RwSignal::new(false);
     let fetch_gen = RwSignal::new(0u64);
     let retry_tick = RwSignal::new(0u64);
 
@@ -407,7 +411,7 @@ pub fn schedule_view() -> AnyView {
         if current.mode == CalViewMode::Premieres {
             if !horizon_on {
                 premieres.set(PremieresGroups::default());
-                has_loaded_once.set(true);
+                premieres_loaded.set(true);
                 fetch_state.set(FetchState::Loaded {
                     synced_hm: current_local_hm(),
                 });
@@ -421,14 +425,14 @@ pub fn schedule_view() -> AnyView {
                 }
                 match res {
                     Ok(v) => {
-                        premieres.set(parse_premieres_response(&v, today));
-                        has_loaded_once.set(true);
-                        fetch_state.set(FetchState::Loaded {
+                        let _ = premieres.try_set(parse_premieres_response(&v, today));
+                        let _ = premieres_loaded.try_set(true);
+                        let _ = fetch_state.try_set(FetchState::Loaded {
                             synced_hm: current_local_hm(),
                         });
                     }
                     Err(e) => {
-                        fetch_state.set(FetchState::Error(e.to_string()));
+                        let _ = fetch_state.try_set(FetchState::Error(e.to_string()));
                     }
                 }
             });
@@ -448,16 +452,16 @@ pub fn schedule_view() -> AnyView {
                         .and_then(|st| st.get("open_conflicts"))
                         .and_then(|x| x.as_i64().or_else(|| x.as_u64().map(|u| u as i64)))
                     {
-                        conflict_count.set(oc);
+                        let _ = conflict_count.try_set(oc);
                     }
-                    events.set(current.events(&v, today));
-                    has_loaded_once.set(true);
-                    fetch_state.set(FetchState::Loaded {
+                    let _ = events.try_set(current.events(&v, today));
+                    let _ = calendar_loaded.try_set(true);
+                    let _ = fetch_state.try_set(FetchState::Loaded {
                         synced_hm: current_local_hm(),
                     });
                 }
                 Err(e) => {
-                    fetch_state.set(FetchState::Error(e.to_string()));
+                    let _ = fetch_state.try_set(FetchState::Error(e.to_string()));
                 }
             }
         });
@@ -814,10 +818,13 @@ pub fn schedule_view() -> AnyView {
                             }
                         },
                         move || {
+                            if sync_busy.get_untracked() {
+                                return;
+                            }
                             sync_busy.set(true);
                             spawn_local(async move {
                                 let res = api_post("/api/v1/horizon/sync", json!({})).await;
-                                sync_busy.set(false);
+                                let _ = sync_busy.try_set(false);
                                 match res {
                                     Ok(_) => {
                                         app.toast("ok", "Horizon sources synced");
@@ -907,12 +914,15 @@ pub fn schedule_view() -> AnyView {
 
     let main_body = move || {
         let f_state = fetch_state.get();
-        let loaded = has_loaded_once.get();
+        let mode = CalViewMode::from_str(&view_mode.get());
+        let loaded = if mode == CalViewMode::Premieres {
+            premieres_loaded.get()
+        } else {
+            calendar_loaded.get()
+        };
         if matches!(f_state, FetchState::Error(_)) && !loaded {
             return empty();
         }
-
-        let mode = CalViewMode::from_str(&view_mode.get());
         let today = local_today();
         let cur_anchor = anchor.get();
         let sel = selected_day.get();

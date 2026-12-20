@@ -681,11 +681,32 @@ pub fn automation_workspace() -> AnyView {
     let syncing_bundle_id = RwSignal::new(Option::<String>::None);
     let bundle_sync_preview = RwSignal::new(Option::<Value>::None);
 
+    let auto_seq = RwSignal::new(0u64);
+    let pp_seq = RwSignal::new(0u64);
+    let load_err = d::sig_opt_str();
+    let pp_err = d::sig_opt_str();
+
     // Fetch racer, retention, and policy data
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        let seq = auto_seq.get_untracked().wrapping_add(1);
+        auto_seq.set(seq);
+        let _ = load_err.try_set(None);
         let (racer_ok, retention_ok, policy_ok) =
             app.modules.with(|mods| automation_fetch_gates(mods));
+
+        let record_err = move |label: &'static str, err: String| {
+            let _ = load_err.try_update(|cur| {
+                let entry = format!("{label}: {err}");
+                match cur {
+                    Some(existing) if !existing.is_empty() => {
+                        existing.push_str(" · ");
+                        existing.push_str(&entry);
+                    }
+                    _ => *cur = Some(entry),
+                }
+            });
+        };
 
         if racer_ok {
             spawn_req_res(
@@ -693,8 +714,14 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/racer/status".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = racer_st.try_set(v);
+                    if auto_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = racer_st.try_set(v);
+                        }
+                        Err(e) => record_err("racer status", e.to_string()),
                     }
                 }),
             );
@@ -703,9 +730,15 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/racer/announces?limit=100".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = racer_announces
-                            .try_set(arr_field(&v, &["announces", "items"]).to_vec());
+                    if auto_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = racer_announces
+                                .try_set(arr_field(&v, &["announces", "items"]).to_vec());
+                        }
+                        Err(e) => record_err("announces", e.to_string()),
                     }
                 }),
             );
@@ -714,9 +747,15 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/racer/networks".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ =
-                            racer_networks.try_set(arr_field(&v, &["networks", "items"]).to_vec());
+                    if auto_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = racer_networks
+                                .try_set(arr_field(&v, &["networks", "items"]).to_vec());
+                        }
+                        Err(e) => record_err("networks", e.to_string()),
                     }
                 }),
             );
@@ -725,10 +764,16 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/racer/filters".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = racer_filters.try_set(
-                            arr_field(&v, &["filters", "active_filters", "items"]).to_vec(),
-                        );
+                    if auto_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = racer_filters.try_set(
+                                arr_field(&v, &["filters", "active_filters", "items"]).to_vec(),
+                            );
+                        }
+                        Err(e) => record_err("filters", e.to_string()),
                     }
                 }),
             );
@@ -745,8 +790,15 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/retention/queue".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = retention_q.try_set(arr_field(&v, &["queue", "items"]).to_vec());
+                    if auto_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ =
+                                retention_q.try_set(arr_field(&v, &["queue", "items"]).to_vec());
+                        }
+                        Err(e) => record_err("retention queue", e.to_string()),
                     }
                 }),
             );
@@ -755,9 +807,15 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/retention/rules".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ =
-                            retention_rules.try_set(arr_field(&v, &["rules", "items"]).to_vec());
+                    if auto_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = retention_rules
+                                .try_set(arr_field(&v, &["rules", "items"]).to_vec());
+                        }
+                        Err(e) => record_err("retention rules", e.to_string()),
                     }
                 }),
             );
@@ -772,8 +830,14 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/policy/bundles".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = bundles.try_set(arr_field(&v, &["bundles", "items"]).to_vec());
+                    if auto_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = bundles.try_set(arr_field(&v, &["bundles", "items"]).to_vec());
+                        }
+                        Err(e) => record_err("policy bundles", e.to_string()),
                     }
                 }),
             );
@@ -785,6 +849,9 @@ pub fn automation_workspace() -> AnyView {
     // Fetch notifications & postprocess jobs gated by live module status
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        let seq = pp_seq.get_untracked().wrapping_add(1);
+        pp_seq.set(seq);
+        let _ = pp_err.try_set(None);
         let notif_ok = app.is_module_running("notifications");
         let pp_ok = app.has_postprocess_worker();
 
@@ -794,10 +861,18 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/notifications".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = notifs.try_set(
-                            arr_field(&v, &["channels", "notifications", "items"]).to_vec(),
-                        );
+                    if pp_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = notifs.try_set(
+                                arr_field(&v, &["channels", "notifications", "items"]).to_vec(),
+                            );
+                        }
+                        Err(e) => {
+                            let _ = pp_err.try_set(Some(format!("notifications: {e}")));
+                        }
                     }
                 }),
             );
@@ -810,8 +885,16 @@ pub fn automation_workspace() -> AnyView {
                 "/api/v1/postprocess/jobs?limit=200".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = jobs.try_set(arr_field(&v, &["jobs", "items"]).to_vec());
+                    if pp_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let _ = jobs.try_set(arr_field(&v, &["jobs", "items"]).to_vec());
+                        }
+                        Err(e) => {
+                            let _ = pp_err.try_set(Some(format!("jobs: {e}")));
+                        }
                     }
                 }),
             );
@@ -1114,7 +1197,42 @@ pub fn automation_workspace() -> AnyView {
         AutoSubTab::Retention => render_retention_tab(retention_state),
     }));
 
-    d::el("page-wrap", vec![kpi_strip, header_bar, tab_body])
+    let err_banner = d::dyn_v_boxed(Box::new(move || {
+        let e1 = load_err.get();
+        let e2 = pp_err.get();
+        let combined = match (e1, e2) {
+            (Some(a), Some(b)) => Some(format!("{a} · {b}")),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(msg) = combined else {
+            return d::empty();
+        };
+        d::el_role(
+            "banner warn",
+            "alert",
+            String::new(),
+            false,
+            vec![
+                d::span_t(
+                    "sensitive-text",
+                    crate::api::fmt_pre("Some automation data failed to load: ", &msg),
+                ),
+                d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+            ],
+        )
+    }));
+
+    d::el(
+        "page-wrap",
+        vec![
+            kpi_strip,
+            header_bar,
+            err_banner,
+            super::role_tabpanel("automation-panel", "automation-tab", tab_body),
+        ],
+    )
 }
 
 struct NetworkRow {
@@ -1261,7 +1379,10 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                                 },
                             ),
                             d::status_badge(mode_tone, mode_lbl),
-                            d::status_badge(guard_tone, guard_lbl),
+                            d::el(
+                                if global_ks { "sensitive-text" } else { "" },
+                                vec![d::status_badge(guard_tone, guard_lbl)],
+                            ),
                         ],
                     ),
                     d::el(
@@ -1402,7 +1523,7 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 let (dec_tone, dec_lbl) = announce_decision_badge(&decision);
 
                 let mut left_badges = vec![d::span_t(
-                    "badge accent mono",
+                    "badge accent mono sensitive-text",
                     format_tracker_label(&tracker),
                 )];
                 if !decision.is_empty() {
@@ -1412,7 +1533,7 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                     left_badges.push(d::span_t("badge ok", "Freeleech".to_string()));
                 }
                 if !category.is_empty() {
-                    left_badges.push(d::span_t("badge", category));
+                    left_badges.push(d::span_t("badge sensitive-text", category));
                 }
 
                 let mut right_items = Vec::new();
@@ -1556,7 +1677,11 @@ fn render_irc_tab(s: IrcState) -> AnyView {
                 let is_act = *key == active_key;
                 let k_click = key.clone();
                 d::btn_s(
-                    if is_act { "chip active" } else { "chip" },
+                    if is_act {
+                        "chip active sensitive-text"
+                    } else {
+                        "chip sensitive-text"
+                    },
                     lbl,
                     move || selected_channel.set(Some(k_click.clone())),
                 )
@@ -2255,37 +2380,32 @@ fn render_worker_tab(s: WorkerState) -> AnyView {
                     ));
 
                     if can_cancel {
-                        let id_cancel_dis = id.clone();
                         let id_cancel_clk = id;
-                        action_btns.push(d::btn_busy_lbl(
+                        let kind_cancel = kind.clone();
+                        let st_cancel = st.clone();
+                        action_btns.push(d::btn_aria_boxed(
                             "btn xs ghost",
-                            "Cancel",
-                            "Working...",
-                            Box::new(move || {
-                                busy_job_id.get().as_deref() == Some(id_cancel_dis.as_str())
-                            }),
+                            "Cancel".to_string(),
+                            format!("Cancel job {id_cancel_clk}"),
+                            String::new(),
+                            busy_job_id.get_untracked().as_deref() == Some(id_cancel_clk.as_str()),
                             Box::new(move || {
                                 let jid = id_cancel_clk.clone();
-                                let _ = busy_job_id.try_set(Some(jid.clone()));
-                                spawn_req_res(
-                                    "POST",
-                                    crate::api::fmt_wrap(
+                                app.danger_confirm.set(Some(DangerConfirmReq {
+                                    title: "Cancel post-process job?".to_string(),
+                                    subtitle: format!("Job {jid} ({kind_cancel}) · status: {st_cancel}"),
+                                    blast_summary: "Interrupts this queued or running background job (e.g. transcode, unpack, subtitle sync).".to_string(),
+                                    confirm_label: "Cancel Job".to_string(),
+                                    ack_label: Some("I understand cancelling aborts this job.".to_string()),
+                                    endpoint: crate::api::fmt_wrap(
                                         "/api/v1/postprocess/jobs/",
                                         &(url_encode(&jid)),
                                         "/cancel",
                                     ),
-                                    Some(json!({})),
-                                    Box::new(move |res| {
-                                        let _ = busy_job_id.try_set(None);
-                                        match res {
-                                            Ok(_) => {
-                                                app.toast("ok", "Job cancelled");
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", e.to_string()),
-                                        }
-                                    }),
-                                );
+                                    method: "POST".to_string(),
+                                    payload: json!({}),
+                                    on_done_msg: "Job cancelled".to_string(),
+                                }));
                             }),
                         ));
                     }
@@ -2400,11 +2520,26 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                             );
                         }),
                     ),
-                    d::btn_dyn(
-                        move || "btn sm danger",
-                        move || maint_busy.get().is_some(),
-                        move || "Execute Hygiene (Live)".to_string(),
-                        move || open_hygiene_confirm(app),
+                    d::btn_dyn_title(
+                        "btn sm danger",
+                        Box::new(move || {
+                            maint_busy.get().is_some()
+                                || !last_maint
+                                    .get()
+                                    .is_some_and(|o| o.kind == MaintKind::Hygiene && o.is_dry_run)
+                        }),
+                        Box::new(move || {
+                            if last_maint
+                                .get()
+                                .is_some_and(|o| o.kind == MaintKind::Hygiene && o.is_dry_run)
+                            {
+                                "Execute previewed queue hygiene live"
+                            } else {
+                                "Run Preview Hygiene (Dry-Run) first"
+                            }
+                        }),
+                        Box::new(|| "Execute Hygiene (Live)".to_string()),
+                        Box::new(move || open_hygiene_confirm(app)),
                     ),
                 ],
             ),
@@ -2525,14 +2660,27 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                             d::btn_dyn_title(
                                 "btn sm danger",
                                 Box::new(move || {
+                                    let has_eligible = !transcode_jobs.get().is_empty()
+                                        || jobs
+                                            .get()
+                                            .iter()
+                                            .any(super::transcode_job_eligible);
                                     !app.is_module_running("transcode")
                                         || maint_busy.get().is_some()
+                                        || !has_eligible
                                 }),
                                 Box::new(move || {
-                                    if app.is_module_running("transcode") {
-                                        "Execute first planned transcode job (live)"
-                                    } else {
+                                    let has_eligible = !transcode_jobs.get().is_empty()
+                                        || jobs
+                                            .get()
+                                            .iter()
+                                            .any(super::transcode_job_eligible);
+                                    if !app.is_module_running("transcode") {
                                         "Disabled: transcode module is disabled"
+                                    } else if !has_eligible {
+                                        "No eligible queued/pending 'transcode' job — run Plan Transcodes (Dry-Run) first"
+                                    } else {
+                                        "Execute first eligible planned transcode job (live)"
                                     }
                                 }),
                                 Box::new(|| "Execute First (Live)".to_string()),
@@ -2543,12 +2691,11 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                                         open_transcode_confirm(app, first);
                                         return;
                                     }
-                                    if let Some(qjob) = jobs.get_untracked().into_iter().find(|j| {
-                                        matches!(
-                                            s_field(j, &["job_kind", "kind", "job_type"]),
-                                            "transcode" | "media_transcode"
-                                        )
-                                    }) {
+                                    if let Some(qjob) = jobs
+                                        .get_untracked()
+                                        .into_iter()
+                                        .find(super::transcode_job_eligible)
+                                    {
                                         let jid = s_field(&qjob, &["id"]).to_string();
                                         if !jid.is_empty() {
                                             open_transcode_confirm(
@@ -2558,36 +2705,9 @@ fn render_maintenance_tab(m: MaintState) -> AnyView {
                                             return;
                                         }
                                     }
-                                    let _ = maint_busy.try_set(Some("Transcode Plan"));
-                                    spawn_req_res(
-                                        "POST",
-                                        "/api/v1/transcode/plan".to_string(),
-                                        Some(json!({ "dry_run": true })),
-                                        Box::new(move |res| {
-                                            let _ = maint_busy.try_set(None);
-                                            match res {
-                                                Ok(v) => {
-                                                    let planned = arr_field(&v, &["jobs"]).to_vec();
-                                                    let _ = last_maint.try_set(Some(MaintOutput {
-                                                        kind: MaintKind::Transcode,
-                                                        label: "Transcode Plan".to_string(),
-                                                        is_dry_run: true,
-                                                        data: v,
-                                                    }));
-                                                    if let Some(first) = planned.first().cloned() {
-                                                        let _ = transcode_jobs.try_set(planned);
-                                                        open_transcode_confirm(app, first);
-                                                    } else {
-                                                        let _ = transcode_jobs.try_set(Vec::new());
-                                                        app.toast(
-                                                            "info",
-                                                            "No transcode jobs planned",
-                                                        );
-                                                    }
-                                                }
-                                                Err(e) => app.toast("danger", e.to_string()),
-                                            }
-                                        }),
+                                    app.toast(
+                                        "warn",
+                                        "No eligible queued/pending transcode job found. Run Plan Transcodes (Dry-Run) first.",
                                     );
                                 }),
                             ),
@@ -2766,7 +2886,7 @@ fn render_maintenance_output(
                 "",
                 vec![
                     d::strong_t("Maintenance Deferred".to_string()),
-                    d::div_t("field-hint", reason),
+                    d::div_t("field-hint sensitive-text", reason),
                 ],
             )],
         )
@@ -3442,7 +3562,7 @@ fn render_retention_tab(r: RetentionState) -> AnyView {
                         d::el(
                             "mw-0 f-1",
                             vec![
-                                d::div_t("fw-600", rname),
+                                d::div_t("fw-600 sensitive-text", rname),
                                 d::div_t(
                                     "field-hint mono",
                                     crate::api::sbuf!(

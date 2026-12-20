@@ -148,6 +148,8 @@ fn active_guardian(app: AppState) -> AnyView {
     let orphans_val = d::sig_null();
     let btn_account = d::sig_null();
     let refreshing = d::sig_bool(false);
+    let fetch_seq = RwSignal::new(0u64);
+    let load_err = d::sig_opt_str();
 
     // Audit & Prune interactive state
     let search = d::sig_str("");
@@ -173,100 +175,164 @@ fn active_guardian(app: AppState) -> AnyView {
 
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        let seq = fetch_seq.get_untracked().wrapping_add(1);
+        fetch_seq.set(seq);
+        let _ = load_err.try_set(None);
         let _ = refreshing.try_set(true);
         let remaining = Arc::new(AtomicU8::new(5));
+        let errs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
 
-        let done_one = move |rem: &Arc<AtomicU8>| {
-            if rem.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let done_one = move |rem: &Arc<AtomicU8>, errs: &Arc<std::sync::Mutex<Vec<String>>>| {
+            if rem.fetch_sub(1, Ordering::AcqRel) == 1 && fetch_seq.try_get_untracked() == Some(seq)
+            {
                 let _ = refreshing.try_set(false);
+                if let Ok(list) = errs.lock() {
+                    if !list.is_empty() {
+                        let _ = load_err.try_set(Some(list.join(" · ")));
+                    }
+                }
             }
         };
 
         {
             let rem = Arc::clone(&remaining);
+            let eacc = Arc::clone(&errs);
             spawn_req_res(
                 "GET",
                 "/api/v1/guardian/audit".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let valid_hashes: BTreeSet<String> = collect_proposals(&v)
-                            .iter()
-                            .map(|p| s_field(p, &["info_hash", "hash"]).to_ascii_lowercase())
-                            .filter(|h| !h.is_empty())
-                            .collect();
-                        let _ = selected_prunes.try_update(|sel| {
-                            sel.retain(|h| valid_hashes.contains(&h.to_ascii_lowercase()));
-                        });
-                        if !complete_audit(&v) {
+                    if fetch_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    match res {
+                        Ok(v) => {
+                            let valid_hashes: BTreeSet<String> = collect_proposals(&v)
+                                .iter()
+                                .map(|p| s_field(p, &["info_hash", "hash"]).to_ascii_lowercase())
+                                .filter(|h| !h.is_empty())
+                                .collect();
+                            let _ = selected_prunes.try_update(|sel| {
+                                sel.retain(|h| valid_hashes.contains(&h.to_ascii_lowercase()));
+                            });
+                            if !complete_audit(&v) {
+                                let _ = dry_run_result.try_set(None);
+                                let _ = inode_scanned.try_set(false);
+                            }
+                            let _ = audit.try_set(v);
+                        }
+                        Err(e) => {
+                            if let Ok(mut list) = eacc.lock() {
+                                list.push(format!("audit: {e}"));
+                            }
+                            let _ = audit.try_set(Value::Null);
                             let _ = dry_run_result.try_set(None);
                             let _ = inode_scanned.try_set(false);
+                            let _ = selected_prunes.try_set(BTreeSet::new());
                         }
-                        let _ = audit.try_set(v);
-                    } else {
-                        let _ = audit.try_set(Value::Null);
-                        let _ = dry_run_result.try_set(None);
-                        let _ = inode_scanned.try_set(false);
-                        let _ = selected_prunes.try_set(BTreeSet::new());
                     }
-                    done_one(&rem);
+                    done_one(&rem, &eacc);
                 }),
             );
         }
         {
             let rem = Arc::clone(&remaining);
+            let eacc = Arc::clone(&errs);
             spawn_req_res(
                 "GET",
                 "/api/v1/guardian/history".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = history
-                            .try_set(arr_field(&v, &["entries", "history", "items"]).to_vec());
+                    if fetch_seq.try_get_untracked() != Some(seq) {
+                        return;
                     }
-                    done_one(&rem);
+                    match res {
+                        Ok(v) => {
+                            let _ = history
+                                .try_set(arr_field(&v, &["entries", "history", "items"]).to_vec());
+                        }
+                        Err(e) => {
+                            if let Ok(mut list) = eacc.lock() {
+                                list.push(format!("history: {e}"));
+                            }
+                        }
+                    }
+                    done_one(&rem, &eacc);
                 }),
             );
         }
         {
             let rem = Arc::clone(&remaining);
+            let eacc = Arc::clone(&errs);
             spawn_req_res(
                 "GET",
                 "/api/v1/guardian/rules".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = rules_val.try_set(v);
+                    if fetch_seq.try_get_untracked() != Some(seq) {
+                        return;
                     }
-                    done_one(&rem);
+                    match res {
+                        Ok(v) => {
+                            let _ = rules_val.try_set(v);
+                        }
+                        Err(e) => {
+                            if let Ok(mut list) = eacc.lock() {
+                                list.push(format!("rules: {e}"));
+                            }
+                        }
+                    }
+                    done_one(&rem, &eacc);
                 }),
             );
         }
         {
             let rem = Arc::clone(&remaining);
+            let eacc = Arc::clone(&errs);
             spawn_req_res(
                 "GET",
                 "/api/v1/guardian/orphans?limit=500".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = orphans_val.try_set(v);
+                    if fetch_seq.try_get_untracked() != Some(seq) {
+                        return;
                     }
-                    done_one(&rem);
+                    match res {
+                        Ok(v) => {
+                            let _ = orphans_val.try_set(v);
+                        }
+                        Err(e) => {
+                            if let Ok(mut list) = eacc.lock() {
+                                list.push(format!("orphans: {e}"));
+                            }
+                        }
+                    }
+                    done_one(&rem, &eacc);
                 }),
             );
         }
         {
             let rem = Arc::clone(&remaining);
+            let eacc = Arc::clone(&errs);
             spawn_req_res(
                 "GET",
                 "/api/v1/guardian/btn-account".to_string(),
                 None,
                 Box::new(move |res| {
-                    if let Ok(v) = res {
-                        let _ = btn_account.try_set(v);
+                    if fetch_seq.try_get_untracked() != Some(seq) {
+                        return;
                     }
-                    done_one(&rem);
+                    match res {
+                        Ok(v) => {
+                            let _ = btn_account.try_set(v);
+                        }
+                        Err(e) => {
+                            if let Ok(mut list) = eacc.lock() {
+                                list.push(format!("btn-account: {e}"));
+                            }
+                        }
+                    }
+                    done_one(&rem, &eacc);
                 }),
             );
         }
@@ -439,7 +505,29 @@ fn active_guardian(app: AppState) -> AnyView {
                     vec![tabs],
                 )],
             ),
-            body,
+            d::dyn_v_boxed(Box::new(move || {
+                if let Some(err) = load_err.get() {
+                    d::el_role(
+                        "banner warn",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            d::span_t(
+                                "sensitive-text",
+                                crate::api::fmt_pre(
+                                    "Some Guardian telemetry failed to load: ",
+                                    &err,
+                                ),
+                            ),
+                            d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                        ],
+                    )
+                } else {
+                    d::empty()
+                }
+            })),
+            super::role_tabpanel("guardian-panel", "guardian-tab", body),
         ],
     )
 }
@@ -1004,10 +1092,10 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                             let reason = s_field(&h, &["reason", "explanation"]).to_string();
 
                             let rel_cell = match resolved_name {
-                                Some(nm) => d::span_t_title("sensitive-text", ih, nm),
+                                Some(nm) => super::span_safe_title(app, "sensitive-text", ih, nm),
                                 None => {
                                     let short = short_hash_label(&ih);
-                                    d::span_t_title("mono sensitive-text", ih, short)
+                                    super::span_safe_title(app, "mono sensitive-text", ih, short)
                                 }
                             };
 
@@ -1015,7 +1103,7 @@ fn audit_prune_tab(app: AppState, st: AuditTabState) -> AnyView {
                                 d::td_v("", time_cell(ts_raw)),
                                 d::td_v("", d::badge_icon(act_tone, act_lbl, act_icon)),
                                 d::td_v("", rel_cell),
-                                d::td_t("field-hint", reason),
+                                d::td_t("field-hint sensitive-text", reason),
                             ])
                         })
                         .collect();
@@ -1678,11 +1766,18 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                                     return;
                                                 }
                                             };
-                                            let prio = f_priority
-                                                .get_untracked()
-                                                .trim()
-                                                .parse::<i32>()
-                                                .unwrap_or(10);
+                                            let prio = match super::parse_req_i64(
+                                                &f_priority.get_untracked(),
+                                                "Priority",
+                                                Some(0),
+                                                Some(10000),
+                                            ) {
+                                                Ok(v) => v as i32,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
                                             let tag_opt = {
                                                 let t = f_tag.get_untracked().trim().to_string();
                                                 if t.is_empty() {
@@ -1820,19 +1915,27 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                                 app.toast("warn", "Enter a share limit rule name");
                                                 return;
                                             }
-                                            let min_mins = sl_min_seed_mins
-                                                .get_untracked()
-                                                .trim()
-                                                .parse::<i64>()
-                                                .unwrap_or(1440)
-                                                .max(0);
-                                            let max_mins: Option<i64> = {
-                                                let t = sl_max_seed_mins.get_untracked();
-                                                let s = t.trim();
-                                                if s.is_empty() {
-                                                    None
-                                                } else {
-                                                    s.parse::<i64>().ok().filter(|v| *v >= 0)
+                                            let min_mins = match super::parse_req_i64(
+                                                &sl_min_seed_mins.get_untracked(),
+                                                "Min Seed Minutes",
+                                                Some(0),
+                                                None,
+                                            ) {
+                                                Ok(v) => v,
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
+                                                }
+                                            };
+                                            let max_mins: Option<i64> = match super::parse_opt_u64(
+                                                &sl_max_seed_mins.get_untracked(),
+                                                "Max Seed Minutes",
+                                                true,
+                                            ) {
+                                                Ok(v) => v.map(|n| n as i64),
+                                                Err(msg) => {
+                                                    app.toast("warn", msg);
+                                                    return;
                                                 }
                                             };
                                             let max_r = match parse_opt_non_neg_f64(
@@ -1847,7 +1950,7 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                             let body = json!({
                                                 "id": "",
                                                 "name": name,
-                                                "priority": f_priority.get_untracked().trim().parse::<i32>().unwrap_or(10),
+                                                "priority": 10,
                                                 "enabled": f_enabled.get_untracked(),
                                                 "include_categories": split_csv(&sl_inc_cats.get_untracked()),
                                                 "exclude_categories": [],
@@ -1995,11 +2098,12 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                     } else {
                         disp.clone()
                     };
+                    let rule_lbl_pause = rule_lbl.clone();
 
                     let mut sub_row =
                         vec![d::span_t("field-hint mono sensitive-text", domain.clone())];
                     if !tag.is_empty() {
-                        sub_row.push(d::span_t("badge mono", tag));
+                        sub_row.push(d::span_t("badge mono sensitive-text", tag));
                     }
 
                     let mut prot_kids = Vec::new();
@@ -2062,6 +2166,20 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                                 obj.insert("enabled".to_string(), json!(!enabled));
                                                 obj.remove("updated_at");
                                             }
+                                            if enabled {
+                                                app.danger_confirm.set(Some(DangerConfirmReq {
+                                                    title: "Pause Tracker HnR Rule?".to_string(),
+                                                    subtitle: rule_lbl_pause.clone(),
+                                                    blast_summary: "Disables active HnR and ratio protection for matching transfers until re-enabled.".to_string(),
+                                                    confirm_label: "Pause Rule".to_string(),
+                                                    ack_label: Some("I understand matching transfers will lose this HnR rule protection.".to_string()),
+                                                    endpoint: "/api/v1/guardian/rules/tracker".to_string(),
+                                                    method: "POST".to_string(),
+                                                    payload: updated,
+                                                    on_done_msg: "Rule paused".to_string(),
+                                                }));
+                                                return;
+                                            }
                                             spawn_req_cb(
                                                 app,
                                                 "POST",
@@ -2070,14 +2188,7 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                                                 None,
                                                 "Update rule failed",
                                                 Box::new(move |_| {
-                                                    app.toast(
-                                                        "ok",
-                                                        if enabled {
-                                                            "Rule paused"
-                                                        } else {
-                                                            "Rule enabled"
-                                                        },
-                                                    );
+                                                    app.toast("ok", "Rule enabled");
                                                     app.trigger_refresh();
                                                 }),
                                             );
@@ -2277,7 +2388,7 @@ fn rules_tab(app: AppState, rules_val: RwSignal<Value>) -> AnyView {
                     let name_del = name.clone();
 
                     d::tr_cells(vec![
-                        d::td_v("", d::strong_t(name)),
+                        d::td_v("", d::strong_cls("sensitive-text", name)),
                         d::td_v("", d::span_t("badge", kind)),
                         d::td_t("field-hint sensitive-text", act_desc),
                         d::td_v(
@@ -3027,7 +3138,7 @@ fn btn_sync_intel_tab(
         }
 
         kids.push(d::el(
-            "kpi-grid",
+            "kpi-grid sensitive-text",
             vec![
                 d::kpi_card("User Class", user_class, "broadcasthe.net".to_string()),
                 d::kpi_tone(
@@ -3113,24 +3224,31 @@ fn btn_sync_intel_tab(
         ]
         .into_iter()
         .map(|(key, lbl)| {
-            d::btn_dyn(
-                move || {
-                    if intel_feed_tab.get() == key {
-                        "seg-btn active"
-                    } else {
-                        "seg-btn"
-                    }
-                },
-                || false,
-                move || lbl.clone(),
-                move || intel_feed_tab.set(key.to_string()),
-            )
+            view! {
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected=move || if intel_feed_tab.get() == key { "true" } else { "false" }
+                    class=move || if intel_feed_tab.get() == key { "seg-btn active" } else { "seg-btn" }
+                    on:click=move |_| intel_feed_tab.set(key.to_string())
+                >{lbl}</button>
+            }
+            .into_any()
         })
         .collect();
 
         let mut box_kids = vec![d::el(
             "row",
-            vec![d::el("flex wrap", head_left), d::el("segmented", seg_btns)],
+            vec![
+                d::el("flex wrap", head_left),
+                d::el_role(
+                    "segmented",
+                    "tablist",
+                    "BTN intel feeds".to_string(),
+                    false,
+                    seg_btns,
+                ),
+            ],
         )];
 
         if !errors_map.is_empty() {
@@ -3207,17 +3325,20 @@ fn btn_sync_intel_tab(
                         .unwrap_or_default();
                     let mut meta = Vec::new();
                     if !author.is_empty() {
-                        meta.push(d::span_t("badge", author));
+                        meta.push(d::span_t("badge sensitive-text", author));
                     }
                     if !ts.is_empty() {
                         meta.push(d::span_t("field-hint mono", ts));
                     }
                     let mut row_kids = vec![d::el(
                         "row",
-                        vec![d::strong_t(title), d::el("flex wrap", meta)],
+                        vec![
+                            d::strong_cls("sensitive-text", title),
+                            d::el("flex wrap", meta),
+                        ],
                     )];
                     if !excerpt.is_empty() {
-                        row_kids.push(d::div_t("field-hint", excerpt));
+                        row_kids.push(d::div_t("field-hint sensitive-text", excerpt));
                     }
                     d::el("ops-job-row", row_kids)
                 })
@@ -3373,7 +3494,7 @@ fn btn_sync_intel_tab(
                             let short_ih = short_hash_label(&ih);
                             d::tr_cells(vec![
                                 d::td_v("", d::el("stack g-2", rel_kids)),
-                                d::td_ex("mono", ih, vec![d::sensitive(short_ih)]),
+                                d::td_v("", super::span_safe_title(app, "mono sensitive-text", ih, short_ih)),
                                 d::td_t(
                                     "mono",
                                     match seeders {

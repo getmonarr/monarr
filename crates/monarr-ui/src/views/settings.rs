@@ -249,8 +249,8 @@ impl Vault {
         let field = sk::el(
             "vault-field",
             vec![
-                sk::strong_t(name.to_string()),
-                sk::div_t("vault-key mono", k.clone()),
+                sk::strong_cls("sensitive-text", name.to_string()),
+                sk::div_t("vault-key mono sensitive-text", k.clone()),
             ],
         );
         let mut status_items = vec![if testing {
@@ -298,7 +298,7 @@ impl Vault {
             }
             sk::el("vault-detail vault-access", items)
         } else {
-            sk::div_t("vault-detail", message)
+            sk::div_t("vault-detail sensitive-text", message)
         };
         let test_key = k.clone();
         let edit = if set { "Replace" } else { "Add" };
@@ -335,20 +335,28 @@ impl Vault {
         let app = self.app;
         if set && archive_password_slot(&k) {
             let key = k.clone();
-            btns.push(sk::btn("btn xs danger", "Forget", move || {
-                app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
-                    title: "Forget ZIP password?".into(),
-                    subtitle: key.clone(),
-                    blast_summary: "Reprocessing this archive will require the password again."
-                        .into(),
-                    confirm_label: "Forget password".into(),
-                    ack_label: Some("I no longer need this saved password.".into()),
-                    endpoint: crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&key)),
-                    method: "DELETE".into(),
-                    payload: Value::Null,
-                    on_done_msg: "ZIP password removed".into(),
-                }));
-            }));
+            let forget_aria = format!("Forget ZIP password for {title}");
+            btns.push(sk::btn_aria(
+                "btn xs danger",
+                "Forget".to_string(),
+                forget_aria,
+                String::new(),
+                false,
+                move || {
+                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                        title: "Forget ZIP password?".into(),
+                        subtitle: key.clone(),
+                        blast_summary: "Reprocessing this archive will require the password again."
+                            .into(),
+                        confirm_label: "Forget password".into(),
+                        ack_label: Some("I no longer need this saved password.".into()),
+                        endpoint: crate::api::fmt_pre("/api/v1/secrets/", &url_encode(&key)),
+                        method: "DELETE".into(),
+                        payload: Value::Null,
+                        on_done_msg: "ZIP password removed".into(),
+                    }));
+                },
+            ));
         }
         let status = sk::el("vault-state", status_items);
         let actions = sk::el("vault-actions", btns);
@@ -432,7 +440,7 @@ impl Vault {
                 heading = sk::el(
                     "vault-service",
                     vec![
-                        sk::h3_t("", current.clone()),
+                        sk::h3_t("sensitive-text", current.clone()),
                         sk::span_t("", category.to_owned()),
                     ],
                 );
@@ -659,14 +667,43 @@ fn render_vault_workspace(app: AppState) -> AnyView {
             ],
         )
     });
+    let import_busy = sk::sig_bool(false);
     let importer = sk::modal_narrow(import_open, "Import tracker passkeys", move || {
         let run = move |mut body: Value| {
-            body["overwrite"] = json!(replace_existing.get_untracked());
+            let overwrite = replace_existing.get_untracked();
+            body["overwrite"] = json!(overwrite);
+            if overwrite {
+                announce_url.set(String::new());
+                import_open.set(false);
+                let src = if body.get("from_transfers").and_then(Value::as_bool) == Some(true) {
+                    "active transfers"
+                } else {
+                    "announce URL"
+                };
+                app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                    title: "Replace existing tracker passkeys?".into(),
+                    subtitle: format!("Source: {src}"),
+                    blast_summary: "Existing tracker passkeys in the AES-256-GCM Vault matching extracted trackers will be overwritten.".into(),
+                    confirm_label: "Replace Passkeys".into(),
+                    ack_label: Some("I understand matching Vault tracker passkeys will be overwritten.".into()),
+                    endpoint: "/api/v1/secrets/extract-passkey".into(),
+                    method: "POST".into(),
+                    payload: body,
+                    on_done_msg: "Passkey import completed".into(),
+                }));
+                return;
+            }
+            if import_busy.get_untracked() {
+                return;
+            }
+            import_busy.set(true);
             announce_url.set(String::new());
             spawn_local(async move {
-                match api_post("/api/v1/secrets/extract-passkey", body).await {
+                let res = api_post("/api/v1/secrets/extract-passkey", body).await;
+                let _ = import_busy.try_set(false);
+                match res {
                     Ok(r) => {
-                        import_open.try_set(false);
+                        let _ = import_open.try_set(false);
                         app.toast(
                             "info",
                             crate::api::sbuf!(
@@ -692,9 +729,14 @@ fn render_vault_workspace(app: AppState) -> AnyView {
             "stack",
             vec![
                 sk::checkbox_row("check-row", "Replace existing passkeys", replace_existing),
-                sk::btn("btn", "Import from active transfers", move || {
-                    run(json!({"from_transfers":true}))
-                }),
+                sk::btn_busy_dis(
+                    "btn",
+                    "Import from active transfers",
+                    "Importing...",
+                    Box::new(move || import_busy.get()),
+                    Box::new(move || import_busy.get()),
+                    Box::new(move || run(json!({"from_transfers":true}))),
+                ),
                 sk::input_aria(
                     "password",
                     "",
@@ -703,12 +745,21 @@ fn render_vault_workspace(app: AppState) -> AnyView {
                     announce_url,
                     None,
                 ),
-                sk::btn("btn primary", "Import from URL", move || {
-                    let url = announce_url.get_untracked();
-                    if !url.trim().is_empty() {
+                sk::btn_busy_dis(
+                    "btn primary",
+                    "Import from URL",
+                    "Importing...",
+                    Box::new(move || import_busy.get()),
+                    Box::new(move || import_busy.get()),
+                    Box::new(move || {
+                        let url = announce_url.get_untracked();
+                        if url.trim().is_empty() {
+                            app.toast("warn", "Enter a tracker announce URL first.");
+                            return;
+                        }
                         run(json!({"announce_url":url}));
-                    }
-                }),
+                    }),
+                ),
             ],
         )
     });

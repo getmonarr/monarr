@@ -1,6 +1,6 @@
 use crate::api::{
     arr_field, b_field, copy_to_clipboard, download_text_file, get_stored, i_field, s_field,
-    set_stored, short_iso_time, spawn_req_cb, spawn_req_res, url_encode,
+    set_stored, short_iso_time, spawn_req_res, url_encode,
 };
 use crate::components::dom::*;
 use crate::json_lite::{json, Value};
@@ -155,8 +155,13 @@ fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
             if ctx.revision.try_get_untracked() != Some(revision) {
                 return;
             }
-            if let Ok(v) = res {
-                apply_status_snapshot(ctx, v);
+            match res {
+                Ok(v) => apply_status_snapshot(ctx, v),
+                Err(e) => {
+                    let _ = ctx
+                        .action_err
+                        .try_set(Some(format!("Failed to load transition status: {e}")));
+                }
             }
         }),
     );
@@ -168,8 +173,15 @@ fn refresh_tx_state(ctx: TxCtx, app: Option<AppState>) {
             if ctx.revision.try_get_untracked() != Some(revision) {
                 return;
             }
-            if let Ok(cfg) = res {
-                let _ = ctx.live_cfg.try_set(cfg);
+            match res {
+                Ok(cfg) => {
+                    let _ = ctx.live_cfg.try_set(cfg);
+                }
+                Err(e) => {
+                    let _ = ctx
+                        .action_err
+                        .try_set(Some(format!("Failed to load live config: {e}")));
+                }
             }
         }),
     );
@@ -495,12 +507,19 @@ fn secret_slot_row(
     let id_for = crate::api::fmt_pre("tx-s-", &(vk));
     let id_in = id_for.clone();
     let placeholder = crate::api::fmt_wrap("Enter ", &(field), "...");
-    let (v1, v2, v3, v4) = (vk.clone(), vk.clone(), vk.clone(), vk.clone());
+    let (v1, v2, v3, v4, v5, v6) = (
+        vk.clone(),
+        vk.clone(),
+        vk.clone(),
+        vk.clone(),
+        vk.clone(),
+        vk.clone(),
+    );
     view! {
         <div class="subbox stack">
             <div class="row">
                 <label class="field-label sensitive-text" for=id_for>{label}</label>
-                <span class="badge mono">{vk}</span>
+                <span class="badge mono sensitive-text">{vk}</span>
             </div>
             <div class="flex">
                 <input
@@ -516,10 +535,15 @@ fn secret_slot_row(
                         secret_inputs.update(|m| { m.insert(k, val); });
                     }
                 />
-                {btn("btn sm", "Reveal", move || {
-                    let k = v4.clone();
-                    revealed_keys.update(|s| { if !s.remove(&k) { s.insert(k); } });
-                })}
+                <button
+                    type="button"
+                    class="btn sm"
+                    aria-pressed=move || if revealed_keys.get().contains(&v5) { "true" } else { "false" }
+                    on:click=move |_| {
+                        let k = v4.clone();
+                        revealed_keys.update(|s| { if !s.remove(&k) { s.insert(k); } });
+                    }
+                >{move || if revealed_keys.get().contains(&v6) { "Hide" } else { "Reveal" }}</button>
             </div>
             <div class="field-hint sensitive-text">{reason}</div>
         </div>
@@ -808,11 +832,15 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                             ),
                         );
                         let _ = ctx.step_picked.try_set(true);
+                        let rev = ctx.revision.try_get_untracked();
                         spawn_req_res(
                             "GET",
                             "/api/v1/transition/status".to_string(),
                             None,
                             Box::new(move |full_res| {
+                                if ctx.revision.try_get_untracked() != rev {
+                                    return;
+                                }
                                 apply_status_snapshot(ctx, full_res.unwrap_or(v));
                             }),
                         );
@@ -913,7 +941,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                             ],
                         ),
                         el(
-                            "two-col",
+                            "two-col sensitive-text",
                             vec![
                                 field_input(
                                     "Custom Scan Roots",
@@ -928,7 +956,7 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                             ],
                         ),
                         el_cls_dyn(
-                            move || if ctx.custom_docker.get() { "" } else { "hidden" },
+                            move || if ctx.custom_docker.get() { "sensitive-text" } else { "hidden" },
                             vec![field_input(
                                 "Docker Socket / Host URL",
                                 "/var/run/docker.sock or tcp://127.0.0.1:2375",
@@ -943,23 +971,39 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                                     "flex wrap",
                                     vec![
                                         dyn_v(move || {
-                                            let options = str_list(&ctx.status_val.get(), "app_kinds")
+                                            let options: Vec<(String, String)> = str_list(&ctx.status_val.get(), "app_kinds")
                                                 .into_iter()
                                                 .map(|kind| (kind.clone(), kind))
                                                 .collect();
-                                            select_sig("", options, ctx.remote_kind)
+                                            select_ex(
+                                                "tx-remote-kind",
+                                                "",
+                                                "Remote app kind",
+                                                Box::new(move || ctx.remote_kind.get()),
+                                                Box::new(move |v| ctx.remote_kind.set(v)),
+                                                Box::new(move || options.clone()),
+                                            )
                                         }),
-                                        input_sig(
-                                            "url",
-                                            "f-190",
-                                            "Remote app URL (http://192.168.1.50:8989)",
-                                            ctx.remote_url,
+                                        el(
+                                            "f-190 sensitive-text",
+                                            vec![input_sig(
+                                                "url",
+                                                "w-full",
+                                                "Remote app URL (http://192.168.1.50:8989)",
+                                                ctx.remote_url,
+                                            )],
                                         ),
                                         btn("btn sm", "+ Add Remote", move || {
                                             let u = ctx.remote_url.get_untracked().trim().to_string();
                                             if u.is_empty() {
                                                 return;
                                             }
+                                            if let Err(msg) = crate::views::ops::parse_req_http_url(&u, "Remote app URL") {
+                                                ctx.action_err.set(Some(msg.clone()));
+                                                app.toast("warn", msg);
+                                                return;
+                                            }
+                                            ctx.action_err.set(None);
                                             ctx.remote_apps.update(|l| {
                                                 l.push((ctx.remote_kind.get_untracked(), u));
                                             });
@@ -1201,7 +1245,8 @@ fn step_discover(ctx: TxCtx, app: AppState) -> AnyView {
                         el(
                             "row nowrap ai-start g-8",
                             vec![
-                                div_t_title(
+                                crate::views::ops::div_safe_title(
+                                    app,
                                     "trunc sensitive-text fw-600 f-1 mw-0",
                                     full_title,
                                     full_name,
@@ -1817,6 +1862,7 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
         )
     });
 
+    let mod_toggle_busy = RwSignal::new(Option::<String>::None);
     let shadow_card = el(
         "card",
         vec![
@@ -1829,7 +1875,19 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                         "btn sm primary",
                         "Run Shadow Sync (Read-Only)",
                         ctx.busy,
-                        move || run_shadow(false),
+                        move || {
+                            app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                                title: "Run live Shadow Sync?".to_string(),
+                                subtitle: "POST /api/v1/transition/shadow (dry_run: false)".to_string(),
+                                blast_summary: "Writes imported catalogs, profiles, native indexers, retention rules, and a rollback snapshot into Monarr DB/config.".to_string(),
+                                confirm_label: "Run Shadow Sync".to_string(),
+                                ack_label: Some("I have reviewed the dry-run shadow preview.".to_string()),
+                                endpoint: "/api/v1/transition/shadow".to_string(),
+                                method: "POST".to_string(),
+                                payload: json!({ "dry_run": false }),
+                                on_done_msg: "Shadow Sync complete".to_string(),
+                            }));
+                        },
                     ),
                 ],
             ),
@@ -1841,6 +1899,13 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                 "flex wrap",
                 vec![dyn_v(move || {
                     let st = ctx.status_val.get();
+                    let cfg = ctx.live_cfg.get();
+                    let locked = cfg
+                        .pointer("/general/lock_runtime_mutations")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || app.status.get().get("runtime_mutations_locked").and_then(Value::as_bool)
+                            == Some(true);
                     let rec = st
                         .get("plan")
                         .map(|p| str_list(p, "recommended_modules"))
@@ -1855,31 +1920,90 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                     let chips: Vec<AnyView> = shown
                         .into_iter()
                         .map(|id| {
+                            let is_web = id.eq_ignore_ascii_case("web");
                             let on = live_mods
                                 .iter()
                                 .find(|m| s_field(m, &["id", "name"]) == id)
                                 .is_some_and(|m| b_field(m, &["running", "enabled"]));
+                            let deps: Vec<String> = live_mods
+                                .iter()
+                                .filter(|row| {
+                                    b_field(row, &["running", "enabled"])
+                                        && arr_field(row, &["dependencies"])
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .any(|d| d.eq_ignore_ascii_case(&id))
+                                })
+                                .map(|row| s_field(row, &["id", "name"]).to_string())
+                                .collect();
                             let lbl = if rec.contains(&id) {
                                 crate::api::fmt_suf(&(id), " ★")
                             } else {
                                 id.clone()
                             };
-                            btn_s(if on { "chip active" } else { "chip" }, lbl, move || {
-                                let m = id.clone();
-                                let next = !on;
-                                spawn_req_cb(
-                                    app,
-                                    "POST",
-                                    crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&m)), "/toggle"),
-                                    Some(json!({ "enabled": next })),
-                                    None,
-                                    "Toggle module failed",
-                                    Box::new(move |_| {
-                                        hydrate_shell(app);
-                                        app.toast("ok", crate::api::fmt_wrap("Module ", &(m), " updated"));
-                                    }),
-                                );
-                            })
+                            let id_click = id.clone();
+                            let id_busy = id.clone();
+                            let dis = is_web
+                                || locked
+                                || ctx.busy.get()
+                                || mod_toggle_busy.get().is_some();
+                            let tip = if is_web {
+                                "Cannot disable the web UI module".to_string()
+                            } else if locked {
+                                "Runtime mutations are locked".to_string()
+                            } else {
+                                String::new()
+                            };
+                            btn_aria_boxed(
+                                if on { "chip active" } else { "chip" },
+                                lbl,
+                                format!("{} module {id}", if on { "Disable" } else { "Enable" }),
+                                tip,
+                                dis,
+                                Box::new(move || {
+                                    if is_web || locked || ctx.busy.get_untracked() || mod_toggle_busy.get_untracked().is_some() {
+                                        return;
+                                    }
+                                    let m = id_click.clone();
+                                    if on {
+                                        let blast = if deps.is_empty() {
+                                            "No running dependent modules reported; disabling stops this module immediately.".to_string()
+                                        } else {
+                                            format!("Dependent modules that may be interrupted: {}.", deps.join(", "))
+                                        };
+                                        app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                                            title: format!("Disable module {m}?"),
+                                            subtitle: format!("Runtime module: {m}"),
+                                            blast_summary: blast,
+                                            confirm_label: "Disable Module".to_string(),
+                                            ack_label: Some("I understand disabling stops this live module.".to_string()),
+                                            endpoint: crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&m)), "/toggle"),
+                                            method: "POST".to_string(),
+                                            payload: json!({ "enabled": false }),
+                                            on_done_msg: format!("Module {m} disabled"),
+                                        }));
+                                        return;
+                                    }
+                                    mod_toggle_busy.set(Some(id_busy.clone()));
+                                    spawn_req_res(
+                                        "POST",
+                                        crate::api::fmt_wrap("/api/v1/modules/", &(url_encode(&m)), "/toggle"),
+                                        Some(json!({ "enabled": true })),
+                                        Box::new(move |res| {
+                                            let _ = mod_toggle_busy.try_set(None);
+                                            match res {
+                                                Ok(_) => {
+                                                    hydrate_shell(app);
+                                                    app.toast("ok", crate::api::fmt_wrap("Module ", &(m), " updated"));
+                                                }
+                                                Err(e) => {
+                                                    app.toast("danger", format!("Toggle module failed: {e}"));
+                                                }
+                                            }
+                                        }),
+                                    );
+                                }),
+                            )
                         })
                         .collect();
                     chips.into_any()
@@ -2068,11 +2192,14 @@ fn step_topology_shadow(ctx: TxCtx, app: AppState) -> AnyView {
                                 ),
                             ],
                         ),
-                        pre_code(if is_empty {
-                            "Run Step 1 (Discover) to generate artifacts.".to_string()
-                        } else {
-                            content
-                        }),
+                        el(
+                            "sensitive-text",
+                            vec![pre_code(if is_empty {
+                                "Run Step 1 (Discover) to generate artifacts.".to_string()
+                            } else {
+                                content
+                            })],
+                        ),
                     ],
                 )
             }),
@@ -2152,8 +2279,13 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                         "POST",
                         "/api/v1/transition/parity".to_string(),
                         Some(json!({})),
-                        Box::new(move |_| {
+                        Box::new(move |parity_res| {
                             let _ = ctx.busy.try_set(false);
+                            if let Err(e) = parity_res {
+                                let msg = format!("Secrets sealed, but parity refresh failed: {e}");
+                                let _ = ctx.action_err.try_set(Some(msg.clone()));
+                                app.toast("warn", msg);
+                            }
                             refresh_tx_state(ctx, None);
                         }),
                     );
@@ -2282,13 +2414,21 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                 custom_key,
                             ),
                             custom_secret_input,
-                            btn("btn sm", "Reveal", move || {
-                                revealed_keys.update(|s| {
-                                    if !s.remove("__custom") {
-                                        s.insert("__custom".to_string());
+                            view! {
+                                <button
+                                    type="button"
+                                    class="btn sm"
+                                    aria-pressed=move || if revealed_keys.get().contains("__custom") { "true" } else { "false" }
+                                    on:click=move |_| {
+                                        revealed_keys.update(|s| {
+                                            if !s.remove("__custom") {
+                                                s.insert("__custom".to_string());
+                                            }
+                                        });
                                     }
-                                });
-                            }),
+                                >{move || if revealed_keys.get().contains("__custom") { "Hide" } else { "Reveal" }}</button>
+                            }
+                            .into_any(),
                         ],
                     ),
                 ],
@@ -2301,8 +2441,8 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                 let pills: Vec<AnyView> = arr_field(&s, &["sealed"])
                     .iter()
                     .map(|it| {
-                        status_badge(
-                            "ok",
+                        span_t(
+                            "badge ok sensitive-text",
                             crate::api::sbuf!(s_field(it, &["key"]), " = ", s_field(it, &["hint"])),
                         )
                     })
@@ -2414,9 +2554,9 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                         status_badge(bcls, crate::api::sbuf!(blbl, " · ", ds, "%")),
                                     ],
                                 ),
-                                progress_bar_i(df, ds),
+                                crate::views::ops::progress_bar_aria(ds as f64, "progress-track", df, ds, 100, "Domain parity score"),
                                 div_t(
-                                    "field-hint",
+                                    "field-hint sensitive-text",
                                     crate::api::sbuf!("Monarr ", i_field(d, &["monarr_count"]), " / Upstream ", i_field(d, &["upstream_count"]), " · ", s_field(d, &["detail"])),
                                 ),
                             ],
@@ -2450,7 +2590,7 @@ fn step_secrets_parity(ctx: TxCtx, app: AppState) -> AnyView {
                                         ),
                                     ],
                                 ),
-                                progress_bar_i(fcls, score),
+                                crate::views::ops::progress_bar_aria(score as f64, "progress-track", fcls, score, 100, "Overall parity score"),
                             ],
                         ),
                         bullet_banner("banner danger", "Cutover Blockers", blockers),
@@ -2683,7 +2823,7 @@ fn render_rollback_summary(res: Value, app: AppState) -> AnyView {
             if note.is_empty() {
                 empty()
             } else {
-                div_t("subbox field-hint", note)
+                div_t("subbox field-hint sensitive-text", note)
             },
             pill_strip("Restored Modules", restored, "badge info"),
             cmd_runbook_checklist(
@@ -2703,23 +2843,81 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
     let enable_compat_shims = RwSignal::new(true);
     let cutover_gate = RwSignal::new(false);
     let cutover_ack = RwSignal::new(false);
+    let previewed_domains = RwSignal::new(Vec::<String>::new());
     let selected_snapshot = RwSignal::new(String::new());
+    let previewed_snap = RwSignal::new(String::new());
     let rollback_gate = RwSignal::new(false);
     let rollback_ack = RwSignal::new(false);
+
+    Effect::new(move |_| {
+        let cur: Vec<String> = ctx.selected_domains.get().into_iter().collect();
+        if cur != previewed_domains.get_untracked() {
+            cutover_ack.set(false);
+            cutover_gate.set(false);
+        }
+    });
+    Effect::new(move |_| {
+        let sid = selected_snapshot.get();
+        let key = if sid.trim().is_empty() {
+            "__latest__".to_string()
+        } else {
+            sid.trim().to_string()
+        };
+        if key != previewed_snap.get_untracked() {
+            rollback_ack.set(false);
+            rollback_gate.set(false);
+        }
+    });
+
+    let cutover_preview_ready = move || {
+        let cur: Vec<String> = ctx.selected_domains.get().into_iter().collect();
+        crate::views::ops::transition_cutover_preview_ok(
+            &ctx.cutover_out.get(),
+            &cur,
+            &previewed_domains.get(),
+        )
+    };
+    let rollback_preview_ready = move || {
+        let sid = selected_snapshot.get();
+        let key = if sid.trim().is_empty() {
+            "__latest__"
+        } else {
+            sid.trim()
+        };
+        crate::views::ops::transition_rollback_preview_ok(
+            &ctx.rollback_out.get(),
+            key,
+            &previewed_snap.get(),
+        )
+    };
 
     let run_cutover = move |dry_run: bool| {
         if ctx.busy.get_untracked() {
             return;
         }
-        if ctx.selected_domains.get_untracked().is_empty() {
+        let doms: Vec<String> = ctx.selected_domains.get_untracked().into_iter().collect();
+        if doms.is_empty() {
             ctx.action_err
                 .set(Some("Select at least one domain.".into()));
             return;
         }
+        if !dry_run
+            && !crate::views::ops::transition_cutover_preview_ok(
+                &ctx.cutover_out.get_untracked(),
+                &doms,
+                &previewed_domains.get_untracked(),
+            )
+        {
+            ctx.action_err.set(Some(
+                "Run Dry-Run Cutover for the currently selected domains before executing live cutover.".into(),
+            ));
+            return;
+        }
         ctx.action_err.set(None);
         ctx.busy.set(true);
+        let doms_saved = doms.clone();
         let payload = json!({
-            "domains": ctx.selected_domains.get_untracked().into_iter().collect::<Vec<_>>(),
+            "domains": doms,
             "enable_compat_shims": enable_compat_shims.get_untracked(),
             "dry_run": dry_run,
         });
@@ -2735,8 +2933,10 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                         let _ = cutover_gate.try_set(false);
                         let _ = cutover_ack.try_set(false);
                         if dry_run {
+                            let _ = previewed_domains.try_set(doms_saved);
                             app.toast("info", "Cutover dry-run preview ready");
                         } else {
+                            let _ = previewed_domains.try_set(Vec::new());
                             app.toast(
                                 "ok",
                                 crate::api::fmt_wrap(
@@ -2761,9 +2961,26 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
         if ctx.busy.get_untracked() {
             return;
         }
+        let sid = selected_snapshot.get_untracked();
+        let snap_key = if sid.trim().is_empty() {
+            "__latest__".to_string()
+        } else {
+            sid.trim().to_string()
+        };
+        if !dry_run
+            && !crate::views::ops::transition_rollback_preview_ok(
+                &ctx.rollback_out.get_untracked(),
+                &snap_key,
+                &previewed_snap.get_untracked(),
+            )
+        {
+            ctx.action_err.set(Some(
+                "Run Dry-Run Rollback for the selected snapshot before executing rollback.".into(),
+            ));
+            return;
+        }
         ctx.action_err.set(None);
         ctx.busy.set(true);
-        let sid = selected_snapshot.get_untracked();
         let mut payload = json!({ "dry_run": dry_run });
         if !sid.trim().is_empty() {
             payload["snapshot_id"] = json!(sid.trim());
@@ -2780,8 +2997,10 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                         let _ = rollback_gate.try_set(false);
                         let _ = rollback_ack.try_set(false);
                         if dry_run {
+                            let _ = previewed_snap.try_set(snap_key);
                             app.toast("info", "Rollback dry-run preview ready");
                         } else {
+                            let _ = previewed_snap.try_set(String::new());
                             app.toast("ok", "Rolled back to safe shadow snapshot");
                             refresh_tx_state(ctx, Some(app));
                         }
@@ -2809,11 +3028,21 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                     btn_busy("btn sm", "Dry-Run Cutover", ctx.busy, move || {
                         run_cutover(true)
                     }),
-                    btn_busy(
-                        "btn sm primary",
-                        "Apply Live Cutover...",
-                        ctx.busy,
+                    btn_dyn(
+                        || "btn sm primary",
+                        move || ctx.busy.get() || !cutover_preview_ready(),
                         move || {
+                            if ctx.busy.get() {
+                                "Working...".to_string()
+                            } else {
+                                "Apply Live Cutover...".to_string()
+                            }
+                        },
+                        move || {
+                            if !cutover_preview_ready() {
+                                app.toast("warn", "Run Dry-Run Cutover for the selected domains first.");
+                                return;
+                            }
                             cutover_ack.set(false);
                             cutover_gate.update(|v| *v = !*v);
                         },
@@ -2933,7 +3162,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                             vec![
                                 btn_dyn(
                                     || "btn sm primary",
-                                    move || !cutover_ack.get() || ctx.busy.get(),
+                                    move || !cutover_ack.get() || !cutover_preview_ready() || ctx.busy.get(),
                                     || "Execute Live Cutover".to_string(),
                                     move || run_cutover(false),
                                 ),
@@ -2972,15 +3201,32 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                 el(
                     "flex wrap",
                     vec![
-                        select_sig("f-220", opts, selected_snapshot),
+                        select_ex(
+                            "tx-rollback-snap",
+                            "f-220",
+                            "Rollback snapshot",
+                            Box::new(move || selected_snapshot.get()),
+                            Box::new(move |v| selected_snapshot.set(v)),
+                            Box::new(move || opts.clone()),
+                        ),
                         btn_busy("btn sm", "Dry-Run Rollback", ctx.busy, move || {
                             run_rollback(true)
                         }),
-                        btn_busy(
-                            "btn sm danger",
-                            "Execute Rollback...",
-                            ctx.busy,
+                        btn_dyn(
+                            || "btn sm danger",
+                            move || ctx.busy.get() || !rollback_preview_ready(),
                             move || {
+                                if ctx.busy.get() {
+                                    "Working...".to_string()
+                                } else {
+                                    "Execute Rollback...".to_string()
+                                }
+                            },
+                            move || {
+                                if !rollback_preview_ready() {
+                                    app.toast("warn", "Run Dry-Run Rollback for the selected snapshot first.");
+                                    return;
+                                }
                                 rollback_ack.set(false);
                                 rollback_gate.update(|v| *v = !*v);
                             },
@@ -3010,7 +3256,7 @@ fn step_cutover_rollback(ctx: TxCtx, app: AppState) -> AnyView {
                             vec![
                                 btn_dyn(
                                     || "btn sm danger",
-                                    move || !rollback_ack.get() || ctx.busy.get(),
+                                    move || !rollback_ack.get() || !rollback_preview_ready() || ctx.busy.get(),
                                     || "Confirm Rollback".to_string(),
                                     move || run_rollback(false),
                                 ),

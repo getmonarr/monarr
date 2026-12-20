@@ -8,8 +8,8 @@ use crate::api::{
     url_encode,
 };
 use crate::components::dom::{
-    self as sk, btn_dyn, div_t, el, empty, empty_state, segmented_cb, sensitive, span_t,
-    status_badge, IconKind,
+    self as sk, div_t, el, empty, empty_state, segmented_cb, sensitive, span_t, status_badge,
+    IconKind,
 };
 use crate::json_lite::{json, Value};
 use crate::state::{AppState, DetailTarget, ISearchTarget};
@@ -21,6 +21,30 @@ use wasm_bindgen_futures::spawn_local;
 /// Local non-generic `AnyView` leaf helpers for HTML shapes specific to `schedule/views.rs`.
 mod sv {
     use super::*;
+
+    pub fn div_dyn_safe_title(
+        app: AppState,
+        cls: String,
+        title: String,
+        kids: Vec<AnyView>,
+    ) -> AnyView {
+        view! {
+            <div
+                class=cls
+                title=move || if app.incognito.get() { String::new() } else { title.clone() }
+            >{kids}</div>
+        }
+        .into_any()
+    }
+
+    pub fn grid_row(kids: Vec<AnyView>) -> AnyView {
+        let node_ref = NodeRef::<leptos::html::Div>::new();
+        node_ref.on_load(|el| {
+            let html: &web_sys::HtmlElement = el.as_ref();
+            let _ = html.style().set_property("display", "contents");
+        });
+        view! { <div role="row" node_ref=node_ref>{kids}</div> }.into_any()
+    }
 
     pub fn div_dyn(cls: String, title: String, kids: Vec<AnyView>) -> AnyView {
         let t = (!title.is_empty()).then_some(title);
@@ -95,13 +119,27 @@ mod sv {
         on_click: Box<dyn Fn()>,
         kids: Vec<AnyView>,
     ) -> AnyView {
+        let cb = std::rc::Rc::new(on_click);
+        let cb_key = cb.clone();
         view! {
             <div
                 class=cls
                 role="group"
                 tabindex="0"
                 aria-label=aria_label
-                on:click=move |_| on_click()
+                on:click=move |_| cb()
+                on:keydown=move |e| {
+                    let key = e.key();
+                    if key == "Enter" || key == " " {
+                        if let (Some(tgt), Some(cur)) = (e.target(), e.current_target()) {
+                            if tgt != cur {
+                                return;
+                            }
+                        }
+                        e.prevent_default();
+                        cb_key();
+                    }
+                }
             >{kids}</div>
         }
         .into_any()
@@ -157,7 +195,7 @@ mod sv {
                         <div class="flex wrap g-6">{head_right}</div>
                     </div>
                     <div class="subnav-bar p-8-20">
-                        <div class="subnav-tabs">{tabs}</div>
+                        <div class="subnav-tabs" role="tablist" aria-label="Radar Ops tabs">{tabs}</div>
                     </div>
                     <div class="drawer-body">{body}</div>
                 </aside>
@@ -247,7 +285,7 @@ fn spawn_horizon_post(
     on_action_busy.set(Some(busy_key));
     spawn_local(async move {
         let res = api_post(&ep, body).await;
-        on_action_busy.set(None);
+        let _ = on_action_busy.try_set(None);
         match res {
             Ok(_) => {
                 app.toast("ok", ok_msg);
@@ -272,10 +310,10 @@ fn spawn_curate(
     drawer_busy.set(Some(key.to_string()));
     spawn_local(async move {
         let res = api_post("/api/v1/horizon/curate", json!({ "dry_run": dry_run })).await;
-        drawer_busy.set(None);
+        let _ = drawer_busy.try_set(None);
         match res {
             Ok(val) => {
-                curate_preview.set(Some(val));
+                let _ = curate_preview.try_set(Some(val));
                 if dry_run {
                     app.toast("ok", "Curate dry-run complete");
                 } else {
@@ -427,7 +465,8 @@ pub fn render_month_grid(
         3
     };
 
-    let mut grid_kids: Vec<AnyView> = headers
+    let app = expect_context::<AppState>();
+    let header_cells: Vec<AnyView> = headers
         .iter()
         .enumerate()
         .map(|(col_idx, dow)| {
@@ -445,6 +484,8 @@ pub fn render_month_grid(
             )
         })
         .collect();
+    let mut grid_kids: Vec<AnyView> = vec![sv::grid_row(header_cells)];
+    let mut week_cells: Vec<AnyView> = Vec::with_capacity(7);
 
     for d in grid_days {
         let day_events = by_day.get(&d).map(Vec::as_slice).unwrap_or(&[]);
@@ -506,7 +547,8 @@ pub fn render_month_grid(
                     Some(code) => span_t("cal-pill-code mono", code.clone()),
                     None => empty(),
                 };
-                sv::div_dyn(
+                sv::div_dyn_safe_title(
+                    app,
                     pill_cls,
                     tip,
                     vec![
@@ -536,7 +578,7 @@ pub fn render_month_grid(
         let aria_selected = if is_selected { "true" } else { "false" };
         let aria_current = is_today.then_some("date");
 
-        grid_kids.push(sv::gridcell_btn(
+        week_cells.push(sv::gridcell_btn(
             cls,
             aria_selected,
             aria_current,
@@ -554,6 +596,12 @@ pub fn render_month_grid(
                 sv::div_aria("cal-cell-dots", "", String::new(), true, dots),
             ],
         ));
+        if week_cells.len() == 7 {
+            grid_kids.push(sv::grid_row(std::mem::take(&mut week_cells)));
+        }
+    }
+    if !week_cells.is_empty() {
+        grid_kids.push(sv::grid_row(week_cells));
     }
 
     let grid_label = crate::api::sbuf!(anchor.month_name(), " ", anchor.year, " calendar");
@@ -632,7 +680,7 @@ pub fn render_week_board(
                         }
                         let meta_str = meta_parts.join(" · ");
                         let meta_view = if !meta_str.is_empty() {
-                            div_t("cal-week-card-meta", meta_str)
+                            div_t("cal-week-card-meta sensitive-text", meta_str)
                         } else {
                             empty()
                         };
@@ -818,7 +866,7 @@ pub fn render_day_inspector(
             .map(|ev| {
                 let item_cls = crate::api::fmt_pre("cal-insp-item ", &(ev.status.css_modifier()));
                 let thumb_view = match &ev.poster_url {
-                    Some(url) => sv::img_lazy("cal-insp-thumb", url.clone()),
+                    Some(url) => sv::img_lazy("cal-insp-thumb sensitive-text", url.clone()),
                     None => empty(),
                 };
                 let ico = media_icon_kind(&ev.kind);
@@ -844,7 +892,7 @@ pub fn render_day_inspector(
                     ],
                 )];
                 if !meta_line.is_empty() {
-                    kids.push(div_t("cal-insp-meta", meta_line));
+                    kids.push(div_t("cal-insp-meta sensitive-text", meta_line));
                 }
                 if !ev.overview.is_empty() {
                     kids.push(div_t(
@@ -927,7 +975,7 @@ fn render_agenda_day_block(
         };
         let meta_line = event_meta_line(ev);
         let sub_view = if !meta_line.is_empty() {
-            div_t("cal-agenda-sub", meta_line)
+            div_t("cal-agenda-sub sensitive-text", meta_line)
         } else {
             empty()
         };
@@ -1068,7 +1116,7 @@ fn render_premiere_section(
         .map(|ev| {
             let ico = media_icon_kind(&ev.kind);
             let poster_view = match &ev.poster_url {
-                Some(url) => sv::img_lazy("cal-premiere-poster", url.clone()),
+                Some(url) => sv::img_lazy("cal-premiere-poster sensitive-text", url.clone()),
                 None => el("cal-premiere-poster", vec![sk::icon(ico, 20)]),
             };
 
@@ -1325,11 +1373,11 @@ fn render_curate_preview_banner(curate_preview: RwSignal<Option<Value>>) -> AnyV
                 dec
             };
             let mut row_kids = vec![
-                span_t("mono", cid.to_string()),
+                span_t("mono sensitive-text", cid.to_string()),
                 span_t("badge info", outcome.to_string()),
             ];
             if !detail.is_empty() {
-                row_kids.push(span_t("field-hint trunc", detail));
+                row_kids.push(span_t("field-hint trunc sensitive-text", detail));
             }
             el("row fs-12 g-8", row_kids)
         })
@@ -1367,7 +1415,7 @@ fn render_radar_card(
 ) -> AnyView {
     let ico = media_icon_kind(&ev.kind);
     let poster = match &ev.poster_url {
-        Some(url) => sv::img_lazy("radar-card-poster", url.clone()),
+        Some(url) => sv::img_lazy("radar-card-poster sensitive-text", url.clone()),
         None => el("radar-card-poster empty", vec![sk::icon(ico, 20)]),
     };
 
@@ -1499,8 +1547,34 @@ pub fn render_radar_drawer(
                 "Curate Apply",
                 "Applying...",
                 Box::new(move || drawer_busy.get().as_deref() == Some("curate:apply")),
-                Box::new(move || drawer_busy.get().is_some()),
-                Box::new(move || spawn_curate(app, false, drawer_busy, curate_preview)),
+                Box::new(move || {
+                    drawer_busy.get().is_some()
+                        || curate_preview
+                            .get()
+                            .is_none_or(|v| !b_field(&v, &["dry_run"]))
+                }),
+                Box::new(move || {
+                    let Some(prev) = curate_preview.get_untracked() else {
+                        app.toast("warn", "Run Curate Dry before applying.");
+                        return;
+                    };
+                    if !b_field(&prev, &["dry_run"]) {
+                        app.toast("warn", "Run Curate Dry before applying.");
+                        return;
+                    }
+                    let count = arr_field(&prev, &["items", "decisions", "actions"]).len();
+                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                        title: "Apply Horizon curation?".to_string(),
+                        subtitle: "POST /api/v1/horizon/curate (dry_run: false)".to_string(),
+                        blast_summary: format!("Applies the previewed curation plan ({count} item(s) in report) to live Horizon state."),
+                        confirm_label: "Apply Curation".to_string(),
+                        ack_label: Some("I have reviewed the dry-run curation preview above.".to_string()),
+                        endpoint: "/api/v1/horizon/curate".to_string(),
+                        method: "POST".to_string(),
+                        payload: json!({ "dry_run": false }),
+                        on_done_msg: "Curate applied".to_string(),
+                    }));
+                }),
             );
 
             let close_btn = sk::btn_boxed(
@@ -1510,30 +1584,26 @@ pub fn render_radar_drawer(
                 Box::new(move || open.set(false)),
             );
 
-            let recent_tab_btn = btn_dyn(
-                move || {
-                    if tab.get() != "conflicts" {
-                        "subnav-tab active"
-                    } else {
-                        "subnav-tab"
-                    }
-                },
-                || false,
-                move || crate::api::fmt_wrap("Recent Additions (", &(recent.with(Vec::len)), ")"),
-                move || tab.set("recent".to_string()),
-            );
-            let conflicts_tab_btn = btn_dyn(
-                move || {
-                    if tab.get() == "conflicts" {
-                        "subnav-tab active"
-                    } else {
-                        "subnav-tab"
-                    }
-                },
-                || false,
-                move || crate::api::fmt_wrap("Conflicts (", &(conflicts.with(Vec::len)), ")"),
-                move || tab.set("conflicts".to_string()),
-            );
+            let recent_tab_btn = view! {
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected=move || if tab.get() != "conflicts" { "true" } else { "false" }
+                    class=move || if tab.get() != "conflicts" { "subnav-tab active" } else { "subnav-tab" }
+                    on:click=move |_| tab.set("recent".to_string())
+                >{move || crate::api::fmt_wrap("Recent Additions (", &(recent.with(Vec::len)), ")")}</button>
+            }
+            .into_any();
+            let conflicts_tab_btn = view! {
+                <button
+                    type="button"
+                    role="tab"
+                    aria-selected=move || if tab.get() == "conflicts" { "true" } else { "false" }
+                    class=move || if tab.get() == "conflicts" { "subnav-tab active" } else { "subnav-tab" }
+                    on:click=move |_| tab.set("conflicts".to_string())
+                >{move || crate::api::fmt_wrap("Conflicts (", &(conflicts.with(Vec::len)), ")")}</button>
+            }
+            .into_any();
 
             let body_content = sk::dyn_v_boxed(Box::new(move || {
                 let preview_banner = render_curate_preview_banner(curate_preview);
@@ -1563,37 +1633,37 @@ pub fn render_radar_drawer(
                         let busy_cmp = busy_key.clone();
                         let cid_act = cid.clone();
 
+                        let sum_del = if summary.is_empty() {
+                            "Horizon Conflict".to_string()
+                        } else {
+                            summary.clone()
+                        };
                         let dismiss_btn = if !cid.is_empty() {
-                            sk::btn_dis_fn(
+                            let busy_cmp_outer = busy_cmp.clone();
+                            sk::btn_aria_boxed(
                                 "btn sm",
-                                "Dismiss",
-                                Box::new(move || drawer_busy.get().as_deref() == Some(&busy_cmp)),
-                                "",
+                                "Dismiss".to_string(),
+                                format!("Dismiss conflict {sum_del}"),
+                                String::new(),
+                                drawer_busy.get_untracked().as_deref() == Some(&busy_cmp_outer),
                                 Box::new(move || {
-                                    let id_remove = cid_act.clone();
+                                    let id_d = cid_act.clone();
                                     let ep = crate::api::fmt_wrap(
                                         "/api/v1/horizon/conflicts/",
-                                        &(url_encode(&cid_act)),
+                                        &(url_encode(&id_d)),
                                         "/resolve",
                                     );
-                                    drawer_busy.set(Some(busy_key.clone()));
-                                    spawn_local(async move {
-                                        let res =
-                                            api_post(&ep, json!({ "decision": "dismiss" })).await;
-                                        drawer_busy.set(None);
-                                        match res {
-                                            Ok(_) => {
-                                                conflicts.update(|rows| {
-                                                    rows.retain(|r| {
-                                                        s_field(r, &["id"]) != id_remove
-                                                    })
-                                                });
-                                                app.toast("ok", "Conflict dismissed");
-                                                app.trigger_refresh();
-                                            }
-                                            Err(e) => app.toast("danger", e.to_string()),
-                                        }
-                                    });
+                                    app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                                        title: "Dismiss Horizon conflict?".to_string(),
+                                        subtitle: sum_del.clone(),
+                                        blast_summary: "Marks this reconciliation conflict dismissed so it no longer appears in the open queue.".to_string(),
+                                        confirm_label: "Dismiss Conflict".to_string(),
+                                        ack_label: Some("I want to dismiss this Horizon conflict.".to_string()),
+                                        endpoint: ep,
+                                        method: "POST".to_string(),
+                                        payload: json!({ "decision": "dismiss" }),
+                                        on_done_msg: "Conflict dismissed".to_string(),
+                                    }));
                                 }),
                             )
                         } else {

@@ -188,7 +188,38 @@ pub(super) fn header(ctx: ProfilesCtx) -> AnyView {
     );
     let media = sk::show_if(
         move || ctx.sub_tab.get() != "subtitles",
-        move || sk::segmented(vec![("tv", "TV series"), ("movie", "Movies")], ctx.kind),
+        move || {
+            let saving = ctx.quality.saving;
+            view! {
+                <div class="segmented" role="tablist" aria-label="Media kind">
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected=move || if ctx.kind.get() == "tv" { "true" } else { "false" }
+                        class=move || if ctx.kind.get() == "tv" { "seg-btn active" } else { "seg-btn" }
+                        disabled=move || saving.get()
+                        on:click=move |_| {
+                            if !saving.get_untracked() {
+                                ctx.kind.set("tv".to_string());
+                            }
+                        }
+                    >"TV series"</button>
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected=move || if ctx.kind.get() == "movie" { "true" } else { "false" }
+                        class=move || if ctx.kind.get() == "movie" { "seg-btn active" } else { "seg-btn" }
+                        disabled=move || saving.get()
+                        on:click=move |_| {
+                            if !saving.get_untracked() {
+                                ctx.kind.set("movie".to_string());
+                            }
+                        }
+                    >"Movies"</button>
+                </div>
+            }
+            .into_any()
+        },
     );
     view! {
         <div class="workspace-heading">

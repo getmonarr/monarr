@@ -72,7 +72,6 @@ struct CardActions {
     toggling_id: RwSignal<Option<String>>,
     resetting_id: RwSignal<Option<String>>,
     confirm_delete_id: RwSignal<Option<String>>,
-    deleting_id: RwSignal<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +83,8 @@ struct IndexerForm {
     preset_id: RwSignal<String>,
     name: RwSignal<String>,
     url: RwSignal<String>,
+    url_redacted: RwSignal<bool>,
+    url_redacted_preview: RwSignal<String>,
     kind: RwSignal<String>,
     privacy: RwSignal<String>,
     priority: RwSignal<String>,
@@ -125,6 +126,8 @@ impl IndexerForm {
             preset_id: d::sig_str(""),
             name: d::sig_str(""),
             url: d::sig_str(""),
+            url_redacted: d::sig_bool(false),
+            url_redacted_preview: d::sig_str(""),
             kind: d::sig_str("torznab"),
             privacy: d::sig_str("private"),
             priority: d::sig_str("25"),
@@ -177,6 +180,8 @@ impl IndexerForm {
         self.preset_id.set(String::new());
         self.name.set(String::new());
         self.url.set(String::new());
+        self.url_redacted.set(false);
+        self.url_redacted_preview.set(String::new());
         self.kind.set("torznab".to_string());
         self.privacy.set("private".to_string());
         self.priority.set("25".to_string());
@@ -203,12 +208,19 @@ impl IndexerForm {
     fn open_edit(self, idx: &Value) {
         let id = s_field(idx, &["id"]).to_string();
         let name = s_field(idx, &["name"]).to_string();
-        let raw_url = s_field(idx, &["url", "base_url", "redacted_url"]);
-        let url = if raw_url == "[REDACTED_URL]" {
+        let raw_url = s_field(idx, &["redacted_url", "url", "base_url"]);
+        let is_redacted = crate::views::ops::url_has_redaction(raw_url);
+        let url = if is_redacted {
             String::new()
         } else {
             raw_url.to_string()
         };
+        self.url_redacted.set(is_redacted);
+        self.url_redacted_preview.set(if is_redacted {
+            raw_url.to_string()
+        } else {
+            String::new()
+        });
         let kind = normalize_kind_str(s_field(idx, &["kind"]));
         let preset_id = s_field(idx, &["preset_id"]).to_string();
         let privacy = {
@@ -695,49 +707,107 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
             .set(Some("Indexer name is required.".to_string()));
         return;
     }
+    let editing_existing = form.editing_id.get_untracked().is_some();
+    let keep_stored_url = editing_existing && form.url_redacted.get_untracked() && url.is_empty();
     let url_low = url.to_ascii_lowercase();
-    if !(url_low.starts_with("http://") || url_low.starts_with("https://")) {
-        form.form_error.set(Some(
-            "Base URL must start with http:// or https://.".to_string(),
-        ));
-        return;
+    if !keep_stored_url {
+        if !(url_low.starts_with("http://") || url_low.starts_with("https://")) {
+            form.form_error.set(Some(
+                "Base URL must start with http:// or https://.".to_string(),
+            ));
+            return;
+        }
+        if crate::views::ops::url_has_redaction(&url) {
+            form.form_error.set(Some(
+                "Base URL cannot contain [REDACTED]; leave blank to keep the stored URL or enter the full URL.".to_string(),
+            ));
+            return;
+        }
     }
 
-    let priority: i32 = form.priority.get_untracked().trim().parse().unwrap_or(25);
-    let rpm: u32 = form
-        .rpm
-        .get_untracked()
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(10)
-        .max(1);
-    let burst: u32 = form
-        .burst
-        .get_untracked()
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(3)
-        .max(1);
-    let max_qph_val = match form.max_qph.get_untracked().trim().parse::<u32>() {
-        Ok(n) if n > 0 => json!(n),
-        _ => Value::Null,
+    let priority: i32 = match crate::views::ops::parse_req_i64(
+        &form.priority.get_untracked(),
+        "Priority",
+        Some(0),
+        Some(1000),
+    ) {
+        Ok(n) => n as i32,
+        Err(msg) => {
+            form.form_error.set(Some(msg));
+            return;
+        }
     };
-    let int_res_val = match form
-        .interactive_reserve
-        .get_untracked()
-        .trim()
-        .parse::<u32>()
-    {
-        Ok(n) if n > 0 => json!(n),
-        _ => Value::Null,
+    let rpm: u32 = match crate::views::ops::parse_req_u64(
+        &form.rpm.get_untracked(),
+        "Requests / Min",
+        1,
+        Some(u32::MAX as u64),
+    ) {
+        Ok(n) => n as u32,
+        Err(msg) => {
+            form.form_error.set(Some(msg));
+            return;
+        }
     };
-    let seed_ratio_val = match form.seed_ratio.get_untracked().trim().parse::<f64>() {
-        Ok(r) if r.is_finite() && r > 0.0 => json!(r),
-        _ => Value::Null,
+    let burst: u32 = match crate::views::ops::parse_req_u64(
+        &form.burst.get_untracked(),
+        "Burst",
+        1,
+        Some(u32::MAX as u64),
+    ) {
+        Ok(n) => n as u32,
+        Err(msg) => {
+            form.form_error.set(Some(msg));
+            return;
+        }
     };
-    let seed_time_val = match form.seed_time_mins.get_untracked().trim().parse::<u64>() {
-        Ok(m) if m > 0 => json!(m),
-        _ => Value::Null,
+    let max_qph_val = match crate::views::ops::parse_opt_u64(
+        &form.max_qph.get_untracked(),
+        "Max Queries / Hour",
+        false,
+    ) {
+        Ok(Some(n)) => json!(n),
+        Ok(None) => Value::Null,
+        Err(msg) => {
+            form.form_error.set(Some(msg));
+            return;
+        }
+    };
+    let int_res_val = match crate::views::ops::parse_opt_u64(
+        &form.interactive_reserve.get_untracked(),
+        "Interactive Reserve",
+        false,
+    ) {
+        Ok(Some(n)) => json!(n),
+        Ok(None) => Value::Null,
+        Err(msg) => {
+            form.form_error.set(Some(msg));
+            return;
+        }
+    };
+    let seed_ratio_val = match crate::views::ops::parse_opt_f64(
+        &form.seed_ratio.get_untracked(),
+        "Min Seed Ratio",
+        false,
+    ) {
+        Ok(Some(r)) => json!(r),
+        Ok(None) => Value::Null,
+        Err(msg) => {
+            form.form_error.set(Some(msg));
+            return;
+        }
+    };
+    let seed_time_val = match crate::views::ops::parse_opt_u64(
+        &form.seed_time_mins.get_untracked(),
+        "Min Seed Time (mins)",
+        false,
+    ) {
+        Ok(Some(m)) => json!(m),
+        Ok(None) => Value::Null,
+        Err(msg) => {
+            form.form_error.set(Some(msg));
+            return;
+        }
     };
     let categories = merge_categories(
         &form.selected_cats.get_untracked(),
@@ -780,7 +850,9 @@ fn submit_indexer(app: AppState, form: IndexerForm, presets: Vec<Value>, verify:
         }
     }
     payload.insert("name".to_string(), json!(name));
-    payload.insert("url".to_string(), json!(url));
+    if !keep_stored_url {
+        payload.insert("url".to_string(), json!(url));
+    }
     payload.insert("kind".to_string(), json!(kind));
     if !preset_id.is_empty() {
         payload.insert("preset_id".to_string(), json!(preset_id));
@@ -900,7 +972,7 @@ fn btn_approval_link(approval: &Value) -> AnyView {
         href.push_str(&id.to_string());
     }
     href.push_str("#section5.editprofile");
-    d::ext_link("btn xs", href, "Authorize IP on BTN ↗")
+    d::ext_link("btn xs sensitive-text", href, "Authorize IP on BTN ↗")
 }
 
 fn render_indexer_card(
@@ -913,8 +985,6 @@ fn render_indexer_card(
     let test_feedback = actions.test_feedback;
     let toggling_id = actions.toggling_id;
     let resetting_id = actions.resetting_id;
-    let confirm_delete_id = actions.confirm_delete_id;
-    let deleting_id = actions.deleting_id;
     let id = s_field(&idx, &["id"]).to_string();
     let name = s_field(&idx, &["name"]).to_string();
     let kind = s_field(&idx, &["kind"]).to_string();
@@ -979,25 +1049,25 @@ fn render_indexer_card(
     let id_tog = id.clone();
     let id_tst = id.clone();
     let id_rst = id.clone();
-    let id_del_cmp = id.clone();
     let id_del_arm = id.clone();
-    let id_del_exec = id.clone();
     let id_tst_busy = id.clone();
     let id_tog_busy = id.clone();
     let id_rst_busy = id.clone();
-    let id_del_busy = id.clone();
+    let name_aria = name.clone();
     let id_fb = id;
     let tz_copy = torznab_path;
 
     let name_title = name.clone();
     let url_title = url.clone();
-    let mut head_left = vec![d::div_t_title(
+    let mut head_left = vec![crate::views::ops::div_safe_title(
+        app,
         "card-title sensitive-text",
         name_title,
         name,
     )];
     if !url.is_empty() {
-        head_left.push(d::div_t_title(
+        head_left.push(crate::views::ops::div_safe_title(
+            app,
             "field-hint trunc sensitive-text",
             url_title,
             url,
@@ -1182,18 +1252,22 @@ fn render_indexer_card(
         }
     })));
 
+    let toggle_lbl = if enabled { "Disable" } else { "Enable" };
     let mut foot_btns = vec![
-        d::btn_boxed(
+        d::btn_aria_boxed(
             "btn xs",
             "Edit".to_string(),
+            format!("Edit {name_aria}"),
+            String::new(),
             false,
             Box::new(move || form.open_edit(&idx_for_edit)),
         ),
-        d::btn_dis_fn(
+        d::btn_aria_boxed(
             "btn xs",
-            if enabled { "Disable" } else { "Enable" },
-            Box::new(move || toggling_id.get().as_deref() == Some(id_tog_busy.as_str())),
-            "",
+            toggle_lbl.to_string(),
+            format!("{toggle_lbl} {name_aria}"),
+            String::new(),
+            toggling_id.get_untracked().as_deref() == Some(id_tog_busy.as_str()),
             Box::new(move || {
                 let i = id_tog.clone();
                 toggling_id.set(Some(i.clone()));
@@ -1275,11 +1349,12 @@ fn render_indexer_card(
                 );
             }),
         ),
-        d::btn_dis_fn(
+        d::btn_aria_boxed(
             if degraded { "btn xs warning" } else { "btn xs" },
-            "Reset Circuit",
-            Box::new(move || resetting_id.get().as_deref() == Some(id_rst_busy.as_str())),
-            "",
+            "Reset Circuit".to_string(),
+            format!("Reset circuit breaker for {name_aria}"),
+            String::new(),
+            resetting_id.get_untracked().as_deref() == Some(id_rst_busy.as_str()),
             Box::new(move || {
                 let i = id_rst.clone();
                 resetting_id.set(Some(i.clone()));
@@ -1310,9 +1385,11 @@ fn render_indexer_card(
     ];
 
     if !tz_copy.is_empty() {
-        foot_btns.push(d::btn_boxed(
+        foot_btns.push(d::btn_aria_boxed(
             "btn xs",
             "Copy Torznab URL".to_string(),
+            format!("Copy Torznab URL for {name_aria}"),
+            String::new(),
             false,
             Box::new(move || {
                 let origin = window().location().origin().unwrap_or_default();
@@ -1325,57 +1402,28 @@ fn render_indexer_card(
         ));
     }
 
-    foot_btns.push(d::dyn_v_boxed(Box::new(move || {
-        if confirm_delete_id.get().as_deref() == Some(id_del_cmp.as_str()) {
-            let i_exec = id_del_exec.clone();
-            let i_busy = id_del_busy.clone();
-            d::el(
-                "flex g-4",
-                vec![
-                    d::btn_dis_fn(
-                        "btn xs danger",
-                        "Confirm Delete",
-                        Box::new(move || deleting_id.get().as_deref() == Some(i_busy.as_str())),
-                        "",
-                        Box::new(move || {
-                            let i = i_exec.clone();
-                            deleting_id.set(Some(i.clone()));
-                            spawn_req_res(
-                                "DELETE",
-                                crate::api::fmt_pre("/api/v1/indexers/", &(url_encode(&i))),
-                                None,
-                                Box::new(move |res| {
-                                    let _ = deleting_id.try_set(None);
-                                    let _ = confirm_delete_id.try_set(None);
-                                    match res {
-                                        Ok(_) => {
-                                            app.toast("ok", "Indexer deleted");
-                                            app.trigger_refresh();
-                                        }
-                                        Err(e) => app.toast("danger", e.to_string()),
-                                    }
-                                }),
-                            );
-                        }),
-                    ),
-                    d::btn_boxed(
-                        "btn xs",
-                        "Cancel".to_string(),
-                        false,
-                        Box::new(move || confirm_delete_id.set(None)),
-                    ),
-                ],
-            )
-        } else {
-            let i_arm = id_del_arm.clone();
-            d::btn_boxed(
-                "btn xs danger",
-                "Delete".to_string(),
-                false,
-                Box::new(move || confirm_delete_id.set(Some(i_arm.clone()))),
-            )
-        }
-    })));
+    let del_title = name_aria.clone();
+    foot_btns.push(d::btn_aria_boxed(
+        "btn xs danger",
+        "Delete".to_string(),
+        format!("Delete {name_aria}"),
+        String::new(),
+        false,
+        Box::new(move || {
+            let i = id_del_arm.clone();
+            app.danger_confirm.set(Some(crate::state::DangerConfirmReq {
+                title: format!("Delete indexer {del_title}?"),
+                subtitle: format!("Indexer ID: {i}"),
+                blast_summary: "Removes this indexer definition, disables its Torznab endpoint, and impacts future Prowlarr/search syncs. Stored Vault credentials remain until rotated or removed.".to_string(),
+                confirm_label: "Delete Indexer".to_string(),
+                ack_label: Some("I understand deleting this indexer removes it from active search and sync.".to_string()),
+                endpoint: crate::api::fmt_pre("/api/v1/indexers/", &(url_encode(&i))),
+                method: "DELETE".to_string(),
+                payload: Value::Null,
+                on_done_msg: "Indexer deleted".to_string(),
+            }));
+        }),
+    ));
 
     card_kids.push(d::el("flex wrap mt-a pt-4", foot_btns));
     d::el("card", card_kids)
@@ -1577,13 +1625,17 @@ fn render_cred_field_row(
     };
     let sealed_for_ph = sealed_now.clone();
 
+    let ctrl_id = crate::views::ops::next_ctrl_id("idx-cred");
+    let ctrl_id_for = ctrl_id.clone();
+    let label_aria = label_txt.clone();
     d::el(
         "field",
         vec![
             d::el(
                 "row g-6",
                 vec![
-                    d::label_for("", label_txt),
+                    view! { <label class="field-label" for=ctrl_id_for>{label_txt}</label> }
+                        .into_any(),
                     d::dyn_v_boxed(Box::new(move || {
                         let (sealed, hint) = sealed_now();
                         let badge_label = if sealed {
@@ -1602,14 +1654,17 @@ fn render_cred_field_row(
                         } else {
                             "info"
                         };
-                        d::badge_icon(
-                            badge_tone,
-                            badge_label,
-                            if sealed {
-                                IconKind::Lock
-                            } else {
-                                IconKind::Info
-                            },
+                        d::el(
+                            "sensitive-text",
+                            vec![d::badge_icon(
+                                badge_tone,
+                                badge_label,
+                                if sealed {
+                                    IconKind::Lock
+                                } else {
+                                    IconKind::Info
+                                },
+                            )],
                         )
                     })),
                 ],
@@ -1617,28 +1672,29 @@ fn render_cred_field_row(
             d::el(
                 "flex g-6",
                 vec![
-                    d::input_ex(d::InputCfg {
-                        id: "",
-                        cls: "f-1",
-                        min: "",
-                        step: "",
-                        ty: Box::new(move || if show_sig.get() { "text" } else { "password" }),
-                        placeholder: Box::new(move || {
-                            let (sealed, _) = sealed_for_ph();
-                            if is_edit && sealed {
-                                crate::api::fmt_wrap(
-                                    "Leave blank to keep existing (",
-                                    &(placeholder_base),
-                                    ")",
-                                )
-                            } else {
-                                placeholder_base.clone()
+                    view! {
+                        <input
+                            id=ctrl_id
+                            class="f-1"
+                            type=move || if show_sig.get() { "text" } else { "password" }
+                            aria-label=label_aria
+                            placeholder=move || {
+                                let (sealed, _) = sealed_for_ph();
+                                if is_edit && sealed {
+                                    crate::api::fmt_wrap(
+                                        "Leave blank to keep existing (",
+                                        &(placeholder_base),
+                                        ")",
+                                    )
+                                } else {
+                                    placeholder_base.clone()
+                                }
                             }
-                        }),
-                        value: Box::new(move || val_sig.get()),
-                        on_input: Box::new(move |v| val_sig.set(v)),
-                        on_enter: None,
-                    }),
+                            prop:value=move || val_sig.get()
+                            on:input=move |ev| val_sig.set(event_target_value(&ev))
+                        />
+                    }
+                    .into_any(),
                     d::btn_kids(
                         "btn sm icon-btn",
                         "Toggle visibility".to_string(),
@@ -1684,7 +1740,7 @@ fn render_indexer_modal(
                     d::dyn_v_boxed(Box::new(move || {
                         form.editing_id
                             .get()
-                            .map(|id| d::span_t("badge mono", id))
+                            .map(|id| d::span_t("badge mono sensitive-text", id))
                             .unwrap_or_else(d::empty)
                     })),
                 ],
@@ -1749,7 +1805,7 @@ fn render_indexer_modal(
             vec![
                 d::div_t("field-label", "Identity & Connection".to_string()),
                 d::el(
-                    "two-col",
+                    "two-col sensitive-text",
                     vec![
                         d::field_input_ty(
                             "Indexer Name",
@@ -1757,11 +1813,27 @@ fn render_indexer_modal(
                             "e.g. BroadcasTheNet (BTN)",
                             form.name,
                         ),
-                        d::field_input_ty(
-                            "Base URL",
-                            "url",
-                            "https://tracker.example.org",
-                            form.url,
+                        d::el(
+                            "stack g-4",
+                            vec![
+                                d::field_input_ty(
+                                    "Base URL",
+                                    "url",
+                                    "https://tracker.example.org",
+                                    form.url,
+                                ),
+                                d::dyn_v_boxed(Box::new(move || {
+                                    if form.editing_id.get().is_some() && form.url_redacted.get() {
+                                        let pv = form.url_redacted_preview.get();
+                                        d::div_t(
+                                            "field-hint sensitive-text",
+                                            format!("Stored URL contains redacted secret ({pv}). Leave blank to keep the stored URL unchanged, or enter a full replacement URL."),
+                                        )
+                                    } else {
+                                        d::empty()
+                                    }
+                                })),
+                            ],
                         ),
                     ],
                 ),
@@ -1771,9 +1843,9 @@ fn render_indexer_modal(
                         d::el(
                             "field",
                             vec![
-                                d::label_for("", "Adapter Kind".to_string()),
+                                d::label_for("idx-adapter-kind", "Adapter Kind".to_string()),
                                 d::select_ex(
-                                    "",
+                                    "idx-adapter-kind",
                                     "",
                                     "",
                                     Box::new(move || form.kind.get()),
@@ -2062,7 +2134,10 @@ fn render_indexer_modal(
                 "btn",
                 "Close".to_string(),
                 false,
-                Box::new(move || form.open.set(false)),
+                Box::new(move || {
+                    form.clear_secret_inputs();
+                    form.open.set(false);
+                }),
             ),
             d::btn_busy_lbl(
                 "btn",
@@ -2213,9 +2288,9 @@ fn render_scorer_lab(
                         on_enter: Some(Box::new(run_eval)),
                     }),
                     d::select_ex(
-                        "",
+                        "scorer-lab-profile",
                         "mw-190",
-                        "",
+                        "Scoring profile",
                         Box::new(move || lab_profile.get()),
                         Box::new(move |v| lab_profile.set(v)),
                         Box::new(move || {
@@ -2241,17 +2316,19 @@ fn render_scorer_lab(
                             opts
                         }),
                     ),
-                    d::input_ex(d::InputCfg {
-                        id: "",
-                        cls: "w-125",
-                        min: "0",
-                        step: "0.1",
-                        ty: Box::new(|| "number"),
-                        placeholder: Box::new(|| "Size (GiB)".to_string()),
-                        value: Box::new(move || lab_size_gb.get()),
-                        on_input: Box::new(move |v| lab_size_gb.set(v)),
-                        on_enter: None,
-                    }),
+                    view! {
+                        <input
+                            class="w-125"
+                            type="number"
+                            min="0"
+                            step="0.1"
+                            aria-label="Release size in GiB"
+                            placeholder="Size (GiB)"
+                            prop:value=move || lab_size_gb.get()
+                            on:input=move |ev| lab_size_gb.set(event_target_value(&ev))
+                        />
+                    }
+                    .into_any(),
                     d::btn_busy_lbl(
                         "btn primary",
                         "Evaluate",
@@ -2285,12 +2362,16 @@ pub fn indexers_workspace() -> AnyView {
         toggling_id: RwSignal::new(Option::<String>::None),
         resetting_id: RwSignal::new(Option::<String>::None),
         confirm_delete_id: RwSignal::new(Option::<String>::None),
-        deleting_id: RwSignal::new(Option::<String>::None),
     };
     let form = IndexerForm::new();
 
+    let aux_seq = RwSignal::new(0u64);
+    let prof_seq = RwSignal::new(0u64);
+    let aux_err = d::sig_opt_str();
+
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let _esc = app.escape_tick.get();
+        form.clear_secret_inputs();
         form.open.set(false);
         actions.confirm_delete_id.set(None);
     }));
@@ -2299,10 +2380,14 @@ pub fn indexers_workspace() -> AnyView {
         let _tick = app.refresh_tick.get();
         let request = generation.get_untracked().wrapping_add(1);
         generation.set(request);
+        let aseq = aux_seq.get_untracked().wrapping_add(1);
+        aux_seq.set(aseq);
         if !active.get() {
+            form.clear_secret_inputs();
             form.open.set(false);
             indexers.set(None);
             failed.set(false);
+            aux_err.set(None);
             return;
         }
         spawn_req_res(
@@ -2328,9 +2413,18 @@ pub fn indexers_workspace() -> AnyView {
             "/api/v1/indexers/presets".to_string(),
             None,
             Box::new(move |res| {
-                if let Ok(v) = res {
-                    let _ = presets.try_set(arr_field(&v, &["presets", "items"]).to_vec());
-                    let _ = preset_groups.try_set(arr_field(&v, &["groups"]).to_vec());
+                if aux_seq.try_get_untracked() != Some(aseq) {
+                    return;
+                }
+                match res {
+                    Ok(v) => {
+                        let _ = presets.try_set(arr_field(&v, &["presets", "items"]).to_vec());
+                        let _ = preset_groups.try_set(arr_field(&v, &["groups"]).to_vec());
+                        let _ = aux_err.try_set(None);
+                    }
+                    Err(e) => {
+                        let _ = aux_err.try_set(Some(format!("Presets unavailable: {e}")));
+                    }
                 }
             }),
         );
@@ -2339,8 +2433,16 @@ pub fn indexers_workspace() -> AnyView {
             "/api/v1/secrets".to_string(),
             None,
             Box::new(move |res| {
-                if let Ok(v) = res {
-                    let _ = secrets.try_set(arr_field(&v, &["secrets", "items"]).to_vec());
+                if aux_seq.try_get_untracked() != Some(aseq) {
+                    return;
+                }
+                match res {
+                    Ok(v) => {
+                        let _ = secrets.try_set(arr_field(&v, &["secrets", "items"]).to_vec());
+                    }
+                    Err(e) => {
+                        let _ = aux_err.try_set(Some(format!("Vault status unavailable: {e}")));
+                    }
                 }
             }),
         );
@@ -2349,13 +2451,17 @@ pub fn indexers_workspace() -> AnyView {
     // The scorer still works when indexer search is disabled.
     crate::components::modals::ui_kit::effect(Box::new(move || {
         let _tick = app.refresh_tick.get();
+        let pseq = prof_seq.get_untracked().wrapping_add(1);
+        prof_seq.set(pseq);
         spawn_req_res(
             "GET",
             "/api/v1/profiles/quality?kind=tv".to_string(),
             None,
             Box::new(move |res| {
-                if let Ok(v) = res {
-                    let _ = tv_profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                if prof_seq.try_get_untracked() == Some(pseq) {
+                    if let Ok(v) = res {
+                        let _ = tv_profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                    }
                 }
             }),
         );
@@ -2364,8 +2470,11 @@ pub fn indexers_workspace() -> AnyView {
             "/api/v1/profiles/quality?kind=movie".to_string(),
             None,
             Box::new(move |res| {
-                if let Ok(v) = res {
-                    let _ = movie_profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                if prof_seq.try_get_untracked() == Some(pseq) {
+                    if let Ok(v) = res {
+                        let _ =
+                            movie_profiles.try_set(arr_field(&v, &["profiles", "items"]).to_vec());
+                    }
                 }
             }),
         );
@@ -2554,6 +2663,22 @@ pub fn indexers_workspace() -> AnyView {
                     toolbar,
                 ],
             ),
+            d::dyn_v_boxed(Box::new(move || {
+                if let Some(err) = aux_err.get() {
+                    d::el_role(
+                        "banner warn",
+                        "alert",
+                        String::new(),
+                        false,
+                        vec![
+                            d::span_t("sensitive-text", err),
+                            d::btn("btn xs", "Retry", move || app.trigger_refresh()),
+                        ],
+                    )
+                } else {
+                    d::empty()
+                }
+            })),
             d::el("stack", vec![grid, advanced]),
             render_indexer_modal(app, form, presets, preset_groups, secrets),
         ],
