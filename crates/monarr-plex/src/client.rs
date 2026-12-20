@@ -1413,24 +1413,55 @@ impl PlexClient {
             }
             qs.push(format!("genre.locked={lock}"));
         }
+        let mut removed_labels: Vec<String> = Vec::new();
         if let Some(ref labels) = update.labels {
-            if labels.is_empty() {
-                qs.push("label[].tag.tag=".to_string());
-            } else {
-                for (i, l) in labels.iter().enumerate() {
+            // PMS 1.41+ (verified live on 1.43.5) treats `label[i].tag.tag` as append-only
+            // and ignores repeated `label[].tag.tag-=` params in one request, keeping only
+            // the last. Diff against current labels and issue one removal PUT per stale tag.
+            let existing_labels = self.get_metadata_detail(rating_key).await?.labels;
+            let mut desired: Vec<String> = Vec::new();
+            for raw in labels {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && !desired.iter().any(|d| d.eq_ignore_ascii_case(trimmed))
+                {
+                    desired.push(trimmed.to_string());
+                }
+            }
+            for old in existing_labels {
+                let trimmed = old.trim();
+                if !trimmed.is_empty()
+                    && !desired.iter().any(|d| d.eq_ignore_ascii_case(trimmed))
+                    && !removed_labels
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(trimmed))
+                {
+                    removed_labels.push(trimmed.to_string());
+                }
+            }
+            if !desired.is_empty() {
+                for (i, l) in desired.iter().enumerate() {
                     qs.push(format!(
                         "label[{i}].tag.tag={}",
                         utf8_percent_encode(l, NON_ALPHANUMERIC)
                     ));
                 }
+                qs.push(format!("label.locked={lock}"));
+            } else if removed_labels.is_empty() {
+                qs.push(format!("label.locked={lock}"));
             }
-            qs.push(format!("label.locked={lock}"));
         }
-        if qs.len() <= 2 {
-            return Ok(());
+        if qs.len() > 2 {
+            let path = format!("/library/sections/{enc_sec}/all?{}", qs.join("&"));
+            self.send_method(Method::PUT, &path, &[], None).await?;
         }
-        let path = format!("/library/sections/{enc_sec}/all?{}", qs.join("&"));
-        self.send_method(Method::PUT, &path, &[], None).await?;
+        for old in removed_labels {
+            let del_path = format!(
+                "/library/sections/{enc_sec}/all?type={plex_type}&id={enc_rk}&label[].tag.tag-={}&label.locked={lock}",
+                utf8_percent_encode(&old, NON_ALPHANUMERIC)
+            );
+            self.send_method(Method::PUT, &del_path, &[], None).await?;
+        }
         Ok(())
     }
 
@@ -2744,10 +2775,14 @@ mod tests {
 
         let captured_ct = Arc::new(Mutex::new(String::new()));
         let captured_ct_srv = Arc::clone(&captured_ct);
-        let captured_label_query = Arc::new(Mutex::new(String::new()));
-        let captured_label_query_srv = Arc::clone(&captured_label_query);
-        let labels_store = Arc::new(Mutex::new(vec!["OldTag".to_string()]));
-        let labels_store_srv = Arc::clone(&labels_store);
+        let captured_label_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_label_queries_srv = Arc::clone(&captured_label_queries);
+        let labels_store = Arc::new(Mutex::new(vec![
+            "OldTagA".to_string(),
+            "OldTagB".to_string(),
+        ]));
+        let labels_store_get = Arc::clone(&labels_store);
+        let labels_store_put = Arc::clone(&labels_store);
 
         let app = Router::new()
             .without_v07_checks()
@@ -2767,10 +2802,26 @@ mod tests {
             )
             .route(
                 "/library/metadata/{rk}",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "MediaContainer": { "Metadata": [{ "thumb": "/library/metadata/1/thumb/2" }] }
-                    }))
+                get(move || {
+                    let labels_store_get = Arc::clone(&labels_store_get);
+                    async move {
+                        let label_json: Vec<serde_json::Value> = labels_store_get
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|t| serde_json::json!({ "tag": t }))
+                            .collect();
+                        Json(serde_json::json!({
+                            "MediaContainer": {
+                                "Metadata": [{
+                                    "ratingKey": "42",
+                                    "title": "Test Item",
+                                    "thumb": "/library/metadata/1/thumb/2",
+                                    "Label": label_json,
+                                }]
+                            }
+                        }))
+                    }
                 }),
             )
             .route(
@@ -2784,24 +2835,28 @@ mod tests {
             .route(
                 "/library/sections/1/all",
                 put(move |Query(q): Query<HashMap<String, String>>| {
-                    let captured_label_query_srv = Arc::clone(&captured_label_query_srv);
-                    let labels_store_srv = Arc::clone(&labels_store_srv);
+                    let captured_label_queries_srv = Arc::clone(&captured_label_queries_srv);
+                    let labels_store_put = Arc::clone(&labels_store_put);
                     async move {
                         let mut parts: Vec<String> =
                             q.iter().map(|(k, v)| format!("{k}={v}")).collect();
                         parts.sort();
-                        *captured_label_query_srv.lock().unwrap() = parts.join("&");
-                        // Simulate PMS 1.41+ append behavior when no `label[].tag.tag-=` is sent.
-                        let mut store = labels_store_srv.lock().unwrap();
-                        if !q.contains_key("label[].tag.tag-") {
-                            for (k, v) in &q {
-                                if k.starts_with("label[")
-                                    && k.ends_with("].tag.tag")
-                                    && !v.is_empty()
-                                    && !store.contains(v)
-                                {
-                                    store.push(v.clone());
-                                }
+                        captured_label_queries_srv
+                            .lock()
+                            .unwrap()
+                            .push(parts.join("&"));
+                        // Simulate PMS 1.43.5 append + per-tag removal semantics.
+                        let mut store = labels_store_put.lock().unwrap();
+                        if let Some(rm) = q.get("label[].tag.tag-") {
+                            store.retain(|t| !t.eq_ignore_ascii_case(rm));
+                        }
+                        for (k, v) in &q {
+                            if k.starts_with("label[")
+                                && k.ends_with("].tag.tag")
+                                && !v.is_empty()
+                                && !store.iter().any(|t| t.eq_ignore_ascii_case(v))
+                            {
+                                store.push(v.clone());
                             }
                         }
                         StatusCode::OK
@@ -2840,21 +2895,37 @@ mod tests {
             .unwrap();
         assert_eq!(col.child_count, 2);
 
-        // [SUSPICION] probe for PLX-16: sync_item_labels omits `label[].tag.tag-=` removal syntax.
+        // PLX-16 verified on live PMS 1.43.5: replace labels by adding desired tags and
+        // issuing one `label[].tag.tag-=` PUT per removed tag.
         client
             .sync_item_labels("1", 1, "42", &["NewTag".into()])
             .await
             .unwrap();
-        let qs = captured_label_query.lock().unwrap().clone();
-        assert!(qs.contains("label[0].tag.tag=NewTag"), "query was: {qs}");
+        assert_eq!(*labels_store.lock().unwrap(), vec!["NewTag".to_string()]);
+        let queries = captured_label_queries.lock().unwrap().clone();
         assert!(
-            !qs.contains("label[].tag.tag-="),
-            "wire query unexpectedly contained delta removal: {qs}"
+            queries.iter().any(|q| q.contains("label[0].tag.tag=NewTag")),
+            "queries were: {queries:?}"
         );
-        // Under simulated PMS 1.41+ append semantics, OldTag persists alongside NewTag.
-        assert_eq!(
-            *labels_store.lock().unwrap(),
-            vec!["OldTag".to_string(), "NewTag".to_string()]
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("label[].tag.tag-=OldTagA")),
+            "queries were: {queries:?}"
+        );
+        assert!(
+            queries
+                .iter()
+                .any(|q| q.contains("label[].tag.tag-=OldTagB")),
+            "queries were: {queries:?}"
+        );
+
+        // Clearing labels removes the remaining tag cleanly.
+        client.sync_item_labels("1", 1, "42", &[]).await.unwrap();
+        assert!(
+            labels_store.lock().unwrap().is_empty(),
+            "expected labels cleared, got {:?}",
+            *labels_store.lock().unwrap()
         );
     }
 }
