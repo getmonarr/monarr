@@ -9,11 +9,12 @@
 //! entries and user overrides on conflict.
 
 use super::{
-    bounded_slot_fragment, ensure_disposable_staging_conn_safe, write_staging_purpose_marker,
+    bounded_slot_fragment, ensure_disposable_staging_conn_safe, open_regular_no_symlink,
+    open_sqlite_snapshot_with_warning, read_file_bounded_no_symlink, write_staging_purpose_marker,
     MAX_SNAPSHOT_DB_BYTES,
 };
 use monarr_core::{MonarrError, Result};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -238,21 +239,7 @@ pub fn stage_manga_snapshot_to_shadow_catalog(
 }
 
 fn read_snapshot_file(path: &Path) -> Result<IllustratedSnapshotInput> {
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
-        return Err(MonarrError::Policy(format!(
-            "illustrated snapshot path '{}' is not a regular file",
-            path.display()
-        )));
-    }
-    if meta.len() > MAX_SNAPSHOT_JSON_BYTES {
-        return Err(MonarrError::Parse(format!(
-            "illustrated snapshot '{}' exceeds {} byte limit",
-            path.display(),
-            MAX_SNAPSHOT_JSON_BYTES
-        )));
-    }
-    let raw = std::fs::read_to_string(path)?;
+    let raw = read_file_bounded_no_symlink(path, MAX_SNAPSHOT_JSON_BYTES as usize)?;
     serde_json::from_str(&raw).map_err(|e| {
         MonarrError::Parse(format!(
             "parse illustrated snapshot '{}': {e}",
@@ -391,6 +378,29 @@ fn import_illustrated_snapshot(
     }))
 }
 
+fn lossless_slot_fragment(raw: &str, max_len: usize) -> String {
+    let base = bounded_slot_fragment(raw, max_len);
+    if base == raw {
+        return base;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in raw.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let suffix = format!("{:08x}", (hash ^ (hash >> 32)) as u32);
+    let prefix_budget = max_len.saturating_sub(suffix.len() + 1);
+    let prefix = base
+        .get(..prefix_budget)
+        .unwrap_or(&base)
+        .trim_end_matches('-');
+    if prefix.is_empty() {
+        suffix
+    } else {
+        format!("{prefix}-{suffix}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_entry_key(
     source_kind: &str,
@@ -402,13 +412,13 @@ fn build_entry_key(
     language: Option<&str>,
     translation: Option<&str>,
 ) -> String {
-    let inst_key = bounded_slot_fragment(source_instance, 48);
-    let run_key = bounded_slot_fragment(run_id, 48);
-    let item_key = bounded_slot_fragment(source_item_id, 48);
-    let num_key = bounded_slot_fragment(item_number, 32);
-    let lang_key = language.map_or_else(|| UNKNOWN.to_string(), |l| bounded_slot_fragment(l, 32));
+    let inst_key = lossless_slot_fragment(source_instance, 48);
+    let run_key = lossless_slot_fragment(run_id, 48);
+    let item_key = lossless_slot_fragment(source_item_id, 48);
+    let num_key = lossless_slot_fragment(item_number, 32);
+    let lang_key = language.map_or_else(|| UNKNOWN.to_string(), |l| lossless_slot_fragment(l, 32));
     let trans_key =
-        translation.map_or_else(|| UNKNOWN.to_string(), |t| bounded_slot_fragment(t, 32));
+        translation.map_or_else(|| UNKNOWN.to_string(), |t| lossless_slot_fragment(t, 32));
     format!(
         "{source_kind}/{inst_key}/run/{run_key}/item/{item_kind}/{item_key}/num/{num_key}/lang/{lang_key}/trans/{trans_key}"
     )
@@ -694,10 +704,10 @@ fn parse_validated_entry(
     let translation = opt_str_field(obj, "translation")?;
     let language_key = language
         .as_deref()
-        .map_or_else(|| UNKNOWN.to_string(), |l| bounded_slot_fragment(l, 32));
+        .map_or_else(|| UNKNOWN.to_string(), |l| lossless_slot_fragment(l, 32));
     let translation_key = translation
         .as_deref()
-        .map_or_else(|| UNKNOWN.to_string(), |t| bounded_slot_fragment(t, 32));
+        .map_or_else(|| UNKNOWN.to_string(), |t| lossless_slot_fragment(t, 32));
 
     let expected_key = build_entry_key(
         source_kind.as_str(),
@@ -715,7 +725,8 @@ fn parse_validated_entry(
         )));
     }
 
-    let resolution_status = if language.is_none() || translation.is_none() || !run_present {
+    let missing_translation = source_kind == IllustratedSourceKind::Manga && translation.is_none();
+    let resolution_status = if language.is_none() || missing_translation || !run_present {
         UNRESOLVED
     } else {
         RESOLVED
@@ -807,11 +818,9 @@ fn opt_bool_field(obj: &Map<String, Value>, field: &str) -> Result<Option<bool>>
 // P12-A Read-Only SQLite Extractors (Kapowarr, Mylar3, Suwayomi, Kaizoku)
 // ============================================================================
 
-#[allow(dead_code)]
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 /// Supported upstream illustrated library managers for detached read-only SQLite extraction.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IllustratedManagerKind {
@@ -821,7 +830,6 @@ pub enum IllustratedManagerKind {
     Kaizoku,
 }
 
-#[allow(dead_code)]
 impl IllustratedManagerKind {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -841,7 +849,6 @@ impl IllustratedManagerKind {
 }
 
 /// Extracted comic volume/series or manga publication run from an upstream SQLite database.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedIllustratedSeries {
     pub source_run_id: String,
@@ -854,7 +861,6 @@ pub struct ExtractedIllustratedSeries {
 }
 
 /// Extracted issue, annual, volume, or chapter unit from an upstream SQLite database.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedIllustratedUnit {
     pub source_item_id: String,
@@ -941,19 +947,8 @@ fn validate_sqlite_source_instance(source_instance: &str) -> Result<String> {
     Ok(cleaned)
 }
 
-fn open_illustrated_sqlite_ro(path: &Path) -> Result<Connection> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        MonarrError::Parse(format!(
-            "cannot stat illustrated SQLite database '{}': {e}",
-            path.display()
-        ))
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(MonarrError::Policy(format!(
-            "illustrated SQLite database '{}' must be a regular non-symlink file",
-            path.display()
-        )));
-    }
+fn open_illustrated_sqlite_ro(path: &Path) -> Result<(tempfile::TempDir, Connection)> {
+    let (mut file, meta) = open_regular_no_symlink(path)?;
     if meta.len() < SQLITE_MAGIC.len() as u64 || meta.len() > MAX_SNAPSHOT_DB_BYTES {
         return Err(MonarrError::Parse(format!(
             "illustrated SQLite database '{}' size {} is out of bounds",
@@ -962,32 +957,45 @@ fn open_illustrated_sqlite_ro(path: &Path) -> Result<Connection> {
         )));
     }
     let mut header = [0u8; 16];
-    std::fs::File::open(path)?.read_exact(&mut header)?;
+    file.read_exact(&mut header)?;
     if &header != SQLITE_MAGIC {
         return Err(MonarrError::Parse(format!(
             "file '{}' is not a valid SQLite 3 database",
             path.display()
         )));
     }
+    drop(file);
 
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    let Some((tmp, conn, _warning)) = open_sqlite_snapshot_with_warning(path)? else {
+        return Err(MonarrError::NotFound(format!(
+            "illustrated SQLite database '{}' not found",
+            path.display()
+        )));
+    };
+    conn.execute_batch(
+        "PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 1000;",
     )
     .map_err(|e| {
         MonarrError::Database(format!(
-            "open read-only illustrated SQLite '{}': {e}",
+            "configure read-only illustrated SQLite '{}': {e}",
             path.display()
         ))
     })?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 1000;")
+    let qc: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
         .map_err(|e| {
             MonarrError::Database(format!(
-                "configure read-only illustrated SQLite '{}': {e}",
+                "illustrated SQLite quick_check failed for '{}': {e}",
                 path.display()
             ))
         })?;
-    Ok(conn)
+    if qc != "ok" {
+        return Err(MonarrError::Database(format!(
+            "illustrated SQLite '{}' failed quick_check(1): {qc}",
+            path.display()
+        )));
+    }
+    Ok((tmp, conn))
 }
 
 fn sqlite_table_exists(conn: &Connection, table: &str) -> Result<bool> {
@@ -1042,13 +1050,12 @@ fn format_chapter_number(raw: f64) -> String {
 }
 
 /// Read-only SQLite extractor for **Kapowarr** (`volumes`, `issues`, `root_folders`, optional `issues_files`/`files`).
-#[allow(dead_code)]
 pub fn extract_kapowarr_sqlite(
     db_path: &Path,
     source_instance: &str,
 ) -> Result<ExtractedIllustratedLibrary> {
     let instance = validate_sqlite_source_instance(source_instance)?;
-    let conn = open_illustrated_sqlite_ro(db_path)?;
+    let (_snap_tmp, conn) = open_illustrated_sqlite_ro(db_path)?;
 
     if !sqlite_table_exists(&conn, "volumes")? || !sqlite_table_exists(&conn, "issues")? {
         return Err(MonarrError::Parse(
@@ -1186,7 +1193,11 @@ pub fn extract_kapowarr_sqlite(
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
             })
             .map_err(|e| MonarrError::Database(format!("iterate kapowarr issues_files: {e}")))?;
-        for row in rows {
+        for (seen_files, row) in rows.enumerate() {
+            if seen_files >= MAX_PREVIEW_ITEMS {
+                truncated = true;
+                break;
+            }
             let (issue_id, filepath) = row.map_err(|e| MonarrError::Database(e.to_string()))?;
             if let Some(fp) = sanitize_optional_path(filepath) {
                 files_by_issue.entry(issue_id).or_insert(fp);
@@ -1268,13 +1279,12 @@ pub fn extract_kapowarr_sqlite(
 }
 
 /// Read-only SQLite extractor for **Mylar3** (`comics`, `issues`, optional `annuals`).
-#[allow(dead_code)]
 pub fn extract_mylar3_sqlite(
     db_path: &Path,
     source_instance: &str,
 ) -> Result<ExtractedIllustratedLibrary> {
     let instance = validate_sqlite_source_instance(source_instance)?;
-    let conn = open_illustrated_sqlite_ro(db_path)?;
+    let (_snap_tmp, conn) = open_illustrated_sqlite_ro(db_path)?;
 
     if !sqlite_table_exists(&conn, "comics")? || !sqlite_table_exists(&conn, "issues")? {
         return Err(MonarrError::Parse(
@@ -1449,13 +1459,12 @@ pub fn extract_mylar3_sqlite(
 }
 
 /// Read-only SQLite extractor for **Suwayomi** (`manga`, `chapter`).
-#[allow(dead_code)]
 pub fn extract_suwayomi_sqlite(
     db_path: &Path,
     source_instance: &str,
 ) -> Result<ExtractedIllustratedLibrary> {
     let instance = validate_sqlite_source_instance(source_instance)?;
-    let conn = open_illustrated_sqlite_ro(db_path)?;
+    let (_snap_tmp, conn) = open_illustrated_sqlite_ro(db_path)?;
 
     if !sqlite_table_exists(&conn, "manga")? || !sqlite_table_exists(&conn, "chapter")? {
         return Err(MonarrError::Parse(
@@ -1626,13 +1635,12 @@ pub fn extract_suwayomi_sqlite(
 }
 
 /// Read-only SQLite extractor for **Kaizoku** (`Manga`/`manga`, `Chapter`/`chapter`).
-#[allow(dead_code)]
 pub fn extract_kaizoku_sqlite(
     db_path: &Path,
     source_instance: &str,
 ) -> Result<ExtractedIllustratedLibrary> {
     let instance = validate_sqlite_source_instance(source_instance)?;
-    let conn = open_illustrated_sqlite_ro(db_path)?;
+    let (_snap_tmp, conn) = open_illustrated_sqlite_ro(db_path)?;
 
     if !sqlite_table_exists(&conn, "Manga")? || !sqlite_table_exists(&conn, "Chapter")? {
         return Err(MonarrError::Parse(

@@ -35,16 +35,29 @@ pub fn checked_leaf(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Detect spanning ZIP disk parts (`.z01`..`.z127`) vs raw flat-split ZIP parts (`.zip.001`..).
+/// Detect canonical spanning ZIP disk parts (`.z01`..`.z999`) vs raw flat-split ZIP parts
+/// (`.zip.001`..`.zip.999`), rejecting malformed forms such as `.z0`, `.z0a`, `.z00`, `.z001`,
+/// or `.zip.000`.
 pub fn zip_split(name: &str) -> Option<ZipSplit> {
     let (stem, ext) = name.rsplit_once('.')?;
-    if ext.starts_with(['z', 'Z']) && ext.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
-        Some(ZipSplit::Disk)
-    } else if ext.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        && !ext.eq_ignore_ascii_case("7z")
+    if stem.is_empty() {
+        return None;
+    }
+    if let Some(digits) = ext.strip_prefix(['z', 'Z']) {
+        if matches!(digits.len(), 2 | 3) && digits.bytes().all(|b| b.is_ascii_digit()) {
+            let index: usize = digits.parse().ok()?;
+            if index >= 1 && digits.len() == if index < 100 { 2 } else { 3 } {
+                return Some(ZipSplit::Disk);
+            }
+        }
+        return None;
+    }
+    if ext.len() == 3
+        && ext.bytes().all(|b| b.is_ascii_digit())
+        && ext != "000"
         && stem
             .rsplit_once('.')
-            .is_some_and(|(_, s)| s.eq_ignore_ascii_case("zip"))
+            .is_some_and(|(base, s)| !base.is_empty() && s.eq_ignore_ascii_case("zip"))
     {
         Some(ZipSplit::Flat)
     } else {
@@ -85,16 +98,19 @@ pub fn is_supported_native_archive(name: &str) -> bool {
         .iter()
         .any(|s| lower.ends_with(s))
         || stream::is_bzip_tar(name)
+        || zip_split(name).is_some()
     {
         return true;
     }
     let Some((stem, ext)) = lower.rsplit_once('.') else {
         return false;
     };
-    (ext.starts_with('z') && ext.len() >= 2 && ext[1..].bytes().all(|b| b.is_ascii_digit()))
-        || (ext.len() == 3
-            && ext.bytes().all(|b| b.is_ascii_digit())
-            && (stem.ends_with(".zip") || stem.ends_with(".7z")))
+    (ext.len() == 3
+        && ext.bytes().all(|b| b.is_ascii_digit())
+        && ext != "000"
+        && stem
+            .strip_suffix(".7z")
+            .is_some_and(|base| !base.is_empty()))
         || rar_continuation(ext)
 }
 
@@ -282,34 +298,45 @@ pub fn native_subcommand(tool: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve an executable path for a helper selector (`monarr-archive` never searches `PATH`).
-pub fn executable_path(tool: &str, test_worker_bin: Option<&Path>) -> Option<PathBuf> {
-    let path = Path::new(tool);
-    let path = if native_subcommand(tool).is_some() {
-        if let Some(worker) = test_worker_bin.filter(|p| p.is_absolute()) {
-            worker.to_owned()
-        } else {
-            std::env::current_exe().ok()?
-        }
-    } else if path.is_absolute() {
-        path.to_owned()
-    } else if path.components().count() == 1 {
-        std::env::split_paths(&std::env::var_os("PATH")?)
-            .filter(|p| p.is_absolute())
-            .map(|dir| dir.join(path))
-            .find(|p| p.is_file())?
-    } else {
-        return None;
-    };
+fn canonical_executable(path: PathBuf) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if path.metadata().ok()?.permissions().mode() & 0o111 == 0 {
+        if meta.permissions().mode() & 0o111 == 0 {
             return None;
         }
     }
-    path.is_file().then_some(path)
+    Some(path)
+}
+
+fn executable_in_paths(tool: &Path, search_path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(search_path)
+        .filter(|p| p.is_absolute())
+        .find_map(|dir| canonical_executable(dir.join(tool)))
+}
+
+/// Resolve an executable path for a helper selector (`monarr-archive` never searches `PATH`).
+pub fn executable_path(tool: &str, test_worker_bin: Option<&Path>) -> Option<PathBuf> {
+    let path = Path::new(tool);
+    if native_subcommand(tool).is_some() {
+        let candidate = if let Some(worker) = test_worker_bin.filter(|p| p.is_absolute()) {
+            worker.to_owned()
+        } else {
+            std::env::current_exe().ok()?
+        };
+        canonical_executable(candidate)
+    } else if path.is_absolute() {
+        canonical_executable(path.to_owned())
+    } else if path.components().count() == 1 {
+        executable_in_paths(path, &std::env::var_os("PATH")?)
+    } else {
+        None
+    }
 }
 
 /// Return true if both the platform sandbox launcher and `tool` binary are executable.
@@ -340,6 +367,10 @@ pub fn confined_std_command(
     dir: &Path,
     writable: bool,
 ) -> Result<std::process::Command> {
+    let program = program.canonicalize()?;
+    let dir = dir.canonicalize()?;
+    ensure!(program.is_file(), "sandbox helper must be a regular file");
+    ensure!(dir.is_dir(), "sandbox directory must be a directory");
     #[cfg(target_os = "macos")]
     {
         let mut profile = String::from(
@@ -362,6 +393,7 @@ pub fn confined_std_command(
             .arg("-p")
             .arg(profile)
             .arg(program);
+        helper_environment(&mut cmd);
         Ok(cmd)
     }
     #[cfg(target_os = "linux")]
@@ -392,6 +424,7 @@ pub fn confined_std_command(
             .arg(if writable { "--bind" } else { "--ro-bind" })
             .arg(dir)
             .args(["/job", "--chdir", "/job", "--", "/helper"]);
+        helper_environment(&mut cmd);
         Ok(cmd)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -520,6 +553,13 @@ pub mod aes {
     where
         F: Fn() -> bool,
     {
+        if entries.len() > stream::AES_MAX_ENTRIES
+            || entries
+                .iter()
+                .any(|entry| !matches!(entry.salt.len(), 8 | 12 | 16))
+        {
+            return Err(AesError::InvalidPlan);
+        }
         let mut keys = Zeroizing::new(Vec::with_capacity(stream::AES_MAX_KEY_BYTES));
         let mut valid = subtle::Choice::from(1);
         for entry in entries {
@@ -527,6 +567,13 @@ pub mod aes {
                 return Err(AesError::Cancelled);
             }
             let n = entry.salt.len() * 4;
+            if keys
+                .len()
+                .checked_add(n)
+                .is_none_or(|len| len > keys.capacity())
+            {
+                return Err(AesError::InvalidPlan);
+            }
             let mut material = Zeroizing::new([0u8; 66]);
             pbkdf2::derive(
                 pbkdf2::PBKDF2_HMAC_SHA1,
@@ -658,5 +705,126 @@ mod tests {
                 aes::AesError::Cancelled
             );
         }
+    }
+
+    #[test]
+    fn aes_derive_keys_rejects_invalid_salt_and_excess_entries() {
+        for bad_len in [0usize, 7, 9, 17] {
+            let entries = [aes::AesEntry {
+                salt: vec![1u8; bad_len],
+                verifier: [0, 0],
+            }];
+            assert_eq!(
+                aes::derive_keys(&entries, b"pw", || false).unwrap_err(),
+                aes::AesError::InvalidPlan,
+                "salt len {bad_len} must be rejected"
+            );
+        }
+        let too_many: Vec<_> = (0..=stream::AES_MAX_ENTRIES)
+            .map(|i| aes::AesEntry {
+                salt: (i as u64).to_le_bytes().to_vec(),
+                verifier: [0, 0],
+            })
+            .collect();
+        assert_eq!(too_many.len(), 129);
+        assert_eq!(
+            aes::derive_keys(&too_many, b"pw", || false).unwrap_err(),
+            aes::AesError::InvalidPlan
+        );
+    }
+
+    #[test]
+    fn zip_split_rejects_malformed_parts_and_matches_canonical_forms() {
+        for valid_disk in ["pack.z01", "pack.Z99", "pack.z100", "pack.z127"] {
+            assert_eq!(zip_split(valid_disk), Some(ZipSplit::Disk), "{valid_disk}");
+            assert!(is_supported_native_archive(valid_disk), "{valid_disk}");
+        }
+        for valid_flat in ["pack.zip.001", "pack.ZIP.128"] {
+            assert_eq!(zip_split(valid_flat), Some(ZipSplit::Flat), "{valid_flat}");
+            assert!(is_supported_native_archive(valid_flat), "{valid_flat}");
+        }
+        for invalid in [
+            "pack.z0",
+            "pack.z0a",
+            "pack.z00",
+            "pack.z001",
+            "pack.z12a",
+            "pack.zip.000",
+            "pack.zip.01",
+            "pack.zip.0a1",
+            "pack.zip.0001",
+            ".z01",
+            ".zip.001",
+        ] {
+            assert_eq!(zip_split(invalid), None, "{invalid}");
+            assert!(!is_supported_native_archive(invalid), "{invalid}");
+        }
+        assert!(!is_supported_native_archive("pack.7z.000"));
+        assert!(!is_supported_native_archive(".7z.001"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_path_skips_non_executable_files_in_path() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let first_dir = tmp.path().join("first");
+        let second_dir = tmp.path().join("second");
+        std::fs::create_dir(&first_dir)?;
+        std::fs::create_dir(&second_dir)?;
+        let non_exec = first_dir.join("tool");
+        std::fs::write(&non_exec, b"not executable")?;
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644))?;
+        let exec = second_dir.join("tool");
+        std::fs::write(&exec, b"#!/bin/sh\n")?;
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755))?;
+        let search = std::env::join_paths([&first_dir, &second_dir])?;
+        assert_eq!(
+            executable_in_paths(Path::new("tool"), &search),
+            Some(exec.canonicalize()?)
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn confined_std_command_canonicalizes_paths_and_sets_helper_env() -> Result<()> {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir()?;
+        let real_dir = tmp.path().join("real_dir");
+        std::fs::create_dir(&real_dir)?;
+        let link_dir = tmp.path().join("link_dir");
+        symlink(&real_dir, &link_dir)?;
+        let real_bin = tmp.path().join("real_tool");
+        std::fs::write(&real_bin, b"#!/bin/sh\n")?;
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755))?;
+        let link_bin = tmp.path().join("link_tool");
+        symlink(&real_bin, &link_bin)?;
+
+        let cmd = confined_std_command(&link_bin, &link_dir, false)?;
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        for (key, value) in [
+            ("LC_ALL", "C"),
+            ("OMP_NUM_THREADS", "1"),
+            ("TOKIO_WORKER_THREADS", "1"),
+            ("MIMALLOC_DISALLOW_ARENA_ALLOC", "1"),
+        ] {
+            assert_eq!(envs.get(OsStr::new(key)), Some(&Some(OsStr::new(value))));
+        }
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let canon_dir = real_dir.canonicalize()?.display().to_string();
+        let canon_bin = real_bin.canonicalize()?.display().to_string();
+        assert!(args.iter().any(|a| a.contains(&canon_dir)), "{args:?}");
+        assert!(args.iter().any(|a| a.contains(&canon_bin)), "{args:?}");
+        assert!(
+            args.iter()
+                .all(|a| !a.contains("link_dir") && !a.contains("link_tool")),
+            "{args:?}"
+        );
+        Ok(())
     }
 }

@@ -300,7 +300,7 @@ fn streams(doc: &Value, size: u64, mut info: MediaInfoSummary) -> Option<MediaIn
             });
         }
     }
-    (video && crate::postprocess::unambiguous_audio(&info)).then_some(info)
+    (video && crate::subtitles::unambiguous_audio(&info)).then_some(info)
 }
 
 /// Refresh existing revisions only. No provider or worker is started.
@@ -496,6 +496,47 @@ async fn process(
             .map(|s| s.lang.clone())
             .collect();
         if wanted.is_empty() {
+            ensure(
+                gate() && live(&mf, target, library),
+                "queue precondition changed",
+            )?;
+            let selected = target.clone();
+            let guard = gate.clone();
+            let expected = serde_json::to_string(&info)
+                .map_err(|_| MonarrError::Parse("media info".into()))?;
+            let fp_check = fp.clone();
+            let now_rfc = Utc::now().to_rfc3339();
+            let job_id = format!("bazarr:fetch:{}", mf.id);
+            db.with_conn(move |c| {
+                let tx = c
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(sql)?;
+                ensure(
+                    guard() && eligible(&tx, &selected, false)?.as_ref() == Some(&baseline),
+                    "queue or policy changed",
+                )?;
+                let current = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM media_file_details WHERE media_file_id=?1
+                    AND mediainfo_fingerprint=?2 AND mediainfo_json=?3)",
+                        params![selected.media_file_id, fp_check, expected],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .map_err(sql)?;
+                ensure(current, "audio evidence changed")?;
+                let updated = tx
+                    .execute(
+                        "UPDATE postprocess_jobs
+                         SET status = 'succeeded', last_error = NULL, updated_at = ?2, finished_at = ?2
+                         WHERE id = ?1 AND status = 'blocked' AND lease_owner IS NULL",
+                        params![job_id, now_rfc],
+                    )
+                    .map_err(sql)?;
+                ensure(updated == 1, "failed to mark satisfied job succeeded")?;
+                tx.commit().map_err(sql)?;
+                Ok(())
+            })
+            .await?;
             report.satisfied += 1;
             continue;
         }

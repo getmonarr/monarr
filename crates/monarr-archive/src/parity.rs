@@ -25,8 +25,9 @@ const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 // the worker's -m256 budget. Bound the cubic matrix solve separately.
 const MAX_ROWS: usize = 256;
 const MAX_ROW_BYTES: usize = 64 * 1024 * 1024;
-// Hold each temporary file open until every reconstruction verifies.
-// Relocations must not raise the former one-file-per-missing-row ceiling.
+// Convert each staged temporary file to a `TempPath` so open FDs stay bounded
+// while every reconstruction verifies. Relocations must not raise the former
+// one-file-per-missing-row ceiling.
 const MAX_STAGED_FILES: usize = 256;
 // Count all excess lengths, even when an intact pair was exchanged.
 // Unverified trailing bytes are never searched or fed to the matrix.
@@ -678,6 +679,37 @@ impl Set {
         Ok(RecoveryBlock { exponent, data })
     }
 
+    #[cfg(unix)]
+    fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    }
+
+    fn open_staged(path: &Path, expected: Option<(u64, u64)>) -> Result<File> {
+        let mut opts = File::options();
+        opts.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use rustix::fs::OFlags;
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+        }
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "non-regular staged PAR2 output");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(meta.nlink() == 1, "linked staged PAR2 output");
+            if let Some(id) = expected {
+                ensure!(Self::file_id(&meta) == id, "staged PAR2 output changed");
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = expected;
+        Ok(file)
+    }
+
     fn repair(&self, dir: &Path, plan: &Plan, rows: &[u32], block: &mut [u8]) -> Result<()> {
         let original_len = |index| plan.rewrites.get(&index).map(|r| r.original_len);
         let recovery = rows
@@ -731,15 +763,21 @@ impl Set {
                 }
                 index += 1;
             }
-            if let Some(output) = output {
-                staged.push((member_index, start, output));
+            if let Some(mut output) = output {
+                output.flush()?;
+                #[cfg(unix)]
+                let id = Some(Self::file_id(&output.as_file().metadata()?));
+                #[cfg(not(unix))]
+                let id = None;
+                staged.push((member_index, start, output.into_temp_path(), id));
             }
         }
         drop(reader);
         let solved = repair.solve(&plan.missing)?;
         drop(repair);
-        for (member_index, start, output) in &mut staged {
+        for (member_index, start, path, id) in &staged {
             let member = &self.files[*member_index];
+            let mut output = Self::open_staged(path, *id)?;
             for i in 0..member.checks.len() {
                 if let Some(data) = solved.get(&(*start + i)) {
                     let n = member.bytes_at(i, self.slice);
@@ -748,9 +786,10 @@ impl Set {
                 }
             }
             output.flush()?;
+            output.rewind()?;
             ensure!(
                 matches!(
-                    member.inspect(Some(output.reopen()?), block, |_, _, _| {})?,
+                    member.inspect(Some(output), block, |_, _, _| {})?,
                     Condition::Intact
                 ),
                 "PAR2 reconstruction checksum mismatch"
@@ -758,15 +797,13 @@ impl Set {
         }
         // All outputs must verify before a single replacement in scratch.
         // The parent re-verifies the set before it publishes any files.
-        for &(member_index, _, _) in &staged {
+        for &(member_index, _, _, _) in &staged {
             self.files[member_index].reopen(dir, original_len(member_index))?;
         }
-        for (member_index, _, output) in staged {
+        for (member_index, _, path, _) in staged {
             let member = &self.files[member_index];
             member.reopen(dir, original_len(member_index))?;
-            output
-                .persist(dir.join(&member.name))
-                .map_err(|e| e.error)?;
+            path.persist(dir.join(&member.name)).map_err(|e| e.error)?;
         }
         Ok(())
     }
@@ -1061,6 +1098,48 @@ mod tests {
         symlink(&target, &link)?;
         assert!(run(dir, &args("repair")).is_err());
         assert_eq!(fs::read(target)?, &ORIGINAL[..8]);
+        Ok(())
+    }
+
+    #[test]
+    fn repair_stages_256_members_without_holding_all_fds_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut files = Vec::with_capacity(MAX_STAGED_FILES);
+        let mut expected = Vec::with_capacity(MAX_STAGED_FILES);
+        for i in 0..MAX_STAGED_FILES {
+            let name = format!("m{i:03}.bin");
+            let data = format!("payload-{i:03}").into_bytes();
+            let check = SliceHasher::checksum(&data, 16);
+            files.push(Member {
+                name,
+                size: data.len() as u64,
+                hash: md5(&data),
+                prefix: md5(&data),
+                checks: vec![check],
+            });
+            expected.push(data);
+        }
+        // Swap each pair so all 256 members require staged reconstruction without recovery rows.
+        for i in (0..MAX_STAGED_FILES).step_by(2) {
+            fs::write(root.join(&files[i].name), &expected[i + 1])?;
+            fs::write(root.join(&files[i + 1].name), &expected[i])?;
+        }
+        let set = Set {
+            id: [0; 16],
+            files,
+            slice: 16,
+            count: MAX_STAGED_FILES,
+            rows: BTreeMap::new(),
+        };
+        let mut block = [0u8; 16];
+        let plan = set.plan(root, &mut block)?;
+        assert!(plan.missing.is_empty());
+        assert_eq!(plan.changes.len(), MAX_STAGED_FILES);
+        set.repair(root, &plan, &[], &mut block)?;
+        for (i, member) in set.files.iter().enumerate() {
+            assert_eq!(fs::read(root.join(&member.name))?, expected[i]);
+        }
         Ok(())
     }
 

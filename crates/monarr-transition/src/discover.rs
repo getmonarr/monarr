@@ -17,14 +17,42 @@ use tokio::task::JoinSet;
 use walkdir::WalkDir;
 
 const MAX_DOCKER_HTTP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DISCOVERY_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PARALLEL_PROBES: usize = 16;
 const DOCKER_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn is_valid_docker_cid(cid: &str) -> bool {
+    (1..=64).contains(&cid.len()) && cid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_proc_bounded(path: &str, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = String::new();
+    let n = file
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_string(&mut buf)
+        .ok()?;
+    (n <= max_bytes).then_some(buf)
+}
+
+fn mount_config_priority(dst_low: &str) -> Option<u8> {
+    match dst_low {
+        "/config" | "/etc/jellyfin" | "/var/lib/plexmediaserver" | "/root/.config/autobrr" => {
+            Some(0)
+        }
+        "/app/config" => Some(1),
+        "/data" => Some(2),
+        _ => None,
+    }
+}
 
 /// Detect whether Monarr is executing inside a Linux container (Docker/Podman/containerd/LXC).
 pub fn is_running_in_container() -> bool {
     if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
         return true;
     }
-    if let Ok(cgroup) = std::fs::read_to_string("/proc/1/cgroup") {
+    if let Some(cgroup) = read_proc_bounded("/proc/1/cgroup", 64 * 1024) {
         let low = cgroup.to_ascii_lowercase();
         if low.contains("docker")
             || low.contains("containerd")
@@ -39,7 +67,7 @@ pub fn is_running_in_container() -> bool {
 }
 
 fn detect_container_default_gateway() -> Option<String> {
-    let raw = std::fs::read_to_string("/proc/net/route").ok()?;
+    let raw = read_proc_bounded("/proc/net/route", 64 * 1024)?;
     parse_proc_net_route_gateway(&raw)
 }
 
@@ -256,14 +284,16 @@ fn build_remote_app(remote: &ManualRemoteApp) -> DiscoveredApp {
         .trim_end_matches('/')
         .to_string();
     match validate_probe_url(&scrubbed) {
-        Ok(parsed) => {
+        Ok(mut parsed) => {
             app.port = parsed.port_or_known_default();
-            let path = parsed.path().trim_end_matches('/');
+            let path = parsed.path().trim_end_matches('/').to_string();
             if !path.is_empty() && path != "/" {
-                app.url_base = Some(path.to_string());
+                app.url_base = Some(path);
+                parsed.set_path("");
             }
-            app.url = Some(scrubbed.clone());
-            append_unique_url(&mut app.candidate_urls, scrubbed);
+            let origin = parsed.as_str().trim_end_matches('/').to_string();
+            app.url = Some(origin.clone());
+            append_unique_url(&mut app.candidate_urls, origin);
         }
         Err(reason) => {
             app.notes
@@ -427,6 +457,9 @@ async fn discover_docker_http(
         let Some(cid) = c.get("Id").and_then(Value::as_str) else {
             continue;
         };
+        if !is_valid_docker_cid(cid) {
+            continue;
+        }
         let detail = client
             .get(format!("{base}/containers/{cid}/json"))
             .timeout(DOCKER_TIMEOUT)
@@ -468,6 +501,9 @@ async fn discover_docker_unix(
         let Some(cid) = c.get("Id").and_then(Value::as_str) else {
             continue;
         };
+        if !is_valid_docker_cid(cid) {
+            continue;
+        }
         let inspect = docker_unix_get_json(sock_path, &format!("/containers/{cid}/json"))
             .await
             .ok();
@@ -492,26 +528,36 @@ async fn discover_docker_unix(
 
 #[cfg(unix)]
 async fn docker_unix_get_json(sock_path: &Path, path: &str) -> Result<Value> {
-    let mut stream =
-        tokio::time::timeout(DOCKER_TIMEOUT, tokio::net::UnixStream::connect(sock_path))
-            .await
-            .map_err(|_| {
-                MonarrError::Network(format!(
-                    "docker socket '{}' connect timeout",
-                    sock_path.display()
-                ))
-            })?
-            .map_err(|e| {
-                MonarrError::Network(format!(
-                    "docker socket '{}' connect failed: {e}",
-                    sock_path.display()
-                ))
-            })?;
+    if !path.starts_with('/')
+        || path.contains("..")
+        || path
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b == b'\r' || b == b'\n')
+    {
+        return Err(MonarrError::Policy(
+            "rejected invalid docker socket request path".to_string(),
+        ));
+    }
+    let deadline = tokio::time::Instant::now() + DOCKER_TIMEOUT;
+    let mut stream = tokio::time::timeout_at(deadline, tokio::net::UnixStream::connect(sock_path))
+        .await
+        .map_err(|_| {
+            MonarrError::Network(format!(
+                "docker socket '{}' connect timeout",
+                sock_path.display()
+            ))
+        })?
+        .map_err(|e| {
+            MonarrError::Network(format!(
+                "docker socket '{}' connect failed: {e}",
+                sock_path.display()
+            ))
+        })?;
 
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
-    tokio::time::timeout(DOCKER_TIMEOUT, stream.write_all(req.as_bytes()))
+    tokio::time::timeout_at(deadline, stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| MonarrError::Network("docker socket write timeout".into()))?
         .map_err(|e| MonarrError::Network(format!("docker socket write failed: {e}")))?;
@@ -519,7 +565,7 @@ async fn docker_unix_get_json(sock_path: &Path, path: &str) -> Result<Value> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
-        let n = tokio::time::timeout(DOCKER_TIMEOUT, stream.read(&mut buf))
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
             .await
             .map_err(|_| MonarrError::Network("docker socket read timeout".into()))?
             .map_err(|e| MonarrError::Network(format!("docker socket read failed: {e}")))?;
@@ -958,6 +1004,7 @@ fn parse_docker_container_with_env(
         .or_else(|| summary.get("Mounts"))
         .and_then(Value::as_array);
     if let Some(mounts) = mounts_val {
+        let mut best_cfg: Option<(u8, PathBuf)> = None;
         for m in mounts {
             let Some(src) = m.get("Source").and_then(Value::as_str) else {
                 continue;
@@ -969,21 +1016,19 @@ fn parse_docker_container_with_env(
             let host_path = PathBuf::from(src);
             let container_path = PathBuf::from(dst);
             let dst_low = dst.to_ascii_lowercase();
-            if app.config_dir.is_none()
-                && (dst_low == "/config"
-                    || dst_low == "/data"
-                    || dst_low == "/app/config"
-                    || dst_low == "/etc/jellyfin"
-                    || dst_low == "/var/lib/plexmediaserver"
-                    || dst_low == "/root/.config/autobrr")
-            {
-                app.config_dir = Some(host_path.clone());
+            if let Some(prio) = mount_config_priority(&dst_low) {
+                if best_cfg.as_ref().is_none_or(|(cur, _)| prio < *cur) {
+                    best_cfg = Some((prio, host_path.clone()));
+                }
             }
             app.mounts.push(MountMapping {
                 host_path,
                 container_path,
                 read_only: !rw,
             });
+        }
+        if app.config_dir.is_none() {
+            app.config_dir = best_cfg.map(|(_, p)| p);
         }
     }
 
@@ -1014,7 +1059,7 @@ fn discover_compose_and_unraid_with_env(
 
     for root in roots {
         for entry in WalkDir::new(root)
-            .max_depth(4)
+            .max_depth(5)
             .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok())
@@ -1053,7 +1098,7 @@ fn load_sibling_dotenv(compose_path: &Path) -> HashMap<String, String> {
         return map;
     };
     let env_path = dir.join(".env");
-    let Ok(raw) = std::fs::read_to_string(env_path) else {
+    let Ok(raw) = crate::harvesters::read_file_bounded_no_symlink(&env_path, 256 * 1024) else {
         return map;
     };
     for line in raw.lines() {
@@ -1079,8 +1124,11 @@ fn substitute_env(input: &str, env_map: &HashMap<String, String>) -> String {
         if let Some(v) = env_map.get(key) {
             return v.clone();
         }
-        if let Ok(v) = std::env::var(key) {
-            return v;
+        // Never leak daemon process secrets (MONARR_VAULT_KEY, MONARR_AUTH_TOKEN, etc.)
+        if matches!(key, "PUID" | "PGID" | "TZ") {
+            if let Ok(v) = std::env::var(key) {
+                return v;
+            }
         }
         caps.get(2)
             .map(|m| m.as_str().to_string())
@@ -1107,7 +1155,7 @@ fn parse_compose_file_with_env(
     default_gw: Option<&str>,
     preserved: &mut Vec<PreservedDownloadClient>,
 ) -> Result<Vec<DiscoveredApp>> {
-    let raw = std::fs::read_to_string(path)?;
+    let raw = crate::harvesters::read_file_bounded_no_symlink(path, MAX_DISCOVERY_CONFIG_BYTES)?;
     let env_map = load_sibling_dotenv(path);
     let compose_dir = path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -1329,13 +1377,17 @@ fn parse_compose_file_with_env(
         app.url = candidate_urls.first().cloned();
         app.candidate_urls = candidate_urls;
 
+        let mut best_cfg: Option<(u8, PathBuf)> = None;
         for m in &svc.volumes {
             let dst_low = m.container_path.to_string_lossy().to_ascii_lowercase();
-            if app.config_dir.is_none()
-                && (dst_low == "/config" || dst_low == "/data" || dst_low == "/app/config")
-            {
-                app.config_dir = Some(m.host_path.clone());
+            if let Some(prio) = mount_config_priority(&dst_low) {
+                if best_cfg.as_ref().is_none_or(|(cur, _)| prio < *cur) {
+                    best_cfg = Some((prio, m.host_path.clone()));
+                }
             }
+        }
+        if app.config_dir.is_none() {
+            app.config_dir = best_cfg.map(|(_, p)| p);
         }
         app.mounts = svc.volumes;
         out.push(app);
@@ -1416,7 +1468,8 @@ fn parse_unraid_with_inventory(
     path: &Path,
     preserved: &mut Vec<PreservedDownloadClient>,
 ) -> Option<DiscoveredApp> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    let raw =
+        crate::harvesters::read_file_bounded_no_symlink(path, MAX_DISCOVERY_CONFIG_BYTES).ok()?;
     let name = extract_xml_tag(&raw, "Name").unwrap_or_default();
     let repo = extract_xml_tag(&raw, "Repository").unwrap_or_default();
     if let Some(source) = crate::client_inventory::deployment(
@@ -1456,11 +1509,60 @@ fn parse_unraid_with_inventory(
     let mut active_mode = String::new();
     let mut active_default = String::new();
     let mut in_config = false;
+    let mut saw_text = false;
+    let apply_config = |app: &mut DiscoveredApp,
+                        active_type: &str,
+                        active_target: &str,
+                        active_mode: &str,
+                        val: &str| {
+        if active_type.eq_ignore_ascii_case("Port") && app.port.is_none() {
+            if let Ok(p) = val.parse::<u16>() {
+                app.port = Some(p);
+                app.url = Some(format!("http://127.0.0.1:{p}"));
+            }
+        } else if active_type.eq_ignore_ascii_case("Path")
+            && !val.is_empty()
+            && !active_target.is_empty()
+        {
+            let host_path = PathBuf::from(val);
+            let container_path = PathBuf::from(active_target);
+            if app.config_dir.is_none() && active_target.eq_ignore_ascii_case("/config") {
+                app.config_dir = Some(host_path.clone());
+            }
+            app.mounts.push(MountMapping {
+                host_path,
+                container_path,
+                read_only: active_mode.eq_ignore_ascii_case("ro"),
+            });
+        }
+    };
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(quick_xml::events::Event::Empty(e)) if e.name().as_ref() == b"Config" => {
+                let mut typ = String::new();
+                let mut target = String::new();
+                let mut mode = String::new();
+                let mut default = String::new();
+                for attr in e.attributes().flatten() {
+                    let k = String::from_utf8_lossy(attr.key.as_ref()).to_string();
+                    let v = String::from_utf8_lossy(&attr.value).to_string();
+                    match k.as_str() {
+                        "Type" => typ = v,
+                        "Target" => target = v,
+                        "Mode" => mode = v,
+                        "Default" => default = v,
+                        _ => {}
+                    }
+                }
+                let val = default.trim();
+                if !val.is_empty() {
+                    apply_config(&mut app, &typ, &target, &mode, val);
+                }
+            }
             Ok(quick_xml::events::Event::Start(e)) if e.name().as_ref() == b"Config" => {
                 in_config = true;
+                saw_text = false;
                 active_type.clear();
                 active_target.clear();
                 active_mode.clear();
@@ -1478,6 +1580,7 @@ fn parse_unraid_with_inventory(
                 }
             }
             Ok(quick_xml::events::Event::Text(t)) if in_config => {
+                saw_text = true;
                 let text = t
                     .decode()
                     .map(|s| s.into_owned())
@@ -1487,28 +1590,15 @@ fn parse_unraid_with_inventory(
                 } else {
                     text.trim().to_string()
                 };
-                if active_type.eq_ignore_ascii_case("Port") && app.port.is_none() {
-                    if let Ok(p) = val.parse::<u16>() {
-                        app.port = Some(p);
-                        app.url = Some(format!("http://127.0.0.1:{p}"));
-                    }
-                } else if active_type.eq_ignore_ascii_case("Path")
-                    && !val.is_empty()
-                    && !active_target.is_empty()
-                {
-                    let host_path = PathBuf::from(&val);
-                    let container_path = PathBuf::from(&active_target);
-                    if app.config_dir.is_none() && active_target.eq_ignore_ascii_case("/config") {
-                        app.config_dir = Some(host_path.clone());
-                    }
-                    app.mounts.push(MountMapping {
-                        host_path,
-                        container_path,
-                        read_only: active_mode.eq_ignore_ascii_case("ro"),
-                    });
-                }
+                apply_config(&mut app, &active_type, &active_target, &active_mode, &val);
             }
             Ok(quick_xml::events::Event::End(e)) if e.name().as_ref() == b"Config" => {
+                if in_config && !saw_text {
+                    let val = active_default.trim();
+                    if !val.is_empty() {
+                        apply_config(&mut app, &active_type, &active_target, &active_mode, val);
+                    }
+                }
                 in_config = false;
             }
             Ok(quick_xml::events::Event::Eof) | Err(_) => break,
@@ -1558,7 +1648,9 @@ fn derive_fs_instance_hint(
     let mut xml_name: Option<String> = None;
     let mut xml_port: Option<u16> = None;
     if config_file.file_name().is_some_and(|n| n == "config.xml") {
-        if let Ok(raw) = std::fs::read_to_string(config_file) {
+        if let Ok(raw) =
+            crate::harvesters::read_file_bounded_no_symlink(config_file, MAX_DISCOVERY_CONFIG_BYTES)
+        {
             xml_name = extract_xml_tag(&raw, "InstanceName")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
@@ -1611,7 +1703,7 @@ pub(crate) fn discover_local_filesystem(
 
     for root in roots {
         for entry in WalkDir::new(root)
-            .max_depth(4)
+            .max_depth(5)
             .follow_links(false)
             .into_iter()
             .filter_map(|e| e.ok())
@@ -1724,7 +1816,9 @@ fn detect_servarr_dir(config_xml: &Path, dir: &Path) -> Option<(UpstreamAppKind,
             return Some((kind, dir.to_path_buf()));
         }
     }
-    if let Ok(raw) = std::fs::read_to_string(config_xml) {
+    if let Ok(raw) =
+        crate::harvesters::read_file_bounded_no_symlink(config_xml, MAX_DISCOVERY_CONFIG_BYTES)
+    {
         if let Some(inst) = extract_xml_tag(&raw, "InstanceName") {
             if let Some(kind) = infer_app_kind(&inst) {
                 return Some((kind, dir.to_path_buf()));
@@ -1753,7 +1847,9 @@ fn detect_servarr_dir(config_xml: &Path, dir: &Path) -> Option<(UpstreamAppKind,
 
 fn detect_settings_json_app(path: &Path, dir: &Path) -> Option<(UpstreamAppKind, PathBuf)> {
     let dir_low = dir.to_string_lossy().to_ascii_lowercase();
-    if let Ok(raw) = std::fs::read_to_string(path) {
+    if let Ok(raw) =
+        crate::harvesters::read_file_bounded_no_symlink(path, MAX_DISCOVERY_CONFIG_BYTES)
+    {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if v.get("rpc-port").is_some() || v.get("download-dir").is_some() {
                 return Some((UpstreamAppKind::Transmission, dir.to_path_buf()));
@@ -1952,7 +2048,7 @@ fn merge_discovered_apps(raw: Vec<DiscoveredApp>) -> Vec<DiscoveredApp> {
     merged
 }
 
-fn is_retired_probe_kind(kind: UpstreamAppKind) -> bool {
+pub(crate) fn is_retired_probe_kind(kind: UpstreamAppKind) -> bool {
     matches!(
         kind,
         UpstreamAppKind::Sabnzbd
@@ -1981,7 +2077,7 @@ fn default_port_probe_targets(apps: &[DiscoveredApp]) -> Vec<(UpstreamAppKind, u
 }
 
 async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
-    let client = HttpClientPool::shared().no_redirect_lan_safe();
+    let client = HttpClientPool::shared().no_redirect_lan_safe().clone();
     let in_container = is_running_in_container();
     let default_gw = if in_container {
         detect_container_default_gateway()
@@ -1989,10 +2085,11 @@ async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
         None
     };
 
-    for app in apps.iter_mut() {
-        if is_retired_probe_kind(app.kind) {
-            continue;
-        }
+    let mut tasks: JoinSet<(usize, Vec<String>, Option<String>)> = JoinSet::new();
+    let mut results: Vec<(usize, Vec<String>, Option<String>)> = Vec::new();
+    let spawn_one = |set: &mut JoinSet<(usize, Vec<String>, Option<String>)>,
+                     idx: usize,
+                     app: &DiscoveredApp| {
         let mut bases: Vec<String> = Vec::new();
         if let Some(ref u) = app.url {
             append_unique_url(&mut bases, u.clone());
@@ -2015,32 +2112,57 @@ async fn probe_existing_apps(apps: &mut [DiscoveredApp]) {
                 append_unique_url(&mut bases, format!("http://127.0.0.1:{port}"));
             }
         }
-
-        for base in &bases {
-            let probe_url = format!(
-                "{}{}{}",
-                base.trim_end_matches('/'),
-                app.url_base.as_deref().unwrap_or(""),
-                app.kind.ping_path()
-            );
-            if validate_probe_url(&probe_url).is_err() {
-                continue;
-            }
-            if let Ok(resp) = client
-                .get(&probe_url)
-                .timeout(Duration::from_millis(1200))
-                .send()
-                .await
-            {
-                let code = resp.status().as_u16();
-                if code < 500 {
-                    app.reachable = true;
-                    app.url = Some(base.clone());
-                    break;
+        let client = client.clone();
+        let url_base = app.url_base.clone();
+        let ping_path = app.kind.ping_path();
+        set.spawn(async move {
+            let mut matched = None;
+            for base in &bases {
+                let effective = crate::eligibility::join_url_base(base, url_base.as_deref());
+                let probe_url = format!("{effective}{ping_path}");
+                if validate_probe_url(&probe_url).is_err() {
+                    continue;
+                }
+                if let Ok(resp) = client
+                    .get(&probe_url)
+                    .timeout(Duration::from_millis(1200))
+                    .send()
+                    .await
+                {
+                    let code = resp.status().as_u16();
+                    if (200..300).contains(&code) || code == 401 || code == 403 {
+                        matched = Some(base.clone());
+                        break;
+                    }
                 }
             }
+            (idx, bases, matched)
+        });
+    };
+
+    for (idx, app) in apps.iter().enumerate() {
+        if is_retired_probe_kind(app.kind) {
+            continue;
         }
-        app.candidate_urls = bases;
+        if tasks.len() >= MAX_PARALLEL_PROBES {
+            if let Some(Ok(done)) = tasks.join_next().await {
+                results.push(done);
+            }
+        }
+        spawn_one(&mut tasks, idx, app);
+    }
+
+    while let Some(res) = tasks.join_next().await {
+        if let Ok(done) = res {
+            results.push(done);
+        }
+    }
+    for (done_idx, bases, matched) in results {
+        if let Some(base) = matched {
+            apps[done_idx].reachable = true;
+            apps[done_idx].url = Some(base);
+        }
+        apps[done_idx].candidate_urls = bases;
     }
 }
 
@@ -2076,8 +2198,31 @@ async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
                     .send()
                     .await
                 {
-                    if resp.status().as_u16() < 500 {
-                        return Some((kind, port, base));
+                    let status = resp.status();
+                    if status.is_success() {
+                        // Guard against self-discovering Monarr (which defaults to Readarr's :8787).
+                        let is_monarr = resp
+                            .headers()
+                            .keys()
+                            .any(|k| k.as_str().to_ascii_lowercase().starts_with("x-monarr"));
+                        if !is_monarr {
+                            let body_ok = if kind == UpstreamAppKind::Readarr {
+                                read_bounded_json::<Value>(resp, 64 * 1024)
+                                    .await
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("status")
+                                            .and_then(Value::as_str)
+                                            .map(|s| s.eq_ignore_ascii_case("ok"))
+                                    })
+                                    .unwrap_or(false)
+                            } else {
+                                true
+                            };
+                            if body_ok {
+                                return Some((kind, port, base));
+                            }
+                        }
                     }
                 }
             }
@@ -2087,8 +2232,9 @@ async fn probe_apps_and_localhost(apps: &mut Vec<DiscoveredApp>) {
 
     while let Some(res) = set.join_next().await {
         if let Ok(Some((kind, port, base))) = res {
+            let unique_id = ensure_unique_app_id(apps, kind.as_str(), Some(port));
             let mut app = new_app_skeleton(
-                kind.as_str().to_string(),
+                unique_id,
                 kind,
                 kind.display_name().to_string(),
                 DiscoverySource::LocalPortProbe,
@@ -2524,5 +2670,68 @@ mod tests {
             UpstreamAppKind::Prowlarr,
             UpstreamAppKind::Prowlarr.default_port()
         )));
+    }
+
+    #[test]
+    fn wave_a_discover_cid_env_mount_priority_url_base_and_unraid_default() {
+        // CDS-08: strict hex CID validation
+        assert!(is_valid_docker_cid("deadbeef01234567"));
+        assert!(!is_valid_docker_cid(""));
+        assert!(!is_valid_docker_cid("abc\r\nX-Injected: 1"));
+        assert!(!is_valid_docker_cid("../containers"));
+
+        // CDS-15: substitute_env must never leak daemon secrets like MONARR_VAULT_KEY
+        std::env::set_var("MONARR_VAULT_KEY", "SUPER_SECRET_SENTINEL");
+        let expanded = substitute_env("sonarr-${MONARR_VAULT_KEY:-fallback}", &HashMap::new());
+        assert_eq!(expanded, "sonarr-fallback");
+        assert!(!expanded.contains("SUPER_SECRET_SENTINEL"));
+
+        // CDS-47: build_remote_app splits origin and url_base without double concatenation
+        let remote = build_remote_app(&ManualRemoteApp {
+            kind: UpstreamAppKind::Prowlarr,
+            url: "http://prowlarr.local:9696/prowlarr".into(),
+            name: None,
+            config_dir: None,
+        });
+        assert_eq!(remote.url.as_deref(), Some("http://prowlarr.local:9696"));
+        assert_eq!(remote.url_base.as_deref(), Some("/prowlarr"));
+        assert_eq!(
+            crate::eligibility::join_url_base(
+                "http://prowlarr.local:9696/prowlarr",
+                remote.url_base.as_deref()
+            ),
+            "http://prowlarr.local:9696/prowlarr"
+        );
+
+        // CDS-56: /config beats /data even when /data is listed first
+        let summary =
+            json!({"Id": "0123456789abcdef", "Names": ["/sonarr"], "Image": "linuxserver/sonarr"});
+        let inspect = json!({
+            "Mounts": [
+                {"Source": "/mnt/media", "Destination": "/data", "RW": true},
+                {"Source": "/mnt/appdata/sonarr", "Destination": "/config", "RW": true}
+            ]
+        });
+        let app =
+            parse_docker_container_with_env(&summary, Some(&inspect), false, None, &mut Vec::new())
+                .expect("sonarr discovered");
+        assert_eq!(app.config_dir, Some(PathBuf::from("/mnt/appdata/sonarr")));
+
+        // CDS-94: Unraid self-closing & empty <Config Default="..."> fallback
+        let tmp = tempfile::tempdir().unwrap();
+        let xml_path = tmp.path().join("my-prowlarr.xml");
+        std::fs::write(
+            &xml_path,
+            "<Container><Name>Prowlarr</Name><Repository>lscr.io/linuxserver/prowlarr</Repository>\
+             <Config Type=\"Port\" Target=\"9696\" Default=\"9696\" />\
+             <Config Type=\"Path\" Target=\"/config\" Default=\"/mnt/user/appdata/prowlarr\"></Config></Container>",
+        )
+        .unwrap();
+        let unraid = parse_unraid_template(&xml_path).expect("unraid parsed");
+        assert_eq!(unraid.port, Some(9696));
+        assert_eq!(
+            unraid.config_dir,
+            Some(PathBuf::from("/mnt/user/appdata/prowlarr"))
+        );
     }
 }

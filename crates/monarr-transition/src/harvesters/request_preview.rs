@@ -106,7 +106,7 @@ fn build_request_preview(
 ) -> (HarvestedRequestPreview, Option<String>) {
     if !matches!(
         app.kind,
-        UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr
+        UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr | UpstreamAppKind::Seerr
     ) {
         return (unavailable_preview(app), None);
     }
@@ -635,7 +635,19 @@ fn read_preview_tables(
             {
                 requests[req_idx].seasons.push(season);
             } else {
-                unmapped_seasons.push(season);
+                // Only classify as unmapped if the parent request truly does not exist in SQL
+                // (never misclassify valid seasons of requests beyond the 5k preview cap).
+                let parent_exists = season.source_request_id.is_some_and(|rid| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM media_request WHERE id = ?1)",
+                        [rid],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .unwrap_or(false)
+                });
+                if !parent_exists {
+                    unmapped_seasons.push(season);
+                }
             }
         }
     }
@@ -734,10 +746,10 @@ fn media_kind_as_str(kind: RequestMediaKind) -> &'static str {
 fn validate_preview_for_staging(preview: &HarvestedRequestPreview) -> Result<()> {
     if !matches!(
         preview.source_product,
-        UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr
+        UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr | UpstreamAppKind::Seerr
     ) {
         return Err(MonarrError::Parse(format!(
-            "unsupported request preview source product '{}'; only Overseerr and Jellyseerr are supported",
+            "unsupported request preview source product '{}'; only Overseerr, Jellyseerr, and Seerr are supported",
             preview.source_product.as_str()
         )));
     }
@@ -1543,6 +1555,71 @@ pub fn stage_request_preview_to_conn(
         )?;
     }
 
+    if !preview.truncated {
+        let keep_users: std::collections::BTreeSet<i64> =
+            preview.users.iter().map(|u| u.source_user_id).collect();
+        let keep_reqs: std::collections::BTreeSet<i64> = preview
+            .requests
+            .iter()
+            .map(|r| r.source_request_id)
+            .collect();
+        let keep_seasons: std::collections::BTreeSet<i64> = preview
+            .requests
+            .iter()
+            .flat_map(|r| r.seasons.iter().map(|s| s.source_season_id))
+            .chain(preview.unmapped_seasons.iter().map(|s| s.source_season_id))
+            .collect();
+
+        let existing_seasons: Vec<i64> = tx
+            .prepare("SELECT source_season_id FROM request_staging_seasons WHERE source_product = ?1 AND source_app_id = ?2")
+            .map_err(|e| db_err("list staged seasons", e))?
+            .query_map(params![product, app_id], |r| r.get(0))
+            .map_err(|e| db_err("query staged seasons", e))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| db_err("read staged seasons", e))?;
+        for sid in existing_seasons {
+            if !keep_seasons.contains(&sid) {
+                tx.execute(
+                    "DELETE FROM request_staging_seasons WHERE source_product = ?1 AND source_app_id = ?2 AND source_season_id = ?3",
+                    params![product, app_id, sid],
+                )
+                .map_err(|e| db_err("prune stale season", e))?;
+            }
+        }
+        let existing_reqs: Vec<i64> = tx
+            .prepare("SELECT source_request_id FROM request_staging_requests WHERE source_product = ?1 AND source_app_id = ?2")
+            .map_err(|e| db_err("list staged requests", e))?
+            .query_map(params![product, app_id], |r| r.get(0))
+            .map_err(|e| db_err("query staged requests", e))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| db_err("read staged requests", e))?;
+        for rid in existing_reqs {
+            if !keep_reqs.contains(&rid) {
+                tx.execute(
+                    "DELETE FROM request_staging_requests WHERE source_product = ?1 AND source_app_id = ?2 AND source_request_id = ?3",
+                    params![product, app_id, rid],
+                )
+                .map_err(|e| db_err("prune stale request", e))?;
+            }
+        }
+        let existing_users: Vec<i64> = tx
+            .prepare("SELECT source_user_id FROM request_staging_users WHERE source_product = ?1 AND source_app_id = ?2")
+            .map_err(|e| db_err("list staged users", e))?
+            .query_map(params![product, app_id], |r| r.get(0))
+            .map_err(|e| db_err("query staged users", e))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| db_err("read staged users", e))?;
+        for uid in existing_users {
+            if !keep_users.contains(&uid) {
+                tx.execute(
+                    "DELETE FROM request_staging_users WHERE source_product = ?1 AND source_app_id = ?2 AND source_user_id = ?3",
+                    params![product, app_id, uid],
+                )
+                .map_err(|e| db_err("prune stale user", e))?;
+            }
+        }
+    }
+
     tx.commit().map_err(|e| db_err("commit transaction", e))?;
 
     let totals = read_staged_request_totals(staging_conn, preview.source_product, app_id)?;
@@ -1577,6 +1654,8 @@ pub fn stage_request_preview_to_path(
     validate_preview_for_staging(preview)?;
     ensure_disposable_staging_path_safe(staging_db_path)?;
     let mut conn = Connection::open(staging_db_path).map_err(|e| db_err("open file", e))?;
+    conn.execute_batch("PRAGMA trusted_schema = OFF;")
+        .map_err(|e| db_err("trusted_schema", e))?;
     stage_request_preview_to_conn(&mut conn, preview)
 }
 
@@ -1588,7 +1667,7 @@ pub fn read_staged_request_totals(
 ) -> Result<RequestStagingTotals> {
     if !matches!(
         source_product,
-        UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr
+        UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr | UpstreamAppKind::Seerr
     ) {
         return Err(MonarrError::Parse(format!(
             "unsupported staged request source product '{}'",
@@ -1825,7 +1904,7 @@ mod tests {
             ),
         );
 
-        // Distinct Seerr instance: must NOT produce a request_preview, and pending count must only count status=1
+        // Distinct Seerr instance: produces its own read-only request_preview (CDS-61), and pending count only counts status=1
         write_db(
             &seerr_dir,
             &format!(
@@ -1862,7 +1941,7 @@ mod tests {
             apps1.iter().map(|a| &a.metadata).collect::<Vec<_>>(),
             apps2.iter().map(|a| &a.metadata).collect::<Vec<_>>()
         );
-        assert_eq!(out1.ecosystem.request_previews.len(), 2);
+        assert_eq!(out1.ecosystem.request_previews.len(), 3);
 
         // db_requests_count preserves total, seerr_pending_requests counts only status=1 (1 + 0 + 1 = 2)
         assert_eq!(apps1[0].metadata["db_requests_count"], 3);
@@ -1872,16 +1951,22 @@ mod tests {
 
         let os = &out1.ecosystem.request_previews[0];
         let js = &out1.ecosystem.request_previews[1];
+        let sr = &out1.ecosystem.request_previews[2];
         assert_eq!(os.source_product, UpstreamAppKind::Overseerr);
         assert_eq!(os.source_app_id, "overseerr-main");
         assert_eq!(js.source_product, UpstreamAppKind::Jellyseerr);
         assert_eq!(js.source_app_id, "jellyseerr-main");
+        assert_eq!(sr.source_product, UpstreamAppKind::Seerr);
+        assert_eq!(sr.source_app_id, "seerr-main");
         assert!(os.read_only && !os.auto_apply);
         assert!(js.read_only && !js.auto_apply);
+        assert!(sr.read_only && !sr.auto_apply);
 
-        // Qualified IDs never collide across Overseerr and Jellyseerr
+        // Qualified IDs never collide across Overseerr, Jellyseerr, and Seerr
         assert_ne!(os.users[0].qualified_id, js.users[0].qualified_id);
         assert_ne!(os.requests[0].qualified_id, js.requests[0].qualified_id);
+        assert_ne!(os.requests[0].qualified_id, sr.requests[0].qualified_id);
+        assert_ne!(js.requests[0].qualified_id, sr.requests[0].qualified_id);
 
         // No-access user preserved with quota windows and zero granted permissions
         assert!(os.users[0].has_no_access);
@@ -2249,12 +2334,22 @@ mod tests {
                 .is_err()
         );
 
+        // CDS-61: Seerr is now supported; unsupported products (e.g. Tautulli) still fail closed.
         let mut seerr_preview = unavailable.clone();
         seerr_preview.source_product = UpstreamAppKind::Seerr;
         seerr_preview.status = RequestPreviewStatus::Ready;
         assert!(crate::harvesters::stage_request_preview_to_conn(
             &mut staging_conn,
             &seerr_preview
+        )
+        .is_ok());
+
+        let mut unsupported_preview = unavailable.clone();
+        unsupported_preview.source_product = UpstreamAppKind::Tautulli;
+        unsupported_preview.status = RequestPreviewStatus::Ready;
+        assert!(crate::harvesters::stage_request_preview_to_conn(
+            &mut staging_conn,
+            &unsupported_preview
         )
         .is_err());
 

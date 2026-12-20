@@ -457,6 +457,7 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
         ("movies", &report.resolved_movie_roots),
         ("music", &report.resolved_music_roots),
         ("books", &report.resolved_book_roots),
+        ("comics", &report.resolved_comic_roots),
     ];
     for (domain, lib_roots) in domain_pairs {
         for lib_root in *lib_roots {
@@ -582,6 +583,7 @@ pub fn analyze_topology(discovery: &DiscoveryReport) -> TopologyReport {
         .chain(report.resolved_movie_roots.iter())
         .chain(report.resolved_music_roots.iter())
         .chain(report.resolved_book_roots.iter())
+        .chain(report.resolved_comic_roots.iter())
         .chain(report.resolved_download_roots.iter())
     {
         if seen_host_mounts.insert(root.clone()) {
@@ -735,19 +737,8 @@ pub fn translate_container_path(
     translate_with_mounts_only(&candidate, mounts).unwrap_or(candidate)
 }
 
-fn nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut cur = Some(path);
-    while let Some(p) = cur {
-        if p.exists() {
-            return Some(p.to_path_buf());
-        }
-        cur = p.parent();
-    }
-    None
-}
-
 fn check_hardlink_pair(domain: &str, dl: &Path, lib: &Path) -> HardlinkCheck {
-    let Some(dl_existing) = nearest_existing_ancestor(dl) else {
+    if !dl.exists() {
         return HardlinkCheck {
             domain: domain.to_string(),
             download_path: dl.to_path_buf(),
@@ -760,8 +751,8 @@ fn check_hardlink_pair(domain: &str, dl: &Path, lib: &Path) -> HardlinkCheck {
                 dl.display()
             )),
         };
-    };
-    let Some(lib_existing) = nearest_existing_ancestor(lib) else {
+    }
+    if !lib.exists() {
         return HardlinkCheck {
             domain: domain.to_string(),
             download_path: dl.to_path_buf(),
@@ -774,16 +765,12 @@ fn check_hardlink_pair(domain: &str, dl: &Path, lib: &Path) -> HardlinkCheck {
                 lib.display()
             )),
         };
-    };
+    }
 
-    let dl_dev = StorageEngine::inspect_file(&dl_existing)
-        .ok()
-        .map(|f| f.dev);
-    let lib_dev = StorageEngine::inspect_file(&lib_existing)
-        .ok()
-        .map(|f| f.dev);
+    let dl_dev = StorageEngine::inspect_file(dl).ok().map(|f| f.dev);
+    let lib_dev = StorageEngine::inspect_file(lib).ok().map(|f| f.dev);
 
-    match StorageEngine::same_filesystem(&dl_existing, &lib_existing) {
+    match StorageEngine::same_filesystem(dl, lib) {
         Ok(true) => HardlinkCheck {
             domain: domain.to_string(),
             download_path: dl.to_path_buf(),
@@ -1445,5 +1432,15 @@ mod tests {
             &mapping("qbittorrent", "qbittorrent"),
             &apps
         ));
+    }
+
+    #[test]
+    fn wave_a_check_hardlink_pair_reports_path_unreachable_for_missing_paths() {
+        let check = check_hardlink_pair(
+            "tv",
+            Path::new("/definitely/missing/downloads/a"),
+            Path::new("/definitely/missing/library/tv"),
+        );
+        assert_eq!(check.status, HardlinkStatus::PathUnreachable);
     }
 }

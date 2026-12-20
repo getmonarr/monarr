@@ -275,6 +275,12 @@ pub async fn apply_lidarr_shadow_projection(
     dry_run: bool,
 ) -> Result<LidarrShadowImportOutcome> {
     validate_detached_source_instance(projection.source_instance.trim())?;
+    if projection.schema != LIDARR_SHADOW_SCHEMA {
+        return Err(MonarrError::Policy(format!(
+            "unsupported lidarr shadow projection schema '{}'",
+            projection.schema
+        )));
+    }
     if !projection.read_only || projection.grants_issued != 0 {
         return Err(MonarrError::Policy(
             "lidarr shadow import requires a read-only projection with zero grants".into(),
@@ -308,10 +314,132 @@ pub async fn apply_lidarr_shadow_projection(
         .collect();
 
     if !dry_run {
-        db.upsert_catalog_items_batch(&projection.items).await?;
-        db.upsert_catalog_nodes_batch(&projection.nodes).await?;
-        db.upsert_external_ids_batch(&projection.external_ids)
-            .await?;
+        let items = projection.items.clone();
+        let nodes = projection.nodes.clone();
+        let external_ids = projection.external_ids.clone();
+        db.with_conn(move |conn| {
+            use monarr_db::rusqlite::params;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            {
+                let mut item_stmt = tx
+                    .prepare(
+                        "INSERT INTO catalog_items (id, kind, title, year, external_id, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                         ON CONFLICT(id) DO UPDATE SET
+                           title = excluded.title,
+                           year = excluded.year,
+                           external_id = excluded.external_id,
+                           monitored = excluded.monitored,
+                           quality_profile = excluded.quality_profile,
+                           root_path = excluded.root_path,
+                           status = excluded.status,
+                           metadata_json = excluded.metadata_json,
+                           updated_at = excluded.updated_at
+                         WHERE NOT monarr_restricted_kind(catalog_items.kind)",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for item in &items {
+                    let meta_str = serde_json::to_string(&item.metadata_json)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let written = item_stmt
+                        .execute(params![
+                            item.id,
+                            item.kind.as_str(),
+                            item.title,
+                            item.year,
+                            item.external_id,
+                            i64::from(item.monitored),
+                            item.quality_profile,
+                            item.root_path.to_string_lossy().as_ref(),
+                            item.status,
+                            meta_str,
+                            item.created_at.to_rfc3339(),
+                            item.updated_at.to_rfc3339(),
+                        ])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if written != 1 {
+                        return Err(MonarrError::Policy("catalog scope unavailable".into()));
+                    }
+                }
+            }
+            {
+                let mut node_stmt = tx
+                    .prepare(
+                        "INSERT INTO catalog_nodes (
+                            id, catalog_item_id, parent_node_id, node_kind, index_number,
+                            secondary_index, title, monitored, air_or_release_at, status,
+                            cutoff_met, domain_meta_json, created_at, updated_at
+                         ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+                         WHERE NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = ?2 AND monarr_restricted_kind(kind))
+                         ON CONFLICT(id) DO UPDATE SET
+                            parent_node_id = excluded.parent_node_id,
+                            node_kind = excluded.node_kind,
+                            index_number = excluded.index_number,
+                            secondary_index = excluded.secondary_index,
+                            title = excluded.title,
+                            monitored = excluded.monitored,
+                            air_or_release_at = excluded.air_or_release_at,
+                            status = excluded.status,
+                            cutoff_met = excluded.cutoff_met,
+                            domain_meta_json = excluded.domain_meta_json,
+                            updated_at = excluded.updated_at
+                         WHERE catalog_nodes.catalog_item_id = excluded.catalog_item_id
+                           AND NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = catalog_nodes.catalog_item_id
+                                           AND monarr_restricted_kind(kind))",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for n in &nodes {
+                    let meta_s = serde_json::to_string(&n.domain_meta)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let written = node_stmt
+                        .execute(params![
+                            n.id,
+                            n.catalog_item_id,
+                            n.parent_node_id,
+                            n.node_kind.as_str(),
+                            n.index_number,
+                            n.secondary_index,
+                            n.title,
+                            i64::from(n.monitored),
+                            n.air_or_release_at.map(|t| t.to_rfc3339()),
+                            n.status.as_str(),
+                            i64::from(n.cutoff_met),
+                            meta_s,
+                            n.created_at.to_rfc3339(),
+                            n.updated_at.to_rfc3339(),
+                        ])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    if written != 1 {
+                        return Err(MonarrError::Policy("catalog scope unavailable".into()));
+                    }
+                }
+            }
+            {
+                let mut ext_stmt = tx
+                    .prepare(
+                        "INSERT INTO external_ids (id, catalog_item_id, scheme, value)
+                         SELECT ?1, ?2, ?3, ?4
+                         WHERE NOT EXISTS (SELECT 1 FROM catalog_items WHERE id = ?2 AND monarr_restricted_kind(kind))
+                         ON CONFLICT(catalog_item_id, scheme, value) DO NOTHING",
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                for r in &external_ids {
+                    ext_stmt
+                        .execute(params![
+                            uuid::Uuid::new_v4().to_string(),
+                            r.catalog_item_id,
+                            r.scheme.as_str(),
+                            r.value,
+                        ])
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                }
+            }
+            tx.commit()
+                .map_err(|e| MonarrError::Database(e.to_string()))
+        })
+        .await?;
     }
 
     Ok(LidarrShadowImportOutcome {
@@ -325,7 +453,8 @@ pub async fn apply_lidarr_shadow_projection(
         nodes_staged: projection.nodes.len(),
         monitored_target_node_ids,
         external_ids_staged: projection.external_ids.len(),
-        occurrences_staged: projection.occurrences.len(),
+        // No dedicated track-occurrence table exists in monarr.db yet; report accurately.
+        occurrences_staged: 0,
         holds: projection.holds.clone(),
     })
 }

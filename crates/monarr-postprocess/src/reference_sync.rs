@@ -292,7 +292,7 @@ mod tests {
             source.replacen("00:00:10", "00:00:13", 1),
             source.replacen("-->", "->", 1),
             format!("{source}22\r\n"),
-            format!("{source}22\r\n04:00:00,000 --> 04:00:01,000\r\nlate"),
+            format!("{source}22\r\n07:00:00,000 --> 07:00:01,000\r\nlate"),
         ] {
             assert!(align_srt_to_reference(&damaged, &source, 60_000).is_err());
         }

@@ -1063,12 +1063,15 @@ pub fn stage_ombi_snapshot(
 ) -> Result<OmbiCounts> {
     validate_source_id(source_id)?;
 
-    let Some((_tmp, src_conn, _warning)) = open_sqlite_snapshot_with_warning(source_db)? else {
+    let Some((_tmp, src_conn, warning)) = open_sqlite_snapshot_with_warning(source_db)? else {
         return Err(MonarrError::NotFound(format!(
             "ombi snapshot '{}' does not exist or is not a file",
             source_db.display()
         )));
     };
+    if let Some(w) = warning {
+        tracing::warn!(source_id, warning = %w, "Ombi snapshot opened via degraded fallback");
+    }
     check_snapshot_integrity(&src_conn)?;
     let snapshot = read_and_validate_snapshot(source_id, &src_conn)?;
     drop(src_conn);
@@ -1076,6 +1079,9 @@ pub fn stage_ombi_snapshot(
     ensure_disposable_staging_path_safe(disposable_staging)?;
     let mut staging_conn =
         Connection::open(disposable_staging).map_err(|e| db_err("open staging db", e))?;
+    staging_conn
+        .execute_batch("PRAGMA trusted_schema = OFF;")
+        .map_err(|e| db_err("staging trusted_schema", e))?;
     let tx = staging_conn
         .transaction()
         .map_err(|e| db_err("begin staging transaction", e))?;
@@ -1090,9 +1096,9 @@ pub fn stage_ombi_snapshot(
 /// Read back quarantined Ombi counts for `source_id` from a disposable staging database.
 pub fn read_ombi_counts(source_id: &str, staging: &Path) -> Result<OmbiCounts> {
     validate_source_id(source_id)?;
-    if !staging.exists() || !staging.is_file() {
+    if !std::fs::symlink_metadata(staging).is_ok_and(|m| m.is_file()) {
         return Err(MonarrError::NotFound(format!(
-            "ombi staging database '{}' does not exist",
+            "ombi staging database '{}' does not exist or is not a regular file",
             staging.display()
         )));
     }
@@ -1102,7 +1108,7 @@ pub fn read_ombi_counts(source_id: &str, staging: &Path) -> Result<OmbiCounts> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| db_err("open staging read-only", e))?;
-    conn.execute_batch("PRAGMA query_only = ON;")
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
         .map_err(|e| db_err("staging query_only", e))?;
     read_ombi_counts_from_conn(&conn, source_id)
 }

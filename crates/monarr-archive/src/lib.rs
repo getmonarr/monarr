@@ -111,7 +111,12 @@ pub fn archive_worker_with_io(
 /// Stream `archive` from the validated private scratch directory into `out`.
 ///
 /// Subprocess-only interface: only suitable in the disposable isolated reader
-/// child helper, because [`scratch`] enforces process-wide resource limits.
+/// child helper, because [`scratch`] enforces process-wide resource limits
+/// (including Linux `RLIMIT_AS = 512 MiB`). Callers MUST launch the child with
+/// `MIMALLOC_DISALLOW_ARENA_ALLOC=1` (via [`confinement::helper_environment`])
+/// and OS sandbox confinement (via [`confinement::confined_std_command`]); on
+/// `musl` + `mimalloc`, omitting `MIMALLOC_DISALLOW_ARENA_ALLOC=1` lets the
+/// default 1 GiB virtual arena exhaust `RLIMIT_AS` with `ENOMEM`.
 #[cfg(unix)]
 pub fn archive_stream_to(archive: &str, out: &mut impl std::io::Write) -> anyhow::Result<()> {
     let root = scratch()?;

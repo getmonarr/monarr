@@ -220,10 +220,12 @@ impl FenceEvidenceInput {
             "observer_id": self.observer_id.trim(),
             "observer_kind": self.observer_kind.trim(),
             "observed_at": self.observed_at.to_rfc3339(),
+            "max_age_seconds": self.max_age_seconds,
             "expected_plan_digest": &self.expected_plan_digest,
             "expected_generation": self.expected_generation,
             "writer_statuses": &self.writer_statuses,
             "external_high_water_mark": &self.external_high_water_mark.writer_marks,
+            "external_high_water_mark_observed_at": self.external_high_water_mark.observed_at.to_rfc3339(),
         });
         sha256_hex(payload.to_string().as_bytes())
     }
@@ -477,14 +479,14 @@ fn resolve_app_root(
     root: &Path,
     topology: &TopologyReport,
 ) -> PathBuf {
-    let mounts: Vec<_> = if topology.merged_mounts.is_empty() {
-        app.mounts.clone()
+    let mounts: &[crate::types::MountMapping] = if !app.mounts.is_empty() {
+        &app.mounts
     } else {
-        topology.merged_mounts.clone()
+        &topology.merged_mounts
     };
     let translated = crate::topology::translate_container_path(
         root,
-        &mounts,
+        mounts,
         &discovery.ecosystem.remote_path_mappings,
     );
     let keys = ownership_keys(&translated);
@@ -1060,6 +1062,7 @@ pub fn collect_protected_resources(
                 && !c.writer_ref.is_empty()
                 && !c.resource.category.is_empty()
                 && c.resource.category != "*"
+                && c.resource.category != "transfers"
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -1191,6 +1194,22 @@ pub fn compute_fence_fingerprints(
             }));
         }
     }
+    sched_entries.sort_by_key(|v| {
+        (
+            v.get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            v.get("app_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            v.get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        )
+    });
 
     let owner_payload = json!({
         "intended_owner": intended_owner,
@@ -1473,10 +1492,11 @@ pub fn validate_fence_observer_evidence(
             "observer fence max_age_seconds must be positive",
         );
     }
+    // Untrusted evidence must never widen the verifier-owned freshness SLA beyond DEFAULT_MAX_FENCE_AGE_SECONDS.
     let max_age = ev
         .max_age_seconds
         .unwrap_or(DEFAULT_MAX_FENCE_AGE_SECONDS)
-        .clamp(1, 3600);
+        .clamp(1, DEFAULT_MAX_FENCE_AGE_SECONDS);
     if !check_timestamp_window(
         "observer fence evidence",
         ev.observed_at,
@@ -1678,6 +1698,9 @@ pub fn validate_fence_observer_evidence(
                 .insert(st.writer_id.clone(), json!(st.high_water_mark));
         }
     }
+    if normalized_hwm.observed_at.timestamp() == 0 && !normalized_hwm.writer_marks.is_empty() {
+        normalized_hwm.observed_at = ev.observed_at;
+    }
     normalized_hwm = normalized_hwm.with_digest();
 
     if let Some(committed) = ctx.committed_fence {
@@ -1796,6 +1819,20 @@ pub fn evaluate_cutover_exclusivity(input: &ExclusivityCheckInput<'_>) -> Exclus
     let requested_domains: BTreeSet<CutoverDomain> =
         input.cut_plan.domains.iter().copied().collect();
 
+    let compat_sonarr = requested_domains.contains(&CutoverDomain::CompatShims)
+        && input
+            .cut_plan
+            .config_patch
+            .pointer("/web/enable_sonarr_compat")
+            .and_then(Value::as_bool)
+            == Some(true);
+    let compat_radarr = requested_domains.contains(&CutoverDomain::CompatShims)
+        && input
+            .cut_plan
+            .config_patch
+            .pointer("/web/enable_radarr_compat")
+            .and_then(Value::as_bool)
+            == Some(true);
     let scoped_apps: Vec<&DiscoveredApp> = input
         .discovery
         .apps
@@ -1804,6 +1841,8 @@ pub fn evaluate_cutover_exclusivity(input: &ExclusivityCheckInput<'_>) -> Exclus
             app.kind
                 .cutover_domain()
                 .is_some_and(|d| requested_domains.contains(&d))
+                || (compat_sonarr && app.kind == UpstreamAppKind::Sonarr)
+                || (compat_radarr && app.kind == UpstreamAppKind::Radarr)
         })
         .collect();
     let scoped_app_ids: BTreeSet<&str> = scoped_apps.iter().map(|a| a.id.as_str()).collect();
@@ -1939,7 +1978,7 @@ pub fn evaluate_cutover_exclusivity(input: &ExclusivityCheckInput<'_>) -> Exclus
     let allowed = blockers.is_empty();
     let ownership_state = if allowed {
         WriterOwnershipState::FencedVerified
-    } else if unverifiable_former || (must_hold_both_stopped && !active_or_restarting_former) {
+    } else if unverifiable_former || must_hold_both_stopped {
         WriterOwnershipState::UnresolvedHoldBothStopped
     } else if active_or_restarting_former {
         WriterOwnershipState::FormerActive
@@ -2972,5 +3011,66 @@ mod tests {
             revalidate_journal_for_write(&journal, &fp, Some("w20-sess"), Some(&fresh_ev), t0)
                 .expect_err("stale generation-1 proof must fail against generation-2 journal");
         assert!(stale_gen_err.contains("generation"), "{stale_gen_err}");
+    }
+
+    #[test]
+    fn wave_a_fence_digest_binds_max_age_and_caps_freshness_window() {
+        let now = Utc::now();
+        let old = now - Duration::seconds(600);
+        let mut ev = FenceEvidenceInput {
+            observer_id: "obs".into(),
+            observer_kind: "systemd".into(),
+            observed_at: old,
+            max_age_seconds: Some(300),
+            expected_plan_digest: Some("plan-1".into()),
+            expected_generation: Some(1),
+            writer_statuses: vec![ObservedWriterStatus {
+                writer_id: "sonarr".into(),
+                app_id: "sonarr".into(),
+                state: WriterRuntimeState::Stopped,
+                cannot_write: true,
+                process_stopped: true,
+                schedule_disabled: true,
+                queue_quiesced: true,
+                pid: None,
+                endpoint: None,
+                high_water_mark: BTreeMap::new(),
+                observed_at: old,
+                detail: None,
+            }],
+            external_high_water_mark: ExternalHighWaterMark {
+                observed_at: old,
+                writer_marks: BTreeMap::new(),
+                mark_digest: String::new(),
+            },
+            evidence_digest: String::new(),
+        };
+        ev.evidence_digest = ev.compute_canonical_digest();
+        // Mutating max_age_seconds must break the digest.
+        let mut tampered = ev.clone();
+        tampered.max_age_seconds = Some(3600);
+        assert_ne!(
+            tampered.evidence_digest,
+            tampered.compute_canonical_digest()
+        );
+        // Even re-signed with 3600s, verifier clamps max_age to DEFAULT_MAX_FENCE_AGE_SECONDS (300s).
+        tampered.evidence_digest = tampered.compute_canonical_digest();
+        let required_writers = BTreeSet::from(["sonarr".to_string()]);
+        let ctx = FenceValidationContext {
+            expected_plan_digest: "plan-1",
+            expected_generation: 1,
+            required_writer_ids: &required_writers,
+            committed_fence: None,
+            committed_high_water_mark: None,
+            now,
+        };
+        let res = validate_fence_observer_evidence(&tampered, &ctx);
+        assert!(!res.valid);
+        assert!(res.must_hold_both_stopped);
+        assert!(
+            res.blockers.iter().any(|b| b.contains("stale")),
+            "{:?}",
+            res.blockers
+        );
     }
 }

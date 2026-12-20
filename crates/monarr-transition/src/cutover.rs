@@ -187,11 +187,9 @@ pub fn build_cutover_patch_with_options(
     let mut enable_modules: BTreeSet<ModuleId> = BTreeSet::new();
 
     for &domain in &domains {
-        if domain != CutoverDomain::CompatShims {
-            if let Some(id) = required_module(domain) {
-                enable_modules.insert(id);
-                modules_obj.insert(module_config_key(id).into(), json!(true));
-            }
+        if let Some(id) = required_module(domain) {
+            enable_modules.insert(id);
+            modules_obj.insert(module_config_key(id).into(), json!(true));
         }
         match domain {
             CutoverDomain::Tv | CutoverDomain::Movies => {
@@ -208,7 +206,10 @@ pub fn build_cutover_patch_with_options(
                 patch.insert("racer".into(), json!({ "listen_only": false }));
             }
             CutoverDomain::CrossSeed => {
-                patch.insert("crossseed".into(), json!({ "enabled_on_complete": true }));
+                patch.insert(
+                    "crossseed".into(),
+                    json!({ "enabled_on_complete": true, "dry_run": false }),
+                );
             }
             CutoverDomain::Retention => {
                 arr_obj.insert("retention".into(), json!({ "dry_run": true }));

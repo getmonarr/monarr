@@ -10,7 +10,7 @@ use std::ops::Range;
 mod webvtt;
 
 pub(super) const MAX_CUES: usize = 4096;
-pub(super) const MAX_TIME: i64 = 3 * 3_600_000;
+pub(super) const MAX_TIME: i64 = 6 * 3_600_000;
 pub(super) const SEARCH_MS: i64 = 60_000;
 
 // Exact ratios between 24000/1001, 24 and 25 frames/s. Identity wins ties.
@@ -164,7 +164,7 @@ fn matching_starts(source: &[i64], observed: &[i64], fit: Fit) -> Option<Vec<(i6
 }
 
 // Fit the slope with centered integer least squares. Keep enough precision
-// for sub-ms rounding over three hours. With at most 4,096 onsets all cross
+// for sub-ms rounding over six hours. With at most 4,096 onsets all cross
 // products including the scale factor fit in i128.
 fn slope(pairs: &[(i64, i64)]) -> (i64, i64) {
     let (mut sx, mut sy, mut xx, mut xy) = (0, 0, 0, 0);
@@ -367,4 +367,36 @@ fn replace_times(
         webvtt::parse(&out)?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_movies_longer_than_three_hours_up_to_six_hours() {
+        let srt = "\
+1
+00:00:05,000 --> 00:00:07,000
+Opening
+
+2
+03:30:10,000 --> 03:30:12,000
+Extended cut
+
+3
+05:59:58,000 --> 05:59:59,500
+Credits
+";
+        let parsed = timestamps(srt).expect("should parse cues up to 6h");
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[2].ms, 3 * 3_600_000 + 30 * 60_000 + 10_000);
+        assert_eq!(parsed[5].ms, 5 * 3_600_000 + 59 * 60_000 + 59_500);
+
+        let over_limit = srt.replace(
+            "05:59:58,000 --> 05:59:59,500",
+            "06:00:00,000 --> 06:00:01,500",
+        );
+        assert!(timestamps(&over_limit).is_err());
+    }
 }

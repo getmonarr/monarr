@@ -90,7 +90,37 @@ pub(crate) fn inventory_count(report: &DiscoveryReport, app: &DiscoveredApp) -> 
 
 /// These checks are shared by preview, parity and apply. Never trust the module
 /// list in an old session, or infer ownership from aggregate catalog counts.
-pub(crate) fn instance_blockers(report: &DiscoveryReport, app: &DiscoveredApp) -> Vec<String> {
+pub(crate) fn join_url_base(raw_url: &str, url_base: Option<&str>) -> String {
+    let base_trimmed = raw_url.trim().trim_end_matches('/');
+    let Some(ub) = url_base
+        .map(str::trim)
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty())
+    else {
+        return base_trimmed.to_string();
+    };
+    let suffix = format!("/{ub}");
+    if let Ok(mut parsed) = url::Url::parse(base_trimmed) {
+        let p = parsed.path().trim_end_matches('/');
+        if p == suffix || p.ends_with(&suffix) {
+            return base_trimmed.to_string();
+        }
+        let combined = format!("{p}{suffix}");
+        parsed.set_path(&combined);
+        return parsed.as_str().trim_end_matches('/').to_string();
+    }
+    if base_trimmed == suffix || base_trimmed.ends_with(&suffix) {
+        base_trimmed.to_string()
+    } else {
+        format!("{base_trimmed}{suffix}")
+    }
+}
+
+pub(crate) fn instance_blockers_with_graph(
+    report: &DiscoveryReport,
+    app: &DiscoveredApp,
+    resource_graph: &crate::fence::ProtectedResourceGraph,
+) -> Vec<String> {
     let mut reasons = Vec::new();
     if report
         .ecosystem
@@ -134,8 +164,6 @@ pub(crate) fn instance_blockers(report: &DiscoveryReport, app: &DiscoveredApp) -
     if report.unresolved_secrets.iter().any(|s| s.app_id == app.id) {
         reasons.push("required credentials are unresolved".into());
     }
-    let resource_graph =
-        crate::fence::collect_protected_resources(report, &crate::types::TopologyReport::default());
     for conflict in resource_graph
         .conflicts
         .iter()
@@ -146,6 +174,12 @@ pub(crate) fn instance_blockers(report: &DiscoveryReport, app: &DiscoveredApp) -
         }
     }
     reasons
+}
+
+pub(crate) fn instance_blockers(report: &DiscoveryReport, app: &DiscoveredApp) -> Vec<String> {
+    let resource_graph =
+        crate::fence::collect_protected_resources(report, &crate::types::TopologyReport::default());
+    instance_blockers_with_graph(report, app, &resource_graph)
 }
 
 #[derive(Debug, Serialize)]
@@ -186,8 +220,11 @@ fn normalized_effective_url(raw_url: &str, url_base: Option<&str>) -> Option<Str
         let base_trimmed = base.trim_matches('/');
         if !base_trimmed.is_empty() {
             let prefix = parsed.path().trim_end_matches('/');
-            let combined = format!("{prefix}/{base_trimmed}");
-            parsed.set_path(&combined);
+            let suffix = format!("/{base_trimmed}");
+            if prefix != suffix && !prefix.ends_with(&suffix) {
+                let combined = format!("{prefix}{suffix}");
+                parsed.set_path(&combined);
+            }
         }
     }
     Some(parsed.as_str().trim_end_matches('/').to_string())
@@ -215,6 +252,10 @@ pub fn instance_capabilities(
     cfg: &MonarrConfig,
 ) -> Vec<InstanceCapability> {
     let age_seconds = (Utc::now() - report.discovered_at).num_seconds().max(0);
+    let resource_graph =
+        crate::fence::collect_protected_resources(report, &crate::types::TopologyReport::default());
+    let default_media = monarr_core::config::MediaConfig::default();
+    let default_crossseed = monarr_core::config::CrossSeedConfig::default();
     report
         .apps
         .iter()
@@ -262,6 +303,20 @@ pub fn instance_capabilities(
                 || (app.kind == Kind::Plex
                     && cfg.plex.enabled
                     && cfg.plex.url.as_deref().is_some_and(matches_url))
+                || (app.kind == Kind::Sonarr
+                    && !cfg.media.tv_root.as_os_str().is_empty()
+                    && cfg.media.tv_root != default_media.tv_root)
+                || (app.kind == Kind::Radarr
+                    && !cfg.media.movie_root.as_os_str().is_empty()
+                    && cfg.media.movie_root != default_media.movie_root)
+                || (app.kind == Kind::Autobrr && !cfg.racer.irc_networks.is_empty())
+                || (app.kind == Kind::CrossSeed
+                    && (!cfg.crossseed.data_dirs.is_empty()
+                        || (!cfg.crossseed.link_dir.as_os_str().is_empty()
+                            && cfg.crossseed.link_dir != default_crossseed.link_dir)))
+                || (matches!(app.kind, Kind::Sabnzbd | Kind::Nzbget)
+                    && !cfg.usenet.servers.is_empty())
+                || (app.kind == Kind::Jellyfin && cfg.mediaserver.enable_jellyfin_compat)
                 || (!matches!(app.kind, Kind::Sonarr | Kind::Radarr)
                     && cfg.arr_sync.iter().any(|s| {
                         s.id == app.id
@@ -269,7 +324,7 @@ pub fn instance_capabilities(
                             && s.enabled
                             && matches_url(&s.url)
                     }));
-            let mut blockers = instance_blockers(report, app);
+            let mut blockers = instance_blockers_with_graph(report, app, &resource_graph);
             if !compiled && !deps.is_empty() {
                 blockers.push("required module missing from this build".into());
             } else if compiled && !enabled {
@@ -278,7 +333,7 @@ pub fn instance_capabilities(
             if !configured {
                 blockers.push("no matching configured source".into());
             }
-            if !app.reachable {
+            if !app.reachable && !crate::discover::is_retired_probe_kind(app.kind) {
                 blockers.push("reachability unconfirmed at discovery".into());
             }
             blockers.push("downstream consumers and retirement remain unverified".into());

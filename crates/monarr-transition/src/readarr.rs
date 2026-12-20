@@ -27,6 +27,7 @@ const HOLD_MISSING_OR_AMBIGUOUS_NARRATOR: &str = "missing_or_ambiguous_narrator"
 const HOLD_CONFLICTING_EDITION_PAYLOAD: &str = "conflicting_edition_payload";
 const HOLD_CONFLICTING_WORK_METADATA: &str = "conflicting_work_metadata";
 const HOLD_UNSAFE_METADATA: &str = "unsafe_metadata";
+const HOLD_HELD_UNASSIGNED_ROOT: &str = "held_unassigned_root";
 
 const UNKNOWN: &str = "unknown";
 const NOT_APPLICABLE: &str = "not_applicable";
@@ -117,6 +118,15 @@ pub fn project_readarr_preview(
     if preview.get("truncated").and_then(Value::as_bool) == Some(true) {
         return Err(MonarrError::Policy(
             "refusing to project truncated Readarr edition preview".into(),
+        ));
+    }
+    if preview
+        .pointer("/file_evidence/truncated")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return Err(MonarrError::Policy(
+            "refusing to project Readarr edition preview with truncated file evidence".into(),
         ));
     }
 
@@ -373,6 +383,9 @@ fn validate_shadow_row(
 
     let raw_entry: Value =
         serde_json::from_str(&row.entry_json).map_err(|_| HOLD_UNSAFE_METADATA)?;
+    if raw_entry.get("root_assignment").and_then(Value::as_str) == Some("held_unassigned") {
+        return Err(HOLD_HELD_UNASSIGNED_ROOT);
+    }
     let file_evidence = raw_entry
         .get("file_evidence")
         .and_then(Value::as_str)

@@ -519,7 +519,7 @@ impl SubtitleModule {
     }
 
     async fn should_process_kind(&self, catalog_item_id: &str, kind: MediaKind) -> bool {
-        if matches!(kind, MediaKind::Tv | MediaKind::Movie | MediaKind::Adult) {
+        if matches!(kind, MediaKind::Tv | MediaKind::Movie) {
             return true;
         }
         if kind != MediaKind::ChannelFeed {
@@ -695,7 +695,7 @@ impl SubtitleModule {
         let item_kinds: HashMap<String, MediaKind> = catalog
             .into_iter()
             .filter(|c| {
-                matches!(c.kind, MediaKind::Tv | MediaKind::Movie | MediaKind::Adult)
+                matches!(c.kind, MediaKind::Tv | MediaKind::Movie)
                     || (c.kind == MediaKind::ChannelFeed && explicit_profile_items.contains(&c.id))
             })
             .map(|c| (c.id, c.kind))
@@ -1370,7 +1370,13 @@ impl Module for SubtitleModule {
                                 self.db
                                     .with_conn(move |conn| {
                                         conn.query_row(
-                                            "SELECT id FROM media_files WHERE path = ?1 LIMIT 1",
+                                            "SELECT mf.id
+                                             FROM media_files mf
+                                             JOIN catalog_items c ON c.id = mf.catalog_item_id
+                                             WHERE mf.path = ?1
+                                               AND mf.superseded = 0
+                                               AND NOT monarr_restricted_kind(c.kind)
+                                             LIMIT 1",
                                             params![p_str],
                                             |r| r.get::<_, String>(0),
                                         )
@@ -1416,28 +1422,36 @@ impl Module for SubtitleModule {
                                 .unwrap_or_default();
                             if !old_stem.is_empty() && !new_stem.is_empty() {
                                 let now_s = fmt_utc(Utc::now());
-                                let _ = self
+                                if let Err(err) = self
                                     .db
                                     .with_conn(move |conn| {
-                                        let mut stmt = conn
-                                            .prepare(
-                                                "SELECT id, path, language, forced, hearing_impaired
-                                                 FROM subtitle_tracks WHERE media_file_id = ?1",
+                                        let tx = conn
+                                            .transaction_with_behavior(
+                                                monarr_db::rusqlite::TransactionBehavior::Immediate,
                                             )
                                             .map_err(|e| MonarrError::Database(e.to_string()))?;
-                                        let rows: Vec<(String, String, String, i64, i64)> = stmt
-                                            .query_map(params![media_file_id], |r| {
-                                                Ok((
-                                                    r.get(0)?,
-                                                    r.get(1)?,
-                                                    r.get(2)?,
-                                                    r.get(3)?,
-                                                    r.get(4)?,
-                                                ))
-                                            })
-                                            .map_err(|e| MonarrError::Database(e.to_string()))?
-                                            .filter_map(std::result::Result::ok)
-                                            .collect();
+                                        let rows: Vec<(String, String, String, i64, i64)> = {
+                                            let mut stmt = tx
+                                                .prepare(
+                                                    "SELECT id, path, language, forced, hearing_impaired
+                                                     FROM subtitle_tracks WHERE media_file_id = ?1",
+                                                )
+                                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                                            let mapped = stmt
+                                                .query_map(params![media_file_id], |r| {
+                                                    Ok((
+                                                        r.get(0)?,
+                                                        r.get(1)?,
+                                                        r.get(2)?,
+                                                        r.get(3)?,
+                                                        r.get(4)?,
+                                                    ))
+                                                })
+                                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                                            mapped
+                                                .collect::<std::result::Result<Vec<_>, _>>()
+                                                .map_err(|e| MonarrError::Database(e.to_string()))?
+                                        };
                                         for (tid, tpath, lang, forced, hi) in rows {
                                             let fname = Path::new(&tpath)
                                                 .file_name()
@@ -1448,11 +1462,12 @@ impl Module for SubtitleModule {
                                                     .join(format!("{new_stem}{suffix}"))
                                                     .to_string_lossy()
                                                     .to_string();
-                                                let _ = conn.execute(
+                                                tx.execute(
                                                     "UPDATE subtitle_tracks SET path = ?2, updated_at = ?3 WHERE id = ?1",
                                                     params![tid, updated_path, now_s],
-                                                );
-                                                let _ = conn.execute(
+                                                )
+                                                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                                                tx.execute(
                                                     "INSERT INTO subtitle_history (
                                                         id, catalog_item_id, media_file_id, action, language,
                                                         forced, hearing_impaired, detail_json, created_at
@@ -1467,12 +1482,18 @@ impl Module for SubtitleModule {
                                                         json!({ "old_path": tpath, "new_path": updated_path }).to_string(),
                                                         now_s
                                                     ],
-                                                );
+                                                )
+                                                .map_err(|e| MonarrError::Database(e.to_string()))?;
                                             }
                                         }
+                                        tx.commit()
+                                            .map_err(|e| MonarrError::Database(e.to_string()))?;
                                         Ok(())
                                     })
-                                    .await;
+                                    .await
+                                {
+                                    warn!(error = %err, "failed to record subtitle rename in database");
+                                }
                             }
                         }
                         Ok(MonarrEvent::MediaFileDeleted {

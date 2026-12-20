@@ -69,12 +69,15 @@ pub(super) struct EditionFileEvidence {
     pub narrators: BTreeSet<String>,
 }
 
+const MAX_BOOK_FILES_SCAN: usize = 50_000;
+
 #[derive(Debug)]
 pub(super) struct BookFilesReport {
     pub schema_status: BookFilesSchemaStatus,
     pub has_narrator_column: bool,
     pub unlinked_files: usize,
     pub unsupported_files: usize,
+    pub truncated: bool,
     pub by_edition: BTreeMap<i64, EditionFileEvidence>,
 }
 
@@ -85,6 +88,7 @@ impl Default for BookFilesReport {
             has_narrator_column: false,
             unlinked_files: 0,
             unsupported_files: 0,
+            truncated: false,
             by_edition: BTreeMap::new(),
         }
     }
@@ -128,12 +132,20 @@ pub(super) fn read_book_files_evidence(
         "SELECT bf.editionid, {path_expr}, {narrator_expr}, e.id \
          FROM BookFiles bf \
          LEFT JOIN Editions e ON e.id = bf.editionid \
-         ORDER BY bf.id"
+         ORDER BY bf.id \
+         LIMIT {}",
+        MAX_BOOK_FILES_SCAN + 1
     );
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+    let mut seen_rows = 0usize;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        if seen_rows == MAX_BOOK_FILES_SCAN {
+            report.truncated = true;
+            break;
+        }
+        seen_rows += 1;
         let (Some(edition_id), Some(_)) = (int_at(row, 0), int_at(row, 3)) else {
             report.unlinked_files += 1;
             continue;

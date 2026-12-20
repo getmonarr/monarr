@@ -238,8 +238,22 @@ fn detect_variant_schema(
     )))
 }
 
-fn load_authors(conn: &Connection) -> BTreeMap<i64, AuthorInfo> {
-    let mut out: BTreeMap<i64, AuthorInfo> = BTreeMap::new();
+struct AuthorMaps {
+    by_author_id: BTreeMap<i64, AuthorInfo>,
+    by_metadata_id: BTreeMap<i64, AuthorInfo>,
+}
+
+impl AuthorMaps {
+    fn get_for_author_id(&self, id: i64) -> Option<&AuthorInfo> {
+        self.by_author_id
+            .get(&id)
+            .or_else(|| self.by_metadata_id.get(&id))
+    }
+}
+
+fn load_authors(conn: &Connection) -> AuthorMaps {
+    let mut by_metadata_id: BTreeMap<i64, AuthorInfo> = BTreeMap::new();
+    let mut by_author_id: BTreeMap<i64, AuthorInfo> = BTreeMap::new();
 
     // First load `AuthorMetadata` (Readarr/Chaptarr canonical author metadata table).
     let am_cols = table_columns(conn, "AuthorMetadata");
@@ -259,7 +273,7 @@ fn load_authors(conn: &Connection) -> BTreeMap<i64, AuthorInfo> {
             if let Ok(mut rows) = stmt.query([]) {
                 while let Ok(Some(row)) = rows.next() {
                     if let Some(id) = int_at(row, 0) {
-                        out.insert(
+                        by_metadata_id.insert(
                             id,
                             AuthorInfo {
                                 name: text_at(row, 1),
@@ -308,75 +322,98 @@ fn load_authors(conn: &Connection) -> BTreeMap<i64, AuthorInfo> {
                     let direct_fid = text_at(row, 3);
                     let root_path = text_at(row, 4).and_then(|p| normalize_root_path(&p));
 
-                    let inherited = meta_id.and_then(|mid| out.get(&mid));
+                    let inherited = meta_id.and_then(|mid| by_metadata_id.get(&mid));
                     let info = AuthorInfo {
                         name: direct_name.or_else(|| inherited.and_then(|i| i.name.clone())),
                         foreign_author_id: direct_fid
                             .or_else(|| inherited.and_then(|i| i.foreign_author_id.clone())),
                         root_folder_path: root_path.clone(),
                     };
-                    if let Some(meta_entry) = meta_id.and_then(|mid| out.get_mut(&mid)) {
+                    if let Some(meta_entry) = meta_id.and_then(|mid| by_metadata_id.get_mut(&mid)) {
                         if meta_entry.root_folder_path.is_none() {
                             meta_entry.root_folder_path = root_path;
                         }
                     }
-                    out.entry(author_id).or_insert(info);
+                    by_author_id.entry(author_id).or_insert(info);
                 }
             }
         }
     }
 
-    out
+    AuthorMaps {
+        by_author_id,
+        by_metadata_id,
+    }
 }
 
-fn load_narrators_by_edition(
-    app_kind: BookHarvesterAppKind,
-    conn: &Connection,
-) -> BTreeMap<i64, BTreeSet<String>> {
-    let mut out: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+struct NarratorMaps {
+    by_edition_id: BTreeMap<i64, BTreeSet<String>>,
+    by_work_id: BTreeMap<i64, BTreeSet<String>>,
+}
+
+fn load_narrators_by_edition(app_kind: BookHarvesterAppKind, conn: &Connection) -> NarratorMaps {
+    let mut by_edition_id: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
+    let mut by_work_id: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     // Preserve strict Readarr rule: only Chaptarr & Listenarr use auxiliary Narrators join tables.
     if app_kind == BookHarvesterAppKind::Readarr {
-        return out;
+        return NarratorMaps {
+            by_edition_id,
+            by_work_id,
+        };
     }
 
     let narr_cols = table_columns(conn, "Narrators");
     if !narr_cols.contains("id") {
-        return out;
+        return NarratorMaps {
+            by_edition_id,
+            by_work_id,
+        };
     }
     let name_col = ["name", "narratorname", "fullname"]
         .into_iter()
         .find(|c| narr_cols.contains(*c));
     let Some(name_col) = name_col else {
-        return out;
+        return NarratorMaps {
+            by_edition_id,
+            by_work_id,
+        };
     };
 
-    for (join_table, ed_col) in [
-        ("EditionNarrators", "editionid"),
-        ("NarrationNarrators", "narrationid"),
-        ("AudiobookNarrators", "audiobookid"),
-        ("BookNarrators", "bookid"),
+    for (join_table, fk_col, is_work_key) in [
+        ("EditionNarrators", "editionid", false),
+        ("NarrationNarrators", "narrationid", false),
+        ("AudiobookNarrators", "audiobookid", false),
+        ("BookNarrators", "bookid", true),
     ] {
         let j_cols = table_columns(conn, join_table);
-        if j_cols.contains(ed_col) && j_cols.contains("narratorid") {
+        if j_cols.contains(fk_col) && j_cols.contains("narratorid") {
             let sql = format!(
-                "SELECT j.{ed_col}, n.{name_col} \
+                "SELECT j.{fk_col}, n.{name_col} \
                  FROM {join_table} j \
                  JOIN Narrators n ON n.id = j.narratorid \
-                 ORDER BY j.{ed_col}, n.id \
+                 ORDER BY j.{fk_col}, n.id \
                  LIMIT {MAX_MEDIA_FILES_SCAN}"
             );
             if let Ok(mut stmt) = conn.prepare(&sql) {
                 if let Ok(mut rows) = stmt.query([]) {
                     while let Ok(Some(row)) = rows.next() {
-                        if let (Some(ed_id), Some(name)) = (int_at(row, 0), text_at(row, 1)) {
-                            out.entry(ed_id).or_default().insert(name);
+                        if let (Some(fk_id), Some(name)) = (int_at(row, 0), text_at(row, 1)) {
+                            let map = if is_work_key {
+                                &mut by_work_id
+                            } else {
+                                &mut by_edition_id
+                            };
+                            map.entry(fk_id).or_default().insert(name);
                         }
                     }
                 }
             }
         }
     }
-    out
+    NarratorMaps {
+        by_edition_id,
+        by_work_id,
+    }
 }
 
 fn scan_media_files(
@@ -874,6 +911,12 @@ fn build_variant_preview_from_conn(
 
     let media_scan = scan_media_files(conn, schema.edition_table, &valid_edition_ids)
         .map_err(MonarrError::Database)?;
+    if media_scan.truncated {
+        return Err(MonarrError::Policy(format!(
+            "{} snapshot media file scan exceeded row limit; refusing truncated variant preview",
+            app_kind.as_str()
+        )));
+    }
 
     // First pass: resolve media classification & root folder medium counts so mixed/nested roots
     // are held unassigned before assembling final entries.
@@ -896,7 +939,12 @@ fn build_variant_preview_from_conn(
             merged_evidence.unsupported_files = fs.evidence.unsupported_files;
             merged_evidence.narrators = fs.evidence.narrators.clone();
         }
-        if let Some(extra_narrs) = aux_narrators.get(&row.edition_id) {
+        if let Some(extra_narrs) = aux_narrators.by_edition_id.get(&row.edition_id) {
+            for n in extra_narrs {
+                merged_evidence.narrators.insert(n.clone());
+            }
+        }
+        if let Some(extra_narrs) = aux_narrators.by_work_id.get(&row.work_id) {
             for n in extra_narrs {
                 merged_evidence.narrators.insert(n.clone());
             }
@@ -931,7 +979,7 @@ fn build_variant_preview_from_conn(
         }
         if let Some(author_root) = row
             .author_id
-            .and_then(|aid| authors.get(&aid))
+            .and_then(|aid| authors.get_for_author_id(aid))
             .and_then(|a| a.root_folder_path.as_deref())
         {
             if let Some(matched) = match_best_root(author_root, &declared_roots) {
@@ -1035,7 +1083,7 @@ fn build_variant_preview_from_conn(
             ("unassigned_preview", None)
         };
 
-        let author = row.author_id.and_then(|aid| authors.get(&aid));
+        let author = row.author_id.and_then(|aid| authors.get_for_author_id(aid));
         let abridgement = normalize_abridgement(row.abridgement_raw.as_deref(), row.abridged_bool);
 
         let mut obj = Map::new();

@@ -43,3 +43,11 @@ zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[[example]]
+name = "preview_legacy_subtitles"
+required-features = ["subtitles"]
+
+[[example]]
+name = "refresh_legacy_subtitles"
+required-features = ["subtitles"]

@@ -209,11 +209,7 @@ pub fn build_transition_plan_with_options(
         let Some(ref url) = app.url else {
             continue;
         };
-        let full_url = if let Some(ref ub) = app.url_base {
-            format!("{}{}", url.trim_end_matches('/'), ub)
-        } else {
-            url.clone()
-        };
+        let full_url = crate::eligibility::join_url_base(url, app.url_base.as_deref());
         arr_sync.push(json!({
             "id": app.id,
             "name": app.name,
@@ -412,7 +408,9 @@ pub fn build_transition_plan_with_options(
     if !arr_sync.is_empty() {
         patch_root.insert("arr_sync".into(), Value::Array(arr_sync));
     }
-    if supports(ModuleId::BtExternal) {
+    if supports(ModuleId::BtExternal)
+        || (supports(ModuleId::Usenet) && default_backend == TransferBackendKind::Usenet)
+    {
         patch_root.insert("clients".into(), Value::Object(clients_obj));
     }
     if !media_obj.is_empty() {
@@ -462,8 +460,7 @@ pub fn build_transition_plan_with_options(
                     "port": s.port,
                     "use_tls": s.tls,
                     "username": s.username,
-                    "password": null,
-                    "password_slot": password_slot,
+                    "password": password_slot,
                     "connections": s.connections,
                     "priority": u8::try_from(s.priority.clamp(0, 255)).unwrap_or(0),
                 })
@@ -527,20 +524,18 @@ pub fn build_transition_plan_with_options(
 
     let shadow_config_patch = Value::Object(patch_root);
 
-    // Native indexer plans (deduplicated by URL + kind)
-    let mut seen_idx = BTreeSet::new();
-    let mut native_indexers = Vec::new();
+    // Native indexer plans (deduplicated by URL + kind, preferring enabled entries)
+    let mut seen_idx: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut native_indexers: Vec<NativeIndexerPlan> = Vec::new();
     for hi in discovery
         .ecosystem
         .indexers
         .iter()
         .filter(|_| supports(ModuleId::Indexers))
     {
-        if !seen_idx.insert((hi.kind.clone(), hi.url.clone())) {
-            continue;
-        }
+        let key = (hi.kind.clone(), hi.url.clone());
         let interactive_reserve = hi.max_queries_per_hour.map(|q| (q / 5).max(10));
-        native_indexers.push(NativeIndexerPlan {
+        let candidate = NativeIndexerPlan {
             id: hi.id.clone(),
             name: hi.name.clone(),
             preset_id: hi.preset_id.clone(),
@@ -560,7 +555,15 @@ pub fn build_transition_plan_with_options(
             passkey_slot: hi.passkey_slot.clone(),
             cookie_slot: hi.cookie_slot.clone(),
             extra_params: hi.extra_params.clone(),
-        });
+        };
+        if let Some(&existing_pos) = seen_idx.get(&key) {
+            if candidate.enabled && !native_indexers[existing_pos].enabled {
+                native_indexers[existing_pos] = candidate;
+            }
+            continue;
+        }
+        seen_idx.insert(key, native_indexers.len());
+        native_indexers.push(candidate);
     }
 
     let artifacts = build_artifacts_with_options(
@@ -720,11 +723,14 @@ pub fn build_artifacts_with_options(
         .unwrap_or(8787);
     let monarr_toml = render_secret_free_toml_with_options(modules, topology, shadow_patch, opts);
     let docker_compose_yml = render_docker_compose_with_port(topology, bind_port);
+    let graph = crate::fence::collect_protected_resources(discovery, topology);
     let eligible = |kind: UpstreamAppKind, module| {
         modules.contains(&ModuleId::Web)
             && modules.contains(&module)
             && discovery.apps.iter().any(|app| {
-                app.kind == kind && crate::eligibility::instance_blockers(discovery, app).is_empty()
+                app.kind == kind
+                    && crate::eligibility::instance_blockers_with_graph(discovery, app, &graph)
+                        .is_empty()
             })
     };
     let proxies = catalog_proxy_snippets(
@@ -774,10 +780,11 @@ fn render_routes(upstream: &str, routes: &[&str]) -> ProxySnippets {
             traefik: String::new(),
         };
     }
-    let target = if upstream.trim().is_empty() {
-        "127.0.0.1:8787"
+    let raw_target = upstream.trim();
+    let target = if !raw_target.is_empty() && is_safe_proxy_upstream(raw_target) {
+        raw_target
     } else {
-        upstream.trim()
+        "127.0.0.1:8787"
     };
     let caddy = routes
         .iter()
@@ -866,12 +873,13 @@ fn render_secret_free_toml_with_options(
         ),
         String::new(),
         "[web]".to_string(),
-        format!("bind_addr = \"{}\"", escape_toml(bind_addr)),
+        format!("bind_addr = {}", toml_string(bind_addr)),
         "enable_ui = true".to_string(),
-        "enable_mcp_http = true".to_string(),
-        "auth_bypass_local_lan = true".to_string(),
-        "# Set web.auth_token (e.g. from ${MONARR_AUTH_TOKEN}) and set allow_unauthenticated_non_loopback = false before WAN exposure".to_string(),
-        "allow_unauthenticated_non_loopback = true".to_string(),
+        "enable_mcp_http = false".to_string(),
+        "auth_token = \"${MONARR_AUTH_TOKEN}\"".to_string(),
+        "auth_bypass_local_lan = false".to_string(),
+        "# Keep allow_unauthenticated_non_loopback = false and supply MONARR_AUTH_TOKEN in your environment or SecretVault.".to_string(),
+        "allow_unauthenticated_non_loopback = false".to_string(),
         String::new(),
         "[modules]".to_string(),
     ];
@@ -1069,12 +1077,13 @@ fn render_secret_free_toml_with_options(
                     lines.push(format!("username = \"{}\"", escape_toml(u)));
                 }
                 if let Some(reference) = s
-                    .get("password_slot")
+                    .get("password")
+                    .or_else(|| s.get("password_slot"))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                 {
-                    lines.push(format!("password = \"{}\"", escape_toml(reference)));
+                    lines.push(format!("password = {}", toml_string(reference)));
                 }
                 if let Some(c) = s.get("connections").and_then(Value::as_u64) {
                     lines.push(format!("connections = {c}"));
@@ -1180,7 +1189,8 @@ fn render_secret_free_toml_with_options(
                 escape_toml(item.get("url").and_then(Value::as_str).unwrap_or(""))
             ));
             lines.push(format!(
-                "api_key = \"\" # Hydrated from SecretVault (slot: arr_sync.{id}.api_key; placeholder: ${{ARR_API_KEY}})"
+                "api_key = \"\" # Hydrated from SecretVault (slot: arr_sync.{}.api_key; placeholder: ${{ARR_API_KEY}})",
+                sanitize_comment(id)
             ));
             if let Some(si) = item.get("sync_indexers").and_then(Value::as_bool) {
                 lines.push(format!("sync_indexers = {si}"));
@@ -1197,7 +1207,8 @@ fn render_secret_free_toml_with_options(
 fn render_docker_compose_with_port(topology: &TopologyReport, web_port: u16) -> String {
     let mut vols = vec!["      - ./monarr-data:/config".to_string()];
     for flag in &topology.docker_volume_flags {
-        vols.push(format!("      - {flag}"));
+        let escaped = serde_json::to_string(flag).unwrap_or_else(|_| "\"\"".to_string());
+        vols.push(format!("      - {escaped}"));
     }
     format!(
         "services:\n  monarr:\n    image: ghcr.io/getmonarr/monarr:latest\n    container_name: monarr\n    restart: unless-stopped\n    ports:\n      - \"{web_port}:{web_port}\"\n    extra_hosts:\n      - \"host.docker.internal:host-gateway\"\n    environment:\n      - PUID=${{PUID:-1000}}\n      - PGID=${{PGID:-1000}}\n      - TZ=${{TZ:-UTC}}\n      - MONARR_DATA_DIR=/config\n      - MONARR_CONFIG=/config/monarr.toml\n      - MONARR_VAULT_KEY_FILE=${{MONARR_VAULT_KEY_FILE:-/config/vault.key}}\n      - MIMALLOC_PURGE_DELAY=0\n      - MIMALLOC_PURGE_DECOMMITS=1\n      - MIMALLOC_ARENA_EAGER_COMMIT=0\n      # Optional secret placeholders (stored encrypted in SecretVault once imported):\n      # - MONARR_AUTH_TOKEN=${{MONARR_AUTH_TOKEN:-}}\n      # Optional opt-in Docker discovery via read-only socket proxy (do not mount Docker socket directly):\n      # - DOCKER_HOST=tcp://docker-socket-proxy:2375\n    volumes:\n{}\n    healthcheck:\n      test: [\"CMD-SHELL\", \"(command -v curl >/dev/null 2>&1 && curl -fsS http://127.0.0.1:{web_port}/healthz >/dev/null) || wget -qO- http://127.0.0.1:{web_port}/healthz >/dev/null 2>&1 || exit 1\"]\n      interval: 30s\n      timeout: 5s\n      retries: 3",
@@ -1205,8 +1216,44 @@ fn render_docker_compose_with_port(topology: &TopologyReport, web_port: u16) -> 
     )
 }
 
+fn toml_string(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
 fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let quoted = toml_string(s);
+    quoted
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(&quoted)
+        .to_string()
+}
+
+fn sanitize_comment(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && *c != '\r' && *c != '\n')
+        .collect()
+}
+
+fn is_safe_proxy_upstream(raw: &str) -> bool {
+    // Require strict host:port or [ipv6]:port without whitespace, controls, or proxy delimiters.
+    let Some((host, port_str)) = raw.rsplit_once(':') else {
+        return false;
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if port_str.parse::<u16>().is_err() {
+        return false;
+    }
+    if host.is_empty() {
+        return false;
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 #[cfg(test)]
@@ -1987,6 +2034,62 @@ mod tests {
                     local_prefix: "/data/explicit".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn wave_a_plan_auth_defaults_injection_escaping_and_usenet_password_field() {
+        let mut topo = TopologyReport::default();
+        topo.docker_volume_flags
+            .push("/safe:/safe:rw\n    privileged: true".into());
+        let shadow = json!({
+            "usenet": {
+                "servers": [{
+                    "name": "primary",
+                    "host": "news.example.com",
+                    "port": 563,
+                    "use_tls": true,
+                    "username": "u",
+                    "password": "${secret:usenet.news.password}",
+                    "connections": 10,
+                    "priority": 0
+                }]
+            },
+            "arr_sync": [{
+                "id": "x\n[web]\nauth_bypass_local_lan = true",
+                "name": "Prowlarr",
+                "kind": "prowlarr",
+                "url": "http://127.0.0.1:9696"
+            }]
+        });
+        let toml_out = render_secret_free_toml_with_options(
+            &[ModuleId::Web, ModuleId::Usenet, ModuleId::Indexers],
+            &topo,
+            &shadow,
+            &TransitionPlanOptions::default(),
+        );
+        // CDS-09: fail-closed auth defaults
+        let parsed: monarr_core::MonarrConfig = toml::from_str(&toml_out).expect("valid TOML");
+        assert!(!parsed.web.allow_unauthenticated_non_loopback);
+        assert!(!parsed.web.auth_bypass_local_lan);
+        assert!(!parsed.web.enable_mcp_http);
+        // CDS-10: no injected TOML section or YAML privileged key
+        assert_eq!(parsed.arr_sync.len(), 1);
+        assert!(parsed.arr_sync[0].id.contains('\n'));
+        let compose = render_docker_compose_with_port(&topo, 8787);
+        assert!(!compose.contains("\n    privileged: true"));
+        let snippets = build_proxy_snippets_for_target("127.0.0.1:8787\n}\nlocation /evil {");
+        assert!(!snippets.nginx.contains("/evil"));
+        assert!(!snippets.caddy.contains("/evil"));
+        // CDS-53: Usenet password field preserved
+        let usenet_cfg: monarr_core::config::UsenetConfig =
+            serde_json::from_value(shadow["usenet"].clone()).unwrap();
+        assert_eq!(
+            usenet_cfg.servers[0]
+                .password
+                .as_ref()
+                .map(|s| s.expose_secret()),
+            Some("${secret:usenet.news.password}")
         );
     }
 }

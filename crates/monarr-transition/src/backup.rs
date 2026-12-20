@@ -1,6 +1,5 @@
 //! A path alone does not prove that a transition has a recoverable snapshot.
 use monarr_core::{MonarrError, Result};
-use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -11,16 +10,24 @@ pub async fn verify_transition_backup(
 ) -> Result<()> {
     let key = format!("transition:snapshot_state:{snapshot_id}");
     tokio::task::spawn_blocking(move || {
-        if !std::fs::symlink_metadata(&path)?.is_file() {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if !meta.is_file() {
             return Err(MonarrError::Storage(
                 "Expected a regular transition backup file".into(),
             ));
         }
+        let Some((_tmp, db, _warning)) =
+            crate::harvesters::open_sqlite_snapshot_with_warning(&path)?
+        else {
+            return Err(MonarrError::Storage(
+                "Expected an existing transition backup file".into(),
+            ));
+        };
         let err = |e: rusqlite::Error| {
             MonarrError::Database(format!("Cannot validate transition backup: {e}"))
         };
-        let db =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(err)?;
+        db.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
+            .map_err(err)?;
         let check: String = db
             .query_row("PRAGMA quick_check", [], |r| r.get(0))
             .map_err(err)?;

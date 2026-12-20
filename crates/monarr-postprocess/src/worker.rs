@@ -826,6 +826,42 @@ pub async fn enqueue_or_requeue_postprocess_job(
     enqueue_guarded(db, spec, |_| Ok(())).await
 }
 
+fn ensure_no_pending_caption_job(
+    tx: &monarr_db::rusqlite::Connection,
+    dry_run: bool,
+    module_id: &str,
+    catalog_item_id: Option<&str>,
+    media_file_id: Option<&String>,
+    detail_json: &Value,
+) -> Result<()> {
+    #[cfg(feature = "subtitles")]
+    if !dry_run
+        && module_id == "subtitles"
+        && crate::postprocess::captions::is_caption_job(detail_json)
+    {
+        if let (Some(item), Some(file), Some(lang)) = (
+            catalog_item_id,
+            media_file_id,
+            detail_json["language"].as_str(),
+        ) {
+            if crate::postprocess::captions::pending(tx, item, lang)?.contains(file) {
+                return Err(MonarrError::Policy(
+                    "Subtitles for this video and language are already queued.".into(),
+                ));
+            }
+        }
+    }
+    #[cfg(not(feature = "subtitles"))]
+    let _ = (
+        dry_run,
+        module_id,
+        catalog_item_id,
+        media_file_id,
+        detail_json,
+    );
+    Ok(())
+}
+
 /// Recovery callers must recheck their expected non-active job and source
 /// inside the same immediate transaction that changes the queue.
 pub(crate) async fn enqueue_guarded(
@@ -966,6 +1002,14 @@ pub(crate) async fn enqueue_guarded(
                     && cur.job_kind == s.job_kind.as_str()
                     && (dedup_key_opt.is_none() || cur_dkey.is_none() || dedup_key_opt.as_deref() == cur_dkey);
                 if matching_planned {
+                    ensure_no_pending_caption_job(
+                        &tx,
+                        s.dry_run,
+                        &s.module_id,
+                        s.catalog_item_id.as_deref(),
+                        s.media_file_id.as_ref(),
+                        &s.detail_json,
+                    )?;
                     tx.execute(
                         "UPDATE postprocess_jobs
                          SET status = 'queued',
@@ -988,6 +1032,14 @@ pub(crate) async fn enqueue_guarded(
                     return Ok(cur);
                 }
             } else {
+                ensure_no_pending_caption_job(
+                    &tx,
+                    s.dry_run,
+                    &s.module_id,
+                    s.catalog_item_id.as_deref(),
+                    s.media_file_id.as_ref(),
+                    &s.detail_json,
+                )?;
                 tx.execute(
                     "UPDATE postprocess_jobs
                      SET module_id = ?2,
@@ -1029,21 +1081,14 @@ pub(crate) async fn enqueue_guarded(
                 .map_err(|e| MonarrError::Database(e.to_string()))?;
             }
         } else {
-            #[cfg(feature = "subtitles")]
-            if !s.dry_run && s.module_id == "subtitles"
-                && crate::postprocess::captions::is_caption_job(&s.detail_json)
-            {
-                if let (Some(item), Some(file), Some(lang)) = (
-                    s.catalog_item_id.as_deref(), s.media_file_id.as_ref(),
-                    s.detail_json["language"].as_str(),
-                ) {
-                    if crate::postprocess::captions::pending(&tx, item, lang)?.contains(file) {
-                        return Err(MonarrError::Policy(
-                            "Subtitles for this video and language are already queued.".into(),
-                        ));
-                    }
-                }
-            }
+            ensure_no_pending_caption_job(
+                &tx,
+                s.dry_run,
+                &s.module_id,
+                s.catalog_item_id.as_deref(),
+                s.media_file_id.as_ref(),
+                &s.detail_json,
+            )?;
             tx.execute(
                 "INSERT INTO postprocess_jobs (
                     id, module_id, catalog_item_id, media_file_id, job_kind, status,
@@ -1185,13 +1230,18 @@ pub async fn recover_stale_postprocess_leases(
                 "SELECT id, attempts, max_attempts
                  FROM postprocess_jobs
                  WHERE status = 'running'
-                   AND (lease_expires_at IS NULL OR lease_expires_at < ?1 OR lease_owner IS NULL
+                   AND (lease_expires_at IS NULL
+                        OR julianday(lease_expires_at) IS NULL
+                        OR julianday(lease_expires_at) < julianday(?1)
+                        OR lease_owner IS NULL
                         OR (lease_owner != ?2 AND substr(lease_owner, 1, length(?3)) != ?3))"
             } else {
                 "SELECT id, attempts, max_attempts
                  FROM postprocess_jobs
                  WHERE status = 'running'
-                   AND (lease_expires_at IS NULL OR lease_expires_at < ?1)"
+                   AND (lease_expires_at IS NULL
+                        OR julianday(lease_expires_at) IS NULL
+                        OR julianday(lease_expires_at) < julianday(?1))"
             };
             let mut stmt = tx
                 .prepare(sql)
@@ -1266,17 +1316,41 @@ pub async fn claim_next_postprocess_job(
     lease_ttl_secs: i64,
     now: DateTime<Utc>,
 ) -> Result<Option<PostProcessJobRecord>> {
+    claim_next_postprocess_job_with_plex_filter(
+        db,
+        eligible_modules,
+        &[],
+        boot_id,
+        lease_ttl_secs,
+        now,
+    )
+    .await
+}
+
+async fn claim_next_postprocess_job_with_plex_filter(
+    db: &Database,
+    eligible_modules: &[&str],
+    plex_deferred_modules: &[&str],
+    boot_id: &str,
+    lease_ttl_secs: i64,
+    now: DateTime<Utc>,
+) -> Result<Option<PostProcessJobRecord>> {
     if eligible_modules.is_empty() {
         return Ok(None);
     }
     let mods: Vec<String> = eligible_modules.iter().map(|s| (*s).to_string()).collect();
+    let deferred: Vec<String> = plex_deferred_modules
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
     let claim_owner = next_claim_owner(boot_id);
     let now_s = fmt_utc(now);
     let expires_s = fmt_utc(now + ChronoDuration::seconds(lease_ttl_secs.max(10)));
 
     db.with_conn(move |conn| {
         let mut placeholders = Vec::with_capacity(mods.len());
-        let mut bind: Vec<monarr_db::rusqlite::types::Value> = Vec::with_capacity(mods.len() + 3);
+        let mut bind: Vec<monarr_db::rusqlite::types::Value> =
+            Vec::with_capacity(mods.len() + deferred.len() + 3);
         bind.push(now_s.into());
         bind.push(claim_owner.into());
         bind.push(expires_s.into());
@@ -1285,6 +1359,23 @@ pub async fn claim_next_postprocess_job(
             bind.push(m.into());
         }
         let in_list = placeholders.join(", ");
+        let plex_clause = if deferred.is_empty() {
+            String::new()
+        } else {
+            let mut def_placeholders = Vec::with_capacity(deferred.len());
+            for m in deferred {
+                def_placeholders.push(format!("?{}", bind.len() + 1));
+                bind.push(m.into());
+            }
+            let def_in = def_placeholders.join(", ");
+            format!(
+                " AND (cand.module_id NOT IN ({def_in})
+                   OR (json_valid(cand.detail_json)
+                       AND (json_type(cand.detail_json, '$.force') = 'true'
+                            OR (json_type(cand.detail_json, '$.force') IS NULL
+                                AND json_type(cand.detail_json, '$.force_during_streams') = 'true'))))"
+            )
+        };
         // A busy or disabled module can own the entire backlog. Probe by
         // module and due time first, then lazily walk the priority/age index
         // only when an eligible module has work. Keep the dependency check
@@ -1306,7 +1397,7 @@ pub async fn claim_next_postprocess_job(
                  WHERE cand.status IN ('queued', 'retry_wait')
                    AND cand.dry_run = 0
                    AND cand.next_run_at <= ?1
-                   AND cand.module_id IN ({in_list})
+                   AND cand.module_id IN ({in_list}){plex_clause}
                    AND NOT (
                        json_valid(cand.detail_json)
                        AND json_type(cand.detail_json, '$._p09_provenance.depends_on_job_ids') = 'array'
@@ -1526,62 +1617,97 @@ pub async fn retry_postprocess_job_manual(
         let tx = conn
             .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| MonarrError::Database(e.to_string()))?;
+        type RetryCandidateRow = (String, String, Option<String>, Option<String>, i64, String);
+        let candidate: Option<RetryCandidateRow> = tx
+            .query_row(
+                &format!(
+                    "SELECT p.module_id, p.status, p.catalog_item_id, p.media_file_id, p.dry_run, p.detail_json
+                     FROM postprocess_jobs p
+                     WHERE p.id = ?1 AND {VISIBLE_POSTPROCESS_JOB}"
+                ),
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let Some((module_id, status_s, catalog_item_id, media_file_id, dry_run, detail_s)) =
+            candidate
+        else {
+            return Err(MonarrError::NotFound(format!(
+                "postprocess job '{id}' not found"
+            )));
+        };
+        let parsed_detail = serde_json::from_str::<Value>(&detail_s).ok();
+        if parsed_detail.as_ref().is_some_and(has_recipe_payload) {
+            return Err(MonarrError::Policy(format!(
+                "cannot manually retry recipe postprocess job '{id}'"
+            )));
+        }
+        if status_s == "planned" || dry_run != 0 {
+            return Err(MonarrError::Policy(format!(
+                "cannot manually retry planned/dry-run postprocess job '{id}'; submit an explicit live job instead"
+            )));
+        }
+        if !matches!(status_s.as_str(), "queued" | "running" | "retry_wait") {
+            if let Some(ref detail_val) = parsed_detail {
+                ensure_no_pending_caption_job(
+                    &tx,
+                    false,
+                    &module_id,
+                    catalog_item_id.as_deref(),
+                    media_file_id.as_ref(),
+                    detail_val,
+                )?;
+            }
+        }
         let updated = tx
             .execute(
-                "UPDATE postprocess_jobs
-                 SET status = 'queued',
-                     attempts = 0,
-                     next_run_at = ?2,
-                     started_at = NULL,
-                     finished_at = NULL,
-                     lease_owner = NULL,
-                     lease_expires_at = NULL,
-                     last_error = NULL,
-                     updated_at = ?2
-                 WHERE id = ?1
-                   AND status != 'planned'
-                   AND dry_run = 0
-                   AND NOT (
-                       json_valid(detail_json)
-                       AND (
-                           json_extract(detail_json, '$._recipe_state') IS NOT NULL
-                           OR json_extract(detail_json, '$.recipe') IS NOT NULL
-                       )
-                   )",
+                &format!(
+                    "UPDATE postprocess_jobs AS p
+                     SET status = 'queued',
+                         attempts = 0,
+                         next_run_at = ?2,
+                         started_at = NULL,
+                         finished_at = NULL,
+                         lease_owner = NULL,
+                         lease_expires_at = NULL,
+                         last_error = NULL,
+                         updated_at = ?2
+                     WHERE p.id = ?1
+                       AND {VISIBLE_POSTPROCESS_JOB}
+                       AND p.status != 'planned'
+                       AND p.dry_run = 0
+                       AND NOT (
+                           json_valid(p.detail_json)
+                           AND (
+                               json_extract(p.detail_json, '$._recipe_state') IS NOT NULL
+                               OR json_extract(p.detail_json, '$.recipe') IS NOT NULL
+                           )
+                       )"
+                ),
                 params![id, now_s],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         if updated == 0 {
-            let existing: Option<(String, i64, String)> = tx
-                .query_row(
-                    "SELECT status, dry_run, detail_json FROM postprocess_jobs WHERE id = ?1",
-                    params![id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .optional()
-                .map_err(|e| MonarrError::Database(e.to_string()))?;
-            return match existing {
-                None => Err(MonarrError::NotFound(format!(
-                    "postprocess job '{id}' not found"
-                ))),
-                Some((_, _, detail_s))
-                    if serde_json::from_str::<Value>(&detail_s)
-                        .ok()
-                        .as_ref()
-                        .is_some_and(has_recipe_payload) =>
-                {
-                    Err(MonarrError::Policy(format!(
-                        "cannot manually retry recipe postprocess job '{id}'"
-                    )))
-                }
-                Some(_) => Err(MonarrError::Policy(format!(
-                    "cannot manually retry planned/dry-run postprocess job '{id}'; submit an explicit live job instead"
-                ))),
-            };
+            return Err(MonarrError::NotFound(format!(
+                "postprocess job '{id}' not found"
+            )));
         }
         let row = tx
             .query_row(
-                &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
+                &format!(
+                    "SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs p
+                     WHERE p.id = ?1 AND {VISIBLE_POSTPROCESS_JOB}"
+                ),
                 params![id],
                 map_postprocess_job_row,
             )
@@ -1597,22 +1723,32 @@ pub async fn cancel_postprocess_job(db: &Database, job_id: &str) -> Result<PostP
     let id = job_id.to_string();
     let now_s = fmt_utc(Utc::now());
     db.with_conn(move |conn| {
-        let updated = conn
+        let tx = conn
+            .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        let updated = tx
             .execute(
-                "UPDATE postprocess_jobs
-                 SET status = 'cancelled',
-                     finished_at = COALESCE(finished_at, ?2),
-                     lease_owner = NULL,
-                     lease_expires_at = NULL,
-                     updated_at = ?2
-                 WHERE id = ?1 AND status NOT IN ('succeeded', 'cancelled')",
+                &format!(
+                    "UPDATE postprocess_jobs AS p
+                     SET status = 'cancelled',
+                         finished_at = COALESCE(finished_at, ?2),
+                         lease_owner = NULL,
+                         lease_expires_at = NULL,
+                         updated_at = ?2
+                     WHERE p.id = ?1
+                       AND p.status NOT IN ('succeeded', 'cancelled')
+                       AND {VISIBLE_POSTPROCESS_JOB}"
+                ),
                 params![id, now_s],
             )
             .map_err(|e| MonarrError::Database(e.to_string()))?;
         if updated == 0 {
-            let existing: Option<PostProcessJobRecord> = conn
+            let existing: Option<PostProcessJobRecord> = tx
                 .query_row(
-                    &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
+                    &format!(
+                        "SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs p
+                         WHERE p.id = ?1 AND {VISIBLE_POSTPROCESS_JOB}"
+                    ),
                     params![id],
                     map_postprocess_job_row,
                 )
@@ -1621,12 +1757,19 @@ pub async fn cancel_postprocess_job(db: &Database, job_id: &str) -> Result<PostP
             return existing
                 .ok_or_else(|| MonarrError::NotFound(format!("postprocess job '{id}' not found")));
         }
-        conn.query_row(
-            &format!("SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs WHERE id = ?1"),
-            params![id],
-            map_postprocess_job_row,
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))
+        let row = tx
+            .query_row(
+                &format!(
+                    "SELECT {SELECT_JOB_COLUMNS} FROM postprocess_jobs p
+                     WHERE p.id = ?1 AND {VISIBLE_POSTPROCESS_JOB}"
+                ),
+                params![id],
+                map_postprocess_job_row,
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        Ok(row)
     })
     .await
 }
@@ -1641,19 +1784,30 @@ pub async fn prune_old_postprocess_jobs(
 
     db.with_conn(move |conn| {
         let preserve_recipe = "NOT (
-            json_valid(detail_json)
+            json_valid(p_del.detail_json)
             AND (
-                json_extract(detail_json, '$._recipe_state') IS NOT NULL
-                OR json_extract(detail_json, '$.recipe') IS NOT NULL
+                json_extract(p_del.detail_json, '$._recipe_state') IS NOT NULL
+                OR json_extract(p_del.detail_json, '$.recipe') IS NOT NULL
             )
+        )";
+        let preserve_dep = "NOT EXISTS (
+            SELECT 1 FROM postprocess_jobs dep_owner
+            WHERE dep_owner.status IN ('planned', 'queued', 'running', 'retry_wait', 'blocked')
+              AND json_valid(dep_owner.detail_json)
+              AND json_type(dep_owner.detail_json, '$._p09_provenance.depends_on_job_ids') = 'array'
+              AND EXISTS (
+                  SELECT 1 FROM json_each(dep_owner.detail_json, '$._p09_provenance.depends_on_job_ids') dep
+                  WHERE dep.value = p_del.id
+              )
         )";
         let mut deleted = conn
             .execute(
                 &format!(
-                    "DELETE FROM postprocess_jobs
-                     WHERE status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
-                       AND updated_at < ?1
-                       AND {preserve_recipe}"
+                    "DELETE FROM postprocess_jobs AS p_del
+                     WHERE p_del.status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
+                       AND julianday(p_del.updated_at) < julianday(?1)
+                       AND {preserve_recipe}
+                       AND {preserve_dep}"
                 ),
                 params![cutoff_s],
             )
@@ -1664,10 +1818,11 @@ pub async fn prune_old_postprocess_jobs(
                 &format!(
                     "DELETE FROM postprocess_jobs
                      WHERE id IN (
-                         SELECT id FROM postprocess_jobs
-                         WHERE status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
+                         SELECT p_del.id FROM postprocess_jobs p_del
+                         WHERE p_del.status IN ('succeeded', 'dead_letter', 'cancelled', 'blocked')
                            AND {preserve_recipe}
-                         ORDER BY updated_at DESC
+                           AND {preserve_dep}
+                         ORDER BY p_del.updated_at DESC
                          LIMIT -1 OFFSET ?1
                      )"
                 ),
@@ -2009,11 +2164,25 @@ impl PostProcessWorker {
             return Ok(None);
         };
 
-        let eligible_mods = self.collect_eligible_modules(false);
+        let eligible_mods = self.collect_eligible_modules(true);
         if eligible_mods.is_empty() {
             return Ok(None);
         }
+        let plex_busy = self.is_plex_deferred();
+        let plex_deferred_mods: Vec<String> = if plex_busy {
+            eligible_mods
+                .iter()
+                .filter(|m| {
+                    self.handler_for(m)
+                        .is_some_and(|h| h.defer_during_plex_streams())
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let refs: Vec<&str> = eligible_mods.iter().map(String::as_str).collect();
+        let deferred_refs: Vec<&str> = plex_deferred_mods.iter().map(String::as_str).collect();
         let ttl_secs = eligible_mods
             .iter()
             .filter_map(|m| self.handler_for(m))
@@ -2021,9 +2190,15 @@ impl PostProcessWorker {
             .min()
             .unwrap_or(90);
 
-        let Some(job) =
-            claim_next_postprocess_job(&self.db, &refs, &self.boot_id, ttl_secs, Utc::now())
-                .await?
+        let Some(job) = claim_next_postprocess_job_with_plex_filter(
+            &self.db,
+            &refs,
+            &deferred_refs,
+            &self.boot_id,
+            ttl_secs,
+            Utc::now(),
+        )
+        .await?
         else {
             return Ok(None);
         };
@@ -2048,6 +2223,16 @@ impl PostProcessWorker {
         };
 
         let Some(mod_sem) = self.module_semaphore_for(&job.module_id) else {
+            let _ = complete_postprocess_job(
+                &self.db,
+                &job.id,
+                Some(&owner),
+                PostprocessCompletion::DeferWait {
+                    error: "module semaphore missing during claim".to_string(),
+                    next_run_at: Utc::now() + ChronoDuration::seconds(5),
+                },
+            )
+            .await;
             return Ok(None);
         };
         let Ok(mod_permit) = mod_sem.try_acquire_owned() else {
@@ -2056,7 +2241,7 @@ impl PostProcessWorker {
                 &self.db,
                 &job.id,
                 Some(&owner),
-                PostprocessCompletion::RetryWait {
+                PostprocessCompletion::DeferWait {
                     error: "module semaphore contended during claim".to_string(),
                     next_run_at: Utc::now(),
                 },
@@ -2098,24 +2283,6 @@ impl PostProcessWorker {
             )
             .await;
         }
-
-        drop(global_permit);
-        let global_permit = match Arc::clone(&self.global_sem).try_acquire_owned() {
-            Ok(p) => p,
-            Err(_) => {
-                let _ = complete_postprocess_job(
-                    &self.db,
-                    &job.id,
-                    Some(&owner),
-                    PostprocessCompletion::RetryWait {
-                        error: "global semaphore contended".to_string(),
-                        next_run_at: Utc::now(),
-                    },
-                )
-                .await;
-                return Ok(None);
-            }
-        };
 
         Ok(Some((job, handler, global_permit, mod_permit)))
     }
@@ -2276,7 +2443,7 @@ impl PostProcessWorker {
             return;
         }
         let capability_mismatch = match (job.stage_provenance(), handler.capabilities()) {
-            (Ok(Some(prov)), caps) if !caps.is_empty() => prov
+            (Ok(Some(prov)), caps) => prov
                 .worker_capability
                 .as_deref()
                 .map(str::trim)
@@ -2339,13 +2506,49 @@ impl PostProcessWorker {
                                 .await;
                             return;
                         }
+                        let disable_watch = async {
+                            let mut interval = tokio::time::interval(Duration::from_millis(50));
+                            interval
+                                .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            interval.tick().await;
+                            loop {
+                                tokio::select! {
+                                    _ = job_cancel.cancelled() => {
+                                        if !root_cancel.is_cancelled()
+                                            && (!self.is_module_enabled(&job.module_id)
+                                                || !handler.is_enabled())
+                                        {
+                                            return;
+                                        }
+                                        std::future::pending::<()>().await;
+                                    }
+                                    _ = interval.tick() => {
+                                        if root_cancel.is_cancelled() {
+                                            std::future::pending::<()>().await;
+                                        }
+                                        if !self.is_module_enabled(&job.module_id)
+                                            || !handler.is_enabled()
+                                        {
+                                            job_cancel.cancel();
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        };
                         let exec_res = tokio::select! {
                             biased;
-                            _ = job_cancel.cancelled(), if !root_cancel.is_cancelled() && (!self.is_module_enabled(&job.module_id) || !handler.is_enabled()) => None,
+                            _ = disable_watch => None,
                             res = tokio::time::timeout(timeout_dur, handler.execute(&ctx, &job)) => Some(res),
                         };
                         match exec_res {
                             None => true,
+                            Some(Ok(ref outcome))
+                                if root_cancel.is_cancelled()
+                                    && !matches!(outcome, JobOutcome::Succeeded { .. }) =>
+                            {
+                                true
+                            }
                             Some(Ok(_))
                                 if !root_cancel.is_cancelled()
                                     && (!self.is_module_enabled(&job.module_id)
@@ -2407,9 +2610,11 @@ impl PostProcessWorker {
                                 } else {
                                     outcome
                                 };
-                                if !root_cancel.is_cancelled()
-                                    && (!self.is_module_enabled(&job.module_id)
-                                        || !handler.is_enabled())
+                                if (root_cancel.is_cancelled()
+                                    && !matches!(outcome, JobOutcome::Succeeded { .. }))
+                                    || (!root_cancel.is_cancelled()
+                                        && (!self.is_module_enabled(&job.module_id)
+                                            || !handler.is_enabled()))
                                 {
                                     true
                                 } else {
@@ -2420,20 +2625,24 @@ impl PostProcessWorker {
                                 }
                             }
                             Some(Err(_)) => {
-                                job_cancel.cancel();
-                                let _ = hb_handle.await;
-                                self.finalize_job_outcome(
-                                    job,
-                                    JobOutcome::Retry {
-                                        reason: format!(
-                                            "job timed out after {}s",
-                                            timeout_dur.as_secs()
-                                        ),
-                                        retry_after: None,
-                                    },
-                                )
-                                .await;
-                                return;
+                                if root_cancel.is_cancelled() {
+                                    true
+                                } else {
+                                    job_cancel.cancel();
+                                    let _ = hb_handle.await;
+                                    self.finalize_job_outcome(
+                                        job,
+                                        JobOutcome::Retry {
+                                            reason: format!(
+                                                "job timed out after {}s",
+                                                timeout_dur.as_secs()
+                                            ),
+                                            retry_after: None,
+                                        },
+                                    )
+                                    .await;
+                                    return;
+                                }
                             }
                         }
                     }
@@ -5089,6 +5298,354 @@ mod tests {
         assert_eq!(second.id, "due-low");
         let third = claim_next_postprocess_job(&db, &["subtitles"], "boot-test", 60, now).await?;
         assert!(third.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restricted_kind_jobs_return_not_found_on_retry_and_cancel() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("restricted.db")).unwrap();
+        let now_s = fmt_utc(Utc::now());
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO catalog_items (id, kind, title, monitored, quality_profile, root_path, status, metadata_json, created_at, updated_at)
+                 VALUES ('ci-adult', 'adult', 'Restricted', 1, 'default', '/adult', 'available', '{}', ?1, ?1)",
+                params![now_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO postprocess_jobs (id, module_id, catalog_item_id, job_kind, status, dry_run, detail_json, result_json, created_at, updated_at)
+                 VALUES ('job-adult-dead', 'subtitles', 'ci-adult', 'subtitle_fetch', 'dead_letter', 0, '{\"secret\":\"nope\"}', '{}', ?1, ?1),
+                        ('job-adult-done', 'subtitles', 'ci-adult', 'subtitle_fetch', 'succeeded', 0, '{\"secret\":\"nope\"}', '{\"ok\":true}', ?1, ?1)",
+                params![now_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+
+        assert!(matches!(
+            retry_postprocess_job_manual(&db, "job-adult-dead").await,
+            Err(MonarrError::NotFound(_))
+        ));
+        assert!(matches!(
+            retry_postprocess_job_manual(&db, "job-adult-done").await,
+            Err(MonarrError::NotFound(_))
+        ));
+        assert!(matches!(
+            cancel_postprocess_job(&db, "job-adult-dead").await,
+            Err(MonarrError::NotFound(_))
+        ));
+        assert!(matches!(
+            cancel_postprocess_job(&db, "job-adult-done").await,
+            Err(MonarrError::NotFound(_))
+        ));
+
+        let statuses: (String, String) = db
+            .with_conn(|conn| {
+                let s1: String = conn
+                    .query_row(
+                        "SELECT status FROM postprocess_jobs WHERE id = 'job-adult-dead'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let s2: String = conn
+                    .query_row(
+                        "SELECT status FROM postprocess_jobs WHERE id = 'job-adult-done'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok((s1, s2))
+            })
+            .await?;
+        assert_eq!(statuses, ("dead_letter".into(), "succeeded".into()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_requeues_non_succeeded_job_without_burning_attempts() -> Result<()> {
+        struct CancelFailHandler;
+        #[async_trait]
+        impl PostProcessJobHandler for CancelFailHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                ctx.cancel.cancelled().await;
+                JobOutcome::PermanentFail {
+                    reason: "Caption job cancelled.".into(),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("shutdown.db")).unwrap();
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        );
+        worker.register_handler(Arc::new(CancelFailHandler));
+
+        let spec = EnqueuePostprocessJob::new(
+            "job-shutdown-cap",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        worker.enqueue(&spec).await?;
+
+        let root_cancel = CancellationToken::new();
+        let trigger = root_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        assert!(worker.process_once(&root_cancel).await?);
+
+        let after = get_postprocess_job(&db, "job-shutdown-cap")
+            .await?
+            .expect("job row");
+        assert_eq!(after.status, PostProcessJobStatus::Queued);
+        assert_eq!(after.attempts, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disabling_module_mid_job_preempts_and_requeues_promptly() -> Result<()> {
+        struct TogglePendingHandler {
+            enabled: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl PostProcessJobHandler for TogglePendingHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            fn is_enabled(&self) -> bool {
+                self.enabled.load(Ordering::Acquire)
+            }
+            fn default_timeout(&self) -> Duration {
+                Duration::from_secs(60)
+            }
+            async fn execute(&self, _ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                std::future::pending::<JobOutcome>().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("disable.db")).unwrap();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        );
+        worker.register_handler(Arc::new(TogglePendingHandler {
+            enabled: Arc::clone(&enabled),
+        }));
+
+        let spec = EnqueuePostprocessJob::new(
+            "job-disable-preempt",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        worker.enqueue(&spec).await?;
+
+        let started = std::time::Instant::now();
+        let flag = Arc::clone(&enabled);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            flag.store(false, Ordering::Release);
+        });
+        let cancel = CancellationToken::new();
+        assert!(worker.process_once(&cancel).await?);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "expected prompt preemption, took {:?}",
+            started.elapsed()
+        );
+
+        let after = get_postprocess_job(&db, "job-disable-preempt")
+            .await?
+            .expect("job row");
+        assert_eq!(after.status, PostProcessJobStatus::Queued);
+        assert_eq!(after.attempts, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn empty_handler_capabilities_fail_closed_for_required_capability() -> Result<()> {
+        struct NoCapHandler;
+        #[async_trait]
+        impl PostProcessJobHandler for NoCapHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, _ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                JobOutcome::Succeeded {
+                    result_json: json!({ "ran": true }),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("nocap.db")).unwrap();
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        );
+        worker.register_handler(Arc::new(NoCapHandler));
+
+        let spec = EnqueuePostprocessJob::new(
+            "job-needs-gpu",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        )
+        .with_stage_provenance(&StageProvenance::new().with_worker_capability("gpu-nvenc"))?;
+        worker.enqueue(&spec).await?;
+
+        let cancel = CancellationToken::new();
+        assert!(worker.process_once(&cancel).await?);
+        let after = get_postprocess_job(&db, "job-needs-gpu")
+            .await?
+            .expect("job row");
+        assert_eq!(after.status, PostProcessJobStatus::Blocked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plex_deferral_honors_force_and_pruner_preserves_deps_and_julianday_leases(
+    ) -> Result<()> {
+        struct DeferrableHandler;
+        #[async_trait]
+        impl PostProcessJobHandler for DeferrableHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            fn defer_during_plex_streams(&self) -> bool {
+                true
+            }
+            async fn execute(&self, _ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                JobOutcome::Succeeded {
+                    result_json: json!({ "ok": true }),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p209.db")).unwrap();
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            SharedAdmissionController::detect(),
+            ContainerMemoryBudget::from_cgroup_limit(None),
+        )
+        .with_plex_deferral(Arc::new(|| true));
+        worker.register_handler(Arc::new(DeferrableHandler));
+
+        worker
+            .enqueue(&EnqueuePostprocessJob::new(
+                "job-normal",
+                "subtitles",
+                PostProcessJobKind::SubtitleFetch,
+                false,
+            ))
+            .await?;
+        let cancel = CancellationToken::new();
+        assert!(!worker.process_once(&cancel).await?);
+
+        let mut forced = EnqueuePostprocessJob::new(
+            "job-forced",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        forced.detail_json = json!({ "force_during_streams": true });
+        worker.enqueue(&forced).await?;
+        assert!(worker.process_once(&cancel).await?);
+        assert_eq!(
+            get_postprocess_job(&db, "job-forced")
+                .await?
+                .unwrap()
+                .status,
+            PostProcessJobStatus::Succeeded
+        );
+        assert_eq!(
+            get_postprocess_job(&db, "job-normal")
+                .await?
+                .unwrap()
+                .status,
+            PostProcessJobStatus::Queued
+        );
+
+        // Pruner preserves old succeeded prerequisite referenced by queued dependent.
+        let old_s = fmt_utc(Utc::now() - ChronoDuration::days(120));
+        db.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO postprocess_jobs (id, module_id, job_kind, status, dry_run, detail_json, result_json, created_at, updated_at)
+                 VALUES ('prereq-old', 'subtitles', 'subtitle_fetch', 'succeeded', 0, '{}', '{}', ?1, ?1),
+                        ('unreffed-old', 'subtitles', 'subtitle_fetch', 'succeeded', 0, '{}', '{}', ?1, ?1)",
+                params![old_s],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        let dep = EnqueuePostprocessJob::new(
+            "job-dep",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        )
+        .with_stage_provenance(&StageProvenance::new().with_depends_on(["prereq-old"]))?;
+        worker.enqueue(&dep).await?;
+        let _ = prune_old_postprocess_jobs(&db, 7, 50).await?;
+        assert!(get_postprocess_job(&db, "prereq-old").await?.is_some());
+        assert!(get_postprocess_job(&db, "unreffed-old").await?.is_none());
+
+        // julianday() recovers lease whose offset timestamp sorts lexicographically greater than UTC now.
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO postprocess_jobs (id, module_id, job_kind, status, attempts, max_attempts, lease_owner, lease_expires_at, dry_run, detail_json, result_json, created_at, updated_at)
+                 VALUES ('offset-lease', 'subtitles', 'subtitle_fetch', 'running', 1, 3, 'old-boot#1', '2026-01-01T00:00:00+05:00', 0, '{}', '{}', '2025-12-31T18:00:00Z', '2025-12-31T18:00:00Z')",
+                [],
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+            Ok(())
+        })
+        .await?;
+        let check_now = DateTime::parse_from_rfc3339("2025-12-31T20:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let recovered = recover_stale_postprocess_leases(&db, "new-boot", check_now, false).await?;
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            get_postprocess_job(&db, "offset-lease")
+                .await?
+                .unwrap()
+                .status,
+            PostProcessJobStatus::RetryWait
+        );
         Ok(())
     }
 }

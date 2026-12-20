@@ -3,6 +3,7 @@
 //! --check runs the same queue transitions on a discarded copy in /tmp.
 //! --check-trusted also verifies missing revisions on that disposable copy.
 //! --apply affects only existing stale jobs and verified media probe caches.
+//! --apply-trusted matches --check-trusted for independently verified manifests.
 //! stdin is a JSON array of 1..100 {media_file_id,catalog_item_id,sha256,stat_token}.
 //! No worker, provider, publication or automatic library scan is started.
 use monarr_db::{
@@ -70,7 +71,7 @@ async fn run(
         "invalid library",
     )?;
     detached(source)?;
-    let apply = mode == "--apply";
+    let apply = matches!(mode, "--apply" | "--apply-trusted");
     let scratch = if apply {
         None
     } else {
@@ -84,10 +85,16 @@ async fn run(
         source.to_owned()
     };
     let db = Database::open(&path)?;
-    let mut report = if mode == "--check-trusted" {
-        refresh_trusted(&db, batch, library, ffprobe, policy).await?
-    } else {
-        refresh(&db, batch, library, ffprobe, policy).await?
+    let mut report = match mode {
+        "--check-trusted" | "--apply-trusted" => {
+            refresh_trusted(&db, batch, library, ffprobe, policy).await?
+        }
+        "--check" | "--apply" => refresh(&db, batch, library, ffprobe, policy).await?,
+        _ => {
+            return Err(
+                "explicit --check, --check-trusted, --apply, or --apply-trusted required".into(),
+            )
+        }
     };
     ensure(db.checkpoint_truncate().await?.0 == 0, "checkpoint failed")?;
     drop(db);
@@ -100,8 +107,19 @@ async fn run(
 async fn cli() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     let mode = match args.as_slice() {
-        [_, mode] if matches!(mode.as_str(), "--check" | "--check-trusted" | "--apply") => mode,
-        _ => return Err("explicit --check or --apply required".into()),
+        [_, mode]
+            if matches!(
+                mode.as_str(),
+                "--check" | "--check-trusted" | "--apply" | "--apply-trusted"
+            ) =>
+        {
+            mode
+        }
+        _ => {
+            return Err(
+                "explicit --check, --check-trusted, --apply, or --apply-trusted required".into(),
+            )
+        }
     };
     let policy = serde_json::from_reader(File::open("/policy/subtitles.json")?.take(16_384))?;
     let batch: Vec<Selection> = serde_json::from_reader(std::io::stdin().lock().take(256 * 1024))?;
@@ -120,8 +138,10 @@ async fn cli() -> Result<()> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if cli().await.is_err() {
-        eprintln!("Subtitle recovery stopped. Check the offline queue, policy, selected receipts and file identities before resuming.");
+    if let Err(err) = cli().await {
+        eprintln!(
+            "Subtitle recovery stopped: {err}. Check the offline queue, policy, selected receipts and file identities before resuming."
+        );
         std::process::exit(1);
     }
 }
@@ -262,16 +282,30 @@ mod tests {
     }
     #[tokio::test]
     async fn french_audio_on_any_track_satisfies_french_without_fetching() -> Result<()> {
-        let (d, batch) = fixture().await?;
-        let root = d.path().canonicalize()?;
-        let file = root.join("monarr.db");
-        let ff = root.join("probe");
-        let db = Database::open(&file)?;
         for french in ["fre", "fra", "fr-CA"] {
+            let (d, batch) = fixture().await?;
+            let root = d.path().canonicalize()?;
+            let file = root.join("monarr.db");
+            let ff = root.join("probe");
+            let db = Database::open(&file)?;
             // Spanish is embedded. All three other languages have audio.
             probe(&ff, &["eng", "rus", french])?;
             let r = refresh_trusted(&db, &batch[..1], &root, &ff, &policy()).await?;
             assert_eq!((r.satisfied, r.queued, r.probe_deferred), (1, 0, 0));
+            drop(db);
+            let status: String = Connection::open(&file)?.query_row(
+                "SELECT status FROM postprocess_jobs WHERE id='bazarr:fetch:good'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(status, "succeeded");
+            // Subsequent pass must skip the already-succeeded job without re-probing.
+            let db = Database::open(&file)?;
+            let repeat = refresh_trusted(&db, &batch[..1], &root, &ff, &policy()).await?;
+            assert_eq!(
+                (repeat.ineligible, repeat.satisfied, repeat.queued),
+                (1, 0, 0)
+            );
         }
         Ok(())
     }

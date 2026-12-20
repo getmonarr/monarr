@@ -1,4 +1,4 @@
-use crate::eligibility::instance_blockers;
+use crate::eligibility::instance_blockers_with_graph;
 use crate::types::{
     AuthHarvestStatus, CutoverReadiness, DiscoveryReport, HardlinkStatus, MonarrLiveSnapshot,
     ParityBadge, ParityDimension, ParityScorecard, TopologyReport, UnresolvedSecretPrompt,
@@ -15,34 +15,79 @@ pub fn collect_unresolved_secrets(
     for app in &discovery.apps {
         if let AuthHarvestStatus::NeedsManualSecret { missing_fields } = &app.auth_status {
             for field in missing_fields {
-                let vault_key = format!("arr_sync.{}.{}", app.id, field);
-                let alt_key = match (app.kind, field.as_str()) {
+                let canonical_key = match (app.kind, field.as_str()) {
+                    (UpstreamAppKind::Sonarr, "api_key" | "compat_api_key") => {
+                        "web.sonarr_compat_api_key".to_string()
+                    }
+                    (UpstreamAppKind::Radarr, "api_key" | "compat_api_key") => {
+                        "web.radarr_compat_api_key".to_string()
+                    }
+                    (UpstreamAppKind::Dispatcharr, f @ ("bearer_token" | "password")) => {
+                        format!(
+                            "dispatcharr.{}.{f}",
+                            crate::harvesters::bounded_slot_fragment(&app.id, 60)
+                        )
+                    }
                     (UpstreamAppKind::Qbittorrent, "password") => {
                         if app.id == "qbittorrent" {
                             "clients.qbittorrent.password".to_string()
                         } else {
-                            format!("clients.qbittorrent.{}.password", app.id)
+                            format!(
+                                "clients.qbittorrent.{}.password",
+                                crate::harvesters::bounded_slot_fragment(&app.id, 50)
+                            )
                         }
                     }
                     (UpstreamAppKind::Transmission, "password") => {
-                        "clients.transmission.password".to_string()
+                        if app.id == "transmission" {
+                            "clients.transmission.password".to_string()
+                        } else {
+                            format!(
+                                "clients.transmission.{}.password",
+                                crate::harvesters::bounded_slot_fragment(&app.id, 50)
+                            )
+                        }
                     }
-                    (UpstreamAppKind::Plex, "token") => "plex.token".to_string(),
-                    _ => vault_key.clone(),
+                    (UpstreamAppKind::Plex, "token") => {
+                        if app.id == "plex" {
+                            "plex.token".to_string()
+                        } else {
+                            format!(
+                                "plex.{}.token",
+                                crate::harvesters::bounded_slot_fragment(&app.id, 50)
+                            )
+                        }
+                    }
+                    _ => format!(
+                        "arr_sync.{}.{}",
+                        crate::harvesters::bounded_slot_fragment(&app.id, 55),
+                        crate::harvesters::bounded_slot_fragment(field, 20)
+                    ),
                 };
+                let legacy_key = format!("arr_sync.{}.{}", app.id, field);
                 let has_default_qbit = app.kind == UpstreamAppKind::Qbittorrent
                     && field == "password"
+                    && app.id == "qbittorrent"
                     && sealed_vault_keys
                         .iter()
                         .any(|k| k == "clients.qbittorrent.password");
-                if sealed_vault_keys.contains(&alt_key)
-                    || sealed_vault_keys.contains(&vault_key)
+                let has_dispatcharr_alt = app.kind == UpstreamAppKind::Dispatcharr
+                    && field == "password"
+                    && sealed_vault_keys.iter().any(|k| {
+                        k == &format!(
+                            "dispatcharr.{}.bearer_token",
+                            crate::harvesters::bounded_slot_fragment(&app.id, 60)
+                        )
+                    });
+                if sealed_vault_keys.contains(&canonical_key)
+                    || sealed_vault_keys.contains(&legacy_key)
                     || has_default_qbit
+                    || has_dispatcharr_alt
                 {
                     continue;
                 }
                 prompts.push(UnresolvedSecretPrompt {
-                    vault_key: alt_key,
+                    vault_key: canonical_key,
                     app_id: app.id.clone(),
                     app_name: app.name.clone(),
                     app_kind: app.kind,
@@ -67,9 +112,10 @@ pub fn compute_parity_scorecard(
     let mut blockers = Vec::new();
     let mut warnings = Vec::new();
 
+    let resource_graph = crate::fence::collect_protected_resources(discovery, topology);
     let mut eligible = 0;
     for app in &discovery.apps {
-        let reasons = instance_blockers(discovery, app);
+        let reasons = instance_blockers_with_graph(discovery, app, &resource_graph);
         if reasons.is_empty() {
             eligible += 1;
         }
@@ -138,6 +184,21 @@ pub fn compute_parity_scorecard(
             format!(
                 "{} catalog item(s) ready in Monarr ({breakdown})",
                 live.catalog_items
+            ),
+        )
+    } else if (up_tv > live.tv_items || up_movies > live.movie_items)
+        && live.catalog_items >= est_cat
+    {
+        warnings.push(format!(
+            "Target catalog has fewer TV or movie items than upstream ({breakdown} vs ~{up_tv} TV, ~{up_movies} movies)"
+        ));
+        (
+            ParityBadge::Warn,
+            ((live.tv_items.min(up_tv) + live.movie_items.min(up_movies)) * 100
+                / (up_tv + up_movies).max(1))
+            .min(99) as u8,
+            format!(
+                "TV/movie breakdown incomplete ({breakdown} vs ~{up_tv} TV, ~{up_movies} movies)"
             ),
         )
     } else if live.catalog_items >= est_cat {

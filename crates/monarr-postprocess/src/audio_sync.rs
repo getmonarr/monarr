@@ -118,7 +118,11 @@ async fn decode(bin: &str, video: &Path, seconds: i64, stream_index: u32) -> Res
         .stdout
         .take()
         .ok_or_else(|| MonarrError::Internal("FFmpeg pipe missing".into()))?;
-    let energies = frame_energies(pcm, seconds as usize * FRAMES_PER_SECOND).await?;
+    let target_frames = seconds as usize * FRAMES_PER_SECOND;
+    // Allow brief FFmpeg aresample buffering slack past `-t <seconds>` before clamping.
+    let mut energies =
+        frame_energies(pcm, target_frames.saturating_add(2 * FRAMES_PER_SECOND)).await?;
+    energies.truncate(target_frames);
     if !child.wait().await?.success() {
         return Err(MonarrError::Parse("FFmpeg audio extraction failed".into()));
     }
@@ -428,6 +432,25 @@ mod tests {
         assert!(frame_energies(&[0_u8; FRAME_BYTES + 2][..], 1)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn decode_tolerates_small_resampler_slack_and_truncates() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("slack.mkv");
+        std::fs::write(&video, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.path().join("fake-ffmpeg.sh");
+            // Emit 1 second + 4 bytes of PCM silence to simulate resampler overrun.
+            std::fs::write(&script, "#!/bin/sh\nhead -c 16004 /dev/zero\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let energies = decode(script.to_str().unwrap(), &video, 1, 0)
+                .await
+                .unwrap();
+            assert_eq!(energies.len(), FRAMES_PER_SECOND);
+        }
     }
 
     fn write_bursts(path: &Path, frames: &[u32]) {

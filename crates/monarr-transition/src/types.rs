@@ -21,7 +21,7 @@ where
         .collect())
 }
 
-/// All 22 upstream `*arr`, download client, media server, and companion apps
+/// All 25 upstream `*arr`, download client, media server, and companion apps
 /// supported by the zero-config transition service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

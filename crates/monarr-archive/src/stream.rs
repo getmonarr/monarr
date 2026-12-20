@@ -70,10 +70,6 @@ pub fn flat_zip_volume_name(seed: u64, index: usize) -> String {
     format!("mv-{seed:016x}.flat{index:04}.zip")
 }
 
-pub fn volume_request(first: &str, count: &str) -> Option<(u64, usize)> {
-    multipart_request(RAR_OP, first, count)
-}
-
 pub fn multipart_request(op: &str, first: &str, count: &str) -> Option<(u64, usize)> {
     let hex = first.strip_prefix("mv-")?.split_once('.')?.0;
     if hex.len() != 16 {

@@ -1,12 +1,12 @@
 pub mod captions;
 use crate::providers::{
-    add_to_subtitle_blacklist, compute_opensubtitles_moviehash, delete_subtitle_track,
+    add_to_subtitle_blacklist, compute_opensubtitles_moviehash, delete_subtitle_track_tx,
     evaluate_profile_for_file, get_subtitle_track, insert_subtitle_history_row,
-    list_subtitle_blacklist_for_file, list_subtitle_tracks_for_file, record_subtitle_history,
+    list_subtitle_blacklist_for_file, list_subtitle_tracks_for_file,
     record_subtitle_provider_failure, record_track_sync_result_tx,
     resolve_effective_profile_for_item, search_providers_parallel_with_status,
-    update_subtitle_track_sync_state, upsert_subtitle_track, EmbeddedTrackExtractor, ProviderError,
-    SubtitleBlacklistRow, SubtitleCandidate, SubtitleHistoryRow, SubtitleProvider,
+    update_subtitle_track_sync_state, upsert_subtitle_track_tx, EmbeddedTrackExtractor,
+    ProviderError, SubtitleBlacklistRow, SubtitleCandidate, SubtitleHistoryRow, SubtitleProvider,
     SubtitleSearchQuery, SubtitleTrackRow,
 };
 use crate::subtitle_module::{dedupe_wanted_slots, merge_sidecar_rows, subtitle_file_revision};
@@ -1222,6 +1222,84 @@ async fn hold_staged_recovery(
     .await
 }
 
+fn revision_dev_ino(rev: &str) -> Option<(&str, &str)> {
+    let mut parts = rev.split(':');
+    let dev = parts.next()?;
+    let ino = parts.next()?;
+    if dev.is_empty() || ino.is_empty() || (dev == "0" && ino == "0") {
+        return None;
+    }
+    Some((dev, ino))
+}
+
+struct StagedReceiptUpdate<'a> {
+    key: &'a str,
+    expected_job_id: &'a str,
+    expected_owner: &'a str,
+    caller_job_id: &'a str,
+    caller_owner: &'a str,
+    updated_json: &'a str,
+    now_s: &'a str,
+}
+
+fn verify_and_update_staged_receipt_tx(
+    tx: &monarr_db::rusqlite::Transaction<'_>,
+    update: StagedReceiptUpdate<'_>,
+) -> Result<StagedReceiptTransition> {
+    let StagedReceiptUpdate {
+        key,
+        expected_job_id,
+        expected_owner,
+        caller_job_id,
+        caller_owner,
+        updated_json,
+        now_s,
+    } = update;
+    let existing_json: Option<String> = tx
+        .query_row(
+            "SELECT value_json FROM kv_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    let Some(raw) = existing_json else {
+        return Ok(StagedReceiptTransition::Changed);
+    };
+    let Ok(existing) = serde_json::from_str::<SubtitlePublicationReceipt>(&raw) else {
+        return Ok(StagedReceiptTransition::Changed);
+    };
+    if existing.state != "staged"
+        || existing.job_id != expected_job_id
+        || existing.owner != expected_owner
+    {
+        return Ok(StagedReceiptTransition::Changed);
+    }
+    if expected_job_id != caller_job_id || expected_owner != caller_owner {
+        let foreign_active: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM postprocess_jobs
+                 WHERE id = ?1 AND status = 'running' AND lease_owner = ?2
+                   AND julianday(lease_expires_at) > julianday('now'))",
+                params![expected_job_id, expected_owner],
+                |r| r.get(0),
+            )
+            .map_err(|e| MonarrError::Database(e.to_string()))?;
+        if foreign_active {
+            return Ok(StagedReceiptTransition::ActiveOwner);
+        }
+    }
+    tx.execute(
+        "INSERT INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_at = excluded.updated_at",
+        params![key, updated_json, now_s],
+    )
+    .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(StagedReceiptTransition::Applied)
+}
+
 async fn finish_staged_recovery(
     ctx: &JobContext,
     key: &str,
@@ -1395,10 +1473,23 @@ async fn recover_interrupted_sidecar_for_key(
             let cur_sha = sha256_hex(&cur_bytes);
             let cur_rev = subtitle_file_revision(&dest_path);
 
-            if receipt.old_existed
+            let matches_old = receipt.old_existed
                 && cur_rev == receipt.old_revision
+                && Some(cur_sha.as_str()) == receipt.old_sha256.as_deref();
+            let matches_restored_backup = receipt.old_existed
                 && Some(cur_sha.as_str()) == receipt.old_sha256.as_deref()
-            {
+                && backup_path.as_ref().is_some_and(|bp| !bp.exists())
+                && cur_rev
+                    .as_deref()
+                    .and_then(revision_dev_ino)
+                    .is_some_and(|cur_id| {
+                        receipt
+                            .backup_revision
+                            .as_deref()
+                            .and_then(revision_dev_ino)
+                            == Some(cur_id)
+                    });
+            if matches_old {
                 return finish_staged_recovery(
                     ctx,
                     key,
@@ -1407,6 +1498,18 @@ async fn recover_interrupted_sidecar_for_key(
                     RecoveryVerdict::RecoveredOriginal,
                     Some(&staged_path),
                     backup_path.as_deref(),
+                )
+                .await;
+            }
+            if matches_restored_backup {
+                return finish_staged_recovery(
+                    ctx,
+                    key,
+                    receipt,
+                    "restored_original",
+                    RecoveryVerdict::RestoredOriginal,
+                    Some(&staged_path),
+                    None,
                 )
                 .await;
             }
@@ -1440,30 +1543,70 @@ async fn recover_interrupted_sidecar_for_key(
                     let staged_sha = receipt.staged_sha256.clone();
                     let old_sha = receipt.old_sha256.clone().unwrap_or_default();
                     let backup_rev = receipt.backup_revision.clone();
-                    ctx.install_if_claimed(move || {
-                        let _guard = crate::subtitles::sidecar_commit_lock();
-                        if subtitle_file_revision(&bp_clone) != backup_rev
-                            || sha256_hex(&read_subtitle_bytes_bounded(&bp_clone)?) != old_sha
-                            || sha256_hex(&read_subtitle_bytes_bounded(&dest_clone)?) != staged_sha
-                        {
-                            return Err(MonarrError::Policy(
-                                "sidecar or backup changed during interrupted restore".into(),
-                            ));
+                    let key_owned = key.to_string();
+                    let expected_job_id = receipt.job_id.clone();
+                    let expected_owner = receipt.owner.clone();
+                    let caller_job_id = ctx.job_id.clone();
+                    let caller_owner = ctx.lease_owner.clone();
+                    let mut restored = receipt.clone();
+                    restored.state = "restored_original".to_string();
+                    restored.updated_at = Utc::now().to_rfc3339();
+                    let restored_s = serde_json::to_string(&restored)
+                        .map_err(|e| MonarrError::Database(e.to_string()))?;
+                    let now_s = restored.updated_at.clone();
+                    let active_owner_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let active_owner_flag = Arc::clone(&active_owner_seen);
+                    let res = ctx
+                        .install_in_claim(move |tx| {
+                            let _guard = crate::subtitles::sidecar_commit_lock();
+                            match verify_and_update_staged_receipt_tx(
+                                tx,
+                                StagedReceiptUpdate {
+                                    key: &key_owned,
+                                    expected_job_id: &expected_job_id,
+                                    expected_owner: &expected_owner,
+                                    caller_job_id: &caller_job_id,
+                                    caller_owner: &caller_owner,
+                                    updated_json: &restored_s,
+                                    now_s: &now_s,
+                                },
+                            )? {
+                                StagedReceiptTransition::Applied => {}
+                                StagedReceiptTransition::ActiveOwner => {
+                                    active_owner_flag
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    return Err(MonarrError::Policy(
+                                        "subtitle publication receipt owned by active job".into(),
+                                    ));
+                                }
+                                StagedReceiptTransition::Changed => {
+                                    return Err(MonarrError::Policy(
+                                        "subtitle publication receipt changed during recovery"
+                                            .into(),
+                                    ));
+                                }
+                            }
+                            if subtitle_file_revision(&bp_clone) != backup_rev
+                                || sha256_hex(&read_subtitle_bytes_bounded(&bp_clone)?) != old_sha
+                                || sha256_hex(&read_subtitle_bytes_bounded(&dest_clone)?)
+                                    != staged_sha
+                            {
+                                return Err(MonarrError::Policy(
+                                    "sidecar or backup changed during interrupted restore".into(),
+                                ));
+                            }
+                            std::fs::rename(&bp_clone, &dest_clone)?;
+                            Ok(())
+                        })
+                        .await;
+                    if let Err(e) = res {
+                        if active_owner_seen.load(std::sync::atomic::Ordering::Acquire) {
+                            return Ok(RecoveryVerdict::ActiveOwner);
                         }
-                        std::fs::rename(&bp_clone, &dest_clone)?;
-                        Ok(())
-                    })
-                    .await?;
-                    return finish_staged_recovery(
-                        ctx,
-                        key,
-                        receipt,
-                        "restored_original",
-                        RecoveryVerdict::RestoredOriginal,
-                        Some(&staged_path),
-                        None,
-                    )
-                    .await;
+                        return Err(e);
+                    }
+                    cleanup_scratch_paths(Some(&staged_path), None);
+                    return Ok(RecoveryVerdict::RestoredOriginal);
                 } else {
                     let dest_clone = dest_path.clone();
                     let staged_sha = receipt.staged_sha256.clone();
@@ -1499,26 +1642,25 @@ async fn recover_interrupted_sidecar_for_key(
             let sha_for_track = cur_sha.clone();
             let len_for_track = i64::try_from(cur_bytes.len()).unwrap_or(0);
             let now_for_track = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-            let _ = ctx
-                .install_in_claim(move |tx| {
-                    tx.execute(
-                        "UPDATE subtitle_tracks
-                         SET sha256 = ?1, size_bytes = ?2, updated_at = ?3
-                         WHERE (media_file_id = ?4 AND path = ?5)
-                            OR (?6 IS NOT NULL AND id = ?6 AND media_file_id = ?4)",
-                        params![
-                            sha_for_track,
-                            len_for_track,
-                            now_for_track,
-                            mf_for_track,
-                            dest_for_track,
-                            track_id_for_track,
-                        ],
-                    )
-                    .map_err(|e| MonarrError::Database(e.to_string()))?;
-                    Ok(())
-                })
-                .await;
+            ctx.install_in_claim(move |tx| {
+                tx.execute(
+                    "UPDATE subtitle_tracks
+                     SET sha256 = ?1, size_bytes = ?2, updated_at = ?3
+                     WHERE (media_file_id = ?4 AND path = ?5)
+                        OR (?6 IS NOT NULL AND id = ?6 AND media_file_id = ?4)",
+                    params![
+                        sha_for_track,
+                        len_for_track,
+                        now_for_track,
+                        mf_for_track,
+                        dest_for_track,
+                        track_id_for_track,
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await?;
             finish_staged_recovery(
                 ctx,
                 key,
@@ -1569,30 +1711,67 @@ async fn recover_interrupted_sidecar_for_key(
             let dest_clone = dest_path.clone();
             let old_sha = receipt.old_sha256.clone().unwrap_or_default();
             let backup_rev = receipt.backup_revision.clone();
-            ctx.install_if_claimed(move || {
-                let _guard = crate::subtitles::sidecar_commit_lock();
-                if dest_clone.try_exists().unwrap_or(true)
-                    || subtitle_file_revision(&bp_clone) != backup_rev
-                    || sha256_hex(&read_subtitle_bytes_bounded(&bp_clone)?) != old_sha
-                {
-                    return Err(MonarrError::Policy(
-                        "destination or backup changed during interrupted restore".into(),
-                    ));
+            let key_owned = key.to_string();
+            let expected_job_id = receipt.job_id.clone();
+            let expected_owner = receipt.owner.clone();
+            let caller_job_id = ctx.job_id.clone();
+            let caller_owner = ctx.lease_owner.clone();
+            let mut restored = receipt.clone();
+            restored.state = "restored_original".to_string();
+            restored.updated_at = Utc::now().to_rfc3339();
+            let restored_s = serde_json::to_string(&restored)
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+            let now_s = restored.updated_at.clone();
+            let active_owner_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let active_owner_flag = Arc::clone(&active_owner_seen);
+            let res = ctx
+                .install_in_claim(move |tx| {
+                    let _guard = crate::subtitles::sidecar_commit_lock();
+                    match verify_and_update_staged_receipt_tx(
+                        tx,
+                        StagedReceiptUpdate {
+                            key: &key_owned,
+                            expected_job_id: &expected_job_id,
+                            expected_owner: &expected_owner,
+                            caller_job_id: &caller_job_id,
+                            caller_owner: &caller_owner,
+                            updated_json: &restored_s,
+                            now_s: &now_s,
+                        },
+                    )? {
+                        StagedReceiptTransition::Applied => {}
+                        StagedReceiptTransition::ActiveOwner => {
+                            active_owner_flag.store(true, std::sync::atomic::Ordering::Release);
+                            return Err(MonarrError::Policy(
+                                "subtitle publication receipt owned by active job".into(),
+                            ));
+                        }
+                        StagedReceiptTransition::Changed => {
+                            return Err(MonarrError::Policy(
+                                "subtitle publication receipt changed during recovery".into(),
+                            ));
+                        }
+                    }
+                    if dest_clone.try_exists().unwrap_or(true)
+                        || subtitle_file_revision(&bp_clone) != backup_rev
+                        || sha256_hex(&read_subtitle_bytes_bounded(&bp_clone)?) != old_sha
+                    {
+                        return Err(MonarrError::Policy(
+                            "destination or backup changed during interrupted restore".into(),
+                        ));
+                    }
+                    std::fs::rename(&bp_clone, &dest_clone)?;
+                    Ok(())
+                })
+                .await;
+            if let Err(e) = res {
+                if active_owner_seen.load(std::sync::atomic::Ordering::Acquire) {
+                    return Ok(RecoveryVerdict::ActiveOwner);
                 }
-                std::fs::rename(&bp_clone, &dest_clone)?;
-                Ok(())
-            })
-            .await?;
-            finish_staged_recovery(
-                ctx,
-                key,
-                receipt,
-                "restored_original",
-                RecoveryVerdict::RestoredOriginal,
-                Some(&staged_path),
-                None,
-            )
-            .await
+                return Err(e);
+            }
+            cleanup_scratch_paths(Some(&staged_path), None);
+            Ok(RecoveryVerdict::RestoredOriginal)
         }
         Err(e) => Err(MonarrError::Io(e)),
     }
@@ -2272,27 +2451,36 @@ impl SubtitleSyncEngine {
         is_alass: bool,
     ) -> Result<i64> {
         let _permit = self.admission.acquire_subtitle_transcode().await?;
+        let abs_video = std::path::absolute(video_path)?;
+        let canon_sidecar = validate_sidecar_target_path(&abs_video, sidecar_path)?;
         // Do not expose a writable original to the helper. Both scratch
         // paths are private and removed even if the future is cancelled.
-        let mut scratch = sync_temp_file(sidecar_path)?;
+        let mut scratch = sync_temp_file(&canon_sidecar)?;
         if is_alass {
             scratch.write_all(crate::sync_timeline::alass_input(&original.text)?.as_bytes())?;
         } else {
             scratch.write_all(&original.bytes)?;
         }
         let input = scratch.into_temp_path();
-        let tmp_out = sync_temp_file(sidecar_path)?.into_temp_path();
+        let tmp_out = sync_temp_file(&canon_sidecar)?.into_temp_path();
+        let abs_input = std::path::absolute(&input)?;
+        let abs_output = std::path::absolute(&tmp_out)?;
 
         let mut cmd = Command::new(bin);
-        cmd.arg(video_path);
         if is_alass {
-            cmd.arg(&input).arg(&tmp_out).args(["--split-penalty", "7"]);
+            // Keep positional ordering (`video`, `in`, `out`) for alass & mocks; all paths are absolute (`/...`).
+            cmd.arg(&abs_video)
+                .arg(&abs_input)
+                .arg(&abs_output)
+                .args(["--split-penalty", "7"]);
         } else {
             cmd.arg("-i")
-                .arg(&input)
+                .arg(&abs_input)
                 .arg("-o")
-                .arg(&tmp_out)
-                .args(["--vad", "webrtc"]);
+                .arg(&abs_output)
+                .args(["--vad", "webrtc"])
+                .arg("--")
+                .arg(&abs_video);
         }
         // Only the bounded SRT output is a result. Neither unbounded helper
         // logs nor excerpts of the user's dialogue belong in an API reply.
@@ -2387,40 +2575,7 @@ struct LoadedMediaContext {
     cached_probe: Option<(String, monarr_core::MediaInfoSummary)>,
 }
 
-// FFprobe produces both an aggregate and a row for every stream. A header-only
-// cache, an unlabelled stream or conflicting language sets cannot prove absence.
-pub(crate) fn unambiguous_audio(summary: &monarr_core::MediaInfoSummary) -> bool {
-    fn language(tag: &str) -> Option<String> {
-        let normalized = normalize_lang_code(tag);
-        let valid = (2..=3).contains(&normalized.len())
-            && normalized.bytes().all(|b| b.is_ascii_alphabetic())
-            && !matches!(
-                normalized.as_str(),
-                "und" | "unk" | "mul" | "mis" | "zxx" | "xx" | "zz"
-            );
-        valid.then_some(normalized)
-    }
-    if summary.probe_source != "ffprobe" || summary.audio_tracks.is_empty() {
-        return false;
-    }
-    let mut streams = HashSet::new();
-    let mut languages = HashSet::new();
-    for track in &summary.audio_tracks {
-        let Some(lang) = track.language.as_deref().and_then(language) else {
-            return false;
-        };
-        if !streams.insert(track.stream_index) {
-            return false;
-        }
-        languages.insert(lang);
-    }
-    summary
-        .audio_languages
-        .iter()
-        .map(|tag| language(tag))
-        .collect::<Option<HashSet<_>>>()
-        .is_some_and(|reported| reported == languages)
-}
+pub(crate) use crate::subtitles::unambiguous_audio;
 
 fn decode_base64_standard(raw: &str) -> Result<Vec<u8>> {
     let clean: String = raw
@@ -3201,37 +3356,49 @@ impl SubtitlePostProcessHandler {
                 retry_after: None,
             };
         }
-        let _ = delete_subtitle_track(&self.db, &track.id).await;
-
-        let _ = record_subtitle_history(
-            &self.db,
-            &SubtitleHistoryRow {
-                id: format!("sh-bl-{}-{}", track.id, Utc::now().timestamp_millis()),
-                catalog_item_id: Some(track.catalog_item_id),
-                media_file_id: Some(track.media_file_id),
-                action: "blacklisted".into(),
-                language: track.language,
-                forced: track.forced,
-                hearing_impaired: track.hearing_impaired,
-                provider: track.provider,
-                provider_sub_id: track.provider_sub_id,
-                score: track.score,
-                sync_engine: Some(track.sync_engine),
-                detail_json: json!({
-                    "track_id": track.id,
-                    "path": track.path,
-                    "reason": reason,
-                }),
-                created_at: Utc::now(),
-            },
-        )
-        .await;
+        let removed_path = track.path.clone();
+        let track_id_for_rm = track.id.clone();
+        let hist_row = SubtitleHistoryRow {
+            id: format!("sh-bl-{}-{}", track.id, Utc::now().timestamp_millis()),
+            catalog_item_id: Some(track.catalog_item_id),
+            media_file_id: Some(track.media_file_id),
+            action: "blacklisted".into(),
+            language: track.language,
+            forced: track.forced,
+            hearing_impaired: track.hearing_impaired,
+            provider: track.provider,
+            provider_sub_id: track.provider_sub_id,
+            score: track.score,
+            sync_engine: Some(track.sync_engine),
+            detail_json: json!({
+                "track_id": track.id,
+                "path": removed_path,
+                "reason": reason,
+            }),
+            created_at: Utc::now(),
+        };
+        if let Err(e) = ctx
+            .install_in_claim(move |tx| {
+                delete_subtitle_track_tx(tx, &track_id_for_rm)?;
+                insert_subtitle_history_row(tx, &hist_row)?;
+                Ok(())
+            })
+            .await
+        {
+            if !ctx.is_claim_active().await {
+                return Self::claim_lost_outcome();
+            }
+            return JobOutcome::Retry {
+                reason: format!("failed to persist blacklisted subtitle removal: {e}"),
+                retry_after: Some(Duration::from_secs(10)),
+            };
+        }
 
         JobOutcome::Succeeded {
             result_json: json!({
                 "blacklisted": true,
                 "track_id": track_id,
-                "removed_path": track.path,
+                "removed_path": removed_path,
             }),
         }
     }
@@ -3801,9 +3968,12 @@ impl SubtitlePostProcessHandler {
                     bytes
                 }
                 Err(e) => {
+                    if ctx.cancel.is_cancelled() || !ctx.is_claim_active().await {
+                        return Self::claim_lost_outcome();
+                    }
                     return JobOutcome::PermanentFail {
                         reason: e.to_string(),
-                    }
+                    };
                 }
             }
         } else if let Some(b64) = job
@@ -3972,61 +4142,68 @@ impl SubtitlePostProcessHandler {
 
         let content_sha = sha256_hex(utf8_content.as_bytes());
         let now = Utc::now();
-        let _ = upsert_subtitle_track(
-            &self.db,
-            &SubtitleTrackRow {
-                id: track_id.clone(),
-                media_file_id: media_file_id.to_string(),
-                catalog_item_id: ctx_data.catalog_item_id.clone(),
-                path: dest.to_string_lossy().to_string(),
-                language: lang.clone(),
-                format: fmt.as_str().to_string(),
-                forced,
-                hearing_impaired,
-                provider: Some(provider.to_string()),
-                provider_sub_id: Some(job.id.clone()),
-                release_name: job
-                    .detail_json
-                    .get("filename")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned),
-                score: (!generated).then_some(100),
-                hash_matched: false,
-                synced: false,
-                sync_engine: "none".to_string(),
-                sync_offset_ms: None,
-                sync_error: None,
-                size_bytes: utf8_content.len() as i64,
-                sha256: Some(content_sha),
-                created_at: now,
-                updated_at: now,
-            },
-        )
-        .await;
-
-        let _ = record_subtitle_history(
-            &self.db,
-            &SubtitleHistoryRow {
-                id: format!("sh-up-{}-{}", track_id, now.timestamp_millis()),
-                catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
-                media_file_id: Some(media_file_id.to_string()),
-                action: if generated { "downloaded" } else { "uploaded" }.into(),
-                language: lang.clone(),
-                forced,
-                hearing_impaired,
-                provider: Some(provider.into()),
-                provider_sub_id: Some(job.id.clone()),
-                score: (!generated).then_some(100),
-                sync_engine: Some("none".into()),
-                detail_json: json!({
-                    "path": dest,
-                    "encoding": detected_enc,
-                    "bytes": utf8_content.len(),
-                }),
-                created_at: now,
-            },
-        )
-        .await;
+        let track_row = SubtitleTrackRow {
+            id: track_id.clone(),
+            media_file_id: media_file_id.to_string(),
+            catalog_item_id: ctx_data.catalog_item_id.clone(),
+            path: dest.to_string_lossy().to_string(),
+            language: lang.clone(),
+            format: fmt.as_str().to_string(),
+            forced,
+            hearing_impaired,
+            provider: Some(provider.to_string()),
+            provider_sub_id: Some(job.id.clone()),
+            release_name: job
+                .detail_json
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            score: (!generated).then_some(100),
+            hash_matched: false,
+            synced: false,
+            sync_engine: "none".to_string(),
+            sync_offset_ms: None,
+            sync_error: None,
+            size_bytes: utf8_content.len() as i64,
+            sha256: Some(content_sha),
+            created_at: now,
+            updated_at: now,
+        };
+        let hist_row = SubtitleHistoryRow {
+            id: format!("sh-up-{}-{}", track_id, now.timestamp_millis()),
+            catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
+            media_file_id: Some(media_file_id.to_string()),
+            action: if generated { "downloaded" } else { "uploaded" }.into(),
+            language: lang.clone(),
+            forced,
+            hearing_impaired,
+            provider: Some(provider.into()),
+            provider_sub_id: Some(job.id.clone()),
+            score: (!generated).then_some(100),
+            sync_engine: Some("none".into()),
+            detail_json: json!({
+                "path": dest,
+                "encoding": detected_enc,
+                "bytes": utf8_content.len(),
+            }),
+            created_at: now,
+        };
+        if let Err(e) = ctx
+            .install_in_claim(move |tx| {
+                upsert_subtitle_track_tx(tx, &track_row)?;
+                insert_subtitle_history_row(tx, &hist_row)?;
+                Ok(())
+            })
+            .await
+        {
+            if !ctx.is_claim_active().await {
+                return Self::claim_lost_outcome();
+            }
+            return JobOutcome::Retry {
+                reason: format!("failed to persist manual_upload subtitle track: {e}"),
+                retry_after: Some(Duration::from_secs(10)),
+            };
+        }
 
         if auto_sync_enabled {
             let _ = self
@@ -4186,53 +4363,60 @@ impl SubtitlePostProcessHandler {
 
         let content_sha = sha256_hex(dl.content.as_bytes());
         let now = Utc::now();
-        let _ = upsert_subtitle_track(
-            &self.db,
-            &SubtitleTrackRow {
-                id: track_id.clone(),
-                media_file_id: media_file_id.to_string(),
-                catalog_item_id: ctx_data.catalog_item_id.clone(),
-                path: dest.to_string_lossy().to_string(),
-                language: norm_lang.clone(),
-                format: dl.format.as_str().to_string(),
-                forced: cand.forced,
-                hearing_impaired: cand.hearing_impaired,
-                provider: Some(dl.provider.clone()),
-                provider_sub_id: Some(dl.provider_sub_id.clone()),
-                release_name: Some(cand.release_name.clone()),
-                score: None,
-                hash_matched: cand.moviehash_match,
-                synced: false,
-                sync_engine: "none".to_string(),
-                sync_offset_ms: None,
-                sync_error: None,
-                size_bytes: dl.content.len() as i64,
-                sha256: Some(content_sha),
-                created_at: now,
-                updated_at: now,
-            },
-        )
-        .await;
-
-        let _ = record_subtitle_history(
-            &self.db,
-            &SubtitleHistoryRow {
-                id: format!("sh-man-{}-{}", track_id, now.timestamp_millis()),
-                catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
-                media_file_id: Some(media_file_id.to_string()),
-                action: "downloaded".into(),
-                language: norm_lang.clone(),
-                forced: cand.forced,
-                hearing_impaired: cand.hearing_impaired,
-                provider: Some(dl.provider.clone()),
-                provider_sub_id: Some(dl.provider_sub_id.clone()),
-                score: None,
-                sync_engine: Some("none".into()),
-                detail_json: json!({ "path": dest, "manual_candidate": true }),
-                created_at: now,
-            },
-        )
-        .await;
+        let track_row = SubtitleTrackRow {
+            id: track_id.clone(),
+            media_file_id: media_file_id.to_string(),
+            catalog_item_id: ctx_data.catalog_item_id.clone(),
+            path: dest.to_string_lossy().to_string(),
+            language: norm_lang.clone(),
+            format: dl.format.as_str().to_string(),
+            forced: cand.forced,
+            hearing_impaired: cand.hearing_impaired,
+            provider: Some(dl.provider.clone()),
+            provider_sub_id: Some(dl.provider_sub_id.clone()),
+            release_name: Some(cand.release_name.clone()),
+            score: None,
+            hash_matched: cand.moviehash_match,
+            synced: false,
+            sync_engine: "none".to_string(),
+            sync_offset_ms: None,
+            sync_error: None,
+            size_bytes: dl.content.len() as i64,
+            sha256: Some(content_sha),
+            created_at: now,
+            updated_at: now,
+        };
+        let hist_row = SubtitleHistoryRow {
+            id: format!("sh-man-{}-{}", track_id, now.timestamp_millis()),
+            catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
+            media_file_id: Some(media_file_id.to_string()),
+            action: "downloaded".into(),
+            language: norm_lang.clone(),
+            forced: cand.forced,
+            hearing_impaired: cand.hearing_impaired,
+            provider: Some(dl.provider.clone()),
+            provider_sub_id: Some(dl.provider_sub_id.clone()),
+            score: None,
+            sync_engine: Some("none".into()),
+            detail_json: json!({ "path": dest, "manual_candidate": true }),
+            created_at: now,
+        };
+        if let Err(e) = ctx
+            .install_in_claim(move |tx| {
+                upsert_subtitle_track_tx(tx, &track_row)?;
+                insert_subtitle_history_row(tx, &hist_row)?;
+                Ok(())
+            })
+            .await
+        {
+            if !ctx.is_claim_active().await {
+                return Self::claim_lost_outcome();
+            }
+            return JobOutcome::Retry {
+                reason: format!("failed to persist manual candidate subtitle track: {e}"),
+                retry_after: Some(Duration::from_secs(10)),
+            };
+        }
 
         if auto_sync_enabled {
             let _ = self
@@ -4707,6 +4891,8 @@ impl SubtitlePostProcessHandler {
                             continue;
                         }
                         let mut expected_old_bytes: Option<Vec<u8>> = None;
+                        let mut replaced_old_track: Option<(String, PathBuf, Option<String>)> =
+                            None;
                         if slot.is_upgrade {
                             let Some(track_id) = slot.existing_track_id.as_deref() else {
                                 continue;
@@ -4753,6 +4939,12 @@ impl SubtitlePostProcessHandler {
                             }
                             if dest == Path::new(&track.path) {
                                 expected_old_bytes = read_subtitle_bytes_bounded(&dest).ok();
+                            } else {
+                                replaced_old_track = Some((
+                                    track.id.clone(),
+                                    PathBuf::from(&track.path),
+                                    track.sha256.clone(),
+                                ));
                             }
                         }
                         if !self.is_auto_live_permitted(job) {
@@ -4812,60 +5004,123 @@ impl SubtitlePostProcessHandler {
                                 };
                             }
                             let content_sha = sha256_hex(dl.content.as_bytes());
-                            let _ = upsert_subtitle_track(
-                                &self.db,
-                                &SubtitleTrackRow {
-                                    id: track_id.clone(),
-                                    media_file_id: media_file_id.clone(),
-                                    catalog_item_id: ctx_data.catalog_item_id.clone(),
-                                    path: dest.to_string_lossy().to_string(),
-                                    language: normalize_lang_code(&slot.lang),
-                                    format: dl.format.as_str().to_string(),
-                                    forced: chosen.candidate.forced,
-                                    hearing_impaired: chosen.candidate.hearing_impaired,
-                                    provider: Some(dl.provider.clone()),
-                                    provider_sub_id: Some(dl.provider_sub_id.clone()),
-                                    release_name: Some(chosen.candidate.release_name.clone()),
-                                    score: Some(chosen.breakdown.score_pct),
-                                    hash_matched: chosen.candidate.moviehash_match,
-                                    synced: false,
-                                    sync_engine: "none".to_string(),
-                                    sync_offset_ms: None,
-                                    sync_error: None,
-                                    size_bytes: dl.content.len() as i64,
-                                    sha256: Some(content_sha),
-                                    created_at: Utc::now(),
-                                    updated_at: Utc::now(),
+                            let track_row = SubtitleTrackRow {
+                                id: track_id.clone(),
+                                media_file_id: media_file_id.clone(),
+                                catalog_item_id: ctx_data.catalog_item_id.clone(),
+                                path: dest.to_string_lossy().to_string(),
+                                language: normalize_lang_code(&slot.lang),
+                                format: dl.format.as_str().to_string(),
+                                forced: chosen.candidate.forced,
+                                hearing_impaired: chosen.candidate.hearing_impaired,
+                                provider: Some(dl.provider.clone()),
+                                provider_sub_id: Some(dl.provider_sub_id.clone()),
+                                release_name: Some(chosen.candidate.release_name.clone()),
+                                score: Some(chosen.breakdown.score_pct),
+                                hash_matched: chosen.candidate.moviehash_match,
+                                synced: false,
+                                sync_engine: "none".to_string(),
+                                sync_offset_ms: None,
+                                sync_error: None,
+                                size_bytes: dl.content.len() as i64,
+                                sha256: Some(content_sha),
+                                created_at: Utc::now(),
+                                updated_at: Utc::now(),
+                            };
+                            let hist_row = SubtitleHistoryRow {
+                                id: format!("sh-{}-{}", track_id, Utc::now().timestamp_millis()),
+                                catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
+                                media_file_id: Some(media_file_id.clone()),
+                                action: if slot.is_upgrade {
+                                    "upgraded".into()
+                                } else {
+                                    "downloaded".into()
                                 },
-                            )
-                            .await;
-                            let _ = record_subtitle_history(
-                                &self.db,
-                                &SubtitleHistoryRow {
-                                    id: format!(
-                                        "sh-{}-{}",
-                                        track_id,
-                                        Utc::now().timestamp_millis()
-                                    ),
-                                    catalog_item_id: Some(ctx_data.catalog_item_id.clone()),
-                                    media_file_id: Some(media_file_id.clone()),
-                                    action: if slot.is_upgrade {
-                                        "upgraded".into()
-                                    } else {
-                                        "downloaded".into()
-                                    },
-                                    language: normalize_lang_code(&slot.lang),
-                                    forced: chosen.candidate.forced,
-                                    hearing_impaired: chosen.candidate.hearing_impaired,
-                                    provider: Some(dl.provider.clone()),
-                                    provider_sub_id: Some(dl.provider_sub_id.clone()),
-                                    score: Some(chosen.breakdown.score_pct),
-                                    sync_engine: Some("none".into()),
-                                    detail_json: json!({ "path": dest }),
-                                    created_at: Utc::now(),
-                                },
-                            )
-                            .await;
+                                language: normalize_lang_code(&slot.lang),
+                                forced: chosen.candidate.forced,
+                                hearing_impaired: chosen.candidate.hearing_impaired,
+                                provider: Some(dl.provider.clone()),
+                                provider_sub_id: Some(dl.provider_sub_id.clone()),
+                                score: Some(chosen.breakdown.score_pct),
+                                sync_engine: Some("none".into()),
+                                detail_json: json!({ "path": dest }),
+                                created_at: Utc::now(),
+                            };
+                            let video_path_for_old = ctx_data.video_path.clone();
+                            let old_to_remove = replaced_old_track.clone();
+                            if let Err(e) = ctx
+                                .install_in_claim(move |tx| {
+                                    upsert_subtitle_track_tx(tx, &track_row)?;
+                                    insert_subtitle_history_row(tx, &hist_row)?;
+                                    if let Some((old_tid, old_path, old_sha)) = old_to_remove {
+                                        let safe_old = validate_sidecar_target_path(
+                                            &video_path_for_old,
+                                            &old_path,
+                                        );
+                                        if let Ok(validated_old) = safe_old {
+                                            match std::fs::symlink_metadata(&validated_old) {
+                                                Ok(meta) if meta.file_type().is_file() => {
+                                                    let sha_ok = old_sha.as_deref().is_none_or(
+                                                        |exp| {
+                                                            read_subtitle_bytes_bounded(
+                                                                &validated_old,
+                                                            )
+                                                            .ok()
+                                                            .map(|b| sha256_hex(&b))
+                                                            .as_deref()
+                                                                == Some(exp)
+                                                        },
+                                                    );
+                                                    if sha_ok {
+                                                        match std::fs::remove_file(&validated_old) {
+                                                            Ok(()) => {
+                                                                delete_subtitle_track_tx(
+                                                                    tx, &old_tid,
+                                                                )?;
+                                                            }
+                                                            Err(err)
+                                                                if err.kind()
+                                                                    == std::io::ErrorKind::NotFound =>
+                                                            {
+                                                                delete_subtitle_track_tx(
+                                                                    tx, &old_tid,
+                                                                )?;
+                                                            }
+                                                            Err(err) => {
+                                                                tracing::warn!(
+                                                                    error = %err,
+                                                                    "failed to remove superseded subtitle variant"
+                                                                );
+                                                            }
+                                                        }
+                                                    } else {
+                                                        tracing::warn!(
+                                                            "preserving concurrently modified superseded subtitle variant"
+                                                        );
+                                                    }
+                                                }
+                                                Err(err)
+                                                    if err.kind()
+                                                        == std::io::ErrorKind::NotFound =>
+                                                {
+                                                    delete_subtitle_track_tx(tx, &old_tid)?;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                })
+                                .await
+                            {
+                                if !ctx.is_claim_active().await {
+                                    return Self::claim_lost_outcome();
+                                }
+                                return JobOutcome::Retry {
+                                    reason: format!("failed to persist fetched subtitle track: {e}"),
+                                    retry_after: Some(Duration::from_secs(10)),
+                                };
+                            }
 
                             if profile.auto_sync_enabled {
                                 let _ = self
@@ -6218,6 +6473,10 @@ impl PostProcessJobHandler for SubtitlePostProcessHandler {
         &["subtitle_fetch", "subtitle_sync", "subtitle_upgrade_sweep"]
     }
 
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["subtitles"]
+    }
+
     fn max_concurrency(&self) -> usize {
         2
     }
@@ -6353,6 +6612,10 @@ impl PostProcessJobHandler for MediaTaskPostProcessHandler {
         self.job_kinds
     }
 
+    fn capabilities(&self) -> &'static [&'static str] {
+        &["media_tasks"]
+    }
+
     fn defer_during_plex_streams(&self) -> bool {
         self.defer_during_plex
     }
@@ -6381,6 +6644,7 @@ impl PostProcessJobHandler for MediaTaskPostProcessHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::upsert_subtitle_track;
     use crate::subtitles::{parse_srt_cues, parse_srt_timestamp_ms, read_subtitle_bounded};
     use tempfile::tempdir;
 
@@ -12770,6 +13034,201 @@ printf '1\n00:00:02,500 --> 00:00:04,500\nManual line\n\n2\n00:00:06,500 --> 00:
             .unwrap();
         assert_eq!(legacy_blocked.status, PostProcessJobStatus::Blocked);
         assert_eq!(std::fs::read_to_string(&sidecar_path).unwrap(), manual_edit);
+    }
+
+    #[tokio::test]
+    async fn recover_interrupted_sidecar_recognizes_already_restored_backup_inode() {
+        use crate::worker::{EnqueuePostprocessJob, PostProcessWorker};
+        use monarr_core::config::PostProcessWorkerConfig;
+        use monarr_core::CatalogItem;
+        use monarr_db::MediaFileEntry;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("p108.db")).unwrap();
+        let video_path = dir.path().join("Crash108.mkv");
+        let dest = dir.path().join("Crash108.en.srt");
+        let backup = dir.path().join(".Crash108.en.srt.bak");
+        let staged = dir.path().join(".Crash108.en.srt.stage");
+        let old_bytes = b"1\n00:00:01,000 --> 00:00:02,000\nOriginal\n";
+        let staged_bytes = b"1\n00:00:01,000 --> 00:00:02,000\nReplacement\n";
+        std::fs::write(&video_path, b"video-108").unwrap();
+        std::fs::write(&dest, old_bytes).unwrap();
+        std::fs::write(&backup, old_bytes).unwrap();
+        std::fs::write(&staged, staged_bytes).unwrap();
+
+        let now = Utc::now();
+        let item = CatalogItem {
+            id: "mov-p108".into(),
+            kind: MediaKind::Movie,
+            title: "Crash108".into(),
+            year: Some(2025),
+            external_id: None,
+            monitored: true,
+            quality_profile: "default".into(),
+            root_path: dir.path().to_path_buf(),
+            status: "available".into(),
+            metadata_json: json!({}),
+            created_at: now,
+            updated_at: now,
+        };
+        let mut file = MediaFileEntry::discovered(
+            "mov-p108",
+            video_path.clone(),
+            &std::fs::metadata(&video_path).unwrap(),
+        );
+        file.id = "mf-p108".into();
+        db.register_discovered_media(&[item], vec![file.clone()])
+            .await
+            .unwrap();
+
+        let video_rev = subtitle_file_revision(&video_path).unwrap();
+        let old_rev = subtitle_file_revision(&dest).unwrap();
+        let backup_rev = subtitle_file_revision(&backup).unwrap();
+        let staged_rev = subtitle_file_revision(&staged).unwrap();
+        let pub_key = subtitle_publication_key(&dest);
+        let receipt = SubtitlePublicationReceipt {
+            job_id: "job-p108".into(),
+            owner: "old-boot#1".into(),
+            media_file_id: "mf-p108".into(),
+            catalog_item_id: "mov-p108".into(),
+            video_path: video_path.to_string_lossy().to_string(),
+            video_revision: video_rev,
+            dest_path: dest.to_string_lossy().to_string(),
+            track_id: None,
+            state: "staged".into(),
+            old_existed: true,
+            old_revision: Some(old_rev),
+            old_mtime_ns: None,
+            old_sha256: Some(sha256_hex(old_bytes)),
+            backup_path: Some(backup.to_string_lossy().to_string()),
+            backup_revision: Some(backup_rev),
+            backup_mtime_ns: None,
+            staged_path: staged.to_string_lossy().to_string(),
+            staged_revision: staged_rev,
+            staged_sha256: sha256_hex(staged_bytes),
+            dest_revision: None,
+            sync_record: None,
+            hold_reason: None,
+            updated_at: now.to_rfc3339(),
+        };
+        db.set_kv(&pub_key, &serde_json::to_value(&receipt).unwrap())
+            .await
+            .unwrap();
+
+        // Simulate crash immediately after rename(bp, dest) before DB receipt commit.
+        std::fs::rename(&backup, &dest).unwrap();
+
+        struct RecoverHandler {
+            pub_key: String,
+            verdict: Arc<std::sync::Mutex<Option<RecoveryVerdict>>>,
+        }
+        #[async_trait]
+        impl PostProcessJobHandler for RecoverHandler {
+            fn module_id(&self) -> &'static str {
+                "subtitles"
+            }
+            fn job_kinds(&self) -> &'static [&'static str] {
+                &["subtitle_fetch"]
+            }
+            async fn execute(&self, ctx: &JobContext, _job: &PostProcessJobRecord) -> JobOutcome {
+                let v = recover_interrupted_sidecar_for_key(ctx, &self.pub_key)
+                    .await
+                    .unwrap();
+                *self.verdict.lock().unwrap() = Some(v);
+                JobOutcome::Succeeded {
+                    result_json: json!({ "recovered": true }),
+                }
+            }
+        }
+
+        let verdict_slot = Arc::new(std::sync::Mutex::new(None));
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+        let worker = PostProcessWorker::new(
+            db.clone(),
+            PostProcessWorkerConfig::default(),
+            admission,
+            budget,
+        );
+        worker.register_handler(Arc::new(RecoverHandler {
+            pub_key: pub_key.clone(),
+            verdict: Arc::clone(&verdict_slot),
+        }));
+        let mut spec = EnqueuePostprocessJob::new(
+            "job-p108",
+            "subtitles",
+            PostProcessJobKind::SubtitleFetch,
+            false,
+        );
+        spec.media_file_id = Some("mf-p108".into());
+        spec.catalog_item_id = Some("mov-p108".into());
+        worker.enqueue(&spec).await.unwrap();
+
+        let cancel = CancellationToken::new();
+        assert!(worker.process_once(&cancel).await.unwrap());
+        assert_eq!(
+            verdict_slot.lock().unwrap().take(),
+            Some(RecoveryVerdict::RestoredOriginal)
+        );
+        let stored = db.get_kv(&pub_key).await.unwrap().unwrap();
+        assert_eq!(stored["state"], "restored_original");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_sync_tool_receives_absolute_paths_after_double_dash() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let dash_dir = dir.path().join("-dashdir");
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir_all(&dash_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let video_path = dir.path().join("sub/../-dashdir/movie.mkv");
+        let sidecar_path = dash_dir.join("movie.en.srt");
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n\n3\n00:00:05,000 --> 00:00:06,000\nThree\n";
+        std::fs::write(&video_path, b"video").unwrap();
+        std::fs::write(&sidecar_path, srt).unwrap();
+
+        let argv_log = dir.path().join("argv.log");
+        let escaped_log = argv_log.to_string_lossy().replace('\'', "'\\''");
+        let mock_alass = dir.path().join("mock-alass.sh");
+        std::fs::write(
+            &mock_alass,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{escaped_log}'\ncp \"$2\" \"$3\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_alass, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let budget = ContainerMemoryBudget::from_cgroup_limit(None);
+        let admission = SharedAdmissionController::new(&budget);
+        let engine = SubtitleSyncEngine::new(
+            admission,
+            budget,
+            &SubtitlesModuleConfig::default(),
+            "ffmpeg",
+        )
+        .with_mode(SyncMode::AlassOnly)
+        .with_bins(mock_alass.to_string_lossy().to_string(), "ffsubsync");
+
+        let outcome = engine.sync_sidecar(&video_path, &sidecar_path, None).await;
+        assert!(outcome.synced, "{outcome:?}");
+        let lines: Vec<String> = std::fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        for path_arg in &lines[0..3] {
+            assert!(
+                path_arg.starts_with('/'),
+                "expected absolute path, got {path_arg}"
+            );
+        }
+        assert_eq!(lines[3], "--split-penalty");
+        assert_eq!(lines[4], "7");
     }
 }
 

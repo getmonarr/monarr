@@ -8,7 +8,8 @@ pub use illustrated::{
     extract_suwayomi_sqlite, import_kapowarr_snapshot, import_kapowarr_snapshot_file,
     import_manga_snapshot, import_manga_snapshot_file, stage_illustrated_preview_to_shadow_catalog,
     stage_kapowarr_snapshot_to_shadow_catalog, stage_manga_snapshot_to_shadow_catalog,
-    ExtractedIllustratedLibrary, IllustratedItemInput, IllustratedItemKind, IllustratedRunInput,
+    ExtractedIllustratedLibrary, ExtractedIllustratedSeries, ExtractedIllustratedUnit,
+    IllustratedItemInput, IllustratedItemKind, IllustratedManagerKind, IllustratedRunInput,
     IllustratedShadowStageOutcome, IllustratedSnapshotInput, IllustratedSourceKind,
 };
 pub use readarr::{
@@ -93,6 +94,165 @@ fn is_recoverable_snapshot_error(err: &rusqlite::Error) -> bool {
     }
 }
 
+pub(crate) fn read_file_bounded_no_symlink(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<zeroize::Zeroizing<String>> {
+    let bytes = read_bytes_bounded_no_symlink(path, max_bytes)?;
+    let s = String::from_utf8(bytes.to_vec())
+        .map_err(|e| MonarrError::Parse(format!("invalid UTF-8 in '{}': {e}", path.display())))?;
+    Ok(zeroize::Zeroizing::new(s))
+}
+
+#[cfg(unix)]
+pub(crate) fn open_regular_no_symlink(path: &Path) -> Result<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let pre = std::fs::symlink_metadata(path)?;
+    if pre.file_type().is_symlink() || !pre.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular or symlink path '{}'",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "macos")]
+    opts.custom_flags(0x0100 | 0x0004); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    opts.custom_flags(0x20000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    opts.custom_flags(0x8000 | 0x0800); // O_NOFOLLOW | O_NONBLOCK
+    let file = opts.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.dev() != pre.dev() || opened.ino() != pre.ino() {
+        return Err(MonarrError::Policy(format!(
+            "refusing path '{}' due to concurrent replacement or non-regular file",
+            path.display()
+        )));
+    }
+    Ok((file, opened))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_regular_no_symlink(path: &Path) -> Result<(std::fs::File, std::fs::Metadata)> {
+    let pre = std::fs::symlink_metadata(path)?;
+    if pre.file_type().is_symlink() || !pre.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular or symlink path '{}'",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular path '{}'",
+            path.display()
+        )));
+    }
+    Ok((file, opened))
+}
+
+pub(crate) fn read_bytes_bounded_no_symlink(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let (file, meta) = open_regular_no_symlink(path)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(MonarrError::Parse(format!(
+            "file '{}' exceeds {} byte limit",
+            path.display(),
+            max_bytes
+        )));
+    }
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
+    let n = file
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if n > max_bytes {
+        return Err(MonarrError::Parse(format!(
+            "file '{}' exceeds {} byte limit",
+            path.display(),
+            max_bytes
+        )));
+    }
+    Ok(buf)
+}
+
+const MAX_HARVEST_CONFIG_BYTES: usize = 4 * 1024 * 1024;
+
+fn format_host_port_url(scheme: &str, host: &str, port: u16, url_base: Option<&str>) -> String {
+    let raw_host = host.trim();
+    let (eff_scheme, host_part) = if let Some(rest) = raw_host.strip_prefix("https://") {
+        ("https", rest.trim_end_matches('/'))
+    } else if let Some(rest) = raw_host.strip_prefix("http://") {
+        ("http", rest.trim_end_matches('/'))
+    } else {
+        (scheme, raw_host)
+    };
+    let formatted_host =
+        if host_part.contains(':') && !host_part.starts_with('[') && !host_part.contains('/') {
+            format!("[{host_part}]")
+        } else {
+            host_part.to_string()
+        };
+    let base = url_base.unwrap_or("");
+    if formatted_host.contains('/') {
+        format!("{eff_scheme}://{formatted_host}{base}")
+    } else {
+        format!("{eff_scheme}://{formatted_host}:{port}{base}")
+    }
+}
+
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            out.push(src[i..].chars().next().unwrap_or(' '));
+            let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            i += ch_len;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            in_quote = Some(b);
+        }
+        let ch = src[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn try_online_sqlite_backup(
     src_db: &Path,
     dst_db: &Path,
@@ -102,11 +262,12 @@ fn try_online_sqlite_backup(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     src.busy_timeout(Duration::from_secs(2))?;
-    src.execute_batch("PRAGMA query_only = ON;")?;
+    src.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
 
     {
         let mut dst = Connection::open(dst_db)?;
         dst.busy_timeout(Duration::from_secs(2))?;
+        dst.execute_batch("PRAGMA trusted_schema = OFF;")?;
         let backup = rusqlite::backup::Backup::new(&src, &mut dst)?;
         backup.run_to_completion(100, Duration::from_millis(25), None)?;
     }
@@ -116,8 +277,37 @@ fn try_online_sqlite_backup(
         dst_db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    conn.execute_batch("PRAGMA query_only = ON;")?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")?;
     Ok(conn)
+}
+
+fn copy_no_symlink_writable(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64> {
+    let (mut src_file, meta) = open_regular_no_symlink(src)?;
+    if meta.len() > max_bytes {
+        return Err(MonarrError::Parse(format!(
+            "upstream SQLite file '{}' exceeds {} byte snapshot cap",
+            src.display(),
+            max_bytes
+        )));
+    }
+    let mut dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    let copied = std::io::copy(&mut src_file.by_ref().take(max_bytes + 1), &mut dst_file)?;
+    if copied > max_bytes {
+        return Err(MonarrError::Parse(format!(
+            "upstream SQLite file '{}' grew beyond {} byte snapshot cap",
+            src.display(),
+            max_bytes
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(copied)
 }
 
 fn open_degraded_file_copy_snapshot(
@@ -125,30 +315,47 @@ fn open_degraded_file_copy_snapshot(
     tmp: &TempDir,
     fname: &str,
 ) -> Result<Connection> {
-    let mut total_copy_bytes = std::fs::metadata(src_db)?.len();
+    let src_meta = std::fs::symlink_metadata(src_db)?;
+    if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular or symlink SQLite DB '{}'",
+            src_db.display()
+        )));
+    }
+    let mut total_copy_bytes = src_meta.len();
     let mut sidecars: Vec<(PathBuf, &str)> = Vec::new();
-    for suffix in ["-wal", "-shm"] {
+    for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar_src = sqlite_sidecar_path(src_db, suffix);
-        if sidecar_src.exists() && sidecar_src.is_file() {
-            let sidecar_len = std::fs::metadata(&sidecar_src)?.len();
-            if sidecar_len > MAX_SNAPSHOT_DB_BYTES {
-                return Err(MonarrError::Parse(format!(
-                    "upstream SQLite sidecar '{}' exceeds 512 MiB snapshot cap",
-                    sidecar_src.display()
-                )));
+        match std::fs::symlink_metadata(&sidecar_src) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(MonarrError::Policy(format!(
+                        "refusing non-regular or symlink SQLite sidecar '{}'",
+                        sidecar_src.display()
+                    )));
+                }
+                let sidecar_len = meta.len();
+                if sidecar_len > MAX_SNAPSHOT_DB_BYTES {
+                    return Err(MonarrError::Parse(format!(
+                        "upstream SQLite sidecar '{}' exceeds 512 MiB snapshot cap",
+                        sidecar_src.display()
+                    )));
+                }
+                total_copy_bytes = total_copy_bytes.saturating_add(sidecar_len);
+                sidecars.push((sidecar_src, suffix));
             }
-            total_copy_bytes = total_copy_bytes.saturating_add(sidecar_len);
-            sidecars.push((sidecar_src, suffix));
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
     }
     ensure_snapshot_disk_headroom(tmp.path(), total_copy_bytes)?;
 
     let dst_db = tmp.path().join(format!("degraded-{fname}"));
-    std::fs::copy(src_db, &dst_db)?;
+    copy_no_symlink_writable(src_db, &dst_db, MAX_SNAPSHOT_DB_BYTES)?;
 
     for (sidecar_src, suffix) in sidecars {
         let sidecar_dst = sqlite_sidecar_path(&dst_db, suffix);
-        std::fs::copy(&sidecar_src, &sidecar_dst)?;
+        copy_no_symlink_writable(&sidecar_src, &sidecar_dst, MAX_SNAPSHOT_DB_BYTES)?;
     }
 
     let conn = Connection::open_with_flags(
@@ -156,7 +363,7 @@ fn open_degraded_file_copy_snapshot(
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| MonarrError::Database(format!("snapshot open '{}': {e}", src_db.display())))?;
-    conn.execute_batch("PRAGMA query_only = ON;")
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
         .map_err(|e| MonarrError::Database(format!("snapshot query_only failed: {e}")))?;
 
     let mut stmt = conn
@@ -179,16 +386,23 @@ fn open_degraded_file_copy_snapshot(
 }
 
 /// Safely open a read-only SQLite snapshot using `rusqlite::backup::Backup` from a read-only
-/// handle into a temporary directory, falling back to `.db`+`-wal`+`-shm` file copy +
+/// handle into a temporary directory, falling back to `.db`+`-wal`+`-shm`+`-journal` file copy +
 /// `PRAGMA quick_check(1)` ONLY when a read-only WAL/bind-mount open or busy lock prevents
 /// online backup (returning an explicit warning when degraded).
 pub fn open_sqlite_snapshot_with_warning(
     src_db: &Path,
 ) -> Result<Option<(TempDir, Connection, Option<String>)>> {
-    if !src_db.exists() || !src_db.is_file() {
-        return Ok(None);
+    let meta = match std::fs::symlink_metadata(src_db) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "refusing non-regular or symlink SQLite DB '{}'",
+            src_db.display()
+        )));
     }
-    let meta = std::fs::metadata(src_db)?;
     if meta.len() > MAX_SNAPSHOT_DB_BYTES {
         return Err(MonarrError::Parse(format!(
             "upstream SQLite DB '{}' exceeds 512 MiB snapshot cap",
@@ -196,6 +410,7 @@ pub fn open_sqlite_snapshot_with_warning(
         )));
     }
     let tmp = TempDir::new()?;
+    ensure_snapshot_disk_headroom(tmp.path(), meta.len())?;
     let fname = src_db
         .file_name()
         .and_then(|s| s.to_str())
@@ -208,7 +423,7 @@ pub fn open_sqlite_snapshot_with_warning(
             warn!(
                 path = %src_db.display(),
                 error = %err,
-                "online SQLite backup failed; falling back to degraded .db/-wal/-shm copy + quick_check"
+                "online SQLite backup failed; falling back to degraded .db/-wal/-shm/-journal copy + quick_check"
             );
             let conn = open_degraded_file_copy_snapshot(src_db, &tmp, fname)?;
             let warning = format!(
@@ -239,13 +454,14 @@ pub(super) fn ensure_disposable_staging_path_safe(path: &Path) -> Result<()> {
             "staging database path must not be empty".to_string(),
         ));
     }
-    if !path.exists() {
-        return Ok(());
-    }
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_file() {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(MonarrError::Policy(format!(
-            "refusing to stage into non-file path '{}'",
+            "refusing to stage into symlink or non-file path '{}'",
             path.display()
         )));
     }
@@ -259,7 +475,8 @@ pub(super) fn ensure_disposable_staging_path_safe(path: &Path) -> Result<()> {
         )));
     }
     let mut header = [0u8; 16];
-    std::fs::File::open(path)?.read_exact(&mut header)?;
+    let (mut f, _) = open_regular_no_symlink(path)?;
+    f.read_exact(&mut header)?;
     if &header != b"SQLite format 3\0" {
         return Err(MonarrError::Policy(format!(
             "refusing to stage into non-SQLite file '{}'",
@@ -274,7 +491,7 @@ pub(super) fn ensure_disposable_staging_path_safe(path: &Path) -> Result<()> {
         MonarrError::Database(format!("staging preflight open '{}': {e}", path.display()))
     })?;
     ro_conn
-        .execute_batch("PRAGMA query_only = ON;")
+        .execute_batch("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF;")
         .map_err(|e| MonarrError::Database(format!("staging preflight query_only: {e}")))?;
     ensure_disposable_staging_conn_safe(&ro_conn)
 }
@@ -449,7 +666,7 @@ fn sanitize_slot_fragment(raw: &str) -> String {
     }
 }
 
-fn bounded_slot_fragment(raw: &str, max_len: usize) -> String {
+pub(crate) fn bounded_slot_fragment(raw: &str, max_len: usize) -> String {
     let base = sanitize_slot_fragment(raw);
     if base.len() <= max_len {
         return base;
@@ -534,6 +751,19 @@ pub fn scrub_url_secrets(raw: &str) -> String {
             qp.clear();
             for (k, v) in kept_pairs {
                 qp.append_pair(&k, &v);
+            }
+        }
+        if let Some(frag) = parsed.fragment() {
+            let fl = frag.to_ascii_lowercase();
+            if fl.contains('=')
+                || [
+                    "token", "passkey", "apikey", "api_key", "secret", "password", "auth",
+                    "session", "cookie",
+                ]
+                .iter()
+                .any(|pat| fl.contains(pat))
+            {
+                parsed.set_fragment(None);
             }
         }
         let out = parsed.to_string();
@@ -643,7 +873,7 @@ fn harvest_servarr(
     let cfg_xml = dir.join("config.xml");
     if cfg_xml.exists() {
         app.config_file = Some(cfg_xml.clone());
-        if let Ok(raw) = std::fs::read_to_string(&cfg_xml) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&cfg_xml, MAX_HARVEST_CONFIG_BYTES) {
             if let Some(port) = extract_xml_tag(&raw, "Port").and_then(|s| s.parse::<u16>().ok()) {
                 if app.port.is_none() {
                     app.port = Some(port);
@@ -664,20 +894,44 @@ fn harvest_servarr(
             if let Some(key) = extract_xml_tag(&raw, "ApiKey") {
                 match app.kind {
                     UpstreamAppKind::Sonarr => {
+                        let slot = if out
+                            .secrets
+                            .iter()
+                            .any(|s| s.vault_key == "web.sonarr_compat_api_key")
+                        {
+                            format!(
+                                "web.sonarr_compat.{}.api_key",
+                                bounded_slot_fragment(&app.id, 50)
+                            )
+                        } else {
+                            "web.sonarr_compat_api_key".into()
+                        };
                         push_secret(
                             out,
                             app,
-                            "web.sonarr_compat_api_key".into(),
+                            slot,
                             "Sonarr Compat Legacy API Key".into(),
                             "compat_api_key",
                             &key,
                         );
                     }
                     UpstreamAppKind::Radarr => {
+                        let slot = if out
+                            .secrets
+                            .iter()
+                            .any(|s| s.vault_key == "web.radarr_compat_api_key")
+                        {
+                            format!(
+                                "web.radarr_compat.{}.api_key",
+                                bounded_slot_fragment(&app.id, 50)
+                            )
+                        } else {
+                            "web.radarr_compat_api_key".into()
+                        };
                         push_secret(
                             out,
                             app,
-                            "web.radarr_compat_api_key".into(),
+                            slot,
                             "Radarr Compat Legacy API Key".into(),
                             "compat_api_key",
                             &key,
@@ -780,7 +1034,10 @@ fn harvest_servarr_db(
         }
     }
 
-    if app.kind == UpstreamAppKind::Readarr {
+    if matches!(
+        app.kind,
+        UpstreamAppKind::Readarr | UpstreamAppKind::Chaptarr
+    ) {
         readarr::attach_edition_preview(app, conn, out);
     }
 
@@ -1081,9 +1338,11 @@ fn harvest_servarr_db(
                     let url_base = json_str(&s, &["urlBase", "UrlBase"])
                         .map(|u| format!("/{}", u.trim_matches('/')))
                         .filter(|u| u != "/");
-                    let url = scrub_url_secrets(&format!(
-                        "{scheme}://{host}:{port}{}",
-                        url_base.as_deref().unwrap_or("")
+                    let url = scrub_url_secrets(&format_host_port_url(
+                        scheme,
+                        &host,
+                        port,
+                        url_base.as_deref(),
                     ));
                     let username = json_str(&s, &["username", "Username"]);
                     let category = json_str(
@@ -1171,23 +1430,58 @@ fn harvest_servarr_db(
         && notif_cols.contains("implementation")
         && notif_cols.contains("settings")
     {
-        if let Ok(mut stmt) =
-            conn.prepare("SELECT Name, Implementation, Settings FROM Notifications")
-        {
+        let trigger_cols: Vec<(&str, &str)> = [
+            ("ongrab", "OnGrab"),
+            ("ondownload", "OnDownload"),
+            ("onupgrade", "OnUpgrade"),
+            ("onrename", "OnRename"),
+            ("onhealthissue", "OnHealthIssue"),
+            ("onapplicationupdate", "OnApplicationUpdate"),
+        ]
+        .into_iter()
+        .filter(|(lc, _)| notif_cols.contains(*lc))
+        .collect();
+        let select_triggers = if trigger_cols.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", {}",
+                trigger_cols
+                    .iter()
+                    .map(|(_, c)| *c)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let sql =
+            format!("SELECT Name, Implementation, Settings{select_triggers} FROM Notifications");
+        if let Ok(mut stmt) = conn.prepare(&sql) {
             let mut hook_entries = Vec::new();
             if let Ok(rows) = stmt.query_map([], |r| {
+                let mut active_triggers = Vec::new();
+                for (i, (_, label)) in trigger_cols.iter().enumerate() {
+                    if r.get::<_, i64>(3 + i).unwrap_or(0) != 0 {
+                        active_triggers.push(*label);
+                    }
+                }
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    active_triggers,
                 ))
             }) {
-                for (name, imp, settings_raw) in rows.flatten() {
+                for (name, imp, settings_raw, active_triggers) in rows.flatten() {
+                    let is_enabled = if trigger_cols.is_empty() {
+                        true
+                    } else {
+                        !active_triggers.is_empty()
+                    };
                     out.ecosystem.notifications.push(HarvestedNotification {
                         source_app_id: app.id.clone(),
                         name: name.clone(),
                         implementation: imp.clone(),
-                        enabled: true,
+                        enabled: is_enabled,
                     });
                     let imp_low = imp.to_ascii_lowercase();
                     let parsed = serde_json::from_str::<Value>(&settings_raw).ok();
@@ -1210,9 +1504,9 @@ fn harvest_servarr_db(
                             "name": name,
                             "implementation": imp,
                             "target": target,
-                            "enabled": true,
+                            "enabled": is_enabled,
                             "mutating": imp_low.contains("script") || imp_low.contains("autorun") || imp_low.contains("webhook"),
-                            "triggers": ["OnGrab", "OnDownload", "OnUpgrade", "OnRename"],
+                            "triggers": active_triggers,
                         }));
                     }
                     if let Some(s) = parsed {
@@ -1223,7 +1517,7 @@ fn harvest_servarr_db(
                                 let port = json_u16(&s, &["port", "Port"]).unwrap_or(32400);
                                 cross.push(CrossSecretHint {
                                     kind: UpstreamAppKind::Plex,
-                                    url: Some(format!("http://{host}:{port}")),
+                                    url: Some(format_host_port_url("http", &host, port, None)),
                                     username: None,
                                     secret_field: "token".into(),
                                     secret_value: Some(SecretString::new(tok)),
@@ -1336,15 +1630,9 @@ fn load_custom_cardigann_yaml(config_dir: Option<&Path>, def_name: &str) -> Opti
         custom_dir.join(trimmed),
     ];
     for path in candidates {
-        if path.is_file() {
-            if let Ok(meta) = std::fs::metadata(&path) {
-                if meta.len() <= 128 * 1024 {
-                    if let Ok(raw) = std::fs::read_to_string(&path) {
-                        if !raw.trim().is_empty() {
-                            return Some(raw);
-                        }
-                    }
-                }
+        if let Ok(raw) = read_file_bounded_no_symlink(&path, 128 * 1024) {
+            if !raw.trim().is_empty() {
+                return Some(raw.to_string());
             }
         }
     }
@@ -1522,7 +1810,12 @@ fn parse_servarr_indexer(
         } else if is_secret_param_name(key_trim) {
             extra_secret_slots.insert(key_trim.to_string(), val_str);
         } else {
-            extra_params.insert(key_trim.to_string(), val_str);
+            let safe_val = if val_str.contains("://") {
+                scrub_url_secrets(&val_str)
+            } else {
+                val_str
+            };
+            extra_params.insert(key_trim.to_string(), safe_val);
         }
     }
 
@@ -1735,7 +2028,7 @@ fn harvest_jackett(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     let srv_cfg = dir.join("ServerConfig.json");
     if srv_cfg.exists() {
         app.config_file = Some(srv_cfg.clone());
-        if let Ok(raw) = std::fs::read_to_string(&srv_cfg) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&srv_cfg, MAX_HARVEST_CONFIG_BYTES) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(p) = v
                     .get("Port")
@@ -1767,31 +2060,37 @@ fn harvest_jackett(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             for ent in entries.flatten() {
                 let p = ent.path();
                 if p.extension().is_some_and(|e| e == "json") {
-                    if let Ok(raw) = std::fs::read_to_string(&p) {
+                    if let Ok(raw) = read_file_bounded_no_symlink(&p, MAX_HARVEST_CONFIG_BYTES) {
                         if let Ok(arr) = serde_json::from_str::<Value>(&raw) {
                             let name = p
                                 .file_stem()
                                 .and_then(|s| s.to_str())
                                 .unwrap_or("jackett")
                                 .to_string();
-                            let slug = bounded_slot_fragment(&format!("jackett-{name}"), 60);
-                            let raw_url = arr
-                                .as_array()
-                                .and_then(|items| {
+                            let slug = bounded_slot_fragment(&format!("{}-{name}", app.id), 60);
+                            let find_entry = |needle: &str| -> Option<Value> {
+                                arr.as_array().and_then(|items| {
                                     items.iter().find_map(|entry| {
-                                        if entry.get("id").and_then(Value::as_str)
-                                            == Some("sitelink")
-                                        {
-                                            entry
-                                                .get("value")
-                                                .and_then(Value::as_str)
-                                                .map(ToOwned::to_owned)
-                                        } else {
-                                            None
-                                        }
+                                        let id_lc = entry
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_ascii_lowercase)?;
+                                        (id_lc == needle).then(|| {
+                                            entry.get("value").cloned().unwrap_or(Value::Null)
+                                        })
                                     })
                                 })
+                            };
+                            let raw_url = find_entry("sitelink")
+                                .and_then(|v| v.as_str().map(ToOwned::to_owned))
                                 .unwrap_or_default();
+                            let enabled = if let Some(v) = find_entry("disabled") {
+                                !v.as_bool().unwrap_or(false)
+                            } else if let Some(v) = find_entry("enabled") {
+                                v.as_bool().unwrap_or(true)
+                            } else {
+                                true
+                            };
                             let url = scrub_url_secrets(&raw_url);
                             if !url.is_empty() {
                                 let (kind, preset_id, privacy, _, max_qph) =
@@ -1811,6 +2110,54 @@ fn harvest_jackett(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                                             .is_some_and(is_strict_whitelist_domain)
                                         || kind == "btn_json_rpc"
                                         || kind == "ptp";
+                                let api_key_slot = find_entry("apikey")
+                                    .or_else(|| find_entry("api_key"))
+                                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                                    .filter(|s| !s.is_empty())
+                                    .map(|val| {
+                                        let slot = format!("native_idx.{slug}.api_key");
+                                        push_secret(
+                                            out,
+                                            app,
+                                            slot.clone(),
+                                            format!("{name} API Key"),
+                                            "api_key",
+                                            &val,
+                                        );
+                                        slot
+                                    });
+                                let passkey_slot = find_entry("passkey")
+                                    .or_else(|| find_entry("password"))
+                                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                                    .filter(|s| !s.is_empty())
+                                    .map(|val| {
+                                        let slot = format!("native_idx.{slug}.passkey");
+                                        push_secret(
+                                            out,
+                                            app,
+                                            slot.clone(),
+                                            format!("{name} Passkey"),
+                                            "passkey",
+                                            &val,
+                                        );
+                                        slot
+                                    });
+                                let cookie_slot = find_entry("cookie")
+                                    .or_else(|| find_entry("cookies"))
+                                    .and_then(|v| v.as_str().map(str::trim).map(ToOwned::to_owned))
+                                    .filter(|s| !s.is_empty())
+                                    .map(|val| {
+                                        let slot = format!("native_idx.{slug}.cookie");
+                                        push_secret(
+                                            out,
+                                            app,
+                                            slot.clone(),
+                                            format!("{name} Cookie"),
+                                            "cookie",
+                                            &val,
+                                        );
+                                        slot
+                                    });
                                 out.ecosystem.indexers.push(HarvestedIndexer {
                                     id: format!("tx-{slug}"),
                                     source_app_id: app.id.clone(),
@@ -1820,16 +2167,16 @@ fn harvest_jackett(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                                     kind: kind.to_string(),
                                     url,
                                     privacy: privacy.to_string(),
-                                    enabled: true,
+                                    enabled,
                                     priority: 25,
                                     categories: Vec::new(),
                                     tracker_domain,
                                     strict_whitelist: strict_wl,
                                     max_queries_per_hour: max_qph,
-                                    api_key_slot: None,
+                                    api_key_slot,
                                     api_user_slot: None,
-                                    passkey_slot: None,
-                                    cookie_slot: None,
+                                    passkey_slot,
+                                    cookie_slot,
                                     extra_params: BTreeMap::new(),
                                 });
                             }
@@ -1859,7 +2206,7 @@ fn harvest_bazarr(
         return;
     };
     app.config_file = Some(cfg_path.clone());
-    let Ok(raw) = std::fs::read_to_string(&cfg_path) else {
+    let Ok(raw) = read_file_bounded_no_symlink(&cfg_path, MAX_HARVEST_CONFIG_BYTES) else {
         return;
     };
 
@@ -1908,13 +2255,23 @@ fn harvest_bazarr(
                         &val,
                     );
                 }
-                ("opensubtitlescom" | "opensubtitles", "password" | "apikey") => {
+                ("opensubtitlescom" | "opensubtitles", "apikey") => {
                     push_secret(
                         out,
                         app,
                         "media.opensubtitles_api_key".into(),
                         "OpenSubtitles API Key".into(),
                         "opensubtitles_api_key",
+                        &val,
+                    );
+                }
+                ("opensubtitlescom" | "opensubtitles", "password") => {
+                    push_secret(
+                        out,
+                        app,
+                        "media.opensubtitles_password".into(),
+                        "OpenSubtitles Password".into(),
+                        "opensubtitles_password",
                         &val,
                     );
                 }
@@ -1948,10 +2305,11 @@ fn harvest_bazarr(
     if let Some(k) = sonarr_key {
         cross.push(CrossSecretHint {
             kind: UpstreamAppKind::Sonarr,
-            url: Some(format!(
-                "http://{}:{}",
+            url: Some(format_host_port_url(
+                "http",
                 sonarr_ip.as_deref().unwrap_or("127.0.0.1"),
-                sonarr_port.unwrap_or(8989)
+                sonarr_port.unwrap_or(8989),
+                None,
             )),
             username: None,
             secret_field: "api_key".into(),
@@ -1962,10 +2320,11 @@ fn harvest_bazarr(
     if let Some(k) = radarr_key {
         cross.push(CrossSecretHint {
             kind: UpstreamAppKind::Radarr,
-            url: Some(format!(
-                "http://{}:{}",
+            url: Some(format_host_port_url(
+                "http",
                 radarr_ip.as_deref().unwrap_or("127.0.0.1"),
-                radarr_port.unwrap_or(7878)
+                radarr_port.unwrap_or(7878),
+                None,
             )),
             username: None,
             secret_field: "api_key".into(),
@@ -1996,7 +2355,7 @@ fn harvest_qbittorrent(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     ];
     if let Some(conf) = candidates.into_iter().find(|p| p.exists()) {
         app.config_file = Some(conf.clone());
-        if let Ok(raw) = std::fs::read_to_string(&conf) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&conf, MAX_HARVEST_CONFIG_BYTES) {
             for line in raw.lines() {
                 let t = line.trim();
                 if let Some((k, v)) = t.split_once('=') {
@@ -2036,7 +2395,7 @@ fn harvest_qbittorrent(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         dir.join("categories.json"),
     ];
     if let Some(cats_path) = cats_candidates.into_iter().find(|p| p.exists()) {
-        if let Ok(raw) = std::fs::read_to_string(&cats_path) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&cats_path, MAX_HARVEST_CONFIG_BYTES) {
             if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
                 for v in map.values() {
                     if let Some(sp) = v.get("save_path").and_then(Value::as_str) {
@@ -2087,7 +2446,7 @@ fn harvest_transmission(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         return;
     };
     app.config_file = Some(cfg_path.clone());
-    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+    if let Ok(raw) = read_file_bounded_no_symlink(&cfg_path, MAX_HARVEST_CONFIG_BYTES) {
         if let Ok(v) = serde_json::from_str::<Value>(&raw) {
             if let Some(p) = v
                 .get("rpc-port")
@@ -2117,10 +2476,18 @@ fn harvest_transmission(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
             if let Some(pw) = v.get("rpc-password").and_then(Value::as_str) {
                 // Transmission hashes passwords starting with '{' once started; plaintext doesn't start with '{'
                 if !pw.is_empty() && !pw.starts_with('{') {
+                    let tr_slot = if app.id == "transmission" {
+                        "clients.transmission.password".into()
+                    } else {
+                        format!(
+                            "clients.transmission.{}.password",
+                            bounded_slot_fragment(&app.id, 50)
+                        )
+                    };
                     push_secret(
                         out,
                         app,
-                        "clients.transmission.password".into(),
+                        tr_slot,
                         "Transmission RPC Password".into(),
                         "password",
                         pw,
@@ -2186,7 +2553,7 @@ fn harvest_sabnzbd(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         return;
     };
     app.config_file = Some(ini_path.clone());
-    let Ok(raw) = std::fs::read_to_string(&ini_path) else {
+    let Ok(raw) = read_file_bounded_no_symlink(&ini_path, MAX_HARVEST_CONFIG_BYTES) else {
         return;
     };
 
@@ -2383,7 +2750,7 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         return;
     };
     app.config_file = Some(conf_path.clone());
-    let Ok(raw) = std::fs::read_to_string(&conf_path) else {
+    let Ok(raw) = read_file_bounded_no_symlink(&conf_path, MAX_HARVEST_CONFIG_BYTES) else {
         return;
     };
 
@@ -2392,7 +2759,7 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         name: Option<String>,
         host: Option<String>,
         port: Option<u16>,
-        tls: bool,
+        tls: Option<bool>,
         user: Option<String>,
         pass: Option<String>,
         conns: Option<u16>,
@@ -2439,7 +2806,9 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                         "Name" if !val.is_empty() => entry.name = Some(val.to_string()),
                         "Host" if !val.is_empty() => entry.host = Some(val.to_string()),
                         "Port" => entry.port = val.parse().ok(),
-                        "Encryption" => entry.tls = val.eq_ignore_ascii_case("yes") || val == "1",
+                        "Encryption" => {
+                            entry.tls = Some(val.eq_ignore_ascii_case("yes") || val == "1")
+                        }
                         "Username" if !val.is_empty() => entry.user = Some(val.to_string()),
                         "Password" if !val.is_empty() => entry.pass = Some(val.to_string()),
                         "Connections" => entry.conns = val.parse().ok(),
@@ -2466,12 +2835,14 @@ fn harvest_nzbget(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         let slot = srv
             .pass
             .and_then(|pw| push_usenet_provider_password(out, app, &host, &pw));
+        let eff_tls = srv.tls.unwrap_or_else(|| srv.port == Some(563));
+        let eff_port = srv.port.unwrap_or(if eff_tls { 563 } else { 119 });
         out.ecosystem.usenet_servers.push(HarvestedUsenetServer {
             source_app_id: app.id.clone(),
             name: srv.name.unwrap_or(prefix),
             host,
-            port: srv.port.unwrap_or(563),
-            tls: srv.tls,
+            port: eff_port,
+            tls: eff_tls,
             username: srv.user,
             connections: srv.conns.unwrap_or(8),
             priority: srv.level.unwrap_or(0),
@@ -2512,7 +2883,7 @@ fn harvest_plex(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         return;
     };
     app.config_file = Some(pref.clone());
-    let Ok(raw) = std::fs::read_to_string(&pref) else {
+    let Ok(raw) = read_file_bounded_no_symlink(&pref, MAX_HARVEST_CONFIG_BYTES) else {
         return;
     };
     let mut reader = quick_xml::Reader::from_str(&raw);
@@ -2527,10 +2898,15 @@ fn harvest_plex(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     let v = String::from_utf8_lossy(&attr.value).to_string();
                     match k.as_str() {
                         "PlexOnlineToken" if !v.trim().is_empty() => {
+                            let plex_slot = if app.id == "plex" {
+                                "plex.token".into()
+                            } else {
+                                format!("plex.{}.token", bounded_slot_fragment(&app.id, 50))
+                            };
                             push_secret(
                                 out,
                                 app,
-                                "plex.token".into(),
+                                plex_slot,
                                 "Plex X-Plex-Token".into(),
                                 "token",
                                 &v,
@@ -2563,6 +2939,11 @@ fn harvest_plex(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         app.port = Some(32400);
         app.url = Some("http://127.0.0.1:32400".into());
     }
+    if app.vault_slots.is_empty() && matches!(app.auth_status, AuthHarvestStatus::NoAuthRequired) {
+        app.auth_status = AuthHarvestStatus::NeedsManualSecret {
+            missing_fields: vec!["token".into()],
+        };
+    }
 }
 
 // ---- 9. Jellyfin ----
@@ -2576,7 +2957,7 @@ fn harvest_jellyfin(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         .find(|p| p.exists());
     if let Some(np) = net_xml {
         app.config_file = Some(np.clone());
-        if let Ok(raw) = std::fs::read_to_string(&np) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&np, MAX_HARVEST_CONFIG_BYTES) {
             if let Some(p) = extract_xml_tag(&raw, "InternalHttpPort")
                 .or_else(|| extract_xml_tag(&raw, "HttpServerPortNumber"))
                 .and_then(|s| s.parse::<u16>().ok())
@@ -2606,10 +2987,15 @@ fn harvest_jellyfin(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     [],
                     |r| r.get::<_, String>(0),
                 ) {
+                    let jf_slot = if app.id == "jellyfin" {
+                        "jellyfin.api_key".into()
+                    } else {
+                        format!("jellyfin.{}.api_key", bounded_slot_fragment(&app.id, 50))
+                    };
                     push_secret(
                         out,
                         app,
-                        "jellyfin.api_key".into(),
+                        jf_slot,
                         "Jellyfin API Key".into(),
                         "api_key",
                         &tok,
@@ -2641,7 +3027,7 @@ fn harvest_seerr(
         .find(|p| p.exists());
     if let Some(sp) = settings {
         app.config_file = Some(sp.clone());
-        if let Ok(raw) = std::fs::read_to_string(&sp) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&sp, MAX_HARVEST_CONFIG_BYTES) {
             if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                 if let Some(ak) = v.pointer("/main/apiKey").and_then(Value::as_str) {
                     push_secret(
@@ -2664,7 +3050,12 @@ fn harvest_seerr(
                             let port = s.get("port").and_then(Value::as_u64).unwrap_or(8989);
                             cross.push(CrossSecretHint {
                                 kind: UpstreamAppKind::Sonarr,
-                                url: Some(format!("http://{host}:{port}")),
+                                url: Some(format_host_port_url(
+                                    "http",
+                                    host,
+                                    u16::try_from(port).unwrap_or(8989),
+                                    None,
+                                )),
                                 username: None,
                                 secret_field: "api_key".into(),
                                 secret_value: Some(SecretString::new(ak.to_string())),
@@ -2683,7 +3074,12 @@ fn harvest_seerr(
                             let port = s.get("port").and_then(Value::as_u64).unwrap_or(7878);
                             cross.push(CrossSecretHint {
                                 kind: UpstreamAppKind::Radarr,
-                                url: Some(format!("http://{host}:{port}")),
+                                url: Some(format_host_port_url(
+                                    "http",
+                                    host,
+                                    u16::try_from(port).unwrap_or(7878),
+                                    None,
+                                )),
                                 username: None,
                                 secret_field: "api_key".into(),
                                 secret_value: Some(SecretString::new(ak.to_string())),
@@ -2721,7 +3117,9 @@ fn harvest_seerr(
                 }
                 if matches!(
                     app.kind,
-                    UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr
+                    UpstreamAppKind::Overseerr
+                        | UpstreamAppKind::Jellyseerr
+                        | UpstreamAppKind::Seerr
                 ) {
                     request_preview::attach_request_preview(app, &conn, out);
                 }
@@ -2730,7 +3128,9 @@ fn harvest_seerr(
             Err(e) => {
                 if matches!(
                     app.kind,
-                    UpstreamAppKind::Overseerr | UpstreamAppKind::Jellyseerr
+                    UpstreamAppKind::Overseerr
+                        | UpstreamAppKind::Jellyseerr
+                        | UpstreamAppKind::Seerr
                 ) {
                     out.warnings.push(format!(
                         "{} ({}) request preview unavailable: database snapshot failed",
@@ -2759,7 +3159,7 @@ fn harvest_autobrr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         .find(|p| p.exists());
     if let Some(cp) = cfg_toml {
         app.config_file = Some(cp.clone());
-        if let Ok(raw) = std::fs::read_to_string(&cp) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&cp, MAX_HARVEST_CONFIG_BYTES) {
             if let Ok(val) = toml::from_str::<toml::Value>(&raw) {
                 if let Some(p) = val
                     .get("port")
@@ -2969,9 +3369,10 @@ fn harvest_crossseed(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
         return;
     };
     app.config_file = Some(js_path.clone());
-    let Ok(raw) = std::fs::read_to_string(&js_path) else {
+    let Ok(raw) = read_file_bounded_no_symlink(&js_path, MAX_HARVEST_CONFIG_BYTES) else {
         return;
     };
+    let raw = strip_js_comments(&raw);
 
     let mut link_dir_strings = Vec::new();
     for p in extract_js_string_array(&raw, "linkDirs") {
@@ -3059,7 +3460,7 @@ fn harvest_recyclarr(
         .find(|p| p.exists());
     if let Some(yp) = yml {
         app.config_file = Some(yp.clone());
-        if let Ok(raw) = std::fs::read_to_string(&yp) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&yp, MAX_HARVEST_CONFIG_BYTES) {
             let mut active_kind: Option<UpstreamAppKind> = None;
             let mut cur_url: Option<String> = None;
             for line in raw.lines() {
@@ -3182,18 +3583,51 @@ fn harvest_maintainerr(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     );
                     app.auth_status = AuthHarvestStatus::HarvestedFromDb;
                 }
-                if let Ok(mut stmt) = conn.prepare("SELECT name, isActive FROM rule_group") {
-                    if let Ok(rows) = stmt.query_map([], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).unwrap_or(1) != 0))
-                    }) {
-                        for (name, enabled) in rows.flatten() {
-                            out.ecosystem.retention_rules.push(HarvestedRetentionRule {
-                                source_app_id: app.id.clone(),
-                                name,
-                                media_type: "all".into(),
-                                min_unwatched_days: Some(60),
-                                enabled,
-                            });
+                let rg_cols = table_columns(&conn, "rule_group");
+                if rg_cols.contains("name") {
+                    let active_expr = if rg_cols.contains("isactive") {
+                        "isActive"
+                    } else {
+                        "1"
+                    };
+                    let type_expr = ["mediatype", "type"]
+                        .into_iter()
+                        .find(|c| rg_cols.contains(*c))
+                        .unwrap_or("NULL");
+                    let days_expr = ["minunwatchedays", "deleteafterdays", "days"]
+                        .into_iter()
+                        .find(|c| rg_cols.contains(*c))
+                        .unwrap_or("NULL");
+                    let sql = format!(
+                        "SELECT name, {active_expr}, {type_expr}, {days_expr} FROM rule_group"
+                    );
+                    if let Ok(mut stmt) = conn.prepare(&sql) {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            let name: String = r.get(0)?;
+                            let enabled = r.get::<_, i64>(1).unwrap_or(1) != 0;
+                            let media_type = r
+                                .get::<_, Option<String>>(2)
+                                .ok()
+                                .flatten()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "unknown".into());
+                            let min_days = r
+                                .get::<_, Option<i64>>(3)
+                                .ok()
+                                .flatten()
+                                .and_then(|d| u32::try_from(d).ok());
+                            Ok((name, enabled, media_type, min_days))
+                        }) {
+                            for (name, enabled, media_type, min_unwatched_days) in rows.flatten() {
+                                out.ecosystem.retention_rules.push(HarvestedRetentionRule {
+                                    source_app_id: app.id.clone(),
+                                    name,
+                                    media_type,
+                                    min_unwatched_days,
+                                    enabled,
+                                });
+                            }
                         }
                     }
                 }
@@ -3224,7 +3658,7 @@ fn harvest_tautulli(
         return;
     };
     app.config_file = Some(ini_path.clone());
-    let Ok(raw) = std::fs::read_to_string(&ini_path) else {
+    let Ok(raw) = read_file_bounded_no_symlink(&ini_path, MAX_HARVEST_CONFIG_BYTES) else {
         return;
     };
 
@@ -3274,9 +3708,11 @@ fn harvest_tautulli(
     if let Some(tok) = pms_token {
         cross.push(CrossSecretHint {
             kind: UpstreamAppKind::Plex,
-            url: Some(format!(
-                "http://{}:{pms_port}",
-                pms_ip.as_deref().unwrap_or("127.0.0.1")
+            url: Some(format_host_port_url(
+                "http",
+                pms_ip.as_deref().unwrap_or("127.0.0.1"),
+                pms_port,
+                None,
             )),
             username: None,
             secret_field: "token".into(),
@@ -3536,7 +3972,7 @@ fn harvest_dispatcharr_local(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
     let mut harvested_any = false;
     if let Some(ref cfg_dir) = app.config_dir.clone() {
         let env_path = cfg_dir.join(".env");
-        if let Ok(raw) = std::fs::read_to_string(&env_path) {
+        if let Ok(raw) = read_file_bounded_no_symlink(&env_path, 256 * 1024) {
             for line in raw.lines() {
                 let line = line.trim();
                 if line.is_empty() || line.starts_with('#') {
@@ -3553,7 +3989,7 @@ fn harvest_dispatcharr_local(app: &mut DiscoveredApp, out: &mut HarvestOutput) {
                     {
                         let slot = format!(
                             "dispatcharr.{}.bearer_token",
-                            sanitize_slot_fragment(&app.id)
+                            bounded_slot_fragment(&app.id, 60)
                         );
                         push_secret(
                             out,
@@ -4267,5 +4703,50 @@ mod tests {
                 "retired cross-enrichment secret '{forbidden_secret}' must not be harvested"
             );
         }
+    }
+
+    #[test]
+    fn wave_a_harvester_security_and_edge_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        // CDS-13: dangling symlink rejected by ensure_disposable_staging_path_safe
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("never-create.db");
+            let link = tmp.path().join("dangling.db");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(ensure_disposable_staging_path_safe(&link).is_err());
+            assert!(!target.exists());
+            // CDS-15: symlinked Cardigann YAML ignored
+            let secret_file = tmp.path().join("secret.key");
+            std::fs::write(&secret_file, "VAULT_MASTER_SECRET").unwrap();
+            let custom_dir = tmp.path().join("Definitions/Custom");
+            std::fs::create_dir_all(&custom_dir).unwrap();
+            std::os::unix::fs::symlink(&secret_file, custom_dir.join("evil.yml")).unwrap();
+            assert!(load_custom_cardigann_yaml(Some(tmp.path()), "evil").is_none());
+            // CDS-55: symlinked DB rejected by open_sqlite_snapshot_with_warning
+            let db_link = tmp.path().join("linked.db");
+            std::os::unix::fs::symlink(&secret_file, &db_link).unwrap();
+            assert!(open_sqlite_snapshot_with_warning(&db_link).is_err());
+        }
+        // CDS-99: JS comments stripped before cross-seed parsing
+        let js = "// apiKey: 'COMMENTED_KEY'\n/* linkDirs: ['/bad'] */\nlinkDirs: ['/good'],\n";
+        let stripped = strip_js_comments(js);
+        assert!(extract_js_string_prop(&stripped, "apiKey").is_none());
+        assert_eq!(
+            extract_js_string_array(&stripped, "linkDirs"),
+            vec!["/good"]
+        );
+        // CDS-97: IPv6 and pre-schemed host URL formatting
+        assert_eq!(
+            format_host_port_url("http", "::1", 8080, None),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            format_host_port_url("http", "https://example.com", 443, Some("/api")),
+            "https://example.com:443/api"
+        );
+        // CDS-62: scrub_url_secrets strips secret #fragment
+        let scrubbed = scrub_url_secrets("https://example.com/path#access_token=SECRET123");
+        assert!(!scrubbed.contains("SECRET123"), "{scrubbed}");
     }
 }

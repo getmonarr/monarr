@@ -624,13 +624,21 @@ pub fn validate_subtitle_content(content: &str, format: SidecarSubtitleFormat) -
     validate_subtitle_envelope(content)?;
     let trimmed = content.trim();
     match format {
-        SidecarSubtitleFormat::Srt | SidecarSubtitleFormat::Vtt => {
+        SidecarSubtitleFormat::Srt => {
             let has_cue = trimmed
                 .lines()
                 .any(|line| try_convert_srt_timing_line(line.trim()).is_some());
             if !has_cue {
                 return Err(MonarrError::Parse(
-                    "SRT/VTT payload contains zero valid cue timestamps".into(),
+                    "SRT payload contains zero valid cue timestamps".into(),
+                ));
+            }
+        }
+        SidecarSubtitleFormat::Vtt => {
+            let has_cue = trimmed.lines().any(|line| is_vtt_timing_line(line.trim()));
+            if !has_cue {
+                return Err(MonarrError::Parse(
+                    "VTT payload contains zero valid cue timestamps".into(),
                 ));
             }
         }
@@ -641,7 +649,23 @@ pub fn validate_subtitle_content(content: &str, format: SidecarSubtitleFormat) -
                 ));
             }
         }
-        SidecarSubtitleFormat::Sub | SidecarSubtitleFormat::Idx => {}
+        SidecarSubtitleFormat::Sub => {
+            if !is_text_sub_content(trimmed) {
+                return Err(MonarrError::Parse(
+                    "SUB payload is binary or lacks recognizable text subtitle cues".into(),
+                ));
+            }
+        }
+        SidecarSubtitleFormat::Idx => {
+            if trimmed
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(MonarrError::Parse(
+                    "IDX payload contains unexpected binary control bytes".into(),
+                ));
+            }
+        }
     }
 
     Ok(())
@@ -661,6 +685,93 @@ pub fn load_subtitle_as_vtt(track: &SubtitleTrack) -> Result<String> {
         }
         SubtitleFormat::Srt => Ok(srt_to_webvtt(&raw)),
     }
+}
+
+fn is_vtt_timestamp_token(token: &str) -> bool {
+    let Some((time_part, ms)) = token.split_once('.') else {
+        return false;
+    };
+    if ms.len() != 3 || !ms.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let parts: Vec<&str> = time_part.split(':').collect();
+    match parts.as_slice() {
+        [mm, ss] => {
+            mm.len() == 2
+                && ss.len() == 2
+                && mm.bytes().all(|b| b.is_ascii_digit())
+                && ss.bytes().all(|b| b.is_ascii_digit())
+                && mm.parse::<u8>().is_ok_and(|v| v < 60)
+                && ss.parse::<u8>().is_ok_and(|v| v < 60)
+        }
+        [hh, mm, ss] => {
+            hh.len() >= 2
+                && mm.len() == 2
+                && ss.len() == 2
+                && hh.bytes().all(|b| b.is_ascii_digit())
+                && mm.bytes().all(|b| b.is_ascii_digit())
+                && ss.bytes().all(|b| b.is_ascii_digit())
+                && mm.parse::<u8>().is_ok_and(|v| v < 60)
+                && ss.parse::<u8>().is_ok_and(|v| v < 60)
+        }
+        _ => false,
+    }
+}
+
+fn is_vtt_timing_line(line: &str) -> bool {
+    let Some((left, right_all)) = line.split_once("-->") else {
+        return false;
+    };
+    if right_all.contains("-->") {
+        return false;
+    }
+    let start_tok = left.trim();
+    let Some(end_tok) = right_all.split_whitespace().next() else {
+        return false;
+    };
+    is_vtt_timestamp_token(start_tok) && is_vtt_timestamp_token(end_tok)
+}
+
+fn is_text_sub_content(content: &str) -> bool {
+    if content
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return false;
+    }
+    // MicroDVD (`{start}{end}text`) or SubViewer (`HH:MM:SS.cc,HH:MM:SS.cc`).
+    content.lines().any(|raw| {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix('{') {
+            if let Some((a, after_a)) = rest.split_once('}') {
+                if !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Some(rest_b) = after_a.strip_prefix('{') {
+                        if let Some((b, _)) = rest_b.split_once('}') {
+                            return !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((left, right)) = line.split_once(',') {
+            let is_sv = |tok: &str| {
+                let Some((hms, frac)) = tok.trim().split_once('.') else {
+                    return false;
+                };
+                let parts: Vec<&str> = hms.split(':').collect();
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit()))
+                    && (2..=3).contains(&frac.len())
+                    && frac.bytes().all(|b| b.is_ascii_digit())
+            };
+            if is_sv(left) && is_sv(right) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 fn is_srt_timestamp_token(token: &str) -> bool {
@@ -827,12 +938,22 @@ pub fn parse_srt_cues(srt: &str) -> Vec<SrtCue> {
         .replace('\r', "\n");
 
     let mut cues = Vec::new();
-    for block in normalized.split("\n\n") {
-        let raw_lines: Vec<&str> = block
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for line in normalized.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            if !cur.is_empty() {
+                blocks.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(trimmed_end);
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(cur);
+    }
+    for raw_lines in blocks {
         if raw_lines.is_empty() {
             continue;
         }
@@ -873,14 +994,16 @@ pub fn parse_srt_cues(srt: &str) -> Vec<SrtCue> {
 /// Serialize structured SRT cues back into canonical numbered SRT text.
 pub fn format_srt_cues(cues: &[SrtCue]) -> String {
     let mut out = String::new();
-    for (idx, cue) in cues.iter().enumerate() {
+    let mut num = 0usize;
+    for cue in cues {
         if cue.lines.is_empty() {
             continue;
         }
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&(idx + 1).to_string());
+        num += 1;
+        out.push_str(&num.to_string());
         out.push('\n');
         out.push_str(&format_srt_timestamp_ms(cue.start_ms));
         out.push_str(" --> ");
@@ -1326,6 +1449,42 @@ pub(crate) async fn cached_embedded_tracks(
     Ok((current_fp, probe))
 }
 
+// FFprobe produces both an aggregate and a row for every stream. A header-only
+// cache, an unlabelled stream or conflicting language sets cannot prove absence.
+pub(crate) fn unambiguous_audio(summary: &monarr_core::MediaInfoSummary) -> bool {
+    use std::collections::HashSet;
+    fn language(tag: &str) -> Option<String> {
+        let normalized = normalize_lang_code(tag);
+        let valid = (2..=3).contains(&normalized.len())
+            && normalized.bytes().all(|b| b.is_ascii_alphabetic())
+            && !matches!(
+                normalized.as_str(),
+                "und" | "unk" | "mul" | "mis" | "zxx" | "xx" | "zz"
+            );
+        valid.then_some(normalized)
+    }
+    if summary.probe_source != "ffprobe" || summary.audio_tracks.is_empty() {
+        return false;
+    }
+    let mut streams = HashSet::new();
+    let mut languages = HashSet::new();
+    for track in &summary.audio_tracks {
+        let Some(lang) = track.language.as_deref().and_then(language) else {
+            return false;
+        };
+        if !streams.insert(track.stream_index) {
+            return false;
+        }
+        languages.insert(lang);
+    }
+    summary
+        .audio_languages
+        .iter()
+        .map(|tag| language(tag))
+        .collect::<Option<HashSet<_>>>()
+        .is_some_and(|reported| reported == languages)
+}
+
 pub(crate) fn cached_probe(
     raw: &str,
     fingerprint: &str,
@@ -1335,10 +1494,7 @@ pub(crate) fn cached_probe(
         return None;
     }
     let summary = serde_json::from_str::<MediaInfoSummary>(raw).ok()?;
-    #[cfg(feature = "subtitles")]
-    let audio_verified = crate::postprocess::unambiguous_audio(&summary);
-    #[cfg(not(feature = "subtitles"))]
-    let audio_verified = false;
+    let audio_verified = unambiguous_audio(&summary);
     let audio_languages = if summary.audio_tracks.is_empty() {
         summary.audio_languages
     } else {
@@ -1457,19 +1613,18 @@ fn detect_flags_from_track_name(name: &str) -> (bool, bool) {
 fn parse_mkv_subtitles(data: &[u8]) -> Vec<MediaSubtitleTrack> {
     let mut tracks = Vec::new();
     let mut i = 0usize;
-    let mut sub_idx = 0u32;
+    let mut track_idx = 0u32;
     while i + 4 < data.len() {
         if data[i] == 0xAE {
             if let Some((Some(sz), sz_len)) = read_ebml_vint_size(data, i + 1) {
                 let start = i + 1 + sz_len;
                 let end = start.saturating_add(sz).min(data.len());
                 if end > start {
-                    if let Some(mut track) = parse_mkv_track_entry(&data[start..end]) {
-                        if track.stream_index == 0 {
-                            track.stream_index = sub_idx;
+                    if let Some(maybe_track) = parse_mkv_track_entry(&data[start..end], track_idx) {
+                        if let Some(track) = maybe_track {
+                            tracks.push(track);
                         }
-                        sub_idx += 1;
-                        tracks.push(track);
+                        track_idx = track_idx.saturating_add(1);
                         i = end;
                         continue;
                     }
@@ -1481,10 +1636,10 @@ fn parse_mkv_subtitles(data: &[u8]) -> Vec<MediaSubtitleTrack> {
     tracks
 }
 
-fn parse_mkv_track_entry(entry: &[u8]) -> Option<MediaSubtitleTrack> {
+fn parse_mkv_track_entry(entry: &[u8], stream_index: u32) -> Option<Option<MediaSubtitleTrack>> {
     let mut pos = 0usize;
     let mut is_sub = false;
-    let mut stream_index = 0u32;
+    let mut saw_track_type = false;
     let mut codec = String::from("subrip");
     let mut lang: Option<String> = None;
     let mut bcp47: Option<String> = None;
@@ -1505,9 +1660,14 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<MediaSubtitleTrack> {
         let payload = &entry[val_start..val_end];
         match id {
             0xD7 => {
-                stream_index = u32::try_from(read_ebml_uint(payload)).unwrap_or(0);
+                // TrackNumber is 1-based; stream_index is the 0-based container TrackEntry index.
             }
-            0x83 if payload.len() == 1 && payload[0] == 0x11 => is_sub = true,
+            0x83 if payload.len() == 1 => {
+                saw_track_type = true;
+                if payload[0] == 0x11 {
+                    is_sub = true;
+                }
+            }
             0x86 => {
                 let raw_codec = String::from_utf8_lossy(payload)
                     .trim_matches('\0')
@@ -1552,11 +1712,14 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<MediaSubtitleTrack> {
         pos = val_end;
     }
 
-    if !is_sub {
+    if !saw_track_type {
         return None;
     }
+    if !is_sub {
+        return Some(None);
+    }
 
-    Some(MediaSubtitleTrack {
+    Some(Some(MediaSubtitleTrack {
         stream_index,
         codec,
         language: Some(bcp47.or(lang).unwrap_or_else(|| "und".to_string())),
@@ -1564,7 +1727,7 @@ fn parse_mkv_track_entry(entry: &[u8]) -> Option<MediaSubtitleTrack> {
         default: flag_default,
         forced: flag_forced,
         hearing_impaired: flag_hi,
-    })
+    }))
 }
 
 /// Walk top-level MP4 boxes via `Seek` to locate `moov` whether at head or EOF,
@@ -1575,7 +1738,7 @@ fn probe_mp4_moov_seek(file: &mut File) -> Vec<MediaSubtitleTrack> {
     };
     let mut offset = 0u64;
     let mut hops = 0usize;
-    while offset + 8 <= file_len && hops < 128 {
+    while offset.checked_add(8).is_some_and(|e| e <= file_len) && hops < 128 {
         hops += 1;
         if file.seek(SeekFrom::Start(offset)).is_err() {
             break;
@@ -1598,7 +1761,10 @@ fn probe_mp4_moov_seek(file: &mut File) -> Vec<MediaSubtitleTrack> {
         } else {
             (8u64, u64::from(size32))
         };
-        if total_len < hdr_len || offset + total_len > file_len {
+        let Some(box_end) = offset.checked_add(total_len) else {
+            break;
+        };
+        if total_len < hdr_len || box_end > file_len {
             break;
         }
         if &box_type == b"moov" {
@@ -1611,50 +1777,54 @@ fn probe_mp4_moov_seek(file: &mut File) -> Vec<MediaSubtitleTrack> {
             }
             break;
         }
-        offset = offset.saturating_add(total_len);
+        offset = box_end;
     }
     Vec::new()
 }
 
 fn read_mp4_box(data: &[u8], pos: usize) -> Option<([u8; 4], &[u8], usize)> {
-    if pos + 8 > data.len() {
+    let end8 = pos.checked_add(8)?;
+    if end8 > data.len() {
         return None;
     }
     let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
     let box_type = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
     let (hdr, total) = if size32 == 1 {
-        if pos + 16 > data.len() {
+        let end16 = pos.checked_add(16)?;
+        if end16 > data.len() {
             return None;
         }
-        let sz64 = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?);
+        let sz64 = u64::from_be_bytes(data[pos + 8..end16].try_into().ok()?);
         (16usize, usize::try_from(sz64).ok()?)
     } else if size32 == 0 {
         (8usize, data.len() - pos)
     } else {
         (8usize, size32 as usize)
     };
-    if total < hdr || pos + total > data.len() {
+    let end = pos.checked_add(total)?;
+    if total < hdr || end > data.len() {
         return None;
     }
-    Some((box_type, &data[pos + hdr..pos + total], pos + total))
+    Some((box_type, &data[pos + hdr..end], end))
 }
 
 fn collect_mp4_moov_subtitles(moov: &[u8], out: &mut Vec<MediaSubtitleTrack>) {
     let mut pos = 0usize;
+    let mut trak_idx = 0u32;
     while pos + 8 <= moov.len() {
         let Some((t, payload, next)) = read_mp4_box(moov, pos) else {
             break;
         };
         if &t == b"trak" {
-            collect_mp4_trak_subtitle(payload, out);
+            collect_mp4_trak_subtitle(payload, trak_idx, out);
+            trak_idx = trak_idx.saturating_add(1);
         }
         pos = next;
     }
 }
 
-fn collect_mp4_trak_subtitle(trak: &[u8], out: &mut Vec<MediaSubtitleTrack>) {
+fn collect_mp4_trak_subtitle(trak: &[u8], stream_index: u32, out: &mut Vec<MediaSubtitleTrack>) {
     let mut pos = 0usize;
-    let mut track_id: Option<u32> = None;
     let mut is_sub = false;
     let mut lang: Option<String> = None;
     let mut title: Option<String> = None;
@@ -1666,17 +1836,7 @@ fn collect_mp4_trak_subtitle(trak: &[u8], out: &mut Vec<MediaSubtitleTrack>) {
         let Some((t, payload, next)) = read_mp4_box(trak, pos) else {
             break;
         };
-        if &t == b"tkhd" && payload.len() >= 20 {
-            let id_off = if payload[0] == 1 { 20 } else { 12 };
-            if payload.len() >= id_off + 4 {
-                track_id = Some(u32::from_be_bytes([
-                    payload[id_off],
-                    payload[id_off + 1],
-                    payload[id_off + 2],
-                    payload[id_off + 3],
-                ]));
-            }
-        } else if &t == b"mdia" {
+        if &t == b"mdia" {
             let mut mpos = 0usize;
             while mpos + 8 <= payload.len() {
                 let Some((mt, mp, mnext)) = read_mp4_box(payload, mpos) else {
@@ -1747,7 +1907,7 @@ fn collect_mp4_trak_subtitle(trak: &[u8], out: &mut Vec<MediaSubtitleTrack>) {
 
     if is_sub {
         out.push(MediaSubtitleTrack {
-            stream_index: track_id.unwrap_or(out.len() as u32),
+            stream_index,
             codec,
             language: Some(lang.unwrap_or_else(|| "und".to_string())),
             title,
@@ -1920,6 +2080,102 @@ pub(crate) fn write_sidecar_checked(
     Ok(safe_target)
 }
 
+fn ensure_sidecar_dest_not_symlink(dest: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(MonarrError::Policy(format!(
+            "sidecar destination '{}' must not be a symlink",
+            dest.display()
+        ))),
+        Ok(meta) if !meta.file_type().is_file() => Err(MonarrError::Policy(format!(
+            "sidecar destination '{}' must be a regular file",
+            dest.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(MonarrError::Io(e)),
+    }
+}
+
+fn copy_sidecar_atomic_exdev(src: &Path, safe_dest: &Path, video_stem: &str) -> Result<()> {
+    let lmeta = std::fs::symlink_metadata(src)?;
+    if !lmeta.file_type().is_file() {
+        return Err(MonarrError::Policy(format!(
+            "sidecar source '{}' must be a regular file",
+            src.display()
+        )));
+    }
+    let mut src_file = File::open(src)?;
+    let meta = src_file.metadata()?;
+    if !meta.is_file() {
+        return Err(MonarrError::Policy(format!(
+            "sidecar source '{}' must be a regular file",
+            src.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if lmeta.dev() != meta.dev() || lmeta.ino() != meta.ino() {
+            return Err(MonarrError::Policy(format!(
+                "sidecar source '{}' changed during open",
+                src.display()
+            )));
+        }
+    }
+
+    let parent = safe_dest
+        .parent()
+        .ok_or_else(|| MonarrError::Internal("validated sidecar missing parent".into()))?;
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{video_stem}.{}.{seq}.tmp", std::process::id()));
+    let mut tmp_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp_path)?;
+    let staged = (|| -> Result<()> {
+        std::io::copy(&mut src_file, &mut tmp_file)?;
+        tmp_file.flush()?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        let _guard = sidecar_commit_lock();
+        ensure_sidecar_dest_not_symlink(safe_dest)?;
+        std::fs::rename(&tmp_path, safe_dest)?;
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    std::fs::remove_file(src)?;
+    Ok(())
+}
+
+fn move_sidecar_file(
+    src: &Path,
+    dest: &Path,
+    new_video: &Path,
+    force_exdev: bool,
+) -> Result<PathBuf> {
+    let safe_dest = validate_sidecar_target_path(new_video, dest)?;
+    ensure_sidecar_dest_not_symlink(&safe_dest)?;
+    let new_stem = new_video
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sub");
+    if force_exdev {
+        copy_sidecar_atomic_exdev(src, &safe_dest, new_stem)?;
+        return Ok(safe_dest);
+    }
+    match std::fs::rename(src, &safe_dest) {
+        Ok(()) => Ok(safe_dest),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            copy_sidecar_atomic_exdev(src, &safe_dest, new_stem)?;
+            Ok(safe_dest)
+        }
+        Err(e) => Err(MonarrError::Io(e)),
+    }
+}
+
 /// Synchronously co-rename all stem-matching sidecars when Organizer renames a video file.
 pub fn rename_sidecars_for_media_file(
     old_video: &Path,
@@ -1951,11 +2207,8 @@ pub fn rename_sidecars_for_media_file(
         if dest == new_video || sc.path == old_video {
             continue;
         }
-        if std::fs::rename(&sc.path, &dest).is_err() {
-            std::fs::copy(&sc.path, &dest)?;
-            std::fs::remove_file(&sc.path)?;
-        }
-        moved.push((sc.path, dest));
+        let safe_dest = move_sidecar_file(&sc.path, &dest, new_video, false)?;
+        moved.push((sc.path, safe_dest));
     }
     Ok(moved)
 }
@@ -2364,5 +2617,184 @@ JOHN: (SIGHS) l'm here , l think | know .
 
         assert!(discover_all_sidecars(&mkv).is_empty());
         assert!(discover_subtitles(&mkv).is_empty());
+    }
+
+    #[test]
+    fn mp4_largesize_overflow_fails_closed_without_panic() {
+        let dir = tempdir().unwrap();
+        let huge = (u64::MAX - 10).to_be_bytes();
+
+        // Top-level largesize overflow after ftyp.
+        let mut top = Vec::new();
+        top.extend_from_slice(&16u32.to_be_bytes());
+        top.extend_from_slice(b"ftyp");
+        top.extend_from_slice(b"isom\0\0\0\0");
+        top.extend_from_slice(&1u32.to_be_bytes());
+        top.extend_from_slice(b"moov");
+        top.extend_from_slice(&huge);
+        let top_path = dir.path().join("top_overflow.mp4");
+        std::fs::write(&top_path, &top).unwrap();
+        assert!(probe_container_embedded_subtitles(&top_path).is_empty());
+
+        // Inside moov as second child box (pos = 20, total wraps past data.len()).
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&20u32.to_be_bytes());
+        moov_payload.extend_from_slice(b"mvhd");
+        moov_payload.extend_from_slice(&[0u8; 12]);
+        moov_payload.extend_from_slice(&1u32.to_be_bytes());
+        moov_payload.extend_from_slice(b"trak");
+        moov_payload.extend_from_slice(&huge);
+        let mut nested = Vec::new();
+        nested.extend_from_slice(&16u32.to_be_bytes());
+        nested.extend_from_slice(b"ftyp");
+        nested.extend_from_slice(b"isom\0\0\0\0");
+        nested.extend_from_slice(&((8 + moov_payload.len()) as u32).to_be_bytes());
+        nested.extend_from_slice(b"moov");
+        nested.extend_from_slice(&moov_payload);
+        let nested_path = dir.path().join("nested_overflow.mp4");
+        std::fs::write(&nested_path, &nested).unwrap();
+        assert!(probe_container_embedded_subtitles(&nested_path).is_empty());
+        assert!(read_mp4_box(&moov_payload, 20).is_none());
+    }
+
+    #[test]
+    fn mkv_and_mp4_emit_zero_based_container_stream_index() {
+        let dir = tempdir().unwrap();
+
+        // MKV with 3 TrackEntry blocks: video (#1), audio (#2), subtitle (#3) -> stream_index == 2.
+        fn mkv_entry(track_num: u8, track_type: u8, extra: &[u8]) -> Vec<u8> {
+            let mut body = vec![0xD7, 0x81, track_num, 0x83, 0x81, track_type];
+            body.extend_from_slice(extra);
+            let mut out = vec![0xAE, 0x80 | (body.len() as u8)];
+            out.extend_from_slice(&body);
+            out
+        }
+        let mut mkv = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80];
+        mkv.extend_from_slice(&mkv_entry(1, 0x01, &[]));
+        mkv.extend_from_slice(&mkv_entry(2, 0x02, &[]));
+        mkv.extend_from_slice(&mkv_entry(
+            3,
+            0x11,
+            &[0x22, 0xB5, 0x9C, 0x83, b'e', b'n', b'g'],
+        ));
+        let mkv_path = dir.path().join("three_tracks.mkv");
+        std::fs::write(&mkv_path, &mkv).unwrap();
+        let mkv_tracks = probe_container_embedded_subtitles(&mkv_path);
+        assert_eq!(mkv_tracks.len(), 1);
+        assert_eq!(mkv_tracks[0].stream_index, 2);
+
+        // MP4 with 3 trak boxes: track_ID 1 (vide), 2 (soun), 3 (sbtl) -> stream_index == 2.
+        fn mp4_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(len as usize);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn mp4_trak(track_id: u32, handler: &[u8; 4]) -> Vec<u8> {
+            let mut tkhd = vec![0u8; 20];
+            tkhd[12..16].copy_from_slice(&track_id.to_be_bytes());
+            let mut hdlr = vec![0u8; 16];
+            hdlr[8..12].copy_from_slice(handler);
+            let mut trak = mp4_box(b"tkhd", &tkhd);
+            trak.extend_from_slice(&mp4_box(b"mdia", &mp4_box(b"hdlr", &hdlr)));
+            mp4_box(b"trak", &trak)
+        }
+        let mut moov_body = mp4_trak(1, b"vide");
+        moov_body.extend_from_slice(&mp4_trak(2, b"soun"));
+        moov_body.extend_from_slice(&mp4_trak(3, b"sbtl"));
+        let mut mp4 = mp4_box(b"ftyp", b"isom\0\0\0\0");
+        mp4.extend_from_slice(&mp4_box(b"moov", &moov_body));
+        let mp4_path = dir.path().join("three_tracks.mp4");
+        std::fs::write(&mp4_path, &mp4).unwrap();
+        let mp4_tracks = probe_container_embedded_subtitles(&mp4_path);
+        assert_eq!(mp4_tracks.len(), 1);
+        assert_eq!(mp4_tracks[0].stream_index, 2);
+    }
+
+    #[test]
+    fn webvtt_mmss_validation_srt_whitespace_split_and_monotonic_format() {
+        assert!(validate_subtitle_content(
+            "WEBVTT\n\n00:01.000 --> 00:03.500\nHi\n",
+            SidecarSubtitleFormat::Vtt
+        )
+        .is_ok());
+        assert!(validate_subtitle_content(
+            "WEBVTT\n\n100:01:02.345 --> 100:01:04.000\nLong\n",
+            SidecarSubtitleFormat::Vtt
+        )
+        .is_ok());
+        assert!(validate_subtitle_content(
+            "WEBVTT\n\n00:01,000 --> 00:03,500\nComma\n",
+            SidecarSubtitleFormat::Vtt
+        )
+        .is_err());
+
+        // Whitespace-only blank separator line between SRT cues.
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nFirst\n   \n2\n00:00:03,000 --> 00:00:04,000\nSecond\n";
+        let cues = parse_srt_cues(srt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].lines, vec!["First"]);
+        assert_eq!(cues[1].lines, vec!["Second"]);
+
+        // Monotonic numbering when an empty cue is skipped.
+        let formatted = format_srt_cues(&[
+            SrtCue {
+                index: 1,
+                start_ms: 1000,
+                end_ms: 2000,
+                trailing: String::new(),
+                lines: Vec::new(),
+            },
+            cues[1].clone(),
+        ]);
+        assert!(formatted.starts_with("1\n00:00:03,000 --> 00:00:04,000\nSecond\n"));
+
+        // Binary VobSub .sub rejected while text MicroDVD .sub accepted.
+        let decoded_bin =
+            decode_subtitle_bytes_to_utf8(&[0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04], None)
+                .unwrap();
+        assert!(
+            validate_subtitle_content(&decoded_bin.content, SidecarSubtitleFormat::Sub).is_err()
+        );
+        assert!(
+            validate_subtitle_content("{25}{100}Hello world\n", SidecarSubtitleFormat::Sub).is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exdev_sidecar_move_rejects_symlink_and_preserves_hardlink_sibling() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let outside = dir.path().join("outside.srt");
+        std::fs::write(&outside, b"keep-me").unwrap();
+        let new_video = dir.path().join("New.mkv");
+        std::fs::write(&new_video, b"video").unwrap();
+        let src = dir.path().join("Old.en.srt");
+        std::fs::write(&src, b"new-content").unwrap();
+
+        // Symlink destination must fail closed leaving external file untouched.
+        let symlink_dest = dir.path().join("New.en.srt");
+        std::os::unix::fs::symlink(&outside, &symlink_dest).unwrap();
+        assert!(move_sidecar_file(&src, &symlink_dest, &new_video, true).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep-me");
+        assert!(src.exists());
+        std::fs::remove_file(&symlink_dest).unwrap();
+
+        // Hardlinked destination must be replaced with a new inode leaving sibling intact.
+        let sibling = dir.path().join("seed-sibling.en.srt");
+        std::fs::write(&sibling, b"seed-original").unwrap();
+        std::fs::hard_link(&sibling, &symlink_dest).unwrap();
+        let old_ino = symlink_dest.metadata().unwrap().ino();
+        move_sidecar_file(&src, &symlink_dest, &new_video, true).unwrap();
+        assert!(!src.exists());
+        assert_ne!(symlink_dest.metadata().unwrap().ino(), old_ino);
+        assert_eq!(
+            std::fs::read_to_string(&symlink_dest).unwrap(),
+            "new-content"
+        );
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "seed-original");
     }
 }

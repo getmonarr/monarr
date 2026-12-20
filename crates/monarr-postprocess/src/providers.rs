@@ -696,63 +696,68 @@ pub(crate) fn map_subtitle_track_row(
     })
 }
 
+pub(crate) fn upsert_subtitle_track_tx(
+    conn: &monarr_db::rusqlite::Connection,
+    track: &SubtitleTrackRow,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO subtitle_tracks (
+            id, media_file_id, catalog_item_id, path, language, format,
+            forced, hearing_impaired, provider, provider_sub_id, release_name,
+            score, hash_matched, synced, sync_engine, sync_offset_ms, sync_error,
+            size_bytes, sha256, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+         ON CONFLICT(path) DO UPDATE SET
+            id = excluded.id,
+            language = excluded.language,
+            format = excluded.format,
+            forced = excluded.forced,
+            hearing_impaired = excluded.hearing_impaired,
+            provider = excluded.provider,
+            provider_sub_id = excluded.provider_sub_id,
+            release_name = excluded.release_name,
+            score = excluded.score,
+            hash_matched = excluded.hash_matched,
+            synced = excluded.synced,
+            sync_engine = excluded.sync_engine,
+            sync_offset_ms = excluded.sync_offset_ms,
+            sync_error = excluded.sync_error,
+            size_bytes = excluded.size_bytes,
+            sha256 = excluded.sha256,
+            updated_at = excluded.updated_at
+         WHERE excluded.provider IS NOT 'disk'",
+        params![
+            track.id,
+            track.media_file_id,
+            track.catalog_item_id,
+            track.path,
+            track.language,
+            track.format,
+            i64::from(track.forced),
+            i64::from(track.hearing_impaired),
+            track.provider,
+            track.provider_sub_id,
+            track.release_name,
+            track.score,
+            i64::from(track.hash_matched),
+            i64::from(track.synced),
+            track.sync_engine,
+            track.sync_offset_ms,
+            track.sync_error,
+            track.size_bytes,
+            track.sha256,
+            fmt_utc(track.created_at),
+            fmt_utc(track.updated_at),
+        ],
+    )
+    .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(())
+}
+
 pub async fn upsert_subtitle_track(db: &Database, track: &SubtitleTrackRow) -> Result<()> {
     let t = track.clone();
-    db.with_conn(move |conn| {
-        conn.execute(
-            "INSERT INTO subtitle_tracks (
-                id, media_file_id, catalog_item_id, path, language, format,
-                forced, hearing_impaired, provider, provider_sub_id, release_name,
-                score, hash_matched, synced, sync_engine, sync_offset_ms, sync_error,
-                size_bytes, sha256, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
-             ON CONFLICT(path) DO UPDATE SET
-                id = excluded.id,
-                language = excluded.language,
-                format = excluded.format,
-                forced = excluded.forced,
-                hearing_impaired = excluded.hearing_impaired,
-                provider = excluded.provider,
-                provider_sub_id = excluded.provider_sub_id,
-                release_name = excluded.release_name,
-                score = excluded.score,
-                hash_matched = excluded.hash_matched,
-                synced = excluded.synced,
-                sync_engine = excluded.sync_engine,
-                sync_offset_ms = excluded.sync_offset_ms,
-                sync_error = excluded.sync_error,
-                size_bytes = excluded.size_bytes,
-                sha256 = excluded.sha256,
-                updated_at = excluded.updated_at
-             WHERE excluded.provider IS NOT 'disk'",
-            params![
-                t.id,
-                t.media_file_id,
-                t.catalog_item_id,
-                t.path,
-                t.language,
-                t.format,
-                i64::from(t.forced),
-                i64::from(t.hearing_impaired),
-                t.provider,
-                t.provider_sub_id,
-                t.release_name,
-                t.score,
-                i64::from(t.hash_matched),
-                i64::from(t.synced),
-                t.sync_engine,
-                t.sync_offset_ms,
-                t.sync_error,
-                t.size_bytes,
-                t.sha256,
-                fmt_utc(t.created_at),
-                fmt_utc(t.updated_at),
-            ],
-        )
-        .map_err(|e| MonarrError::Database(e.to_string()))?;
-        Ok(())
-    })
-    .await
+    db.with_conn(move |conn| upsert_subtitle_track_tx(conn, &t))
+        .await
 }
 
 pub async fn list_subtitle_tracks_for_file(
@@ -801,15 +806,23 @@ pub async fn get_subtitle_track(db: &Database, track_id: &str) -> Result<Option<
     .await
 }
 
+pub(crate) fn delete_subtitle_track_tx(
+    conn: &monarr_db::rusqlite::Connection,
+    track_id: &str,
+) -> Result<bool> {
+    let n = conn
+        .execute(
+            "DELETE FROM subtitle_tracks WHERE id = ?1",
+            params![track_id],
+        )
+        .map_err(|e| MonarrError::Database(e.to_string()))?;
+    Ok(n > 0)
+}
+
 pub async fn delete_subtitle_track(db: &Database, track_id: &str) -> Result<bool> {
     let id = track_id.to_string();
-    db.with_conn(move |conn| {
-        let n = conn
-            .execute("DELETE FROM subtitle_tracks WHERE id = ?1", params![id])
-            .map_err(|e| MonarrError::Database(e.to_string()))?;
-        Ok(n > 0)
-    })
-    .await
+    db.with_conn(move |conn| delete_subtitle_track_tx(conn, &id))
+        .await
 }
 
 pub async fn update_subtitle_track_sync_state(
@@ -1791,12 +1804,19 @@ fn extract_release_tokens(raw: &str) -> ReleaseTokens {
             None
         };
 
-    let stem_no_ext = raw
-        .trim()
-        .strip_suffix(".srt")
-        .or_else(|| raw.trim().strip_suffix(".ass"))
-        .or_else(|| raw.trim().strip_suffix(".vtt"))
-        .unwrap_or(raw.trim());
+    let trimmed = raw.trim();
+    let lower_trimmed = trimmed.to_ascii_lowercase();
+    let stem_no_ext = if lower_trimmed.ends_with(".srt")
+        || lower_trimmed.ends_with(".ass")
+        || lower_trimmed.ends_with(".ssa")
+        || lower_trimmed.ends_with(".vtt")
+        || lower_trimmed.ends_with(".sub")
+        || lower_trimmed.ends_with(".idx")
+    {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
     let release_group = stem_no_ext
         .rsplit_once('-')
         .map(|(_, g)| {
@@ -1806,7 +1826,49 @@ fn extract_release_tokens(raw: &str) -> ReleaseTokens {
                 .trim()
                 .to_ascii_lowercase()
         })
-        .filter(|g| !g.is_empty() && g.len() <= 24 && g.chars().any(|c| c.is_ascii_alphabetic()));
+        .filter(|g| {
+            !g.is_empty()
+                && g.len() <= 24
+                && g.chars().any(|c| c.is_ascii_alphabetic())
+                && !matches!(
+                    g.as_str(),
+                    "dl" | "ray"
+                        | "hd"
+                        | "ma"
+                        | "rip"
+                        | "web"
+                        | "blu"
+                        | "dvd"
+                        | "tv"
+                        | "cam"
+                        | "scr"
+                        | "ts"
+                        | "hdr"
+                        | "sdr"
+                        | "avc"
+                        | "hevc"
+                        | "x264"
+                        | "x265"
+                        | "h264"
+                        | "h265"
+                        | "dts"
+                        | "aac"
+                        | "ac3"
+                        | "eac3"
+                        | "dd"
+                        | "ddp"
+                        | "atmos"
+                        | "flac"
+                        | "truehd"
+                        | "remux"
+                        | "repack"
+                        | "proper"
+                        | "internal"
+                        | "extended"
+                        | "unrated"
+                        | "imax"
+                )
+        });
 
     ReleaseTokens {
         release_group,
@@ -2264,6 +2326,97 @@ fn provider_http_client(pool: &HttpClientPool, allow_private: bool) -> &reqwest:
     }
 }
 
+fn validate_url_segment_token(
+    raw: &str,
+    label: &str,
+    max_len: usize,
+) -> std::result::Result<String, ProviderError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(ProviderError::InvalidPayload(format!(
+            "invalid {label}: must match [A-Za-z0-9_-]+"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_pinned_provider_url(
+    base_url: &str,
+    raw_ref: &str,
+    allowed_https_hosts: &[&str],
+    allow_private: bool,
+    provider_label: &str,
+) -> std::result::Result<reqwest::Url, ProviderError> {
+    if raw_ref.is_empty()
+        || raw_ref.trim() != raw_ref
+        || raw_ref.chars().any(|c| c.is_control())
+        || raw_ref.contains(['?', '#', '\\'])
+    {
+        return Err(ProviderError::InvalidPayload(format!(
+            "{provider_label} download_ref rejected: invalid characters"
+        )));
+    }
+    let base = reqwest::Url::parse(base_url).map_err(|e| {
+        ProviderError::InvalidPayload(format!("{provider_label} invalid base URL: {e}"))
+    })?;
+    let resolved = if raw_ref.starts_with('/') {
+        if raw_ref.starts_with("//") || raw_ref.split('/').any(|seg| seg == "..") {
+            return Err(ProviderError::InvalidPayload(format!(
+                "{provider_label} download_ref rejected: unsafe relative path"
+            )));
+        }
+        let joined = base.join(raw_ref).map_err(|e| {
+            ProviderError::InvalidPayload(format!("{provider_label} invalid download_ref: {e}"))
+        })?;
+        if joined.origin() != base.origin() {
+            return Err(ProviderError::InvalidPayload(format!(
+                "{provider_label} download_ref escaped configured origin"
+            )));
+        }
+        joined
+    } else if raw_ref.starts_with("https://") || (allow_private && raw_ref.starts_with("http://")) {
+        reqwest::Url::parse(raw_ref).map_err(|e| {
+            ProviderError::InvalidPayload(format!("{provider_label} invalid download URL: {e}"))
+        })?
+    } else {
+        return Err(ProviderError::InvalidPayload(format!(
+            "{provider_label} download_ref rejected: must be a rooted relative path or pinned HTTPS URL"
+        )));
+    };
+    if !resolved.username().is_empty()
+        || resolved.password().is_some()
+        || resolved.query().is_some()
+        || resolved.fragment().is_some()
+    {
+        return Err(ProviderError::InvalidPayload(format!(
+            "{provider_label} download URL rejected: userinfo, query, and fragment are forbidden"
+        )));
+    }
+    let host = resolved
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .ok_or_else(|| {
+            ProviderError::InvalidPayload(format!("{provider_label} download URL missing host"))
+        })?;
+    let host_allowed = resolved.scheme() == "https"
+        && allowed_https_hosts
+            .iter()
+            .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")));
+    let origin_allowed = allow_private && resolved.origin() == base.origin();
+    if !host_allowed && !origin_allowed {
+        return Err(ProviderError::InvalidPayload(format!(
+            "{provider_label} download host '{host}' is not allowed"
+        )));
+    }
+    validate_http_url(resolved.as_str(), allow_private)
+        .map_err(|e| ProviderError::InvalidPayload(e.to_string()))
+}
+
 fn validate_opensubtitles_login_base_url(
     raw: &str,
     configured_base: &str,
@@ -2273,6 +2426,12 @@ fn validate_opensubtitles_login_base_url(
     if trimmed.is_empty() {
         return Err(ProviderError::InvalidPayload(
             "OpenSubtitles /login returned empty base_url".into(),
+        ));
+    }
+    if trimmed.contains(['?', '#', '\\']) || trimmed.chars().any(char::is_control) {
+        return Err(ProviderError::InvalidPayload(
+            "OpenSubtitles /login base_url must not contain query, fragment, or control characters"
+                .into(),
         ));
     }
     let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -2287,9 +2446,13 @@ fn validate_opensubtitles_login_base_url(
     let parsed = reqwest::Url::parse(&candidate).map_err(|e| {
         ProviderError::InvalidPayload(format!("OpenSubtitles /login invalid base_url: {e}"))
     })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return Err(ProviderError::InvalidPayload(
-            "OpenSubtitles /login base_url must not contain userinfo".into(),
+            "OpenSubtitles /login base_url must not contain userinfo, query, or fragment".into(),
         ));
     }
     let host = parsed
@@ -2364,6 +2527,36 @@ fn is_safe_zip_entry_name(name: &str) -> bool {
 }
 
 /// Extract a subtitle from raw bytes or a ZIP archive enforcing Zip-Slip protection and 4 MiB decompression cap.
+fn zip_entry_matches_episode(name: &str, season: i32, episode: i32) -> bool {
+    if season < 0 || episode < 0 {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let patterns = [
+        format!("s{season:02}e{episode:02}"),
+        format!("s{season}e{episode:02}"),
+        format!("s{season:02}e{episode}"),
+        format!("{season:02}x{episode:02}"),
+        format!("{season}x{episode:02}"),
+    ];
+    for pat in &patterns {
+        let p = pat.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = lower[start..].find(pat) {
+            let idx = start + rel;
+            let end = idx + p.len();
+            let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+            if before_ok && after_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    false
+}
+
 pub fn extract_subtitle_payload(
     raw_bytes: &[u8],
     lang_hint: Option<&str>,
@@ -2375,17 +2568,20 @@ pub fn extract_subtitle_payload(
             "subtitle download exceeds {MAX_SUBTITLE_BYTES} byte cap"
         )));
     }
+    if raw_bytes.starts_with(&[0x00, 0x00, 0x01, 0xBA]) {
+        return Err(ProviderError::InvalidPayload(
+            "binary VobSub stream rejected in text subtitle extraction".into(),
+        ));
+    }
 
     // ZIP local file header magic: PK\x03\x04
     if raw_bytes.starts_with(b"PK\x03\x04") {
         let mut archive = ZipArchive::new(Cursor::new(raw_bytes))
             .map_err(|e| ProviderError::InvalidPayload(format!("invalid zip archive: {e}")))?;
-        let ep_tag = match (target_season, target_episode) {
-            (Some(s), Some(e)) => Some(format!("s{s:02}e{e:02}")),
-            _ => None,
-        };
+        let wants_episode = matches!((target_season, target_episode), (Some(_), Some(_)));
 
         let mut best_entry: Option<(usize, SidecarSubtitleFormat, i32)> = None;
+        let mut matched_episode = false;
         for idx in 0..archive.len().min(256) {
             let entry = archive.by_index(idx).map_err(|e| {
                 ProviderError::InvalidPayload(format!("corrupt zip entry #{idx}: {e}"))
@@ -2411,16 +2607,23 @@ pub fn extract_subtitle_payload(
             let Some(fmt) = SidecarSubtitleFormat::parse_extension(ext) else {
                 continue;
             };
+            if fmt == SidecarSubtitleFormat::Idx {
+                continue;
+            }
             let mut rank = match fmt {
                 SidecarSubtitleFormat::Srt => 30,
                 SidecarSubtitleFormat::Ass => 20,
                 SidecarSubtitleFormat::Vtt => 15,
                 SidecarSubtitleFormat::Ssa => 10,
-                SidecarSubtitleFormat::Sub | SidecarSubtitleFormat::Idx => 5,
+                SidecarSubtitleFormat::Sub => 5,
+                SidecarSubtitleFormat::Idx => continue,
             };
-            if let Some(ref tag) = ep_tag {
-                if name.to_ascii_lowercase().contains(tag) {
+            if let (Some(s), Some(e)) = (target_season, target_episode) {
+                if zip_entry_matches_episode(&name, s, e) {
+                    matched_episode = true;
                     rank += 100;
+                } else {
+                    continue;
                 }
             }
             if best_entry.is_none_or(|(_, _, best_rank)| rank > best_rank) {
@@ -2428,6 +2631,11 @@ pub fn extract_subtitle_payload(
             }
         }
 
+        if wants_episode && !matched_episode {
+            return Err(ProviderError::InvalidPayload(
+                "zip archive contains no subtitle matching target episode".into(),
+            ));
+        }
         let Some((idx, fmt, _)) = best_entry else {
             return Err(ProviderError::InvalidPayload(
                 "zip archive contains no supported subtitle file".into(),
@@ -2446,6 +2654,11 @@ pub fn extract_subtitle_payload(
             return Err(ProviderError::InvalidPayload(format!(
                 "decompressed zip entry exceeds {MAX_SUBTITLE_BYTES} byte zip-bomb cap"
             )));
+        }
+        if out.starts_with(&[0x00, 0x00, 0x01, 0xBA]) {
+            return Err(ProviderError::InvalidPayload(
+                "binary VobSub entry rejected in text subtitle extraction".into(),
+            ));
         }
         let decoded = decode_subtitle_bytes_to_utf8(&out, lang_hint)
             .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
@@ -2740,36 +2953,80 @@ impl OpenSubtitlesV1Provider {
         if !self.record_quota {
             return;
         }
-        let prev = get_subtitle_provider_state(&self.db, "opensubtitles")
-            .await
-            .ok()
-            .flatten();
         let now = Utc::now();
-        let state = SubtitleProviderStateRow {
-            provider: "opensubtitles".to_string(),
-            enabled: prev.as_ref().is_none_or(|p| p.enabled),
-            daily_remaining: daily_remaining
-                .or_else(|| prev.as_ref().and_then(|p| p.daily_remaining)),
-            daily_reset_at: daily_reset_at.or_else(|| prev.as_ref().and_then(|p| p.daily_reset_at)),
-            backoff_until: backoff_until.max(
-                prev.as_ref()
-                    .and_then(|p| p.backoff_until)
-                    .filter(|t| *t > now),
-            ),
-            consecutive_fails: if success {
-                0
-            } else {
-                prev.as_ref().map_or(1, |p| p.consecutive_fails + 1)
-            },
-            last_error,
-            last_success_at: if success {
-                Some(now)
-            } else {
-                prev.as_ref().and_then(|p| p.last_success_at)
-            },
-            updated_at: now,
-        };
-        let _ = upsert_subtitle_provider_state(&self.db, &state).await;
+        let _ = self
+            .db
+            .with_conn(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(monarr_db::rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let prev = tx
+                    .query_row(
+                        "SELECT provider, enabled, daily_remaining, daily_reset_at, backoff_until,
+                                consecutive_fails, last_error, last_success_at, updated_at
+                         FROM subtitle_provider_state WHERE provider = 'opensubtitles'",
+                        [],
+                        map_subtitle_provider_state_row,
+                    )
+                    .optional()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                let state = SubtitleProviderStateRow {
+                    provider: "opensubtitles".to_string(),
+                    enabled: prev.as_ref().is_none_or(|p| p.enabled),
+                    daily_remaining: daily_remaining
+                        .or_else(|| prev.as_ref().and_then(|p| p.daily_remaining)),
+                    daily_reset_at: daily_reset_at
+                        .or_else(|| prev.as_ref().and_then(|p| p.daily_reset_at)),
+                    backoff_until: backoff_until.max(
+                        prev.as_ref()
+                            .and_then(|p| p.backoff_until)
+                            .filter(|t| *t > now),
+                    ),
+                    consecutive_fails: if success {
+                        0
+                    } else {
+                        prev.as_ref().map_or(1, |p| p.consecutive_fails + 1)
+                    },
+                    last_error,
+                    last_success_at: if success {
+                        Some(now)
+                    } else {
+                        prev.as_ref().and_then(|p| p.last_success_at)
+                    },
+                    updated_at: now,
+                };
+                tx.execute(
+                    "INSERT INTO subtitle_provider_state (
+                        provider, enabled, daily_remaining, daily_reset_at, backoff_until,
+                        consecutive_fails, last_error, last_success_at, updated_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(provider) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        daily_remaining = excluded.daily_remaining,
+                        daily_reset_at = excluded.daily_reset_at,
+                        backoff_until = excluded.backoff_until,
+                        consecutive_fails = excluded.consecutive_fails,
+                        last_error = excluded.last_error,
+                        last_success_at = excluded.last_success_at,
+                        updated_at = excluded.updated_at",
+                    params![
+                        state.provider,
+                        i64::from(state.enabled),
+                        state.daily_remaining,
+                        state.daily_reset_at.map(fmt_utc),
+                        state.backoff_until.map(fmt_utc),
+                        state.consecutive_fails,
+                        state.last_error,
+                        state.last_success_at.map(fmt_utc),
+                        fmt_utc(state.updated_at),
+                    ],
+                )
+                .map_err(|e| MonarrError::Database(e.to_string()))?;
+                tx.commit()
+                    .map_err(|e| MonarrError::Database(e.to_string()))?;
+                Ok(())
+            })
+            .await;
     }
 
     async fn throttled(&self, headers: &HeaderMap, message: &str) -> ProviderError {
@@ -3024,7 +3281,7 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         let dl_resp = req
             .send()
             .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+            .map_err(|e| ProviderError::Network(redact_error(&e)))?;
         let status = dl_resp.status();
         if status.as_u16() == 406 || status.as_u16() == 429 {
             let retry_at = opensubtitles::retry_at(dl_resp.headers());
@@ -3076,13 +3333,13 @@ impl SubtitleProvider for OpenSubtitlesV1Provider {
         let link = dl_val.get("link").and_then(Value::as_str).ok_or_else(|| {
             ProviderError::InvalidPayload("OpenSubtitles /download missing link".into())
         })?;
-        let resolved_link = if link.starts_with('/') {
-            format!("{}{link}", self.base_url)
-        } else {
-            link.to_string()
-        };
-        let link_url = validate_http_url(&resolved_link, self.allow_private_endpoints)
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let link_url = resolve_pinned_provider_url(
+            &self.base_url,
+            link,
+            &["opensubtitles.com"],
+            self.allow_private_endpoints,
+            "OpenSubtitles",
+        )?;
         opensubtitles::REQUESTS.acquire().await;
         let file_resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(link_url)
@@ -3382,15 +3639,17 @@ impl SubtitleProvider for SubdlProvider {
         target_season: Option<i32>,
         target_episode: Option<i32>,
     ) -> std::result::Result<DownloadedSubtitle, ProviderError> {
-        let full_url = if candidate.download_ref.starts_with("http") {
-            candidate.download_ref.clone()
-        } else {
-            format!("{}{}", self.dl_base, candidate.download_ref)
-        };
-        let validated = validate_http_url(&full_url, self.allow_private_endpoints)
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let validated = resolve_pinned_provider_url(
+            &self.dl_base,
+            &candidate.download_ref,
+            &["dl.subdl.com", "subdl.com"],
+            self.allow_private_endpoints,
+            "Subdl",
+        )?;
+        self.rate_limiter.acquire_for_url(&validated).await;
         let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
             .map_err(|e| ProviderError::Network(redact_error(&e)))?;
@@ -3459,12 +3718,32 @@ impl PodnapisiProvider {
 }
 
 fn xml_unescape(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..=semi];
+            let decoded = match entity {
+                "&amp;" => Some("&"),
+                "&lt;" => Some("<"),
+                "&gt;" => Some(">"),
+                "&quot;" => Some("\""),
+                "&#39;" | "&apos;" => Some("'"),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push_str(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &after[1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_xml_tag(block: &str, tag: &str) -> Option<String> {
@@ -3610,14 +3889,22 @@ impl SubtitleProvider for PodnapisiProvider {
         target_season: Option<i32>,
         target_episode: Option<i32>,
     ) -> std::result::Result<DownloadedSubtitle, ProviderError> {
-        let dl_url = format!(
-            "{}/subtitles/{}/download",
-            self.base_url, candidate.download_ref
-        );
-        let validated = validate_http_url(&dl_url, self.allow_private_endpoints)
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let dl_ref =
+            validate_url_segment_token(&candidate.download_ref, "Podnapisi download_ref", 128)?;
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|e| {
+            ProviderError::InvalidPayload(format!("Podnapisi invalid base URL: {e}"))
+        })?;
+        url.path_segments_mut()
+            .map_err(|_| {
+                ProviderError::InvalidPayload("Podnapisi base URL cannot be a base".into())
+            })?
+            .extend(["subtitles", dl_ref.as_str(), "download"]);
+        let validated = validate_http_url(url.as_str(), self.allow_private_endpoints)
+            .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
+        self.rate_limiter.acquire_for_url(&validated).await;
         let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
             .get(validated)
+            .timeout(PROVIDER_SEARCH_TIMEOUT)
             .send()
             .await
             .map_err(|e| ProviderError::Network(redact_error(&e)))?;
@@ -3644,10 +3931,11 @@ impl SubtitleProvider for PodnapisiProvider {
     }
 
     async fn test_connection(&self) -> std::result::Result<ProviderHealth, ProviderError> {
+        self.search(&SubtitleSearchQuery::provider_probe()).await?;
         Ok(ProviderHealth {
             provider: "podnapisi".to_string(),
             ok: true,
-            detail: "Podnapisi public XML API ready".into(),
+            detail: "Podnapisi public XML API reachable".into(),
             authenticated: false,
         })
     }
@@ -3810,13 +4098,28 @@ impl SubtitleProvider for GestdownProvider {
                 rate_limited_until: None,
             });
         };
-        let lang_code = gestdown_iso3_lang(&q.language);
-        let url = format!(
-            "{}/subtitles/get/{show_uuid}/{season}/{episode}/{}",
-            self.base_url, lang_code
-        );
-        let validated = validate_http_url(&url, self.allow_private_endpoints)
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let show_uuid = validate_url_segment_token(&show_uuid, "Gestdown show_uuid", 128)?;
+        let lang_code =
+            validate_url_segment_token(gestdown_iso3_lang(&q.language), "Gestdown lang_code", 16)?;
+        let mut url = reqwest::Url::parse(&self.base_url).map_err(|e| {
+            ProviderError::InvalidPayload(format!("Gestdown invalid base URL: {e}"))
+        })?;
+        let season_s = season.to_string();
+        let episode_s = episode.to_string();
+        url.path_segments_mut()
+            .map_err(|_| {
+                ProviderError::InvalidPayload("Gestdown base URL cannot be a base".into())
+            })?
+            .extend([
+                "subtitles",
+                "get",
+                show_uuid.as_str(),
+                season_s.as_str(),
+                episode_s.as_str(),
+                lang_code.as_str(),
+            ]);
+        let validated = validate_http_url(url.as_str(), self.allow_private_endpoints)
+            .map_err(|e| ProviderError::InvalidPayload(e.to_string()))?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
         let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
@@ -3937,19 +4240,13 @@ impl SubtitleProvider for GestdownProvider {
         target_season: Option<i32>,
         target_episode: Option<i32>,
     ) -> std::result::Result<DownloadedSubtitle, ProviderError> {
-        let dl_url = if candidate.download_ref.starts_with("http://")
-            || candidate.download_ref.starts_with("https://")
-        {
-            candidate.download_ref.clone()
-        } else {
-            format!(
-                "{}/{}",
-                self.base_url,
-                candidate.download_ref.trim_start_matches('/')
-            )
-        };
-        let validated = validate_http_url(&dl_url, self.allow_private_endpoints)
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        let validated = resolve_pinned_provider_url(
+            &self.base_url,
+            &candidate.download_ref,
+            &["api.gestdown.info"],
+            self.allow_private_endpoints,
+            "Gestdown",
+        )?;
         self.rate_limiter.acquire_for_url(&validated).await;
 
         let resp = provider_http_client(&self.pool, self.allow_private_endpoints)
@@ -6366,6 +6663,131 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_download_pins_origins_and_validates_segments() {
+        let pool = HttpClientPool::new().unwrap();
+        let subdl = SubdlProvider::new(pool.clone()).with_api_key(Some("k".into()));
+        let gestdown = GestdownProvider::new(pool.clone());
+        let podnapisi = PodnapisiProvider::new(pool);
+
+        let make_cand = |provider: &str, download_ref: &str| SubtitleCandidate {
+            provider: provider.to_string(),
+            provider_sub_id: "1".to_string(),
+            language: "en".to_string(),
+            format: "srt".to_string(),
+            forced: false,
+            hearing_impaired: false,
+            release_name: "Show.S01E01.1080p.WEB-DL-GRP".to_string(),
+            uploader: None,
+            download_count: 1,
+            moviehash_match: false,
+            imdb_match: false,
+            tmdb_match: false,
+            season: Some(1),
+            episode: Some(1),
+            year: None,
+            download_ref: download_ref.to_string(),
+            metadata_json: json!({}),
+        };
+
+        for bad in [
+            "https://evil.example/a.srt",
+            "@evil.example/a.srt",
+            ".evil.example/a.srt",
+            "//evil.example/a.srt",
+            "../../admin#",
+            "/sub/1.srt?x=1",
+            "/sub/1.srt#frag",
+        ] {
+            assert!(matches!(
+                subdl.download(&make_cand("subdl", bad), None, None).await,
+                Err(ProviderError::InvalidPayload(_))
+            ));
+            assert!(matches!(
+                gestdown
+                    .download(&make_cand("gestdown", bad), None, None)
+                    .await,
+                Err(ProviderError::InvalidPayload(_))
+            ));
+            assert!(matches!(
+                podnapisi
+                    .download(&make_cand("podnapisi", bad), None, None)
+                    .await,
+                Err(ProviderError::InvalidPayload(_))
+            ));
+        }
+
+        // validate_opensubtitles_login_base_url rejects ? and #
+        assert!(validate_opensubtitles_login_base_url(
+            "https://api.opensubtitles.com/api/v1?x=1",
+            DEFAULT_OPENSUBTITLES_BASE,
+            false
+        )
+        .is_err());
+        assert!(validate_opensubtitles_login_base_url(
+            "https://api.opensubtitles.com/api/v1#frag",
+            DEFAULT_OPENSUBTITLES_BASE,
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn xml_unescape_single_pass_zip_boundary_and_release_group_suffixes() {
+        assert_eq!(xml_unescape("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
+        assert_eq!(xml_unescape("Tom &amp; Jerry &apos;99"), "Tom & Jerry '99");
+
+        // Boundary-checked episode matching: s01e01 must NOT match s01e010.
+        assert!(zip_entry_matches_episode("Show.S01E01.srt", 1, 1));
+        assert!(!zip_entry_matches_episode("Show.S01E010.srt", 1, 1));
+        assert!(zip_entry_matches_episode("Show.1x01.srt", 1, 1));
+        assert!(!zip_entry_matches_episode("Show.1x010.srt", 1, 1));
+
+        // Unmatched season pack must fail closed instead of returning first .srt.
+        let mut pack_buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut pack_buf);
+            zw.start_file("Show.S01E010.srt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"1\n00:00:01,000 --> 00:00:02,000\nEpisode 10\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_subtitle_payload(pack_buf.get_ref(), Some("en"), Some(1), Some(1)),
+            Err(ProviderError::InvalidPayload(_))
+        ));
+
+        // Binary VobSub header rejected.
+        assert!(matches!(
+            extract_subtitle_payload(
+                &[0x00, 0x00, 0x01, 0xBA, 0x44, 0x00],
+                Some("en"),
+                None,
+                None
+            ),
+            Err(ProviderError::InvalidPayload(_))
+        ));
+
+        // Format suffixes must not be misclassified as release groups.
+        assert_eq!(
+            extract_release_tokens("Movie.2024.1080p.WEB-DL").release_group,
+            None
+        );
+        assert_eq!(
+            extract_release_tokens("Movie.2024.1080p.Blu-Ray").release_group,
+            None
+        );
+        assert_eq!(
+            extract_release_tokens("Movie.2024.DTS-HD.SRT").release_group,
+            None
+        );
+        assert_eq!(
+            extract_release_tokens("Movie.2024.1080p.WEB-DL-NTb.srt").release_group,
+            Some("ntb".to_string())
         );
     }
 }
